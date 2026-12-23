@@ -1,0 +1,769 @@
+//! Computes again what depends on a change, and only that.
+//!
+//! The graph knows for each cell and each range which formulas read it. After a change everything that depends on it is
+//! marked, and then computed on demand: a formula that reads a marked cell waits for it on a stack. That gives the
+//! right order without sorting, and a formula that waits for itself is a circle.
+
+use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
+use crate::eval::{Arg, Cache, Machine};
+use crate::formula::{Formula, HERE, Op, Two};
+use crate::functions;
+use crate::sheet::{ARRAY, Book, Cell, DIRTY, SPILLED, same_value};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// The cell is being computed, and waits for others.
+const OPEN: u8 = 8;
+
+/// How often results that fill other cells may start what is computed already once more.
+const MOST_ROUNDS: u32 = 200;
+
+/// Formulas that read something. Mostly it is only one.
+#[derive(Clone, Debug)]
+enum Readers {
+    One(Place),
+    Many(Vec<Place>),
+}
+
+impl Readers {
+    fn all(&self) -> &[Place] {
+        match self {
+            Readers::One(place) => std::slice::from_ref(place),
+            Readers::Many(all) => all,
+        }
+    }
+
+    fn add(&mut self, place: Place) {
+        match self {
+            Readers::One(first) => {
+                if *first != place {
+                    *self = Readers::Many(vec![*first, place]);
+                }
+            }
+            Readers::Many(all) => {
+                if all.last() != Some(&place) {
+                    all.push(place);
+                }
+            }
+        }
+    }
+}
+
+/// How many areas a node of the tree has.
+const WIDTH: usize = 16;
+
+/// Finds the ranges that a cell is in. Each level has the areas that cover sixteen of the one below.
+#[derive(Default)]
+struct Tree {
+    items: Vec<(Area, u32)>,
+    levels: Vec<Vec<Area>>,
+}
+
+impl Tree {
+    fn new(items: Vec<(Area, u32)>) -> Tree {
+        let mut items = items;
+        // Slices by columns, and by rows within each, so that near ones are together.
+        items.sort_by(|a, b| (a.0.left + a.0.right).cmp(&(b.0.left + b.0.right)));
+        let slice = (((items.len() / WIDTH + 1) as f64).sqrt().ceil() as usize).max(1) * WIDTH;
+        for part in items.chunks_mut(slice) {
+            part.sort_by(|a, b| (a.0.top + a.0.bottom).cmp(&(b.0.top + b.0.bottom)));
+        }
+        let mut levels: Vec<Vec<Area>> = Vec::new();
+        let mut below: Vec<Area> = items.iter().map(|i| i.0).collect();
+        while below.len() > 1 || levels.is_empty() {
+            let mut level = Vec::with_capacity(below.len() / WIDTH + 1);
+            for part in below.chunks(WIDTH) {
+                level.push(part.iter().skip(1).fold(part[0], |all, area| all.with(*area)));
+            }
+            if level.is_empty() {
+                break;
+            }
+            levels.push(level.clone());
+            below = level;
+        }
+        Tree { items, levels }
+    }
+
+    fn find(&self, at: At, stack: &mut Vec<(usize, usize)>, found: &mut Vec<u32>) {
+        let Some(top) = self.levels.len().checked_sub(1) else {
+            return;
+        };
+        stack.clear();
+        for i in 0..self.levels[top].len() {
+            stack.push((top, i));
+        }
+        while let Some((level, i)) = stack.pop() {
+            if !self.levels[level][i].has(at) {
+                continue;
+            }
+            let from = i * WIDTH;
+            if level == 0 {
+                for item in &self.items[from..(from + WIDTH).min(self.items.len())] {
+                    if item.0.has(at) {
+                        found.push(item.1);
+                    }
+                }
+            } else {
+                for k in from..(from + WIDTH).min(self.levels[level - 1].len()) {
+                    stack.push((level - 1, k));
+                }
+            }
+        }
+    }
+}
+
+/// The ranges of one sheet that formulas read.
+#[derive(Default)]
+struct Ranges {
+    known: HashMap<Area, u32>,
+    all: Vec<(Area, Readers)>,
+    tree: Tree,
+    /// Those that came after the tree was made.
+    recent: Vec<u32>,
+}
+
+impl Ranges {
+    fn add(&mut self, area: Area, place: Place) {
+        if let Some(i) = self.known.get(&area) {
+            self.all[*i as usize].1.add(place);
+            return;
+        }
+        let i = self.all.len() as u32;
+        self.known.insert(area, i);
+        self.all.push((area, Readers::One(place)));
+        self.recent.push(i);
+    }
+
+    fn find(&mut self, at: At, stack: &mut Vec<(usize, usize)>, found: &mut Vec<u32>) {
+        if self.recent.len() > 32 + self.tree.items.len() / 8 {
+            self.tree = Tree::new(self.all.iter().enumerate().map(|(i, r)| (r.0, i as u32)).collect());
+            self.recent.clear();
+        }
+        self.tree.find(at, stack, found);
+        for i in &self.recent {
+            if self.all[*i as usize].0.has(at) {
+                found.push(*i);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Graph {
+    cells: HashMap<Place, Readers>,
+    ranges: HashMap<u32, Ranges>,
+    /// Formulas whose results can change by themselves.
+    volatile: Vec<Place>,
+    /// Formulas that leave out hidden rows.
+    totals: Vec<Place>,
+}
+
+impl Graph {
+    fn add(&mut self, book: &Book, place: Place, formula: &Formula, depth: u32) {
+        let host = place.at();
+        let mut is_volatile = formula.is_volatile;
+        for op in &formula.ops {
+            let (sheet, area) = match op {
+                Op::Cell(sheet, spot) => match spot.at(host) {
+                    Some(at) => (*sheet, Area::one(at)),
+                    None => continue,
+                },
+                Op::Area(sheet, from, to) => match (from.at(host), to.at(host)) {
+                    (Some(a), Some(b)) => (*sheet, Area::between(a, b)),
+                    _ => continue,
+                },
+                Op::Name(name) => {
+                    if depth < 16 {
+                        if let Some(found) = book.name(name, place.sheet()) {
+                            let inner = found.formula.clone();
+                            self.add(book, place, &inner, depth + 1);
+                        }
+                    }
+                    continue;
+                }
+                // What is between two cells is only known once both are.
+                Op::Two(Two::Range) => {
+                    is_volatile = true;
+                    continue;
+                }
+                Op::Call(id, _) => {
+                    let name = functions::get(*id).name;
+                    if name == "SUBTOTAL" || name == "AGGREGATE" {
+                        self.totals.push(place);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let sheet = if sheet == HERE { place.sheet() } else { sheet };
+            if area.is_one() {
+                let from = Place::new(sheet, area.first());
+                match self.cells.get_mut(&from) {
+                    Some(readers) => readers.add(place),
+                    None => {
+                        self.cells.insert(from, Readers::One(place));
+                    }
+                }
+            } else {
+                self.ranges.entry(sheet).or_default().add(area, place);
+            }
+        }
+        if is_volatile {
+            self.volatile.push(place);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Engine {
+    graph: Graph,
+    cache: Cache,
+    seed: u64,
+    /// Formulas in the graph that aren't there any more.
+    stale: usize,
+    formulas: usize,
+    /// What has changed since the last time.
+    changed: Vec<Place>,
+    /// Formulas that didn't have room for their results.
+    crowded: Vec<Place>,
+    /// Formulas that wait to be computed.
+    work: Vec<Place>,
+    rounds: u32,
+    /// How many formulas ran the last time.
+    pub count: usize,
+    /// A cell that depends on itself, if the last time found one.
+    pub circle: Option<Place>,
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine { seed: 88_172_645_463_325_252, ..Engine::default() }
+    }
+
+    /// Learns everything about a workbook from the start.
+    pub fn read(&mut self, book: &Book) {
+        self.graph = Graph::default();
+        self.stale = 0;
+        self.formulas = 0;
+        self.crowded.clear();
+        for sheet in &book.sheets {
+            sheet.each(Area::ALL, |at, cell| {
+                if let Some(formula) = &cell.formula {
+                    self.formulas += 1;
+                    let place = Place::new(sheet.id, at);
+                    self.graph.add(book, place, formula, 0);
+                    if cell.value == Value::Error(Error::Spill) {
+                        self.crowded.push(place);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Says that a cell is another than before. If it had a formula that filled other cells, those are emptied.
+    pub fn change(&mut self, book: &Book, place: Place, had_formula: bool) {
+        self.changed.push(place);
+        self.stale += had_formula as usize;
+        if let Some(formula) = book.cell(place).and_then(|c| c.formula.as_ref()) {
+            self.formulas += 1;
+            self.graph.add(book, place, formula, 0);
+        }
+    }
+
+    /// Has a formula computed again, though nothing that it names has changed.
+    pub fn touch(&mut self, place: Place) {
+        self.changed.push(place);
+    }
+
+    /// Says that rows were hidden or shown.
+    pub fn rows_changed(&mut self) {
+        let totals = self.graph.totals.clone();
+        self.changed.extend(totals);
+    }
+
+    /// Computes what depends on the changes.
+    pub fn run(&mut self, book: &mut Book, now: f64) {
+        if self.stale > 1000 + self.formulas / 2 {
+            self.read(book);
+        }
+        self.start();
+        let mut queue = std::mem::take(&mut self.changed);
+        for place in &queue {
+            let has_formula = book.cell(*place).is_some_and(|c| c.formula.is_some());
+            if !has_formula {
+                self.fill(book, *place, None);
+            }
+            self.mark(book, *place);
+        }
+        for place in self.graph.volatile.clone().iter().chain(&std::mem::take(&mut self.crowded)) {
+            if self.mark(book, *place) {
+                queue.push(*place);
+            }
+        }
+        self.spread(book, queue);
+        self.compute(book, now);
+    }
+
+    /// Computes everything.
+    pub fn run_all(&mut self, book: &mut Book, now: f64) {
+        self.start();
+        self.changed.clear();
+        self.crowded.clear();
+        let mut all = Vec::new();
+        for sheet in &book.sheets {
+            sheet.each(Area::ALL, |at, cell| {
+                if cell.formula.is_some() {
+                    all.push(Place::new(sheet.id, at));
+                }
+            });
+        }
+        for place in all {
+            self.mark(book, place);
+        }
+        self.compute(book, now);
+    }
+
+    fn start(&mut self) {
+        self.cache.start();
+        self.count = 0;
+        self.rounds = 0;
+        self.circle = None;
+        self.work.clear();
+    }
+
+    /// Marks a formula, with the cells that it fills. `false` if there is none or it is marked already.
+    fn mark(&mut self, book: &mut Book, place: Place) -> bool {
+        let is_new = book.cell(place).is_some_and(|c| c.formula.is_some() && !c.is_dirty());
+        if !is_new {
+            return false;
+        }
+        let Some(sheet) = book.by_id_mut(place.sheet()) else {
+            return false;
+        };
+        sheet.touch(place.at(), |cell| cell.flags |= DIRTY);
+        self.work.push(place);
+        if !sheet.spills.is_empty() {
+            if let Some(area) = sheet.spills.iter().find(|s| s.first() == place.at()).copied() {
+                for at in cells(area) {
+                    sheet.touch(at, |cell| cell.flags |= if cell.is_spilled() { DIRTY } else { 0 });
+                }
+            }
+        }
+        true
+    }
+
+    /// Marks everything that reads these cells, and what reads that, and so on.
+    fn spread(&mut self, book: &mut Book, queue: Vec<Place>) {
+        let mut queue = queue;
+        let mut stack = Vec::new();
+        let mut found = Vec::new();
+        let mut readers: Vec<Place> = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            let place = queue[i];
+            i += 1;
+            readers.clear();
+            if let Some(own) = self.graph.cells.get(&place) {
+                readers.extend_from_slice(own.all());
+            }
+            if let Some(ranges) = self.graph.ranges.get_mut(&place.sheet()) {
+                found.clear();
+                ranges.find(place.at(), &mut stack, &mut found);
+                for range in &found {
+                    readers.extend_from_slice(ranges.all[*range as usize].1.all());
+                }
+            }
+            for reader in &readers {
+                if !self.mark(book, *reader) {
+                    continue;
+                }
+                queue.push(*reader);
+                // The cells that it fills change with it.
+                let area = book.by_id(reader.sheet()).and_then(|s| s.spills.iter().find(|s| s.first() == reader.at()).copied());
+                if let Some(area) = area {
+                    queue.extend(cells(area).skip(1).map(|at| Place::new(reader.sheet(), at)));
+                }
+            }
+        }
+    }
+
+    /// Computes everything that is marked.
+    fn compute(&mut self, book: &mut Book, now: f64) {
+        let mut stack: Vec<Place> = Vec::new();
+        let mut next = 0;
+        while next < self.work.len() {
+            stack.push(self.work[next]);
+            next += 1;
+            while let Some(place) = stack.last().copied() {
+                let formula = match book.cell(place) {
+                    Some(Cell { formula: Some(formula), flags, .. }) if flags & DIRTY != 0 => formula.clone(),
+                    _ => {
+                        stack.pop();
+                        continue;
+                    }
+                };
+                let mut machine = Machine::new(book, &mut self.cache, &mut self.seed, now);
+                let mut result = machine.run(&formula, place.sheet(), place.at());
+                // Cells that it only names have to be computed too.
+                if !machine.is_blocked() {
+                    result = if machine.is_many(&result) {
+                        machine.table(&result).map_or_else(|e| Arg::Value(Value::Error(e)), Arg::Array)
+                    } else {
+                        Arg::Value(machine.one(&result))
+                    };
+                }
+                let (waits, uses_arrays) = (std::mem::take(&mut machine.waits), machine.uses_arrays);
+                if waits.is_empty() {
+                    stack.pop();
+                    self.count += 1;
+                    self.store(book, place, result, uses_arrays);
+                    continue;
+                }
+                set_flags(book, place, OPEN, 0);
+                let mut circle = None;
+                for wait in waits.iter().rev() {
+                    match book.cell(*wait) {
+                        Some(cell) if cell.flags & OPEN != 0 => circle = Some(*wait),
+                        // A cell that says it is filled by a formula which isn't there.
+                        Some(cell) if cell.formula.is_none() => set_flags(book, *wait, 0, DIRTY | SPILLED),
+                        _ => stack.push(*wait),
+                    }
+                }
+                let Some(first) = circle else {
+                    continue;
+                };
+                // Everything on the stack that is being computed, from that one on, waits for itself.
+                self.circle = Some(first);
+                let from = stack.iter().position(|p| *p == first).unwrap_or(0);
+                for i in from..stack.len() {
+                    let is_open = book.cell(stack[i]).is_some_and(|c| c.flags & OPEN != 0);
+                    if is_open {
+                        self.store(book, stack[i], Arg::Value(Value::Error(Error::Circle)), false);
+                    }
+                }
+            }
+        }
+        self.work.clear();
+    }
+
+    /// Gives a cell its value, and the cells next to it theirs, if there are several.
+    fn store(&mut self, book: &mut Book, place: Place, result: Arg, uses_arrays: bool) {
+        let at = place.at();
+        let array = if uses_arrays { ARRAY } else { 0 };
+        let table = match &result {
+            Arg::Array(table) if table.data.len() > 1 => Some(table.clone()),
+            _ => None,
+        };
+        let has_old = book.by_id(place.sheet()).is_some_and(|s| !s.spills.is_empty());
+        let Some(table) = table else {
+            let value = match result {
+                Arg::Value(value) => value,
+                Arg::Array(table) => table.data.first().cloned().unwrap_or(Value::Error(Error::Calc)),
+                _ => Value::Empty,
+            };
+            if has_old {
+                self.fill(book, place, None);
+            }
+            self.finish(book, place, value, array);
+            return;
+        };
+        let last = (at.row as u64 + table.rows as u64 - 1, at.col as u64 + table.cols as u64 - 1);
+        let mut value = Value::Error(Error::Spill);
+        if last.0 < ROWS as u64 && last.1 < COLUMNS as u64 {
+            let area = Area { top: at.row, left: at.col, bottom: last.0 as u32, right: last.1 as u32 };
+            if self.fill(book, place, Some((area, &table.data))) {
+                value = table.data[0].clone();
+            }
+        } else {
+            self.fill(book, place, None);
+        }
+        if value == Value::Error(Error::Spill) {
+            self.crowded.push(place);
+        }
+        self.finish(book, place, value, ARRAY);
+    }
+
+    fn finish(&mut self, book: &mut Book, place: Place, value: Value, flags: u8) {
+        let value = if value.is_empty() { Value::Number(0.0) } else { value };
+        if let Some(sheet) = book.by_id_mut(place.sheet()) {
+            sheet.touch(place.at(), |cell| {
+                cell.value = value;
+                cell.flags = flags;
+            });
+        }
+    }
+
+    /// Fills the cells around a formula, and empties those that it filled before. `false` if something is in the way.
+    fn fill(&mut self, book: &mut Book, place: Place, new: Option<(Area, &[Value])>) -> bool {
+        let at = place.at();
+        let Some(sheet) = book.by_id_mut(place.sheet()) else {
+            return false;
+        };
+        let old = sheet.spills.iter().find(|s| s.first() == at).copied();
+        if old.is_none() && new.is_none() {
+            return true;
+        }
+        let mut before: HashMap<At, Value> = HashMap::new();
+        if let Some(old) = old {
+            for own in cells(old).skip(1) {
+                if sheet.cell(own).is_some_and(|c| c.is_spilled()) {
+                    before.insert(own, sheet.value(own).clone());
+                }
+            }
+        }
+        let mut is_free = true;
+        if let Some((area, _)) = &new {
+            sheet.each(*area, |own, cell| is_free &= own == at || cell.is_blank() || before.contains_key(&own));
+            is_free &= !sheet.merges.iter().any(|m| m.meets(*area));
+        }
+        let new = if is_free { new } else { None };
+        let mut changed = Vec::new();
+        if let Some((area, values)) = &new {
+            for (own, value) in cells(*area).zip(values.iter()).skip(1) {
+                let value = if value.is_empty() { Value::Number(0.0) } else { value.clone() };
+                let is_same = before.remove(&own).is_some_and(|old| same_value(&old, &value));
+                if !is_same {
+                    changed.push(own);
+                }
+                sheet.change(own, |cell| {
+                    cell.value = value;
+                    cell.flags = SPILLED;
+                });
+            }
+        }
+        for own in before.keys() {
+            changed.push(*own);
+            sheet.change(*own, |cell| {
+                cell.value = Value::Empty;
+                cell.flags = 0;
+            });
+        }
+        let spills = Rc::make_mut(&mut sheet.spills);
+        spills.retain(|s| s.first() != at);
+        if let Some((area, _)) = &new {
+            spills.push(*area);
+        }
+        if !changed.is_empty() && self.rounds < MOST_ROUNDS {
+            self.rounds += 1;
+            changed.sort();
+            let queue = changed.into_iter().map(|own| Place::new(place.sheet(), own)).collect();
+            self.spread(book, queue);
+        }
+        is_free
+    }
+}
+
+fn set_flags(book: &mut Book, place: Place, set: u8, clear: u8) {
+    if let Some(sheet) = book.by_id_mut(place.sheet()) {
+        sheet.touch(place.at(), |cell| cell.flags = (cell.flags | set) & !clear);
+    }
+}
+
+/// Every cell of an area, row by row.
+pub fn cells(area: Area) -> impl Iterator<Item = At> {
+    (area.top..area.bottom + 1).flat_map(move |row| (area.left..area.right + 1).map(move |col| At::new(row, col)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input;
+
+    struct Test {
+        book: Book,
+        engine: Engine,
+    }
+
+    impl Test {
+        fn new(cells: &[(&str, &str)]) -> Test {
+            let mut test = Test { book: Book::new(), engine: Engine::new() };
+            for (at, text) in cells {
+                test.set(at, text);
+            }
+            test
+        }
+
+        fn set(&mut self, at: &str, text: &str) {
+            let at = crate::cell::read_at(at).unwrap();
+            let had_formula = self.book.sheets[0].formula(at).is_some();
+            if let Some(source) = self.book.sheets[0].source(at) {
+                self.engine.touch(Place::new(1, source));
+            }
+            let (value, formula) = match text.strip_prefix('=') {
+                Some(rest) => (Value::Empty, Some(Rc::new(Formula::read(rest, at, &self.book).unwrap()))),
+                None => (input::read(text).value, None),
+            };
+            self.book.sheet(0).change(at, |cell| *cell = Cell { value, formula, ..Cell::new(0) });
+            self.engine.change(&self.book, Place::new(1, at), had_formula);
+            self.engine.run(&mut self.book, 45_000.0);
+        }
+
+        fn get(&self, at: &str) -> String {
+            let value = self.book.sheets[0].value(crate::cell::read_at(at).unwrap());
+            crate::eval::to_text(value).map_or_else(|e| e.name().to_string(), |t| t.to_string())
+        }
+
+        fn all(&self, places: &str) -> String {
+            places.split(' ').map(|at| self.get(at)).collect::<Vec<String>>().join(" ")
+        }
+    }
+
+    #[test]
+    fn only_what_depends_on_a_change_runs() {
+        let mut test = Test::new(&[("A1", "2"), ("B1", "=A1*10"), ("C1", "=B1+1"), ("D1", "=SUM(A1:C1)"), ("E1", "=5*5"), ("A2", "=E1")]);
+        assert_eq!(test.all("B1 C1 D1 E1 A2"), "20 21 43 25 25");
+        test.set("A1", "3");
+        assert_eq!(test.all("B1 C1 D1 E1 A2"), "30 31 64 25 25");
+        assert_eq!(test.engine.count, 3);
+        test.set("Z9", "1");
+        assert_eq!(test.engine.count, 0);
+        test.set("B1", "7");
+        assert_eq!(test.all("B1 C1 D1"), "7 8 18");
+        test.set("A1", "4");
+        assert_eq!(test.engine.count, 1);
+    }
+
+    #[test]
+    fn circles_are_found_and_can_be_mended() {
+        let mut test = Test::new(&[("A1", "=B1+1"), ("B1", "=C1+1"), ("C1", "5"), ("D1", "=A1*2")]);
+        assert_eq!(test.all("A1 B1 D1"), "7 6 14");
+        test.set("C1", "=A1");
+        assert_eq!(test.all("A1 B1 C1 D1"), "#CIRC! #CIRC! #CIRC! #CIRC!");
+        assert!(test.engine.circle.is_some());
+        test.set("C1", "1");
+        assert_eq!(test.all("A1 B1 C1 D1"), "3 2 1 6");
+        assert_eq!(test.engine.circle, None);
+        test.set("A5", "=A5");
+        assert_eq!(test.get("A5"), "#CIRC!");
+        test.set("A6", "=SUM(A1:A9)");
+        assert_eq!(test.get("A6"), "#CIRC!");
+        // A branch that isn't taken doesn't count.
+        test.set("A7", "=IF(TRUE,1,A7)");
+        assert_eq!(test.get("A7"), "1");
+    }
+
+    #[test]
+    fn long_chains_need_no_stack() {
+        let mut test = Test::new(&[("A1", "1")]);
+        let formula = Rc::new(Formula::read("A1+1", At::new(1, 0), &test.book).unwrap());
+        let back = Rc::new(Formula::read("B3+1", At::new(1, 1), &test.book).unwrap());
+        for row in 1..60_000 {
+            test.book.sheet(0).put(At::new(row, 0), Cell { formula: Some(formula.clone()), ..Cell::new(0) });
+            test.book.sheet(0).put(At::new(row, 1), Cell { formula: Some(back.clone()), ..Cell::new(0) });
+        }
+        test.engine.read(&test.book);
+        test.engine.run_all(&mut test.book, 0.0);
+        assert_eq!(test.all("A60000 B2 B60000"), "60000 59999 1");
+        test.set("A1", "11");
+        assert_eq!(test.engine.count, 59_999);
+        test.set("B60001", "5");
+        assert_eq!(test.all("A60000 B2"), "60010 60004");
+    }
+
+    #[test]
+    fn results_that_fill_other_cells() {
+        let mut test = Test::new(&[("A1", "3"), ("C1", "=SEQUENCE(A1)*2"), ("E1", "=SUM(C1:C9)"), ("F1", "=SUM(C1#)"), ("G1", "=C3+0")]);
+        assert_eq!(test.all("C1 C2 C3 C4 E1 F1 G1"), "2 4 6  12 12 6");
+        test.set("A1", "4");
+        assert_eq!(test.all("C1 C2 C3 C4 E1 F1 G1"), "2 4 6 8 20 20 6");
+        test.set("A1", "2");
+        assert_eq!(test.all("C1 C2 C3 C4 E1 F1 G1"), "2 4   6 6 0");
+        test.set("C3", "x");
+        assert_eq!(test.all("C1 C2 C3 E1"), "2 4 x 6");
+        test.set("A1", "3");
+        assert_eq!(test.all("C1 C2 C3 E1 F1"), "#SPILL!  x #SPILL! #REF!");
+        test.set("C3", "");
+        assert_eq!(test.all("C1 C2 C3 E1 F1"), "2 4 6 12 12");
+        test.set("C2", "y");
+        assert_eq!(test.all("C1 C2 C3"), "#SPILL! y ");
+        test.set("C2", "");
+        test.set("C1", "9");
+        assert_eq!(test.all("C1 C2 C3 E1 F1"), "9   9 #REF!");
+        test.set("H1", "=C1:C2");
+        assert_eq!(test.all("H1 H2"), "9 0");
+        assert_eq!(test.book.sheets[0].spills.len(), 1);
+    }
+
+    #[test]
+    fn a_result_that_makes_itself_grow() {
+        let mut test = Test::new(&[("A1", "=SEQUENCE(B1)"), ("B1", "=COUNT(A:A)+1")]);
+        assert_eq!(test.all("A1 B1"), "#CIRC! #CIRC!");
+        test.set("B1", "=C1");
+        test.set("C1", "2");
+        assert_eq!(test.all("A1 A2 B1"), "1 2 2");
+    }
+
+    #[test]
+    fn names_and_volatile_formulas() {
+        let mut test = Test::new(&[("A1", "2"), ("A2", "3")]);
+        let formula = Rc::new(Formula::read("Sheet1!$A$1:$A$2", At::default(), &test.book).unwrap());
+        test.book.names = Rc::new(vec![crate::sheet::Name { name: "Both".to_string(), sheet: 0, formula }]);
+        test.set("B1", "=SUM(both)");
+        test.set("B2", "=OFFSET(A1,1,0)");
+        test.set("B3", "=SUM(A1:INDEX(A1:A9,2))");
+        assert_eq!(test.all("B1 B2 B3"), "5 3 5");
+        test.set("A2", "10");
+        assert_eq!(test.all("B1 B2 B3"), "12 10 12");
+    }
+
+    /// Random sheets where cells change one by one have to be the same as if everything were computed at once.
+    #[test]
+    fn a_change_gives_the_same_as_computing_everything() {
+        let mut seed: u32 = 5;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % below
+        };
+        for round in 0..12 {
+            let mut test = Test::new(&[]);
+            for _ in 0..250 {
+                let name = |next: &mut dyn FnMut(u32) -> u32| At::new(next(9), next(6)).name();
+                let (a, b, c) = (name(&mut next), name(&mut next), name(&mut next));
+                let n = next(20);
+                let text = match next(16) {
+                    0..=3 => n.to_string(),
+                    4 => String::new(),
+                    5 => format!("={b}+{n}"),
+                    6 => format!("=SUM({b}:{c})"),
+                    7 => format!("={b}*{c}-1"),
+                    8 => format!("=IF({b}>5,{c},{n})"),
+                    // These hide errors, so in a circle the order would matter.
+                    9 if round % 3 == 0 => format!("=IFERROR({b}/{c},0)"),
+                    10 if round % 3 == 0 => format!("=COUNTIF({b}:{c},\">3\")"),
+                    11 => format!("=MAX({b}:{c},{n})"),
+                    12 if round % 3 == 0 => format!("=SEQUENCE(1+MOD({b},3))"),
+                    13 if round % 3 == 0 => format!("={b}:{c}"),
+                    _ => format!("={b}&\"x\""),
+                };
+                test.set(&a, &text);
+                let mut whole = test.book.clone();
+                let mut engine = Engine::new();
+                engine.read(&whole);
+                engine.run_all(&mut whole, 45_000.0);
+                // Who gets the room if two results want the same depends on the order, and so does a result that
+                // changes its own size, so those are left out.
+                let has_crowd = |book: &Book| {
+                    let sheet = &book.sheets[0];
+                    let mut found = sheet.spills.len() > 1;
+                    sheet.each(Area::ALL, |_, cell| {
+                        found |= cell.value == Value::Error(Error::Spill);
+                        found |= cell.value == Value::Error(Error::Circle) && round % 3 == 0;
+                    });
+                    found
+                };
+                if has_crowd(&test.book) || has_crowd(&whole) {
+                    continue;
+                }
+                let mut wrong = Vec::new();
+                whole.sheets[0].differences(&test.book.sheets[0], |at| {
+                    // Where a circle meets another error, either may be the one that shows.
+                    let values = (whole.sheets[0].value(at), test.book.sheets[0].value(at));
+                    if !matches!(values, (Value::Error(_), Value::Error(_))) {
+                        wrong.push(at.name());
+                    }
+                });
+                assert!(wrong.is_empty(), "round {round}: {a} = {text} left {wrong:?} different");
+            }
+        }
+    }
+}

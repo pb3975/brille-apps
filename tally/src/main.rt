@@ -12,6 +12,7 @@ mod format;
 mod formula;
 mod functions;
 mod input;
+mod recompute;
 mod rules;
 mod sheet;
 mod style;
