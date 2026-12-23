@@ -1,5 +1,6 @@
 //! All that the app knows, and what can be done with it.
 
+use super::disk;
 use super::evaluate::{Engine, Wish};
 use super::export::Export;
 use super::file;
@@ -824,10 +825,13 @@ impl State {
     }
 
     pub fn open(&mut self, path: &str) {
-        let known = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if known > file::MOST_BYTES as u64 {
-            self.say("That file is too large to be a picture of Iris", Tone::Danger);
-            return;
+        if let Ok(known) = std::fs::metadata(path) {
+            // A device or a pipe may have no end.
+            if !known.is_file() || known.len() > file::MOST_BYTES as u64 {
+                let about = if known.is_file() { "That file is too large to be a picture of Iris" } else { "This isn't a picture of Iris." };
+                self.say(about, Tone::Danger);
+                return;
+            }
         }
         let text = std::fs::read(path).map_err(|e| format!("Can't open it: {e}")).map(|b| String::from_utf8_lossy(&b).into_owned());
         match text.and_then(|text| file::read(&text)) {
@@ -856,11 +860,7 @@ impl State {
 
     pub fn save_to(&mut self, path: &str, tx: &mut Tx, next: Option<Next>) {
         self.finish("Change");
-        let text = file::write(&self.graph, self.shown);
-        // The old file stays whole until the new one is.
-        let beside = format!("{path}.new");
-        let result = std::fs::write(&beside, text).and_then(|_| std::fs::rename(&beside, path));
-        match result {
+        match disk::replace(path, file::write(&self.graph, self.shown).as_bytes()) {
             Ok(()) => {
                 self.path = Some(path.to_string());
                 self.name = file_name(path);
@@ -873,7 +873,6 @@ impl State {
                 }
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&beside);
                 self.dialog = None;
                 self.say(&format!("Can't save it: {e}"), Tone::Danger);
             }

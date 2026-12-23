@@ -485,3 +485,68 @@ fn a_search_gives_what_the_name_says_first() {
     assert!(names("zzz").is_empty());
     assert_eq!(names(" ").len(), SPECS.len() - 1);
 }
+
+#[test]
+fn a_point_at_the_edge_of_a_curve_can_be_saved() {
+    let folder = std::env::temp_dir().join(format!("iris-curve-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("a.iris").to_string_lossy().into_owned();
+    let mut r = few();
+    let away = nowhere(&mut r);
+    r.pointer_move(away.0, away.1);
+    key(&mut r, Key::Char(' '), Mods::NONE);
+    r.type_text("curve");
+    key(&mut r, Key::Enter, Mods::NONE);
+    let id = r.state.only().unwrap().id;
+    let points = |r: &Runtime<State>| match &r.state.graph.get(id).unwrap().values[0] {
+        Value::Curve(points) => points.clone(),
+        _ => Vec::new(),
+    };
+    let chart = r.rect("set/curve").unwrap();
+    let edge = (chart.x + chart.w - 2.0, chart.y + 80.0);
+    drag(&mut r, edge, (edge.0, edge.1 + 20.0));
+    let all = points(&r);
+    assert!(all.len() == 3 && all[1].0 > 0.98 && all[1].0 <= 1.0 && all[1].1 < 0.5 && all[2] == (1.0, 1.0), "{all:?}");
+    // It can go anywhere from there, but not past the others.
+    let at = (chart.x + 8.0 + all[1].0 * (chart.w - 16.0), chart.y + 8.0 + (1.0 - all[1].1) * (chart.h - 16.0));
+    drag(&mut r, at, (chart.x + chart.w / 2.0, at.1));
+    assert!((points(&r)[1].0 - 0.5).abs() < 0.02, "{:?}", points(&r));
+    drag(&mut r, (chart.x + chart.w / 2.0, at.1), (chart.x + chart.w + 90.0, at.1));
+
+    // As many as there can be, all pressed against one side, and moved about.
+    for i in 0..20 {
+        let from = (chart.x + chart.w - 3.0 - (i % 3) as f32, chart.y + 20.0 + (i * 37 % 140) as f32);
+        drag(&mut r, from, (from.0 + (i * 53 % 80) as f32 - 40.0, from.1 + 9.0));
+        let all = points(&r);
+        assert!(all.iter().zip(&all[1..]).all(|(a, b)| a.0 <= b.0) && all[0].0 >= 0.0 && all[all.len() - 1].0 <= 1.0, "{all:?}");
+    }
+    r.state.save_to(&path, &mut brille::Tx::new(), None);
+    let graph = r.state.graph.clone();
+    r.state.open(&path);
+    assert!(r.state.graph == graph, "{:?}", r.state.note.as_ref().map(|n| n.text.clone()));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_file_with_a_node_far_away_can_be_looked_at() {
+    let path = std::env::temp_dir().join(format!("iris-far-{}.iris", std::process::id())).to_string_lossy().into_owned();
+    std::fs::write(&path, "iris 1\nnode 1 output 1e30 -1e30\n image < 2.value\nnode 2 noise -1e30 0\n").unwrap();
+    let mut r = few();
+    r.state.open(&path);
+    r.touch();
+    run(&mut r, 0.4);
+    assert_eq!(count(&r), 2);
+    for node in [NOISE, OUTPUT] {
+        r.state.select(vec![node]);
+        r.state.frame_all(true, false);
+        r.touch();
+        run(&mut r, 0.1);
+        key(&mut r, Key::Right, Mods::SHIFT);
+    }
+    key(&mut r, Key::Char('l'), Mods::NONE);
+    run(&mut r, 1.0);
+    // What has no end isn't read at all.
+    r.state.open("/dev/zero");
+    assert!(count(&r) == 2 && r.state.note.is_some());
+    std::fs::remove_file(&path).unwrap();
+}

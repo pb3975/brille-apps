@@ -1,0 +1,79 @@
+//! Writing files so that nothing is lost when it fails halfway.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+/// Puts a file in the place of the one that is there. That one stays whole until the new one is.
+pub fn replace(path: &str, bytes: &[u8]) -> io::Result<()> {
+    // A link stays one, and the file that it leads to is what changes.
+    let whole = fs::canonicalize(path).unwrap_or(PathBuf::from(path));
+    let Ok((beside, file)) = create(whole.parent().unwrap_or(Path::new(""))) else {
+        // The folder takes no new file. The old one may still be written to.
+        return fs::write(&whole, bytes);
+    };
+    let result = fill(file, &whole, bytes).and_then(|_| fs::rename(&beside, &whole));
+    if result.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    result
+}
+
+/// Makes a new file in a folder, under a name that nothing there has.
+fn create(folder: &Path) -> io::Result<(PathBuf, File)> {
+    let mut number = 0;
+    loop {
+        let path = folder.join(format!(".iris-{}-{number}.part", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
+            made => return made.map(|file| (path, file)),
+        }
+    }
+}
+
+fn fill(mut file: File, old: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(known) = fs::metadata(old) {
+        // Before anything is in it, so that nobody can read what the old one kept from them.
+        let _ = file.set_permissions(known.permissions());
+    }
+    file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn a_link_and_who_may_read_it_stay() {
+        let folder = std::env::temp_dir().join(format!("iris-disk-{}", std::process::id()));
+        fs::create_dir_all(folder.join("real")).unwrap();
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let mode = |name: &str| fs::metadata(path(name)).unwrap().permissions().mode() & 0o777;
+        fs::write(path("real/a.iris"), "old").unwrap();
+        fs::set_permissions(path("real/a.iris"), PermissionsExt::from_mode(0o600)).unwrap();
+        symlink(path("real/a.iris"), path("a.iris")).unwrap();
+        fs::write(path("a.iris.new"), "mine").unwrap();
+
+        replace(&path("a.iris"), b"new").unwrap();
+        assert!(fs::symlink_metadata(path("a.iris")).unwrap().file_type().is_symlink());
+        assert_eq!((fs::read(path("real/a.iris")).unwrap(), mode("real/a.iris")), (b"new".to_vec(), 0o600));
+        assert_eq!(fs::read(path("a.iris.new")).unwrap(), b"mine");
+
+        // A file that wasn't there, with a name as long as one can be.
+        let long = format!("{}.iris", "n".repeat(250));
+        replace(&path(&long), b"new").unwrap();
+        assert_eq!(fs::read(path(&long)).unwrap(), b"new");
+
+        // A folder that takes no new files.
+        fs::set_permissions(path("real"), PermissionsExt::from_mode(0o500)).unwrap();
+        replace(&path("a.iris"), b"newer").unwrap();
+        assert_eq!(fs::read(path("real/a.iris")).unwrap(), b"newer");
+        fs::set_permissions(path("real"), PermissionsExt::from_mode(0o700)).unwrap();
+
+        // What fails leaves nothing behind.
+        assert!(replace(&path("no/such.iris"), b"new").is_err() && replace(&path("real"), b"new").is_err());
+        assert_eq!((fs::read_dir(&folder).unwrap().count(), fs::read_dir(path("real")).unwrap().count()), (4, 1));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

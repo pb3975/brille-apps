@@ -24,6 +24,10 @@ pub const MOST_BYTES: usize = 4 << 20;
 pub const MOST_STOPS: usize = 32;
 pub const MOST_POINTS: usize = 16;
 pub const MOST_LETTERS: usize = 400;
+/// Linux opens no path that is longer.
+const MOST_PATH: usize = 4096;
+/// How far out a node can lie. Up to here, whole points are still told apart.
+const MOST_AWAY: f32 = 10_000_000.0;
 
 /// How a choice is written: in small letters, and with no spaces.
 fn choice_id(name: &str) -> String {
@@ -63,7 +67,7 @@ fn quoted(text: &str) -> String {
     out
 }
 
-fn unquoted(text: &str) -> Option<String> {
+fn unquoted(text: &str, most: usize) -> Option<String> {
     let inner = text.trim().strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut letters = inner.chars();
@@ -80,7 +84,7 @@ fn unquoted(text: &str) -> Option<String> {
             c => out.push(c),
         }
     }
-    if out.chars().count() > MOST_LETTERS { None } else { Some(out) }
+    if out.chars().count() > most { None } else { Some(out) }
 }
 
 fn write_value(param: &Param, value: &Value) -> String {
@@ -142,6 +146,13 @@ fn read_number(text: &str) -> Result<f32, String> {
         Ok(_) => Err(format!("{text} is too large")),
         Err(_) => Err(format!("{} isn't a number", short(text))),
     }
+}
+
+/// Where a node lies, along one side. Tidying many nodes takes them far, and a place that is too far is no reason to
+/// refuse a file.
+fn read_place(text: &str) -> Result<f32, String> {
+    let place = text.parse::<f32>().ok().filter(|n| n.is_finite()).ok_or(format!("{} isn't a number", short(text)))?;
+    Ok(place.max(-MOST_AWAY).min(MOST_AWAY))
 }
 
 /// What a file has may be long, and a message is not.
@@ -207,7 +218,8 @@ fn read_value(param: &Param, text: &str) -> Result<Value, String> {
             }
             Value::Curve(points)
         }
-        Form::Text { .. } | Form::Path => Value::Text(unquoted(text).ok_or_else(wrong)?),
+        Form::Text { .. } => Value::Text(unquoted(text, MOST_LETTERS).ok_or_else(wrong)?),
+        Form::Path => Value::Text(unquoted(text, MOST_PATH).ok_or_else(wrong)?),
     })
 }
 
@@ -246,7 +258,7 @@ pub fn read_nodes(text: &str) -> Result<Read, String> {
                 };
                 let id = id.parse::<u32>().ok().filter(|i| *i < u32::MAX / 2).ok_or(wrong(format!("{} isn't a node's number", short(id))))?;
                 let kind = named(kind).ok_or(wrong(format!("there is no kind of node called {}", short(kind))))?.kind;
-                let (x, y) = (read_number(x).map_err(&wrong)?, read_number(y).map_err(&wrong)?);
+                let (x, y) = (read_place(x).map_err(&wrong)?, read_place(y).map_err(&wrong)?);
                 if !ids.insert(id) {
                     return Err(wrong(format!("there are two nodes {id}")));
                 }
@@ -378,6 +390,35 @@ mod tests {
             assert!(back == graph, "{seed}\n{text}\n{}", write(&back, shown));
             assert_eq!(shown, output);
         }
+    }
+
+    /// Whatever the app lets a person do, it can read what it wrote.
+    #[test]
+    fn far_places_and_long_paths_come_back() {
+        let mut graph = Graph::new();
+        for i in 0..MOST_NODES as u32 - 1 {
+            let id = graph.add(Kind::Blur, 0.0, 0.0);
+            // Half of them in one long line, and half of them in one high column.
+            if i > 0 && i < 500 {
+                graph.connect(Tap { node: id - 1, out: 0 }, End { node: id, slot: 0 }).unwrap();
+            }
+        }
+        let photo = graph.nodes[1].id;
+        graph.remove(&[photo]);
+        let photo = graph.add(Kind::File, 0.0, 0.0);
+        let path = format!("/{}.png", "a \"b\" \\ \u{e9}/".repeat(300));
+        graph.edit(photo).unwrap().values[0] = Value::Text(path);
+        super::super::tidy::apply(&mut graph, &[]);
+        let far = graph.nodes.iter().map(|n| n.x.max(n.y)).fold(0.0, f32::max);
+        assert!(far > FAR, "{far}");
+        assert!(read(&write(&graph, 1)).unwrap().0 == graph);
+
+        let place = |x: &str| read(&format!("iris 1\nnode 1 output {x} 0\n")).map(|(g, _)| g.nodes[0].x);
+        assert_eq!((place("1e30"), place("-1e30")), (Ok(MOST_AWAY), Ok(-MOST_AWAY)));
+        assert_eq!((place("nan"), place("inf")), (Err("Line 2: nan isn't a number.".to_string()), Err("Line 2: inf isn't a number.".to_string())));
+        // Drawing the words of a text takes longer the more there are.
+        let words = |count: usize| read(&format!("iris 1\nnode 1 output 0 0\nnode 2 text 0 0\n text \"{}\"\n", "a".repeat(count)));
+        assert!(words(MOST_LETTERS).is_ok() && words(MOST_LETTERS + 1).is_err());
     }
 
     #[test]
