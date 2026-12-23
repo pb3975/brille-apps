@@ -5,7 +5,7 @@
 //! right order without sorting, and a formula that waits for itself is a circle.
 
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
-use crate::eval::{Arg, Cache, Machine};
+use crate::eval::{Arg, Cache, Digest, Machine};
 use crate::formula::{Array, Formula, HERE, Op, Two};
 use crate::functions;
 use crate::sheet::{ARRAY, Book, Cell, DIRTY, SPILLED, same_value};
@@ -248,8 +248,9 @@ pub struct Engine {
     stuck: HashSet<Place>,
     /// Whether cells became empty that a formula had filled.
     has_freed: bool,
-    /// Results from a file of formulas that can't be computed here, by what they read. They hold until that changes.
-    known: HashMap<(u64, u64), (Arg, bool)>,
+    /// Results from a file of formulas that can't be computed here, by what they read, and whether they work with arrays.
+    /// They hold until that changes. There is none if the same formula had several in different cells.
+    known: HashMap<Digest, Option<(Arg, bool)>>,
     /// How many formulas ran the last time.
     pub count: usize,
     /// A cell that depends on itself, if the last time found one.
@@ -302,10 +303,19 @@ impl Engine {
             });
         }
         for (formula, place, result, is_array) in found {
-            let digest = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
-            // The same formula may have had no room in another place, which says nothing about its result.
-            if !matches!(result, Arg::Value(Value::Error(_))) || !self.known.contains_key(&digest) {
-                self.known.insert(digest, (result, is_array));
+            let (own, any) = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
+            let has_room = had_room(&result);
+            self.known.insert(own, Some((result.clone(), is_array)));
+            let Some(any) = any else {
+                continue;
+            };
+            match self.known.get_mut(&any) {
+                None => {
+                    self.known.insert(any, Some((result, is_array)));
+                }
+                Some(Some(old)) if !had_room(&old.0) => *old = (result, is_array),
+                Some(other) if has_room && other.as_ref().is_some_and(|old| old.0 != result) => *other = None,
+                _ => {}
             }
         }
     }
@@ -420,6 +430,7 @@ impl Engine {
 
     fn start(&mut self) {
         self.cache.start();
+        self.cache.typed = None;
         self.count = 0;
         self.rounds.clear();
         self.retried.clear();
@@ -504,8 +515,10 @@ impl Engine {
                 let mut machine = Machine::new(book, &mut self.cache, &mut self.seed, now);
                 let mut known = None;
                 if !self.known.is_empty() && !book.can_compute(&formula, place.sheet()) {
-                    let digest = machine.digest(&formula, place.sheet(), place.at());
-                    known = self.known.get(&digest).cloned();
+                    let (own, any) = machine.digest(&formula, place.sheet(), place.at());
+                    let find = |digest: &Digest| self.known.get(digest).and_then(|k| k.as_ref());
+                    let own = find(&own);
+                    known = own.filter(|k| had_room(&k.0)).or(any.as_ref().and_then(find)).or(own).cloned();
                 }
                 let mut result = match known {
                     _ if machine.is_blocked() => Arg::Missing,
@@ -713,6 +726,11 @@ impl Engine {
         }
         is_free
     }
+}
+
+/// Whether a result from a file says anything. Files have only this error for formulas that had no room for theirs.
+fn had_room(result: &Arg) -> bool {
+    !matches!(result, Arg::Value(Value::Error(Error::Value | Error::Spill)))
 }
 
 /// What a cell keeps of a result: 0 for nothing, and no zero with a sign, such as the sum of no numbers has.

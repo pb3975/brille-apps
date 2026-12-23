@@ -62,6 +62,49 @@ impl Wanted {
     }
 }
 
+/// Stands for a formula that can't be computed here and all that it reads, so that its result can be found again.
+pub type Digest = (u64, u64);
+
+/// Two of them, as with one of so many formulas the same number could come up twice.
+struct Digester(DefaultHasher, DefaultHasher);
+
+impl Digester {
+    fn new() -> Digester {
+        let mut new = Digester(DefaultHasher::new(), DefaultHasher::new());
+        1.hash(&mut new.1);
+        new
+    }
+
+    fn add<T: Hash>(&mut self, what: T) {
+        what.hash(&mut self.0);
+        what.hash(&mut self.1);
+    }
+
+    fn add_value(&mut self, value: &Value) {
+        match value {
+            Value::Number(n) => self.add((n + 0.0).to_bits()),
+            Value::Text(text) => self.add(&**text),
+            // Files have no others for these.
+            Value::Error(Error::Spill | Error::Calc) => self.add_value(&Value::Error(Error::Value)),
+            other => self.add(format!("{other:?}")),
+        }
+    }
+
+    fn add_step(&mut self, op: &Op) {
+        match op {
+            Op::Number(n) => self.add(n.to_bits()),
+            Op::Call(id, count) => self.add((*id, *count)),
+            Op::Cell(sheet, spot) => self.add((*sheet, *spot)),
+            Op::Area(sheet, from, to) => self.add((*sheet, *from, *to)),
+            other => self.add(format!("{other:?}")),
+        }
+    }
+
+    fn done(&self) -> Digest {
+        (self.0.finish(), self.1.finish())
+    }
+}
+
 /// What formulas share while they are computed.
 #[derive(Default)]
 pub struct Cache {
@@ -74,12 +117,17 @@ pub struct Cache {
     /// What names are, once they were used in the formula. A name that is still being worked out has no result, and to
     /// use it is a circle.
     names: Vec<(Rc<Formula>, Option<Answer>)>,
+    /// What stands for the values in an area, and maybe for which of its rows are hidden too.
+    contents: HashMap<(u32, Area, bool), Digest>,
+    /// The same for all that was typed anywhere. No result is in it, so it stays while others are computed.
+    pub typed: Option<Digest>,
 }
 
 impl Cache {
     /// Forgets what depends on the cells' values.
     pub fn start(&mut self) {
         self.places.clear();
+        self.contents.clear();
         if self.patterns.len() > 1000 {
             self.patterns.clear();
         }
@@ -494,50 +542,90 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// One number for a formula and all that it reads, which is another one if any of that changes. As with a result, it
-    /// means nothing if something has to be computed first.
-    pub fn digest(&mut self, formula: &Formula, sheet: u32, host: At) -> (u64, u64) {
+    /// What stands for a formula and all that it reads, first for this cell only, and then for each where it gives the
+    /// same, if there can be others. As with a result, it means nothing if something has to be computed first.
+    pub fn digest(&mut self, formula: &Formula, sheet: u32, host: At) -> (Digest, Option<Digest>) {
         (self.sheet, self.host) = (sheet, host);
         self.waits.clear();
-        let mut own = [DefaultHasher::new(), DefaultHasher::new()];
-        1.hash(&mut own[1]);
+        self.cache.sought.clear();
         let names = self.book.named(formula, sheet);
-        for formula in names.iter().map(|n| &**n).chain([formula]) {
-            let mut last = None;
+        let formulas: Vec<&Formula> = names.iter().map(|n| &**n).chain([formula]).collect();
+        let calls = |name: &str| formulas.iter().any(|f| f.ops.iter().any(|op| matches!(op, Op::Call(id, _) if functions::get(*id).name == name)));
+        // These don't count hidden rows.
+        let is_total = calls("SUBTOTAL") || calls("AGGREGATE");
+        // What these read is only known once they run, so it may be anything.
+        let mut finds_cells = calls("INDIRECT") || calls("OFFSET");
+        // These give something else in each cell.
+        let mut is_bound = finds_cells || ["ROW", "COLUMN", "SHEET", "FORMULATEXT", "ISFORMULA", "RAND", "RANDBETWEEN", "RANDARRAY"].into_iter().any(calls);
+        let mut all = Digester::new();
+        let mut areas = vec![(sheet, Area::one(host))];
+        for formula in formulas {
+            let mut last: Option<(u32, Area)> = None;
             for op in &formula.ops {
-                let place = |sheet: u32| if sheet == HERE { self.sheet } else { sheet };
-                let cells = match op {
+                let place = |own: u32| if own == HERE { sheet } else { own };
+                last = match op {
                     Op::Cell(sheet, spot) => spot.at(host).map(|at| (place(*sheet), Area::one(at))),
                     Op::Area(sheet, from, to) => from.at(host).zip(to.at(host)).map(|(a, b)| (place(*sheet), Area::between(a, b))),
-                    Op::Spilled => last.and_then(|(sheet, area): (u32, Area)| Some((sheet, self.book.by_id(sheet)?.spill(area.first())?))),
+                    Op::Spilled => {
+                        finds_cells |= last.is_none();
+                        last.and_then(|(sheet, area)| Some((sheet, self.book.by_id(sheet)?.spill(area.first())?)))
+                    }
                     other => {
-                        own.iter_mut().for_each(|h| format!("{other:?}").hash(h));
+                        finds_cells |= *other == Op::Two(Two::Range);
+                        is_bound |= *other == Op::Single || matches!(other, Op::Unknown(name, _) if name.as_str() == "CELL");
+                        all.add_step(other);
                         None
                     }
                 };
-                last = cells;
-                let Some((sheet, area)) = cells else {
-                    continue;
-                };
-                // Where a value is in whole columns doesn't matter, so that rows can come in above it.
-                let is_whole = area.is_whole_columns() || area.is_whole_rows();
-                own.iter_mut().for_each(|h| (area.rows(), area.cols()).hash(h));
-                self.each(sheet, area, |at, value| {
-                    for h in own.iter_mut() {
-                        if !is_whole {
-                            (at.row - area.top, at.col - area.left).hash(h);
-                        }
-                        match value {
-                            Value::Number(n) => (n + 0.0).to_bits().hash(h),
-                            // Files have no others for these.
-                            Value::Error(Error::Spill | Error::Calc) => format!("{:?}", Value::Error(Error::Value)).hash(h),
-                            other => format!("{other:?}").hash(h),
-                        }
-                    }
-                });
+                if let Some((sheet, area)) = last {
+                    all.add((area.rows(), area.cols(), self.contents(sheet, area, is_total)));
+                    areas.push((sheet, area));
+                }
             }
         }
-        (own[0].finish(), own[1].finish())
+        if finds_cells {
+            all.add(self.typed());
+        }
+        let any = if is_bound || finds_cells { None } else { Some(all.done()) };
+        all.add(areas);
+        (all.done(), any)
+    }
+
+    /// Very many formulas may read the same whole columns.
+    fn contents(&mut self, sheet: u32, area: Area, is_total: bool) -> Digest {
+        if let Some(known) = self.cache.contents.get(&(sheet, area, is_total)) {
+            return *known;
+        }
+        let mut all = Digester::new();
+        let rows = self.book.by_id(sheet).filter(|_| is_total).map(|s| &s.rows);
+        self.each(sheet, area, |at, value| {
+            all.add((at.row - area.top, at.col - area.left, rows.map_or(0, |r| r.hidden(at.row))));
+            all.add_value(value);
+        });
+        if !self.is_blocked() && !area.is_one() {
+            self.cache.contents.insert((sheet, area, is_total), all.done());
+        }
+        all.done()
+    }
+
+    fn typed(&mut self) -> Digest {
+        if let Some(known) = self.cache.typed {
+            return known;
+        }
+        let mut all = Digester::new();
+        for sheet in &self.book.sheets {
+            sheet.each(Area::ALL, |at, cell| {
+                if let Some(formula) = &cell.formula {
+                    all.add((sheet.id, at));
+                    formula.ops.iter().for_each(|op| all.add_step(op));
+                } else if !cell.is_spilled() && !cell.value.is_empty() {
+                    all.add((sheet.id, at));
+                    all.add_value(&cell.value);
+                }
+            });
+        }
+        self.cache.typed = Some(all.done());
+        all.done()
     }
 
     fn steps(&mut self, formula: &Formula, host: At, stack: &mut Vec<Arg>) -> Answer {

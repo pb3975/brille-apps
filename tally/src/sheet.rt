@@ -944,14 +944,14 @@ impl Book {
         stem.to_string()
     }
 
-    /// Whether a formula has nothing in it that can't be read or isn't there.
+    /// Whether a formula, with the names that it uses, has nothing in it that can't be read or isn't there.
     pub fn can_compute(&self, formula: &Formula, sheet: u32) -> bool {
         let is_there = |op: &Op| match op {
-            Op::Unknown(..) => false,
-            Op::Name(name) => self.name(name, sheet).is_some_and(|n| !n.formula.is_unread()),
+            Op::Unknown(..) | Op::Unread(_) => false,
+            Op::Name(name) => self.name(name, sheet).is_some(),
             _ => true,
         };
-        !formula.is_unread() && formula.ops.iter().all(is_there)
+        formula.ops.iter().all(is_there) && self.named(formula, sheet).iter().all(|f| f.ops.iter().all(is_there))
     }
 
     /// What a name stands for, on a sheet.

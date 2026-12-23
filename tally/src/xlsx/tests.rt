@@ -390,7 +390,7 @@ fn formulas_that_cant_be_read_are_saved_only_if_what_they_use_is() {
 fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     let source = "_xlfn.LET(_xlpm.x,SUM(A1:A2),_xlpm.x*2)";
     let mut doc = with_sheet(&format!(
-        "<sheetData><row><c><v>2</v></c><c><f>{source}</f><v>10</v></c><c><f>B1+1</f><v>11</v></c><c cm='1'><f t='array' ref='D1:D2'>_xlfn.LET(_xlpm.x,A:A,_xlpm.x)</f><v>2</v></c>\
+        "<sheetData><row><c><v>2</v></c><c><f>{source}</f><v>10</v></c><c><f>B1+1</f><v>11</v></c><c cm='1'><f t='array' ref='D1:D2'>_xlfn.LET(_xlpm.x,A1:A2,_xlpm.x)</f><v>2</v></c>\
         <c><f>rate*A1</f><v>8</v></c></row><row><c><v>3</v></c><c r='D2'><v>3</v></c></row></sheetData>",
     )).doc();
     let all = |doc: &Doc, row: u32| {
@@ -426,6 +426,47 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
         doc.undo();
     }
     assert_eq!(all(&doc, 0), wanted);
+}
+
+/// The same text can give something else in each cell, so none may get the result of another one.
+#[test]
+fn results_that_cant_be_computed_here_stay_in_their_own_cells() {
+    let sheet = "<worksheet><sheetData>\
+        <row><c><v>1</v></c><c><f>_xlfn.LET(_xlpm.r,ROW(),_xlpm.r)</f><v>1</v></c><c><f>CELL(\"row\",A8)</f><v>8</v></c><c><f>_xlfn.LET(_xlpm.x,_xlfn.SINGLE($A$1:$A$3),_xlpm.x)</f><v>1</v></c></row>\
+        <row><c><v>2</v></c><c><f>_xlfn.LET(_xlpm.r,ROW(),_xlpm.r)</f><v>2</v></c><c><f>CELL(\"row\",A9)</f><v>9</v></c><c><f>_xlfn.LET(_xlpm.x,_xlfn.SINGLE($A$1:$A$3),_xlpm.x)</f><v>2</v></c></row>\
+        <row><c><v>3</v></c><c><f>_xlfn.LET(_xlpm.x,A:A,SUM(_xlfn.DROP(_xlpm.x,1)))</f><v>5</v></c><c><f>_xlfn.LET(_xlpm.x,OFFSET(A1,5,0),_xlpm.x)</f><v>0</v></c>\
+        <c><f>_xlfn.LET(_xlpm.x,1,SUBTOTAL(109,A1:A3))</f><v>6</v></c></row><row><c r='B4'><f>most+1</f><v>5</v></c></row></sheetData></worksheet>";
+    let name = "<definedName name='most'>_xlfn.LET(_xlpm.x,A!$A$2,_xlpm.x*2)</definedName>";
+    let book = format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames>{name}</definedNames></workbook>");
+    let mut doc = with_parts(&[("xl/workbook.xml", &book), ("xl/s.xml", sheet)]).unwrap().doc();
+    let all = |doc: &Doc| {
+        let mut all = String::new();
+        doc.now().each(area("B1:D9"), |_, cell| all.push_str(&match &cell.value {
+            Value::Number(n) => format!("{n} "),
+            other => format!("{other:?} "),
+        }));
+        all.replace("Error(Name)", "?")
+    };
+    let wanted = "1 2 5 5 8 9 0 1 2 6 ";
+    assert_eq!(all(&doc), wanted);
+    doc.recalculate();
+    assert_eq!(all(&doc), wanted);
+    // Nobody knows what `OFFSET` reads, so it may be this.
+    doc.enter(At::new(5, 0), "", &[]).unwrap();
+    assert_eq!(all(&doc), wanted);
+    doc.enter(At::new(5, 5), "7", &[]).unwrap();
+    assert_eq!(all(&doc), "1 2 5 5 8 9 ? 1 2 6 ");
+    doc.undo();
+    assert_eq!(all(&doc), wanted);
+    doc.selection = Selection::area(area("3:3"));
+    doc.hide(true, true);
+    assert_eq!(all(&doc), "1 2 5 5 8 9 0 1 2 ? ");
+    doc.undo();
+    // The first row is where the second was before.
+    doc.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!(all(&doc), "2 ? ? 5 9 ? ? ? ? 6 ");
+    doc.undo();
+    assert_eq!(all(&doc), wanted);
 }
 
 /// Each cell of a table can have another result for the same text.

@@ -18,7 +18,7 @@ const MOST_ARGUMENTS: usize = 255;
 pub const HERE: u32 = 0;
 
 /// One corner of a reference. A side that isn't fixed is a distance from the formula's cell.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub struct Spot {
     pub row: i32,
     pub col: i32,
