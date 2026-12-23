@@ -223,7 +223,17 @@ impl State {
             Some(_) => tidy(&self.answer(value.clone()).plain),
             None => value.written(false),
         };
-        self.put(&if what.starts_with('−') || what.contains('÷') { format!("({what})") } else { what });
+        self.put_number(&if what.starts_with('−') || what.contains('÷') { format!("({what})") } else { what });
+    }
+
+    fn last_number(&self) -> Option<&str> {
+        self.setting.last_number(&self.entry.text()[..self.entry.range().0])
+    }
+
+    /// Puts something that starts with digits. Right behind others they would be one number, as 2 and 10^3 would be 210^3.
+    pub fn put_number(&mut self, what: &str) {
+        let is_product = self.last_number().is_some() && what.starts_with(|c: char| c.is_alphanumeric());
+        self.put(&if is_product { format!("×{what}") } else { what.to_string() });
     }
 
     /// Opens a bracket, or closes the last one if there is something in it.
@@ -234,8 +244,9 @@ impl State {
         self.put(if open && has_value { ")" } else { "(" });
     }
 
+    /// Whether the digits before the caret could go on with a power of ten.
     fn is_after_digits(&self) -> bool {
-        self.setting.ends_in_digits(&self.entry.text()[..self.entry.range().0])
+        self.last_number().map_or(false, |number| number.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ','))
     }
 
     /// Goes on with a power of ten. It is a part of the number, so that 2 ÷ 5E3 divides by 5000.

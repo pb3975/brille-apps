@@ -108,6 +108,29 @@ fn the_exponent_key_is_a_part_of_the_number() {
 }
 
 #[test]
+fn a_number_from_a_key_or_the_tape_stays_apart_from_the_digits_before_it() {
+    let mut r = start();
+    r.click("mode/1");
+    assert_eq!((pressed(&mut r, "2 10ˣ 3").as_str(), r.state.entry.text()), ("2,000", "2×10^3"));
+    assert_eq!((pressed(&mut r, "2 EXP 5 10ˣ 3").as_str(), r.state.entry.text()), ("200,000,000", "2E5×10^3"));
+    assert_eq!((pressed(&mut r, "2 + 10ˣ 3").as_str(), r.state.entry.text()), ("1,002", "2+10^3"));
+    enter(&mut r, "3");
+    for (before, text) in [("5", "5×3"), ("5+", "5+3"), ("π", "π3"), ("2.5 ", "2.5 ×3")] {
+        r.click("cap/AC");
+        r.type_text(before);
+        r.click("answer/0");
+        assert_eq!(r.state.entry.text(), text);
+    }
+    // In base 16 the A is a digit too.
+    control(&mut r, '3');
+    r.click("base/16");
+    r.state.clear();
+    r.type_text("A");
+    r.state.put_answer(0);
+    assert_eq!((r.state.entry.text(), r.state.number()), ("A×3", 30));
+}
+
+#[test]
 fn the_key_of_eulers_number_is_never_an_exponent() {
     let mut r = start();
     r.click("mode/1");

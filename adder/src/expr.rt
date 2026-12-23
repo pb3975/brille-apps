@@ -149,14 +149,13 @@ fn is_letter(c: char) -> bool {
     (c.is_alphanumeric() || c == '_') && raised_digit(c).is_none()
 }
 
-/// Whether the text ends in the digits of a number that has no power of ten yet.
-pub fn ends_in_digits(text: &str, reading: &Reading) -> bool {
-    let is_plain = |part: &str| part.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',');
+/// The number that the text ends in, if there is one, with the spaces behind it.
+pub fn last_number<'a>(text: &'a str, reading: &Reading) -> Option<&'a str> {
     // The last token of all is the end.
-    tokens(text, reading).map_or(false, |all| match all.iter().rev().nth(1) {
-        Some((Token::Number(_), at)) => is_plain(&text[*at..]),
-        _ => false,
-    })
+    match tokens(text, reading).ok()?.iter().rev().nth(1) {
+        Some((Token::Number(_), at)) => Some(&text[*at..]),
+        _ => None,
+    }
 }
 
 /// Where the function is that takes what comes after these tokens. It may have a power of its own, as in sin² x and sin^2 x.

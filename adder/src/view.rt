@@ -11,6 +11,7 @@ use brille_kit::*;
 #[derive(Clone, Copy, PartialEq)]
 enum Does {
     Put(&'static str),
+    PutNumber(&'static str),
     Power,
     Euler,
     Bracket,
@@ -55,7 +56,7 @@ const SCIENTIFIC: [&[Cap]; 4] = [
     &[more("sin", "Sine", "sin("), more("cos", "Cosine", "cos("), more("tan", "Tangent", "tan("),
         more("ln", "Natural logarithm", "ln("), more("log", "Logarithm to base 10. log(8, 2) is to base 2", "log("), more("√", "Square root", "√(")],
     &[more("sin⁻¹", "Angle with this sine", "sin⁻¹("), more("cos⁻¹", "Angle with this cosine", "cos⁻¹("), more("tan⁻¹", "Angle with this tangent", "tan⁻¹("),
-        more("eˣ", "e to a power", "e^"), more("10ˣ", "10 to a power", "10^"), more("³√", "Cube root", "∛(")],
+        more("eˣ", "e to a power", "e^"), ("10ˣ", "10 to a power", Does::PutNumber("10^"), Kind::More), more("³√", "Cube root", "∛(")],
     &[more("x²", "Square", "²"), more("xʸ", "Power", "^"), more("x⁻¹", "One divided by it", "⁻¹"), more("x!", "Factorial", "!"),
         more("π", "Pi", "π"), ("e", "Euler's number", Does::Euler, Kind::More)],
     &[("", "", Does::Angles, Kind::More), more("|x|", "Size without the sign", "abs("), more("mod", "What is left after division", " mod "),
@@ -85,6 +86,7 @@ fn font(size: f32) -> Font {
 fn act(s: &mut State, does: Does, tx: &mut Tx) {
     match does {
         Does::Put(what) => s.put(what),
+        Does::PutNumber(what) => s.put_number(what),
         Does::Power => s.put_power(),
         Does::Euler => s.put_euler(),
         Does::Bracket => s.put_bracket(),

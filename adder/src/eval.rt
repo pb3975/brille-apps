@@ -122,8 +122,8 @@ impl Setting {
         (found.text == shown.text).then(|| found.is_rounded == shown.is_rounded)
     }
 
-    pub fn ends_in_digits(&self, text: &str) -> bool {
-        expr::ends_in_digits(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) })
+    pub fn last_number<'a>(&self, text: &'a str) -> Option<&'a str> {
+        expr::last_number(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) })
     }
 
     /// The value of what was typed, and the name to keep it under if it has one.
@@ -466,8 +466,8 @@ mod tests {
             ("2e+3", "2,000"), ("2e−1", "0.2"), ("2 e+3", "≈8.43656365691809"), ("2e", "≈5.43656365691809"), ("2 ÷ 5E3", "0.0004"),
         ]);
         assert!(Setting::new().work_out("5E").unwrap_err().is_unfinished && Setting::new().work_out("5E−").unwrap_err().is_unfinished);
-        for (text, wanted) in [("2", true), ("1 + 2.5", true), ("1,000", true), ("5E3", false), ("ans", false), ("(2)", false), ("2 ", false), ("x1", false), ("", false)] {
-            assert_eq!(Setting::new().ends_in_digits(text), wanted, "{text}");
+        for (text, wanted) in [("2", Some("2")), ("1 + 2.5", Some("2.5")), ("1,000", Some("1,000")), ("5E3", Some("5E3")), ("2 ", Some("2 ")), ("ans", None), ("(2)", None), ("", None)] {
+            assert_eq!(Setting::new().last_number(text), wanted, "{text}");
         }
     }
 
