@@ -563,6 +563,115 @@ fn work_is_saved_and_asked_for() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
+impl Desk {
+    fn note(&self) -> &str {
+        self.r.state.note.as_ref().map_or("", |n| &n.1)
+    }
+}
+
+#[test]
+fn what_another_program_wrote_is_asked_for() {
+    let folder = std::env::temp_dir().join(format!("folio-changed-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_string_lossy().to_string();
+    let read = |name: &str| fs::read_to_string(path(name)).unwrap_or_default();
+    fs::write(path("n.txt"), "one\n").unwrap();
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path("n.txt"));
+    d.type_("my ");
+    // The same bytes again are no change.
+    fs::write(path("n.txt"), "one\n").unwrap();
+    d.ctrl('s');
+    assert_eq!((read("n.txt").as_str(), d.note()), ("my one\n", "Saved n.txt"));
+    fs::write(path("n.txt"), "theirs\n").unwrap();
+    d.type_("own ");
+    d.ctrl('s');
+    assert!(matches!(d.r.state.dialog, Dialog::Changed(After::Nothing)) && d.focused() == "changed/other");
+    d.press("changed/cancel");
+    assert_eq!((read("n.txt").as_str(), d.r.state.editor.is_saved()), ("theirs\n", false));
+    // Another name keeps both.
+    d.ctrl('s');
+    d.press("changed/other");
+    d.ctrl('a');
+    d.type_(&path("mine.txt"));
+    d.key(Key::Enter, PLAIN);
+    assert_eq!((read("n.txt").as_str(), read("mine.txt").as_str()), ("theirs\n", "my own one\n"));
+    // What was to come after the save still does.
+    fs::write(path("mine.txt"), "theirs too\n").unwrap();
+    d.type_("very ");
+    d.ctrl('q');
+    d.press("unsaved/save");
+    assert!(!d.r.quits());
+    d.press("changed/replace");
+    assert_eq!((read("mine.txt").as_str(), d.r.quits()), ("my own very one\n", true));
+    // A file that is gone is written again.
+    fs::remove_file(path("mine.txt")).unwrap();
+    d.type_("x");
+    d.ctrl('s');
+    assert!(matches!(d.r.state.dialog, Dialog::None) && read("mine.txt") == "my own very xone\n");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn what_a_kind_of_file_cannot_keep_is_told_once() {
+    let folder = std::env::temp_dir().join(format!("folio-kinds-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("n.txt").to_string_lossy().to_string();
+    fs::write(&path, "one\r\ntwo").unwrap();
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path);
+    assert_eq!(d.note(), "");
+    d.type_("a ");
+    d.ctrl('s');
+    assert_eq!((fs::read(&path).unwrap(), d.note()), (b"a one\r\ntwo".to_vec(), "Saved n.txt"));
+    d.ctrl('a');
+    d.ctrl('b');
+    // To leave it now would lose what is only in the window, so it stays until that is read.
+    d.ctrl('q');
+    d.press("unsaved/save");
+    assert_eq!((d.note(), d.r.quits()), ("Saved as plain text, which keeps only the words", false));
+    d.type_("b");
+    d.ctrl('s');
+    assert_eq!(d.note(), "Saved n.txt");
+    d.ctrl('q');
+    assert!(d.r.quits());
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_list_from_another_document_starts_anew() {
+    let mut d = Desk::new(super::markdown::read("1. a\n2. b\n", &|_| None));
+    d.ctrl('a');
+    d.ctrl('c');
+    let copied = d.r.take_copied().unwrap();
+    d.r.state.show(super::markdown::read("1. x\n\nend\n", &|_| None), None);
+    d.key(Key::End, CTRL);
+    d.key(Key::Enter, PLAIN);
+    d.r.paste(&copied);
+    let ids: Vec<Option<u32>> = d.r.state.editor.doc.paras.iter().map(|p| p.list.map(|l| l.id)).collect();
+    assert!(ids.len() == 4 && ids[0] != ids[2] && ids[2].is_some() && ids[2] == ids[3], "{ids:?}");
+    // Here they are the same list from now on, as when they were copied here.
+    d.key(Key::Enter, PLAIN);
+    d.r.paste(&copied);
+    assert_eq!(d.para(5).list.map(|l| l.id), ids[2]);
+}
+
+#[test]
+fn all_that_a_file_would_lose_fits_in_the_window() {
+    let mut d = Desk::with(&["one"]);
+    let long = "columns; tab stops; bookmarks; ".repeat(12);
+    d.r.state.say(brille_kit::Tone::Warning, &long);
+    for width in [560.0, 1240.0] {
+        d.r.resize(width, 700.0, 1.0);
+        d.r.frame(0.0);
+        for _ in 0..40 {
+            d.r.frame(0.05);
+        }
+        let note = d.r.rect("note").unwrap();
+        assert!(note.x >= 8.0 && note.right() <= width - 8.0 && note.h > 60.0 && note.bottom() < 700.0, "{note:?}");
+    }
+}
+
 #[test]
 fn zoom_keeps_what_is_seen() {
     let mut d = Desk::new(sample::long());
@@ -600,6 +709,11 @@ fn nonsense_does_no_harm() {
                     let button = if dice.below(5) == 0 { brille::Button::Right } else { brille::Button::Left };
                     d.r.button_down(button, x, y);
                     d.r.pointer_move(x + dice.below(200) as f32 - 100.0, y + dice.below(200) as f32 - 100.0);
+                    if dice.below(4) == 0 {
+                        // What is held may change meanwhile.
+                        d.r.key(KeyPress { key: keys[dice.below(keys.len())], mods: CTRL });
+                        d.r.pointer_move(x + 9.0, y + 9.0);
+                    }
                     d.r.button_up(button, x, y);
                 }
                 2 => d.r.wheel_by(0.0, dice.below(900) as f32 - 450.0),

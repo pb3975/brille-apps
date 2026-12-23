@@ -9,6 +9,7 @@ use super::doc::{
 use super::layout::Pos;
 use super::type_::{Family, family};
 use brille::Color;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Paragraphs that took the place of others.
@@ -55,6 +56,19 @@ pub enum Area {
 #[derive(Clone, Default)]
 pub struct Fragment {
     pub paras: Vec<Para>,
+}
+
+impl Fragment {
+    /// Gives each list another number, from this one on.
+    pub fn renumber_lists(&mut self, from: u32) {
+        let mut known: HashMap<u32, u32> = HashMap::new();
+        for para in &mut self.paras {
+            if let Some(list) = &mut para.list {
+                let next = from + known.len() as u32;
+                list.id = *known.entry(list.id).or_insert(next);
+            }
+        }
+    }
 }
 
 /// How the selected text looks, for the tool bar. Where it isn't all the same, there is none.

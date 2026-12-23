@@ -1,12 +1,14 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Document, Format, Image, OBJECT, Object, Para, Setup, name};
+use super::doc::{Document, Format, Image, Level, OBJECT, Object, Para, Setup, Shape, StyleId, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
+use super::type_::{self, Family};
 use super::{docx_read, docx_write, markdown};
 use brille::{Color, Picture};
-use brille_paint::png;
+use brille_paint::{flate, png};
 use std::fs;
+use std::io::Write;
 use std::rc::Rc;
 
 /// More than any document, so that a wrong file can't fill the memory.
@@ -78,28 +80,84 @@ pub fn read_picture(path: &str) -> Result<Image, String> {
     }
 }
 
-/// Opens a document, and says what in it can't be shown.
-pub fn open(path: &str) -> Result<(Document, Vec<&'static str>), String> {
+/// How the letters of a text are written in its file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Letters {
+    Utf8 { has_mark: bool },
+    Utf16 { is_little: bool },
+    /// Windows-1252, the old one of Western Europe.
+    Western,
+}
+
+/// How a file of text is written, so that a save changes nothing in it but the text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Form {
+    pub letters: Letters,
+    pub line_end: &'static str,
+    /// Whether the last line ends as the others do.
+    pub ends_last: bool,
+}
+
+impl Default for Form {
+    fn default() -> Form {
+        Form { letters: Letters::Utf8 { has_mark: false }, line_end: "\n", ends_last: true }
+    }
+}
+
+/// Tells one content of a file from another.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Print {
+    length: usize,
+    sum: u32,
+}
+
+impl Print {
+    fn of(bytes: &[u8]) -> Print {
+        Print { length: bytes.len(), sum: flate::crc32(&[bytes]) }
+    }
+}
+
+/// Whether a file has something else in it than it had. One that is gone has nothing that could be lost.
+pub fn has_changed(path: &str, print: Print) -> bool {
+    read_bytes(path).map_or(false, |bytes| Print::of(&bytes) != print)
+}
+
+pub struct Opened {
+    pub doc: Document,
+    /// What in the file can't be shown, and would be gone after a save.
+    pub lost: Vec<&'static str>,
+    pub form: Form,
+    pub print: Print,
+}
+
+pub fn open(path: &str) -> Result<Opened, String> {
     let bytes = read_bytes(path)?;
+    let print = Print::of(&bytes);
     let is_word = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]);
+    let word = |bytes: Vec<u8>| {
+        let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
+        Ok(Opened { doc: opened.doc, lost: opened.lost, form: Form::default(), print })
+    };
     match ending(path).as_str() {
         "md" | "markdown" if !is_word => {
+            let (text, form, lost) = decode(&bytes);
             let load = |to: &str| picture_beside(path, to);
-            Ok((markdown::read(&decode(&bytes), &load), Vec::new()))
+            Ok(Opened { doc: markdown::read(&text, &load), lost, form, print })
         }
-        "docx" | "docm" | "dotx" | "dotm" => {
-            let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
-            Ok((opened.doc, opened.lost))
-        }
-        _ if is_word => {
-            let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
-            Ok((opened.doc, opened.lost))
-        }
+        "docx" | "docm" | "dotx" | "dotm" => word(bytes),
+        _ if is_word => word(bytes),
         // A file with many zeros is no text in any encoding that is known here.
         _ if bytes.iter().take(4000).filter(|b| **b == 0).count() > 0 && !has_wide_mark(&bytes) => {
             Err(format!("{} isn't a file that Folio can read", file_name(path)))
         }
-        _ => Ok((read_text(&decode(&bytes)), Vec::new())),
+        _ => {
+            let (text, form, mut lost) = decode(&bytes);
+            let (doc, is_whole) = read_text(&text);
+            if !is_whole {
+                lost.push("characters that no one can see");
+            }
+            Ok(Opened { doc, lost, form, print })
+        }
     }
 }
 
@@ -120,46 +178,91 @@ fn has_wide_mark(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
 }
 
-/// Text in UTF-8 or UTF-16, or else in the old encoding of Western Europe.
-fn decode(bytes: &[u8]) -> String {
-    if has_wide_mark(bytes) {
+/// Text in UTF-8 or UTF-16, or else in the old encoding of Western Europe. Its lines end as they do here, and the
+/// form says how they ended, with what of that can't be kept.
+fn decode(bytes: &[u8]) -> (String, Form, Vec<&'static str>) {
+    let mut lost = Vec::new();
+    let (letters, text) = if has_wide_mark(bytes) {
         let is_little = bytes[0] == 0xff;
         let units: Vec<u16> = bytes[2..].chunks(2).filter(|p| p.len() == 2)
             .map(|p| if is_little { p[0] as u16 | (p[1] as u16) << 8 } else { p[1] as u16 | (p[0] as u16) << 8 })
             .collect();
-        return String::from_utf16_lossy(&units);
+        let text = String::from_utf16(&units).ok().filter(|_| bytes.len() % 2 == 0);
+        if text.is_none() {
+            lost.push("letters that are damaged");
+        }
+        (Letters::Utf16 { is_little }, text.unwrap_or_else(|| String::from_utf16_lossy(&units)))
+    } else {
+        let marked = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]);
+        match std::str::from_utf8(marked.unwrap_or(bytes)) {
+            Ok(text) => (Letters::Utf8 { has_mark: marked.is_some() }, text.to_string()),
+            Err(_) => (Letters::Western, bytes.iter().map(|b| old_letter(*b)).collect()),
+        }
+    };
+    // Files of Windows end lines with two characters, and those of the first Macs with only the one of them.
+    let both = text.matches("\r\n").count();
+    let (new, back) = (text.matches('\n').count() - both, text.matches('\r').count() - both);
+    let line_end = if both > 0 && both >= new && both >= back { "\r\n" } else if back > new { "\r" } else { "\n" };
+    if [both, new, back].iter().filter(|n| **n > 0).count() > 1 {
+        lost.push("lines that end in different ways");
     }
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => bytes.iter().map(|b| old_letter(*b)).collect(),
+    // A text that is empty so far gets an end of its own.
+    let form = Form { letters, line_end, ends_last: text.is_empty() || text.ends_with(['\n', '\r']) };
+    let text = if both + back > 0 { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
+    (text, form, lost)
+}
+
+/// The bytes for a text. If the encoding that it had lacks a letter, it becomes UTF-8, and the form says so.
+fn encode(text: &str, form: Form) -> (Vec<u8>, Form) {
+    let ended = if form.line_end == "\n" { text.to_string() } else { text.replace('\n', form.line_end) };
+    match form.letters {
+        Letters::Utf8 { has_mark } => ([if has_mark { "\u{feff}" } else { "" }, &ended].concat().into_bytes(), form),
+        Letters::Utf16 { is_little } => {
+            let units = "\u{feff}".encode_utf16().chain(ended.encode_utf16());
+            (units.flat_map(|u| if is_little { [u as u8, (u >> 8) as u8] } else { [(u >> 8) as u8, u as u8] }).collect(), form)
+        }
+        Letters::Western => match ended.chars().map(old_byte).collect::<Option<Vec<u8>>>() {
+            Some(bytes) => (bytes, form),
+            None => (ended.into_bytes(), Form { letters: Letters::Utf8 { has_mark: false }, ..form }),
+        },
     }
 }
 
-/// A letter of Windows-1252, which is Latin-1 with quotes and dashes where that has nothing to see.
+/// The letters of Windows-1252 where Latin-1 has nothing to see. Five of the bytes stand for nothing.
+const OWN_LETTERS: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—',
+    '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
 fn old_letter(byte: u8) -> char {
-    const OWN: [char; 32] = [
-        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š',
-        '›', 'œ', ' ', 'ž', 'Ÿ',
-    ];
-    if (0x80..0xa0).contains(&byte) { OWN[(byte - 0x80) as usize] } else { byte as char }
+    if (0x80..0xa0).contains(&byte) { OWN_LETTERS[(byte - 0x80) as usize] } else { byte as char }
 }
 
-/// Each line is a paragraph, and a form feed starts a page.
-pub fn read_text(text: &str) -> Document {
+fn old_byte(letter: char) -> Option<u8> {
+    match letter as u32 {
+        code @ (0..=0x7f | 0xa0..=0xff) => Some(code as u8),
+        _ => OWN_LETTERS.iter().position(|l| *l == letter).map(|i| 0x80 + i as u8),
+    }
+}
+
+/// Each line is a paragraph, and a form feed at its start starts a page. It gives whether that is all there was.
+pub fn read_text(text: &str) -> (Document, bool) {
     let mut paras = Vec::new();
+    let mut is_whole = true;
     for line in text.lines() {
-        let starts_page = line.starts_with('\u{c}');
+        let rest = line.strip_prefix('\u{c}');
+        let line = rest.unwrap_or(line);
         let clean: String = line.chars().filter(|c| (!c.is_control() || *c == '\t') && *c != OBJECT).collect();
+        is_whole &= clean.len() == line.len();
         let mut para = Para::body(&clean);
-        para.shape.starts_page = starts_page;
+        para.shape.starts_page = rest.is_some();
         paras.push(para);
     }
-    Document::from(paras, Setup::default())
+    (Document::from(paras, Setup::default()), is_whole)
 }
 
-/// The text by itself, with the markers of lists.
-pub fn write_text(doc: &Document) -> String {
+/// The text by itself, with the markers of lists and a form feed where a page starts.
+pub fn write_text(doc: &Document, ends_last: bool) -> String {
     let numbers = count_items(doc.paras.iter().map(|p| p.list));
     let paras = doc.paras.iter().zip(numbers).map(|(para, number)| {
         let mut para = (**para).clone();
@@ -167,19 +270,49 @@ pub fn write_text(doc: &Document) -> String {
             let front = format!("{}{} ", "   ".repeat(list.depth as usize), marker_text(list, number));
             para.insert(0, &front, Format::default());
         }
+        if para.shape.starts_page {
+            para.insert(0, "\u{c}", Format::default());
+        }
         para
     });
     let mut text = Fragment { paras: paras.collect() }.text();
-    if !text.is_empty() && !text.ends_with('\n') {
+    if !text.is_empty() && ends_last {
         text.push('\n');
     }
     text
 }
 
+/// Whether a file of a kind can't keep all of a document. What Markdown does with links, lists and styles is no loss.
+pub fn loses(kind: Kind, doc: &Document) -> bool {
+    if kind == Kind::Word {
+        return false;
+    }
+    let (setup, usual) = (&*doc.setup, Setup::default());
+    let is_text = kind == Kind::Text;
+    if (setup.page, &setup.styles, &setup.header, &setup.footer) != (usual.page, &usual.styles, &usual.header, &usual.footer) {
+        return true;
+    }
+    doc.paras.iter().any(|para| {
+        let shape = Shape { starts_page: para.shape.starts_page && !is_text, ..para.shape };
+        shape != Shape::default() || (is_text && (para.style != StyleId::Body || para.cell.is_some())) || para.runs.iter().any(|run| {
+            let f = &run.format;
+            let is_plain = f.bold != Some(false) && f.italic != Some(false) && !f.underline && f.level == Level::Base && f.size.is_none()
+                && f.color.is_none() && f.highlight.is_none() && f.font.as_ref().map_or(true, |f| type_::family(f) == Family::Mono);
+            !is_plain || (is_text && *f != Format::default())
+        })
+    })
+}
+
+/// What is known of a file once it is saved.
+pub struct Saved {
+    pub form: Form,
+    pub print: Print,
+}
+
 /// Saves a document. A new file is written beside the old one and then takes its place, so that nothing is lost if
 /// that fails halfway.
-pub fn save(path: &str, doc: &Document) -> Result<(), String> {
-    match kind(path) {
+pub fn save(path: &str, doc: &Document, form: Form) -> Result<Saved, String> {
+    let (bytes, form) = match kind(path) {
         Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let (text, pictures) = markdown::write(doc, &format!("{stem}-pictures"));
@@ -190,23 +323,34 @@ pub fn save(path: &str, doc: &Document) -> Result<(), String> {
             for picture in pictures {
                 write(&format!("{}{}", folder(path), picture.path), &picture.bytes.bytes)?;
             }
-            write(path, text.as_bytes())
+            encode(if form.ends_last { &text } else { text.trim_end_matches('\n') }, form)
         }
-        Kind::Text => write(path, write_text(doc).as_bytes()),
-        Kind::Word => write(path, &docx_write::write(doc)),
-    }
+        Kind::Text => encode(&write_text(doc, form.ends_last), form),
+        Kind::Word => (docx_write::write(doc), form),
+    };
+    write(path, &bytes)?;
+    Ok(Saved { form, print: Print::of(&bytes) })
 }
 
 fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("Can't save {}: {}", file_name(path), why(e));
     // A link stays one, and what it points to is replaced.
     let whole = fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path.to_string());
-    let beside = format!("{}.{}.part", folder(&whole), file_name(&whole));
-    if let Err(e) = fs::write(&beside, bytes) {
+    let old = fs::metadata(&whole).ok();
+    // Another file could take the place of one that must not be written, so this has to be asked for.
+    let is_locked = |m: &fs::Metadata| m.permissions().readonly() || fs::OpenOptions::new().write(true).open(&whole).is_err();
+    if old.as_ref().map_or(false, |m| m.is_file() && is_locked(m)) {
+        return Err(format!("Can't save {}: the file is read-only. Save it under another name.", file_name(path)));
+    }
+    // Its name is short, as that of the file may be as long as names can be.
+    let beside = (0..100).map(|i| format!("{}.folio-{}-{i}.part", folder(&whole), std::process::id()))
+        .find(|p| fs::symlink_metadata(p).is_err()).unwrap_or(format!("{whole}.part"));
+    let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| file.write_all(bytes));
+    if let Err(e) = written {
         let _ = fs::remove_file(&beside);
         return Err(fail(e));
     }
-    if let Ok(old) = fs::metadata(&whole) {
+    if let Some(old) = old {
         let _ = fs::set_permissions(&beside, old.permissions());
     }
     fs::rename(&beside, &whole).map_err(|e| {
@@ -219,24 +363,94 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Bytes that are read and written again.
+    fn there_and_back(bytes: &[u8]) -> (Vec<u8>, Vec<&'static str>) {
+        let (text, form, mut lost) = decode(bytes);
+        let (doc, is_whole) = read_text(&text);
+        if !is_whole {
+            lost.push("characters");
+        }
+        let (again, same_form) = encode(&write_text(&doc, form.ends_last), form);
+        assert_eq!(form, same_form);
+        (again, lost)
+    }
+
     #[test]
     fn text_in_any_encoding() {
-        assert_eq!(decode("\u{feff}über “uns”".as_bytes()), "über “uns”");
-        assert_eq!(decode(b"\x93caf\xe9\x94"), "“café”");
-        assert_eq!(decode(b"\xff\xfeh\x00i\x00"), "hi");
-        assert_eq!(decode(b"\xfe\xff\x00h\x00i\x00"), "hi");
+        let text = |bytes: &[u8]| decode(bytes).0;
+        assert_eq!(text("\u{feff}über “uns”".as_bytes()), "über “uns”");
+        assert_eq!(text(b"\x93caf\xe9\x94"), "“café”");
+        assert_eq!(text(b"\xff\xfeh\x00i\x00"), "hi");
+        assert_eq!(text(b"\xfe\xff\x00h\x00i\x00"), "hi");
+        // A letter that the old encoding lacks makes it UTF-8.
+        let form = decode(b"caf\xe9").1;
+        assert_eq!(encode("“é”", form), (b"\x93\xe9\x94".to_vec(), form));
+        assert_eq!(encode("é漢\n", form).0, "é漢\n".as_bytes());
+        assert_eq!(encode("é漢", form).1.letters, Letters::Utf8 { has_mark: false });
+    }
+
+    #[test]
+    fn text_is_written_as_it_was() {
+        let files: [&[u8]; 12] = [
+            b"", b"a", b"a\n", b"a\n\n\n", b"\n\na", b"a\r\n\r\nb\r\n", b"a\rb\r", b"one\n\x0ctwo\n\x0c\n", "\u{feff}ü\r\n".as_bytes(), b"caf\xe9 \x80\n",
+            b"\xff\xfeh\x00\r\x00\n\x00", b"\xfe\xff\x00h\xd8\x3d\xde\x42\x00\n",
+        ];
+        for bytes in files {
+            assert_eq!(there_and_back(bytes), (bytes.to_vec(), Vec::new()));
+        }
+        // What can't stay is told.
+        assert_eq!(there_and_back(b"a\r\nb\nc\r\n"), (b"a\r\nb\r\nc\r\n".to_vec(), vec!["lines that end in different ways"]));
+        assert_eq!(there_and_back(b"a\x1b[1mb\n").1, vec!["characters"]);
+        assert_eq!(there_and_back(b"a\x81\xe9\n").1, vec!["characters"]);
+        assert_eq!(there_and_back(b"\xff\xfeh\x00i").1, vec!["letters that are damaged"]);
     }
 
     #[test]
     fn text_is_lines() {
-        let doc = read_text("one\r\n\n\u{c}two\tthree\n");
+        let (doc, is_whole) = read_text("one\n\n\u{c}two\tthree\n");
         doc.check();
         let texts: Vec<&str> = doc.paras.iter().map(|p| p.text.as_str()).collect();
-        assert_eq!(texts, vec!["one", "", "two\tthree"]);
+        assert_eq!((texts, is_whole), (vec!["one", "", "two\tthree"], true));
         assert!(doc.paras[2].shape.starts_page);
-        assert_eq!(write_text(&doc), "one\n\ntwo\tthree\n");
+        assert_eq!(write_text(&doc, true), "one\n\n\u{c}two\tthree\n");
         let list = markdown::read("1. a\n   - b\n2. c\n", &|_| None);
-        assert_eq!(write_text(&list), "1. a\n   ◦ b\n2. c\n");
+        assert_eq!(write_text(&list, true), "1. a\n   ◦ b\n2. c\n");
+    }
+
+    #[test]
+    fn a_file_that_must_not_be_written_stays_as_it_is() {
+        let at = std::env::temp_dir().join(format!("folio-locked-{}", std::process::id()));
+        fs::create_dir_all(&at).unwrap();
+        let path = format!("{}/{}.txt", at.to_string_lossy(), "n".repeat(251));
+        let doc = read_text("new\n").0;
+        fs::write(&path, "old\n").unwrap();
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut locked = writable.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        assert!(save(&path, &doc, Form::default()).err().unwrap().contains("read-only"));
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        fs::set_permissions(&path, writable).unwrap();
+        // A name as long as names can be is no problem.
+        assert!(save(&path, &doc, Form::default()).is_ok());
+        assert_eq!((fs::read(&path).unwrap(), fs::read_dir(&at).unwrap().count()), (b"new\n".to_vec(), 1));
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_kind_of_file_loses_what_it_has_no_words_for() {
+        let bold = |para: Para| Document::from(vec![para.with("x", Format { bold: Some(true), ..Format::default() })], Setup::default());
+        assert!(loses(Kind::Text, &bold(Para::body(""))) && !loses(Kind::Markdown, &bold(Para::body(""))) && !loses(Kind::Word, &bold(Para::body(""))));
+        let head = markdown::read("# Head\n\n1. *a*\n\n`b`\n", &|_| None);
+        assert!(loses(Kind::Text, &head) && !loses(Kind::Markdown, &head));
+        let mut para = Para::body("x");
+        para.shape.starts_page = true;
+        let page = Document::from(vec![para], Setup::default());
+        assert!(!loses(Kind::Text, &page) && loses(Kind::Markdown, &page));
+        let mut setup = Setup::default();
+        setup.footer[1] = "{page}".to_string();
+        assert!(loses(Kind::Text, &Document::from(Vec::new(), setup)));
+        assert!(!loses(Kind::Text, &read_text("a\n1. b\n").0));
     }
 
     #[test]
@@ -247,23 +461,24 @@ mod tests {
         let doc = markdown::read("# Head\n\nText **bold**\n", &|_| None);
         for file in ["a.docx", "a.md", "a.txt"] {
             // Twice, so that the second takes the place of the first.
-            save(&path(file), &doc).unwrap();
-            save(&path(file), &doc).unwrap();
-            let (again, lost) = open(&path(file)).unwrap();
+            save(&path(file), &doc, Form::default()).unwrap();
+            let print = save(&path(file), &doc, Form::default()).unwrap().print;
+            assert!(!has_changed(&path(file), print));
+            let Opened { doc: again, lost, .. } = open(&path(file)).unwrap();
             assert!(lost.is_empty() && again.paras[again.paras.len() - 1].text == "Text bold", "{file}");
         }
         // The kind is known by what is in a file, too.
         fs::copy(path("a.docx"), path("b")).unwrap();
-        assert_eq!(open(&path("b")).unwrap().0.paras[0].text, "Head");
-        save(&path("b"), &doc).unwrap();
+        assert_eq!(open(&path("b")).unwrap().doc.paras[0].text, "Head");
+        save(&path("b"), &doc, Form::default()).unwrap();
         assert!(read_bytes(&path("b")).unwrap().starts_with(b"PK"));
         // Text with an ending of its own stays text.
         fs::write(path("b"), "a = 1\n").unwrap();
-        save(&path("b"), &open(&path("b")).unwrap().0).unwrap();
+        save(&path("b"), &open(&path("b")).unwrap().doc, Form::default()).unwrap();
         assert_eq!(read_bytes(&path("b")).unwrap(), b"a = 1\n");
         fs::write(path("c.txt"), [1u8, 0, 0, 7]).unwrap();
         assert!(open(&path("c.txt")).is_err() && open(&path("none.docx")).is_err() && open(&path("")).is_err());
-        assert!(save(&path("no/such/folder.docx"), &doc).is_err());
+        assert!(save(&path("no/such/folder.docx"), &doc, Form::default()).is_err());
         assert_eq!(fs::read_dir(&at).unwrap().count(), 5);
         fs::remove_dir_all(&at).unwrap();
     }

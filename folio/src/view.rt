@@ -8,8 +8,8 @@ use super::page;
 use super::state::{Do, INKS, MARKERS, Popup, SPACINGS, State, ZOOMS};
 use super::type_;
 use brille::tok::{motion, radius, type_ as ui};
-use brille::{Act, Align, Color, Cx, El, Font, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text};
-use brille_kit::{Icon, button, icon, icon_button, quiet, slider, toast};
+use brille::{Act, Align, Color, Cx, El, Font, Justify, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text};
+use brille_kit::{Icon, button, icon, icon_button, quiet, slider, Tone};
 use office::ui::{Item, context_menu, letter_tool, menu_bar, status_bar, swatches, tool, tool_bar, tool_gap};
 use std::rc::Rc;
 
@@ -45,8 +45,19 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
         .child(status(s, cx))
         .maybe(popup(s, cx))
         .maybe(s.context.map(|at| context(s, cx, at)))
-        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, note, None)))
+        .maybe(s.note.as_ref().map(|(tone, note)| said(cx, *tone, note)))
         .maybe(dialogs::dialog_of(s, cx))
+}
+
+/// What is said at the bottom of the window. All that a file would lose may take several lines.
+fn said(cx: &Cx, tone: Tone, message: &str) -> El<State> {
+    let t = cx.theme;
+    let note = row().key("note").role("status").label(message).items_center().gap(10.0).px(14.0).py(10.0)
+        .min_h(42.0).max_w((cx.width - 32.0).min(640.0)).radius(radius::CARD).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow)
+        .enter(0.0, 16.0, motion::SNAPPY)
+        .child(el().size(8.0, 8.0).radius(radius::FULL).fill(tone.color(&t)))
+        .child(text(message).font(ui::LABEL).wrap());
+    row().inset(Some(0.0), None, Some(0.0), Some(20.0)).justify(Justify::Center).child(note)
 }
 
 // ---- Menus

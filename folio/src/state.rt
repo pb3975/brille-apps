@@ -2,7 +2,7 @@
 
 use super::doc::{Align, Document, Marker, Object, Para, Setup, StyleId, look};
 use super::edit::{Editor, Fragment, Query};
-use super::files::{self, Kind};
+use super::files::{self, Form, Kind, Opened, Print};
 use super::layout::{Layout, Pos, Spot};
 use super::page;
 use brille::{Act, Button, Color, Fonts, Key, KeyPress, Mods, Pointer, Rect, TextEdit, Tx, Wheel};
@@ -139,6 +139,8 @@ pub struct LinkForm {
 pub enum Dialog {
     None,
     Unsaved(After),
+    /// Another program has written to the file since Folio did.
+    Changed(After),
     Page(PageForm),
     Bands(BandForm),
     Link(LinkForm),
@@ -275,6 +277,11 @@ pub struct State {
     pub layout: Layout,
     laid_version: u64,
     pub path: Option<String>,
+    /// How the file is written, and what was in it when it was last read or saved.
+    form: Form,
+    print: Option<Print>,
+    /// Whether it was said already that such a file can't keep all that is in the document.
+    has_told: bool,
     /// `None` fits the page's width in the window, but makes it no larger than 100%.
     pub zoom: Option<f32>,
     pub scroll: (f32, f32),
@@ -312,6 +319,8 @@ pub struct State {
     pub ink: Color,
     pub marker: Color,
     copied: (String, Fragment),
+    /// Whether that is from the document that is open, so that the numbers of its lists mean the same.
+    copied_here: bool,
     title: String,
     /// Types by itself, to measure how long a key takes.
     pub types_by_itself: Option<usize>,
@@ -336,6 +345,9 @@ impl State {
             layout,
             laid_version: 0,
             path: None,
+            form: Form::default(),
+            print: None,
+            has_told: false,
             zoom: None,
             scroll: (0.0, 0.0),
             room: Cell::new((800.0, 700.0)),
@@ -367,6 +379,7 @@ impl State {
             ink: brille::rgb(0xc0392b),
             marker: brille::rgb(0xfff2a8),
             copied: (String::new(), Fragment::default()),
+            copied_here: false,
             title: String::new(),
             types_by_itself: None,
         }
@@ -380,6 +393,10 @@ impl State {
         self.editor.is_smart = is_smart;
         self.laid_version = 0;
         self.path = path;
+        self.form = Form::default();
+        self.print = None;
+        self.has_told = false;
+        self.copied_here = false;
         self.note = None;
         self.scroll = (0.0, 0.0);
         self.outline_scroll = 0.0;
@@ -394,13 +411,15 @@ impl State {
 
     pub fn open_path(&mut self, path: &str) {
         match files::open(path) {
-            Ok((doc, lost)) => {
+            Ok(Opened { doc, lost, form, print }) => {
                 // A template and a document with programs in it become a new document.
                 let is_own = !matches!(files::ending(path).as_str(), "dotx" | "docm" | "dotm");
                 self.show(doc, is_own.then(|| path.to_string()));
+                self.form = form;
+                self.print = Some(print);
                 if !lost.is_empty() {
-                    self.say(Tone::Warning, &format!("Folio can't keep all of this file: {}", lost.join(", ")));
-                    self.note_left = 24;
+                    self.say(Tone::Warning, &format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; ")));
+                    self.note_left = self.note_left.max(24);
                 }
             }
             Err(message) => self.say(Tone::Danger, &message),
@@ -416,7 +435,8 @@ impl State {
 
     pub fn say(&mut self, tone: Tone, message: &str) {
         self.note = Some((tone, message.to_string()));
-        self.note_left = 9;
+        // Longer ones take longer to read.
+        self.note_left = 9.max(message.len() as u32 / 5);
     }
 
     /// Runs twice a second: the caret blinks, and a note goes away.
@@ -644,6 +664,7 @@ impl State {
                     let text = fragment.text();
                     tx.copy(&text);
                     self.copied = (text, fragment);
+                    self.copied_here = true;
                     if what == Do::Cut {
                         self.editor.delete_selection();
                     }
@@ -877,6 +898,24 @@ impl State {
         }
     }
 
+    /// Writes over what another program wrote.
+    pub fn save_anyway(&mut self, tx: &mut Tx) {
+        if let (Dialog::Changed(after), Some(path)) = (&self.dialog, self.path.clone()) {
+            self.after = *after;
+            self.dialog = Dialog::None;
+            tx.focus("page");
+            self.save_to(&path, tx);
+        }
+    }
+
+    pub fn save_elsewhere(&mut self, tx: &mut Tx) {
+        if let Dialog::Changed(after) = self.dialog {
+            self.after = after;
+            self.dialog = Dialog::None;
+            self.pick(Purpose::Save, tx);
+        }
+    }
+
     pub fn give_up_changes(&mut self, tx: &mut Tx) {
         if let Dialog::Unsaved(after) = self.dialog {
             self.go_on(after, tx);
@@ -908,6 +947,11 @@ impl State {
 
     fn save(&mut self, tx: &mut Tx) -> bool {
         match self.path.clone() {
+            Some(path) if self.print.map_or(false, |print| files::has_changed(&path, print)) => {
+                self.dialog = Dialog::Changed(std::mem::replace(&mut self.after, After::Nothing));
+                tx.focus("changed/other");
+                false
+            }
             Some(path) => {
                 self.save_to(&path, tx);
                 true
@@ -920,19 +964,27 @@ impl State {
     }
 
     fn save_to(&mut self, path: &str, tx: &mut Tx) {
-        match files::save(path, &self.editor.doc) {
-            Ok(()) => {
-                // It is said once what a file can't keep.
-                let is_new = self.path.as_deref() != Some(path);
+        match files::save(path, &self.editor.doc, self.form) {
+            Ok(saved) => {
+                let (is_new, name, kind) = (self.path.as_deref() != Some(path), files::file_name(path), files::kind(path));
+                let is_other = saved.form != self.form;
                 self.path = Some(path.to_string());
+                self.form = saved.form;
+                self.print = Some(saved.print);
                 self.editor.mark_saved();
-                match files::kind(path) {
-                    Kind::Markdown if is_new => self.say(Tone::Success, "Saved as Markdown, which keeps no fonts, colors or page setup"),
-                    Kind::Text if is_new => self.say(Tone::Success, "Saved as plain text, which keeps only the words"),
-                    _ => self.say(Tone::Success, &format!("Saved {}", files::file_name(path))),
+                // It is said once what a file can't keep.
+                let loses = (is_new || !self.has_told) && files::loses(kind, &self.editor.doc);
+                self.has_told |= loses;
+                let tone = if loses { Tone::Warning } else { Tone::Success };
+                match kind {
+                    Kind::Markdown if is_new || loses => self.say(tone, "Saved as Markdown, which keeps no fonts, colors or page setup"),
+                    Kind::Text if is_new || loses => self.say(tone, "Saved as plain text, which keeps only the words"),
+                    _ if is_other => self.say(Tone::Warning, &format!("Saved {name} in UTF-8, as its old encoding lacks some of the letters")),
+                    _ => self.say(tone, &format!("Saved {name}")),
                 }
-                let after = self.after;
-                if after != After::Nothing {
+                // What is only here must not go before that is read.
+                let after = std::mem::replace(&mut self.after, After::Nothing);
+                if after != After::Nothing && !loses {
                     self.go_on(after, tx);
                 }
             }
@@ -1432,6 +1484,11 @@ impl State {
             return;
         }
         if text == self.copied.0 {
+            if !self.copied_here {
+                // Its lists have numbers that other lists have here.
+                self.copied.1.renumber_lists(self.editor.doc.new_list_id());
+                self.copied_here = true;
+            }
             let fragment = self.copied.1.clone();
             self.editor.paste(&fragment);
         } else {
