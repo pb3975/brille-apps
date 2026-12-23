@@ -20,6 +20,8 @@ struct Entry {
     name: String,
     /// 0 if it is stored as it is, and 8 if it is compressed.
     method: usize,
+    /// The checksum of what is in it.
+    crc: usize,
     packed: usize,
     size: usize,
     /// Where its own header is.
@@ -47,6 +49,7 @@ impl Archive {
             entries.push(Entry {
                 name: String::from_utf8_lossy(data.get(at + 46..at + 46 + name)?).into_owned(),
                 method: short(&data, at + 10)?,
+                crc: long(&data, at + 16)?,
                 packed: long(&data, at + 20)?,
                 size: long(&data, at + 24)?,
                 at: long(&data, at + 42)?,
@@ -60,25 +63,57 @@ impl Archive {
         self.entries.iter().map(|e| e.name.as_str()).collect()
     }
 
-    /// A file's contents. `None` if there is no such file, if it is damaged, or if it is longer than `most`.
-    pub fn get(&self, name: &str, most: usize) -> Option<Vec<u8>> {
-        let entry = self.entries.iter().find(|e| e.name == name)?;
-        if entry.size > most || !self.data.get(entry.at..)?.starts_with(b"PK\x03\x04") {
+    /// A file's contents, or `None` if there is no such file.
+    ///
+    /// One that is there but can't be read is an error, which says why. Whoever goes on without it has to tell the
+    /// person, since it is lost once the document is saved.
+    pub fn find(&self, name: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
+        let Some(entry) = self.entries.iter().find(|e| e.name == name) else {
+            return Ok(None);
+        };
+        if entry.size > most {
+            return Err(format!("{name} in it is too large"));
+        }
+        if entry.method != 0 && entry.method != 8 {
+            return Err(format!("{name} in it is packed in a way that isn't known here"));
+        }
+        self.unpack(entry).map(Some).ok_or(format!("{name} in it is damaged"))
+    }
+
+    /// The same as text. A byte order mark is left out.
+    pub fn find_text(&self, name: &str, most: usize) -> Result<Option<String>, String> {
+        let Some(contents) = self.find(name, most)? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8_lossy(&contents).into_owned();
+        Ok(Some(text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text)))
+    }
+
+    /// A file's contents, only if they are as long as the list says and have its checksum.
+    fn unpack(&self, entry: &Entry) -> Option<Vec<u8>> {
+        if !self.data.get(entry.at..)?.starts_with(b"PK\x03\x04") {
             return None;
         }
         let start = entry.at + 30 + short(&self.data, entry.at + 26)? + short(&self.data, entry.at + 28)?;
         let packed = self.data.get(start..start.checked_add(entry.packed)?)?;
-        match entry.method {
-            0 => Some(packed.to_vec()),
-            8 => flate::inflate(packed, most),
-            _ => None,
-        }
+        let contents = match entry.method {
+            0 if packed.len() == entry.size => packed.to_vec(),
+            8 => flate::inflate(packed, entry.size)?,
+            _ => return None,
+        };
+        let is_whole = contents.len() == entry.size && flate::crc32(&[&contents[..]]) as usize == entry.crc;
+        if is_whole { Some(contents) } else { None }
+    }
+
+    /// A file's contents. `None` if there is no such file, if it is damaged, or if it is longer than `most`. `find`
+    /// tells these apart.
+    pub fn get(&self, name: &str, most: usize) -> Option<Vec<u8>> {
+        self.find(name, most).ok()?
     }
 
     /// The same as text. A byte order mark is left out.
     pub fn text(&self, name: &str, most: usize) -> Option<String> {
-        let text = String::from_utf8_lossy(&self.get(name, most)?).into_owned();
-        Some(text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text))
+        self.find_text(name, most).ok()?
     }
 }
 
@@ -109,9 +144,9 @@ impl Builder {
     pub fn add(&mut self, name: &str, contents: &[u8]) {
         let packed = flate::deflate(contents);
         let at = halves(self.data.len());
-        // The version that reads this, no flags, the method, and midnight of 1980's first day.
+        // The version that reads this, the flag that names are UTF-8, the method, and midnight of 1980's first day.
         let mut head = Vec::new();
-        put(&mut head, &[20, 0, 8, 0, 0x21]);
+        put(&mut head, &[20, 0x800, 8, 0, 0x21]);
         for value in [flate::crc32(&[contents]) as usize, packed.len(), contents.len()] {
             put(&mut head, &halves(value));
         }
@@ -165,6 +200,7 @@ mod tests {
     #[test]
     fn damage_does_no_harm() {
         let good = sample();
+        let whole = Archive::read(good.clone()).unwrap();
         let mut seed: u32 = 11;
         for _ in 0..500 {
             let mut bad = good.clone();
@@ -175,12 +211,82 @@ mod tests {
             }
             if let Some(archive) = Archive::read(bad) {
                 for name in archive.names() {
-                    let _ = archive.get(name, 100_000);
+                    let (now, before) = (archive.get(name, 100_000), whole.get(name, 100_000));
+                    assert!(now.is_none() || before.is_none() || now == before, "{name}");
                 }
             }
         }
         for length in 0..good.len() {
             let _ = Archive::read(good[..length].to_vec());
         }
+    }
+    #[test]
+    fn a_changed_bit_never_gives_other_contents() {
+        let mut builder = Builder::new();
+        builder.add("a", b"<v>1250</v>");
+        let good = builder.finish();
+        // The file is packed right after its header and its name.
+        let packed = 31..good.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for bit in packed.start * 8..packed.end * 8 {
+            let mut bad = good.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let found = Archive::read(bad).unwrap().get("a", 100);
+            assert!(found.is_none() || found == Some(b"<v>1250</v>".to_vec()), "{bit}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_a_missing_one() {
+        let mut data = sample();
+        let name = data.windows(10).position(|w| w == b"a/long.txt").unwrap();
+        data[name + 20] ^= 1;
+        let archive = Archive::read(data).unwrap();
+        assert_eq!(archive.find("missing", 100), Ok(None));
+        assert_eq!(archive.find("empty", 100), Ok(Some(Vec::new())));
+        assert_eq!(archive.find_text("[Content_Types].xml", 100), Ok(Some("<Types/>".to_string())));
+        assert_eq!(archive.find_text("a/long.txt", 20_000), Err("a/long.txt in it is damaged".to_string()));
+        assert_eq!(archive.find("a/long.txt", 100), Err("a/long.txt in it is too large".to_string()));
+        assert_eq!((archive.get("a/long.txt", 20_000), archive.text("a/long.txt", 20_000)), (None, None));
+    }
+
+    /// An archive of one file that isn't compressed, of which the list says that it is so long.
+    fn stored(contents: &[u8], size: usize) -> Archive {
+        let mut head = Vec::new();
+        put(&mut head, &[20, 0, 0, 0, 0x21]);
+        for value in [flate::crc32(&[contents]) as usize, contents.len(), size] {
+            put(&mut head, &halves(value));
+        }
+        put(&mut head, &[1, 0]);
+        let mut out = b"PK\x03\x04".to_vec();
+        out.extend_from_slice(&head);
+        out.push(b'a');
+        out.extend_from_slice(contents);
+        let at = halves(out.len());
+        out.extend_from_slice(b"PK\x01\x02");
+        put(&mut out, &[20]);
+        out.extend_from_slice(&head);
+        put(&mut out, &[0; 7]);
+        out.push(b'a');
+        out.extend_from_slice(b"PK\x05\x06");
+        put(&mut out, &[0, 0, 1, 1, 47, 0, at[0], at[1], 0]);
+        Archive::read(out).unwrap()
+    }
+
+    #[test]
+    fn a_stored_file_is_as_long_as_the_list_says() {
+        assert_eq!(stored(b"abc", 3).get("a", 3), Some(b"abc".to_vec()));
+        assert_eq!(stored(b"abc", 3).get("a", 2), None);
+        assert_eq!(stored(b"abc", 0).get("a", 0), None);
+        assert_eq!(stored(b"abc", 4).get("a", 100), None);
+    }
+
+    #[test]
+    fn names_say_that_they_are_utf_8() {
+        let mut builder = Builder::new();
+        builder.add("bild-é.txt", b"x");
+        let data = builder.finish();
+        let list = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        assert_eq!((short(&data, 6), short(&data, list + 8)), (Some(0x800), Some(0x800)));
+        assert_eq!(Archive::read(data).unwrap().names(), vec!["bild-é.txt"]);
     }
 }
