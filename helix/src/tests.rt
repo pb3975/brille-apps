@@ -1499,10 +1499,13 @@ fn a_dialog_keeps_the_keys_while_it_is_open() {
     r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
     assert!(r.state.selected_atoms.is_empty());
 
-    // Quitting works even with a dialog open.
+    // The window's own keys wait until the dialog is closed.
     r.key(KeyPress { key: Key::Char('o'), mods: Mods::CTRL });
     r.render();
     assert!(r.state.open_picker.is_some());
+    r.key(KeyPress { key: Key::Char('q'), mods: Mods::CTRL });
+    assert!(!r.quits());
+    r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
     r.key(KeyPress { key: Key::Char('q'), mods: Mods::CTRL });
     assert!(r.quits());
 }

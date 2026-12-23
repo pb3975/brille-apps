@@ -1519,25 +1519,6 @@ fn handle_wheel(s: &mut State, w: Wheel) -> bool {
 }
 
 fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
-    let ctrl_key = if press.mods.ctrl && !press.mods.alt {
-        match press.key {
-            Key::Char(c) => Some(c.to_ascii_lowercase()),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    // An open dialog keeps the keys, so that Escape closes it and nothing
-    // moves behind it. Only quitting still works everywhere.
-    if s.show_help || s.export_dialog.is_some() || s.export_picker.is_some() || s.open_picker.is_some() {
-        if ctrl_key == Some('q') {
-            tx.quit();
-            return true;
-        }
-        return false;
-    }
-
     // Ctrl shortcuts work globally.
     if press.mods.ctrl && !press.mods.alt {
         if let Key::Char(c) = press.key {
