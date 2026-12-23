@@ -217,7 +217,8 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         }
     }
     if paths.is_empty() {
-        return Err("This file has no sheets.".to_string());
+        let why = if file.is_damaged.get() { "This file is damaged, and its sheets can't be found." } else { "This file has no sheets." };
+        return Err(why.to_string());
     }
     if let Some(theme) = file.linked(&links, "theme") {
         reader.theme(&file, &theme);
