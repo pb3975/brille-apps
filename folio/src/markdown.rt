@@ -10,6 +10,7 @@ use super::doc::{
 use super::layout::Pos;
 use super::type_::{self, Family};
 use brille::rgb;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -25,6 +26,7 @@ const BLANK: [char; 2] = [' ', '\t'];
 const IN_QUOTES: &str = "headings, code and tables in quotes";
 const DEEP_QUOTES: &str = "quotes within quotes";
 const LISTED: &str = "other numbers and signs of lists";
+const IN_LISTS: &str = "headings, lines and tables in lists";
 const TITLES: &str = "titles of links and pictures";
 
 // ---- Reading
@@ -54,10 +56,35 @@ struct Source<'a> {
     own: &'a [&'a str],
 }
 
+/// What the lines say that are like `[name]: address`, and which of the names the text has.
+#[derive(Default)]
+struct Addresses {
+    all: HashMap<String, Said>,
+    named: RefCell<HashSet<String>>,
+}
+
+#[derive(Clone)]
+struct Said {
+    address: String,
+    has_title: bool,
+}
+
+impl Addresses {
+    fn find(&self, label: &str) -> Option<Said> {
+        // No label is longer, and many brackets in brackets would take long.
+        if self.all.is_empty() || label.len() > 1000 {
+            return None;
+        }
+        let label = same_label(label);
+        let found = self.all.get(&label)?.clone();
+        self.named.borrow_mut().insert(label);
+        Some(found)
+    }
+}
+
 struct Reader<'a> {
     load: Load<'a>,
-    /// What `[name]: address` lines say.
-    addresses: HashMap<String, String>,
+    addresses: Addresses,
     usual: Setup,
     paras: Vec<Para>,
     lost: Vec<&'static str>,
@@ -66,10 +93,13 @@ struct Reader<'a> {
     /// Whether the lines are those of a quote, and how far in the item is that this is in.
     in_quote: bool,
     quote_left: Option<f32>,
+    /// Code that nobody ended: its sign, how many there are and how far in, so that no one looks for the end again.
+    endless: Option<(char, usize, usize)>,
     next_list: u32,
     next_table: u32,
-    /// The last numbered list at the outer level, and what it counted to.
+    /// The last numbered list at the outer level, and what it counted to. The levels below have counts of their own.
     counted: Option<(u32, u32)>,
+    inner: [u32; DEEPEST_LIST as usize + 1],
 }
 
 pub fn read(text: &str, load: Load) -> Document {
@@ -81,38 +111,48 @@ pub fn open(text: &str, load: Load) -> (Document, Vec<&'static str>) {
     let (front, text) = split_front(text);
     let own: Vec<String> = text.lines().map(clean).collect();
     let wide: Vec<String> = own.iter().map(|l| widen(l)).collect();
-    let (mut kept, mut kept_own): (Vec<&str>, Vec<&str>) = (Vec::with_capacity(wide.len()), Vec::with_capacity(wide.len()));
-    let mut addresses: HashMap<String, String> = HashMap::new();
     let said = said_addresses(&wide);
-    let used = labels(&wide, &said);
-    for ((line, own), said) in wide.iter().zip(&own).zip(said) {
-        match said {
-            // One that nothing names is a note to whoever reads the file, and stays there.
-            Some((label, address)) if used.contains(&label) => {
-                addresses.entry(label).or_insert(address);
-            }
-            _ => {
-                kept.push(line);
-                kept_own.push(own);
+    let mut named: Option<HashSet<String>> = None;
+    let mut reader = loop {
+        // A line that says an address goes, as each link gets its own. One that nothing names is a note to whoever
+        // reads the file, and stays there. Which they are is only known after reading.
+        let mut addresses = Addresses::default();
+        let (mut kept, mut kept_own): (Vec<&str>, Vec<&str>) = (Vec::with_capacity(wide.len()), Vec::with_capacity(wide.len()));
+        for ((line, own), said) in wide.iter().zip(&own).zip(&said) {
+            match said {
+                Some((label, said)) if named.as_ref().map_or(true, |n| n.contains(label)) => {
+                    addresses.all.entry(label.clone()).or_insert(said.clone());
+                }
+                _ => {
+                    kept.push(line);
+                    kept_own.push(own);
+                }
             }
         }
-    }
-    let mut reader = Reader {
-        load,
-        addresses,
-        usual: Setup::default(),
-        paras: Vec::new(),
-        lost: Vec::new(),
-        pending: None,
-        open: Vec::new(),
-        in_quote: false,
-        quote_left: None,
-        next_list: 1,
-        next_table: 1,
-        counted: None,
+        let mut reader = Reader {
+            load,
+            addresses,
+            usual: Setup::default(),
+            paras: Vec::new(),
+            lost: Vec::new(),
+            pending: None,
+            open: Vec::new(),
+            in_quote: false,
+            quote_left: None,
+            endless: None,
+            next_list: 1,
+            next_table: 1,
+            counted: None,
+            inner: [0; DEEPEST_LIST as usize + 1],
+        };
+        reader.blocks(Source { wide: &kept, own: &kept_own });
+        let found = reader.addresses.named.take();
+        if found.len() == reader.addresses.all.len() || named.is_some() {
+            break reader;
+        }
+        named = Some(found);
     };
-    reader.blocks(Source { wide: &kept, own: &kept_own });
-    let lost = reader.lost;
+    let lost = std::mem::take(&mut reader.lost);
     let mut doc = Document::from(reader.paras, Setup { front, ..Setup::default() });
     // A table ends with a paragraph that nobody wrote.
     if doc.paras.is_empty() {
@@ -184,46 +224,34 @@ fn without_front(line: &str, columns: usize) -> String {
     " ".repeat(at.saturating_sub(columns))
 }
 
-/// The addresses that lines say as `[name]: address`. One in a quote counts for all of the text, and one in code doesn't.
-fn said_addresses(lines: &[String]) -> Vec<Option<(String, String)>> {
-    let mut fence: Option<(char, usize)> = None;
-    let mut in_item = false;
+/// The addresses that lines say as `[name]: address`. One in a quote counts for all of the text, and one in code or in
+/// the middle of a paragraph doesn't.
+fn said_addresses(lines: &[String]) -> Vec<Option<(String, Said)>> {
+    let mut fence: Option<(char, usize, usize)> = None;
+    let (mut in_item, mut in_text) = (false, false);
     lines.iter().map(|line| {
         let bare = line.trim_start_matches([' ', '>']);
+        let front = line.len() - bare.len();
         let is_far_in = line.starts_with("    ");
         if !bare.is_empty() && !is_far_in {
             in_item = item_of(bare).is_some() || (in_item && line.starts_with(' '));
         }
         let started = || item_of(bare).and_then(|(_, _, width)| fence_of(bare.get(width..)?.trim_start_matches(' ')));
         let is_edge = fence_of(bare).or_else(|| if fence.is_none() { started() } else { None });
+        let was_code = fence.is_some();
         match (fence, is_edge) {
-            (None, Some((c, count, _))) => fence = Some((c, count)),
-            (Some((c, count)), Some((d, other, rest))) if c == d && other >= count && rest.is_empty() => fence = None,
+            (None, Some((c, count, _))) => fence = Some((c, count, front)),
+            (Some((c, count, at)), Some((d, other, rest))) if c == d && other >= count && rest.is_empty() && front < at + 4 => fence = None,
             _ => {}
         }
-        if fence.is_some() || (is_far_in && !in_item) { None } else { address_of(bare) }
-    }).collect()
-}
-
-/// Every `[name]` in the text, but for those that say an address.
-fn labels(lines: &[String], said: &[Option<(String, String)>]) -> HashSet<String> {
-    let mut all = HashSet::new();
-    for (line, said) in lines.iter().zip(said) {
-        let mut open = None;
-        let is_address = said.is_some();
-        for (i, c) in line.char_indices() {
-            match c {
-                '[' => open = Some(i + 1),
-                ']' => {
-                    if let (Some(from), false) = (open.take(), is_address && line[i..].starts_with("]:")) {
-                        all.insert(same_label(&line[from..i]));
-                    }
-                }
-                _ => {}
-            }
+        if was_code || fence.is_some() {
+            in_text = false;
+            return None;
         }
-    }
-    all
+        let said = if in_text || (is_far_in && !in_item) { None } else { address_of(bare) };
+        in_text = said.is_none() && !bare.trim_matches(BLANK).is_empty() && heading_of(bare) == 0 && !is_rule(bare);
+        said
+    }).collect()
 }
 
 fn same_label(label: &str) -> String {
@@ -238,14 +266,20 @@ fn fence_of(line: &str) -> Option<(char, usize, &str)> {
     if count < 3 || (c == '`' && rest.contains('`')) { None } else { Some((c, count, rest)) }
 }
 
-/// Reads `[name]: address`.
-fn address_of(line: &str) -> Option<(String, String)> {
+/// Reads `[name]: address "title"`. With anything else after it, it is text.
+fn address_of(line: &str) -> Option<(String, Said)> {
     let (label, rest) = line.trim_start().strip_prefix('[')?.split_once("]:")?;
-    let address = rest.split_whitespace().next()?;
-    if label.is_empty() || label.contains([']', '[']) || label.starts_with('^') {
+    if label.trim().is_empty() || label.contains([']', '[']) || label.starts_with('^') {
         return None;
     }
-    Some((same_label(label), address.trim_matches(['<', '>']).to_string()))
+    let rest = rest.trim();
+    let (address, after) = match rest.strip_prefix('<') {
+        Some(rest) => rest.split_once('>')?,
+        None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+    };
+    let title = after.trim_start();
+    let is_title = title.len() > 1 && title.len() < after.len() && [('"', '"'), ('\'', '\''), ('(', ')')].iter().any(|q| title.starts_with(q.0) && title.ends_with(q.1));
+    (!address.is_empty() && (title.is_empty() || is_title)).then(|| (same_label(label), Said { address: address.to_string(), has_title: is_title }))
 }
 
 /// Whether a line is made of nothing but three or more of the same sign.
@@ -326,7 +360,8 @@ fn columns_of(line: &str) -> Option<Vec<Option<Align>>> {
         all.push(match (cell.starts_with(':'), cell.ends_with(':')) {
             (true, true) => Some(Align::Center),
             (false, true) => Some(Align::Right),
-            _ => None,
+            (true, false) => Some(Align::Left),
+            (false, false) => None,
         });
     }
     // One without a bar is a line or an item of a list.
@@ -588,8 +623,9 @@ impl<'a> Reader<'a> {
             let bare = body.trim_end_matches(BLANK);
             let is_below = (sign == '=' || sign == '-') && bare.chars().all(|c| c == sign) && bare.len() > 1;
             if is_below && pending.list.is_none() {
+                let was_in = pending.left.is_some() && !self.in_quote;
                 self.flush();
-                self.tell_quoted();
+                self.tell_apart(was_in as usize);
                 if let Some(last) = self.paras.last_mut() {
                     last.style = StyleId::of_heading(if sign == '=' { 1 } else { 2 });
                     last.shape.left = None;
@@ -599,8 +635,7 @@ impl<'a> Reader<'a> {
         }
         if is_rule(body) {
             self.flush();
-            self.tell_quoted();
-            self.open.clear();
+            self.tell_apart(within);
             let format = Format { object: Some(Object::Rule), ..Format::default() };
             self.paras.push(Para::body("").with(&OBJECT.to_string(), format));
             return i + 1;
@@ -608,8 +643,7 @@ impl<'a> Reader<'a> {
         let level = heading_of(body);
         if level > 0 {
             self.flush();
-            self.tell_quoted();
-            self.open.clear();
+            self.tell_apart(within);
             let text = body[level..].trim_matches(BLANK);
             let bare = text.trim_end_matches('#');
             let text = if bare.is_empty() || bare.ends_with(BLANK) { bare.trim_end_matches(BLANK) } else { text };
@@ -619,15 +653,13 @@ impl<'a> Reader<'a> {
             self.paras.push(para);
             return i + 1;
         }
-        if body.contains('|') && item.is_none() && self.pending.is_none() {
+        if body.contains('|') && item.is_none() {
             if let Some(columns) = lines.wide.get(i + 1).and_then(|l| columns_of(l)) {
                 if columns.len() == cells_of(body).len() {
-                    self.tell_quoted();
-                    if within > 0 {
-                        self.lose("tables in lists");
-                    }
-                    self.open.clear();
-                    return self.table(lines, i, columns);
+                    // It may come right after a line of text.
+                    self.flush();
+                    self.tell_apart(within);
+                    return self.table(lines, i, body, columns);
                 }
             }
         }
@@ -639,15 +671,34 @@ impl<'a> Reader<'a> {
                 self.flush();
                 self.item(sign, number, indent, width, within);
                 let list = self.open.last().map(|o| o.list);
-                let text = body.get(width..).unwrap_or("").trim_start_matches(BLANK);
-                if let Some(fence) = fence_of(text) {
+                let text = body.get(width..).unwrap_or("");
+                let is_far_in = text.starts_with("    ") && !text.trim_matches(BLANK).is_empty();
+                let text = text.trim_start_matches(BLANK);
+                let fence = fence_of(text);
+                if fence.is_some() || is_far_in {
                     let mut para = Para::new(if self.in_quote { StyleId::Quote } else { StyleId::Body }, "");
                     para.list = list;
                     self.paras.push(para);
-                    return self.code(lines, i + 1, fence, indent + width, self.open.len());
+                    let within = self.open.len();
+                    return match fence {
+                        Some(fence) => self.code(lines, i + 1, fence, indent + width, within),
+                        None => self.indented_code(lines, i, indent + width + 4, within),
+                    };
                 }
                 self.pending = Some(Pending { text: String::new(), list, left: None, keeps_sign: starts_block(text) });
+                let next = lines.wide.get(i + 1).filter(|l| text.contains('|') && !is_out(l, indent + width));
+                if let Some(columns) = next.and_then(|l| columns_of(l)) {
+                    if columns.len() == cells_of(text).len() {
+                        self.flush();
+                        self.tell_apart(self.open.len());
+                        return self.table(lines, i, text, columns);
+                    }
+                }
                 self.add(text);
+                if heading_of(text) > 0 || is_rule(text) {
+                    // These are done at the end of their line.
+                    self.flush();
+                }
                 return i + 1;
             }
         }
@@ -672,6 +723,15 @@ impl<'a> Reader<'a> {
         if self.in_quote {
             self.lose(IN_QUOTES);
         }
+    }
+
+    /// Ends the lists that are open, as what comes next can't be in one here. And tells that, if it was.
+    fn tell_apart(&mut self, within: usize) {
+        self.tell_quoted();
+        if within > 0 {
+            self.lose(IN_LISTS);
+        }
+        self.open.clear();
     }
 
     /// Adds a line to the open paragraph. Two spaces or a backslash at its end keep the break.
@@ -730,13 +790,14 @@ impl<'a> Reader<'a> {
         if self.quote_left.is_some() && wide.iter().any(|l| starts_block(l.trim_start_matches(' '))) {
             self.lose("what quotes in lists hold");
         }
-        let open = std::mem::take(&mut self.open);
+        let (open, endless) = (std::mem::take(&mut self.open), self.endless.take());
         let own: Vec<&str> = own.iter().map(|l| l.as_str()).collect();
         self.in_quote = true;
         self.blocks(Source { wide: &wide, own: &own });
         self.in_quote = false;
         self.quote_left = None;
         self.open = open;
+        self.endless = endless;
         i
     }
 
@@ -761,12 +822,24 @@ impl<'a> Reader<'a> {
                 }
             },
         };
-        if marker == Marker::Number && is_first && number != 1 {
-            self.lose(LISTED);
+        let at = depth as usize;
+        for deeper in self.inner.iter_mut().skip(at + 1) {
+            *deeper = 0;
         }
-        if marker == Marker::Number && depth == 0 {
-            let count = self.counted.filter(|c| c.0 == id).map_or(1, |c| c.1 + 1);
-            self.counted = Some((id, count));
+        self.inner[at] = match self.counted.filter(|c| at == 0 && c.0 == id) {
+            _ if marker == Marker::Bullet => 0,
+            Some((_, count)) => count + 1,
+            None if at == 0 => 1,
+            None => self.inner[at] + 1,
+        };
+        if marker == Marker::Number {
+            // Below an item, a list counts on from the one before it.
+            if is_first && number != self.inner[at] {
+                self.lose(LISTED);
+            }
+            if at == 0 {
+                self.counted = Some((id, self.inner[at]));
+            }
         }
         self.open.push(Open { text_at: indent + width, list: List { id, marker, depth }, sign });
     }
@@ -788,9 +861,17 @@ impl<'a> Reader<'a> {
 
     fn code(&mut self, lines: Source, from: usize, fence: (char, usize, &str), indent: usize, within: usize) -> usize {
         let (c, count, language) = fence;
-        let is_last = |line: &str| fence_of(line.trim_start_matches(' ')).map_or(false, |f| f.0 == c && f.1 >= count && f.2.is_empty());
+        // One that is much further in is a part of the code.
+        let is_last = |line: &str| {
+            let body = line.trim_start_matches(' ');
+            line.len() - body.len() < indent + 4 && fence_of(body).map_or(false, |f| f.0 == c && f.1 >= count && f.2.is_empty())
+        };
         let all = lines.wide.len();
-        let last = (from..all).find(|i| is_last(lines.wide[*i]));
+        let is_known = self.endless.map_or(false, |e| e.0 == c && e.1 <= count && e.2 >= indent);
+        let last = if is_known { None } else { (from..all).find(|i| is_last(lines.wide[*i])) };
+        if last.is_none() && !is_known {
+            self.endless = Some((c, count, indent));
+        }
         // Code that nobody ended ends with the item that it is in.
         let base = if within > 0 { self.open[within - 1].text_at } else { 0 };
         let end = last.unwrap_or_else(|| (from..all).find(|i| is_out(lines.wide[*i], base)).unwrap_or(all));
@@ -813,12 +894,16 @@ impl<'a> Reader<'a> {
             }
             end = i + 1;
         }
-        let code = lines.own[from..end].iter().map(|l| without_front(l, columns)).collect();
+        let mut code: Vec<String> = lines.own[from..end].iter().map(|l| without_front(l, columns)).collect();
+        if let Some((_, first)) = lines.wide[from].split_at_checked(columns).filter(|s| !s.0.trim_matches(' ').is_empty()) {
+            // The sign of an item is no part of it.
+            code[0] = first.to_string();
+        }
         self.push_code(code, "", within);
         end
     }
 
-    fn table(&mut self, lines: Source, from: usize, columns: Vec<Option<Align>>) -> usize {
+    fn table(&mut self, lines: Source, from: usize, head: &str, columns: Vec<Option<Align>>) -> usize {
         let mut i = from + 2;
         while i < lines.wide.len() && lines.wide[i].contains('|') && !lines.wide[i].trim_matches(BLANK).is_empty() {
             i += 1;
@@ -828,7 +913,7 @@ impl<'a> Reader<'a> {
             self.push_raw(text.trim_start_matches(BLANK), None);
             return i;
         }
-        let mut rows: Vec<Vec<String>> = vec![cells_of(lines.wide[from])];
+        let mut rows: Vec<Vec<String>> = vec![cells_of(head)];
         rows.extend(lines.wide[from + 2..i].iter().map(|l| cells_of(l)));
         // Every table needs a head there, so one that is empty stands for none.
         let has_head = rows[0].iter().any(|c| !c.is_empty());
@@ -1003,7 +1088,7 @@ fn target_of(text: &str) -> Option<Target> {
             i += 1;
         }
     }
-    (at(i) == b')' && !address.is_empty()).then_some(Target { address, has_title, length: i + 1 })
+    (at(i) == b')').then_some(Target { address, has_title, length: i + 1 })
 }
 
 /// Whether an address says how it is reached, as in `https://a.org`, so that it can stand alone.
@@ -1024,7 +1109,12 @@ fn bare_address(text: &str) -> usize {
     if !text.starts_with("http://") && !text.starts_with("https://") {
         return 0;
     }
-    let end = text.find(|c: char| c.is_whitespace() || "<>*`|\\".contains(c)).unwrap_or(text.len());
+    // A bracket that isn't closed in it belongs to what is around it.
+    let mut depth = 0;
+    let end = text.find(|c: char| {
+        depth += (c == '[') as i32 - (c == ']') as i32;
+        depth < 0 || c.is_whitespace() || "<>*`|\\".contains(c)
+    }).unwrap_or(text.len());
     let mut address = text[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
     if address.ends_with(')') && !address.contains('(') {
         address = address.trim_end_matches(')');
@@ -1115,10 +1205,10 @@ fn on_one_line(text: &str) -> String {
     }).collect()
 }
 
-fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_titles: &mut bool) -> Vec<(String, Format)> {
+fn inline(text: &str, addresses: &Addresses, load: Load, has_titles: &mut bool) -> Vec<(String, Format)> {
     let mut tokens: Vec<Token> = Vec::new();
-    // Where each `[` is, and whether it starts a picture.
-    let mut brackets: Vec<(usize, bool)> = Vec::new();
+    // Where each `[` is, whether it starts a picture, and where the text after it starts.
+    let mut brackets: Vec<(usize, bool, usize)> = Vec::new();
     let mut plain = Format::default();
     let mut tags = Tags::default();
     // How many backticks there are in runs that have no partner, and what ends nowhere.
@@ -1194,37 +1284,48 @@ fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_title
                 });
             }
             '!' if rest.starts_with("![") => {
-                brackets.push((tokens.len(), true));
+                brackets.push((tokens.len(), true, at + 2));
                 tokens.push(word("![", &plain));
                 length = 2;
             }
             '[' => {
-                brackets.push((tokens.len(), false));
+                brackets.push((tokens.len(), false, at + 1));
                 tokens.push(word("[", &plain));
             }
             ']' => {
                 let mut is_used = false;
-                if let Some((start, is_picture)) = brackets.pop() {
+                if let Some((start, is_picture, from)) = brackets.pop() {
                     let text_of = |t: &Token| if t.signs > 0 { t.sign.to_string().repeat(t.signs) } else { t.text.clone() };
                     let label: String = tokens[start + 1..].iter().map(text_of).take(400).collect();
-                    let by_name = |label: &str| addresses.get(&same_label(label)).cloned();
-                    let after = &rest[1..];
-                    let mut found = target_of(after).map(|t| {
-                        *has_titles |= t.has_title;
-                        (t.address, t.length)
+                    // A name is what is written, with the signs of code and all.
+                    let written = &text[from..at];
+                    let mut by_name = |label: &str, length: usize| addresses.find(label).map(|said| {
+                        *has_titles |= said.has_title;
+                        (said.address, length)
                     });
-                    if let (None, Some(inner), false) = (&found, after.strip_prefix('['), addresses.is_empty()) {
+                    let after = &rest[1..];
+                    let target = target_of(after);
+                    let mut found = target.as_ref().map(|t| (t.address.clone(), t.length));
+                    if let (None, Some(inner)) = (&found, after.strip_prefix('[')) {
                         if let Some(end) = inner.bytes().take(1000).position(|b| b == b']') {
-                            let wanted = if end == 0 { label.as_str() } else { &inner[..end] };
-                            found = by_name(wanted).map(|a| (a, end + 2));
+                            found = by_name(if end == 0 { written } else { &inner[..end] }, end + 2);
                         }
                     }
-                    if found.is_none() && !addresses.is_empty() {
-                        found = by_name(&label).map(|a| (a, 0));
+                    if found.is_none() {
+                        found = by_name(written, 0);
                     }
+                    *has_titles |= target.map_or(false, |t| t.has_title);
                     if let Some((address, used)) = found {
                         is_used = true;
                         length = 1 + used;
+                        if address.is_empty() {
+                            // It leads nowhere so far, and stays as it is written.
+                            tokens[start].format.is_raw = true;
+                            tokens.push(word(&rest[..length], &Format { is_raw: true, ..plain.clone() }));
+                            before = ')';
+                            at += length;
+                            continue;
+                        }
                         tokens[start].text.clear();
                         if is_picture {
                             let label: String = label.chars().filter(|c| *c != OBJECT).collect();
@@ -1240,6 +1341,8 @@ fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_title
                                 tokens.push(word(&address, &plain));
                             }
                             for token in &mut tokens[start + 1..] {
+                                // An address in it is only text.
+                                token.format.is_raw &= token.format.link.is_none();
                                 token.format.link = Some(link.clone());
                             }
                         }
@@ -1310,7 +1413,7 @@ fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_title
             _ => {
                 let address = if c == 'h' && !before.is_alphanumeric() { bare_address(rest) } else { 0 };
                 if address > 0 {
-                    tokens.push(word(&rest[..address], &Format { link: Some(name(&rest[..address])), ..plain.clone() }));
+                    tokens.push(word(&rest[..address], &Format { link: Some(name(&rest[..address])), is_raw: true, ..plain.clone() }));
                     length = address;
                 } else {
                     // On to the next sign that may mean something.
@@ -1496,9 +1599,9 @@ impl Writer<'_> {
             return end;
         }
         if let Some(list) = para.list {
-            let before = i.checked_sub(1).map(|b| &*paras[b]).filter(|b| b.list.is_none() && b.runs.first().map_or(false, |r| r.format.is_raw));
+            let before = i.checked_sub(1).map(|b| &*paras[b]).filter(|b| b.list.is_none());
             if before.and_then(|b| self.front_of(b).and(depth_of(b, doc))).map_or(false, |depth| list.depth as usize >= depth) {
-                // What stays as it is may only end where a line is empty.
+                // What stays as it is may only end where a line is empty, and a number right after text is a part of it.
                 start_block(&mut self.out);
             }
             self.item(para, list);
@@ -1605,7 +1708,9 @@ impl Writer<'_> {
             }
         };
         let indent = format!("{edge}{}", " ".repeat(self.widths.iter().sum()));
-        let mut text = write_text(para, self.name_of, Place::Block);
+        // A heading is done at the end of its line, here too.
+        let is_heading = para.runs[0].format.is_raw && heading_of(&para.text) > 0;
+        let mut text = write_text(para, self.name_of, if is_heading { Place::Heading } else { Place::Block });
         if is_rule(&text) && is_rule(&format!("{sign}{text}")) {
             // A line in an item would be one instead of the item. Any other signs make the same line.
             text = if self.flips { "---" } else { "***" }.to_string();
@@ -1654,12 +1759,13 @@ impl Writer<'_> {
             self.out.push_str("|\n");
             if r == 0 {
                 for (c, align) in aligns.iter().enumerate() {
-                    let dashes = "-".repeat(widths[c] - 1);
-                    self.out.push_str(&match align {
-                        Some(Align::Center) => format!("|:{dashes}: "),
-                        Some(Align::Right) => format!("| {dashes}: "),
-                        _ => format!("| {dashes}- "),
-                    });
+                    let (left, right) = match align {
+                        Some(Align::Left) => (":", ""),
+                        Some(Align::Center) => (":", ":"),
+                        Some(Align::Right) => ("", ":"),
+                        _ => ("", ""),
+                    };
+                    self.out.push_str(&format!("| {left}{}{right} ", "-".repeat(widths[c] - left.len() - right.len())));
                 }
                 self.out.push_str("|\n");
             }
@@ -1789,7 +1895,9 @@ fn pieces_of(para: &Para) -> Vec<Piece> {
         if text.is_empty() {
             continue;
         }
-        let new = Piece { text, marks: marks_of(format, para), is_mono: is_mono(format, para), is_raw: format.is_raw, object };
+        // An address that was changed is text like any other.
+        let is_changed = bare_address(&text) > 0 && format.link.as_ref().map_or(false, |l| *l.as_str() != *text);
+        let new = Piece { text, marks: marks_of(format, para), is_mono: is_mono(format, para), is_raw: format.is_raw && !is_changed, object };
         match all.last_mut() {
             Some(last) if last.marks == new.marks && last.is_mono == new.is_mono && last.is_raw == new.is_raw && last.object.is_none() && new.object.is_none() => {
                 last.text.push_str(&new.text);
@@ -1803,7 +1911,7 @@ fn pieces_of(para: &Para) -> Vec<Piece> {
 /// The text of a paragraph with its marks. Breaks are still `\n`, and `\r` where the text stays as it is written.
 fn write_text(para: &Para, name_of: NameOf, place: Place) -> String {
     let pieces = pieces_of(para);
-    if pieces.iter().all(|p| p.text.trim().is_empty()) {
+    if pieces.iter().all(|p| p.text.trim().is_empty() && !p.is_mono) {
         return String::new();
     }
     let mut text = String::new();
@@ -1823,7 +1931,7 @@ fn write_text(para: &Para, name_of: NameOf, place: Place) -> String {
 
 /// Whether text that is written gives the same letters with the same marks when it is read.
 fn reads_same(text: &str, pieces: &[Piece], para: &Para) -> bool {
-    let found = inline(text, &HashMap::new(), &|_| None, &mut false);
+    let found = inline(text, &Addresses::default(), &|_| None, &mut false);
     let mut other = Para::new(para.style, "");
     other.cell = para.cell.clone();
     other.extend(found);
@@ -1855,6 +1963,28 @@ fn reads_same(text: &str, pieces: &[Piece], para: &Para) -> bool {
     })
 }
 
+/// The marks that start at a piece. Those that go on for longer come first, so that none has to end within another.
+fn new_marks(pieces: &[Piece], i: usize, open: &[Mark]) -> Vec<Mark> {
+    let length = |mark: &Mark| pieces[i..].iter().take_while(|p| p.marks.contains(mark)).count();
+    let mut new: Vec<(usize, bool, Mark)> = pieces[i].marks.iter().filter(|m| !open.contains(m))
+        .map(|m| (usize::MAX - length(m), matches!(m, Mark::Link(_)), m.clone())).collect();
+    new.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    new.into_iter().map(|m| m.2).collect()
+}
+
+/// What a picture is about, as it is written between brackets, with no more backslashes than it takes.
+fn label_text(about: &str) -> String {
+    let about = about.replace('\n', " ");
+    for text in [about.clone(), escape(&about, Care::Usual)] {
+        let found = inline(&format!("![{text}](a)"), &Addresses::default(), &|_| None, &mut false);
+        let is_same = |f: &Format| matches!(&f.object, Some(Object::Picture { about: found, .. }) if found.as_str() == about);
+        if found.len() == 1 && is_same(&found[0].1) {
+            return text;
+        }
+    }
+    escape(&about, Care::Most)
+}
+
 fn compose(pieces: &[Piece], name_of: NameOf, place: Place, care: Care) -> String {
     let mut out = String::new();
     let mut open: Vec<Mark> = Vec::new();
@@ -1863,68 +1993,69 @@ fn compose(pieces: &[Piece], name_of: NameOf, place: Place, care: Care) -> Strin
     // Spaces wait until it is known whether a mark ends before them, as it can't end after one.
     let mut waiting = String::new();
     for (i, piece) in pieces.iter().enumerate() {
-        if let Some(Object::Picture { image, about, .. }) = &piece.object {
-            let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
-            close_to(&mut out, &mut open, same, care);
-            out.push_str(&std::mem::take(&mut waiting));
-            for mark in &piece.marks[same..] {
-                out.push_str(&opening(mark, care));
-                open.push(mark.clone());
-            }
-            for _ in piece.text.chars() {
-                out.push_str(&format!("![{}]({})", escape(&about.replace('\n', " "), Care::Most), address_text(&name_of(image))));
-            }
-            continue;
-        }
-        if piece.is_raw {
-            let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
-            close_to(&mut out, &mut open, same, care);
-            out.push_str(&std::mem::take(&mut waiting));
-            for mark in &piece.marks[same..] {
-                out.push_str(&opening(mark, care));
-                open.push(mark.clone());
-            }
-            let line = out.trim_end_matches(BLANK).len();
-            if out[..line].ends_with(LINE_BREAK) && starts_block(&piece.text) {
-                // At the start of a line it would be more than a part of this text.
-                out.replace_range(line - 1..line, "<br>");
-            }
-            raws.insert(out.len());
-            out.push_str(&piece.text.replace(LINE_BREAK, "\r"));
-            continue;
-        }
         let text = &piece.text;
         // Spaces at the ends of code are part of it.
+        let is_whole = piece.is_raw || piece.object.is_some();
         let is_apart = |c: char| if piece.is_mono { c == LINE_BREAK } else { c.is_whitespace() };
-        let body = text.trim_start_matches(is_apart);
-        let (front, body) = (&text[..text.len() - body.len()], body.trim_end_matches(is_apart));
-        if body.trim().is_empty() {
+        let body = if is_whole { text } else { text.trim_start_matches(is_apart) };
+        let front = &text[..text.len() - body.len()];
+        let body = if is_whole { body } else { body.trim_end_matches(is_apart) };
+        let back = &text[front.len() + body.len()..];
+        let same = open.iter().take_while(|m| piece.marks.contains(m)).count();
+        close_to(&mut out, &mut open, same, care);
+        // Code can be a space by itself.
+        let is_code = piece.is_mono && body.contains(' ');
+        if !is_whole && !is_code && body.trim().is_empty() {
             waiting.push_str(text);
             continue;
         }
-        let back = &text[front.len() + body.len()..];
-        let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
-        close_to(&mut out, &mut open, same, care);
         out.push_str(&std::mem::take(&mut waiting));
         out.push_str(front);
+        let mut new = new_marks(pieces, i, &open);
         // An address that is its own text needs no brackets.
-        if let ([Mark::Link(address)], false) = (&piece.marks[same..], piece.is_mono) {
-            let is_alone = pieces.get(i + 1).map_or(true, |p| !p.marks.contains(&piece.marks[same])) && address.trim_start_matches("mailto:") == body;
-            let is_known = has_scheme(address) && (!address.starts_with("mailto:") || is_mail(body));
-            if same == 0 && is_alone && is_known && !address.contains(|c: char| c.is_whitespace() || "<>".contains(c)) {
-                raws.insert(out.len());
-                out.push_str(&format!("<{}>", if is_mail(body) { body } else { address.as_str() }));
-                waiting.push_str(back);
-                continue;
+        let own = match new.last() {
+            Some(Mark::Link(address)) if !piece.is_mono && address.trim_start_matches("mailto:") == body => {
+                let is_alone = pieces.get(i + 1).map_or(true, |p| !p.marks.contains(&new[new.len() - 1]));
+                let is_known = has_scheme(address) && (!address.starts_with("mailto:") || is_mail(body));
+                (is_alone && is_known && !address.contains(|c: char| c.is_whitespace() || "<>".contains(c))).then(|| address.clone())
             }
+            _ => None,
+        };
+        if own.is_some() {
+            new.pop();
         }
-        for mark in &piece.marks[same..] {
+        for mark in new {
             // After this sign, a link would be a picture.
             if matches!(mark, Mark::Link(_)) && out.ends_with('!') && care != Care::Most {
                 out.insert(out.len() - 1, '\\');
             }
-            out.push_str(&opening(mark, care));
-            open.push(mark.clone());
+            out.push_str(&opening(&mark, care));
+            open.push(mark);
+        }
+        if let Some(address) = own {
+            raws.insert(out.len());
+            // One that had no signs gets some if it would go on into the text around it.
+            let next: String = pieces.get(i + 1).map_or(String::new(), |p| p.text.chars().take(9).collect());
+            let is_free = piece.is_raw && care != Care::Most && !out.ends_with(char::is_alphanumeric) && bare_address(&format!("{body}{next}")) == body.len();
+            out.push_str(&if is_free { body.to_string() } else { format!("<{}>", if is_mail(body) { body } else { address.as_str() }) });
+            waiting.push_str(back);
+            continue;
+        }
+        if let Some(Object::Picture { image, about, .. }) = &piece.object {
+            for _ in text.chars() {
+                out.push_str(&format!("![{}]({})", label_text(about), address_text(&name_of(image))));
+            }
+            continue;
+        }
+        if piece.is_raw {
+            let line = out.trim_end_matches(BLANK).len();
+            if out[..line].ends_with(LINE_BREAK) && starts_block(text) {
+                // At the start of a line it would be more than a part of this text.
+                out.replace_range(line - 1..line, "<br>");
+            }
+            raws.insert(out.len());
+            out.push_str(&text.replace(LINE_BREAK, "\r"));
+            continue;
         }
         if piece.is_mono {
             // Code ends with its line.
@@ -1932,9 +2063,9 @@ fn compose(pieces: &[Piece], name_of: NameOf, place: Place, care: Care) -> Strin
                 if i > 0 {
                     out.push('\n');
                 }
-                if !line.trim_matches(BLANK).is_empty() {
+                if !line.is_empty() {
                     let fence = "`".repeat(longest_run(line, '`') + 1);
-                    let is_padded = line.starts_with(' ') && line.ends_with(' ');
+                    let is_padded = line.starts_with(' ') && line.ends_with(' ') && !line.trim_matches(' ').is_empty();
                     let pad = if is_padded || line.starts_with('`') || line.ends_with('`') { " " } else { "" };
                     out.push_str(&format!("{fence}{pad}{line}{pad}{fence}"));
                 }
@@ -2121,7 +2252,7 @@ mod tests {
             ("**bold *both* bold**", "b[bold ]bi[both]b[ bold]"),
             ("*a **b** c*", "i[a ]bi[b]i[ c]"),
             ("[a *b*](http://c.org \"t\") <http://d.org>", "[a ]@http://c.orgi[b]@http://c.org[ ][http://d.org]@http://d.org"),
-            ("see https://a.org/b_c. Yes", "[see ][https://a.org/b_c]@https://a.org/b_c[. Yes]"),
+            ("see https://a.org/b_c. Yes", "[see ]![https://a.org/b_c]@https://a.org/b_c[. Yes]"),
             ("[x] and [y](", "[[x] and [y](]"),
             ("\\*no\\* &amp; &lt;b&gt; &#65; &eacute; &nope;", "[*no* & <b> A é ]![&nope;]"),
             ("x<sup>2</sup> <u>u</u> <mark>m</mark> <b>", "[x]^[2][ ]u[u][ ]h[m][ ]![<b>]"),
@@ -2304,6 +2435,7 @@ mod tests {
             "1. a\n\n   b\n2.\n3. c\n",
             "`# ` and ` a` and `  b  ` and `` ` ``\n",
             "- a | b\n- | ---\n- ***\n",
+            "- # a<br>b\n\nc\n",
             "- a\n\n  <div>\n  b\n  </div>\n- c<br><div>\n\n  <p>\n\n  - d\n",
             "> - ```\n>   a\n>\n>   b\n>   ```\n> - c\n>\n>   ```sh\n>   d\n>   ```\n",
             "~~~ ~~a`\nb\n~~~\n",
@@ -2317,6 +2449,16 @@ mod tests {
             "# A **bold** and *it* title\n\n> He *said* **it**\n\n| **a**          | *b*            |\n| -------------- | -------------- |\n| H<sub>2</sub>O | <mark>2</mark> |\n",
             "one\\\ntwo **bold\\\nstill** `code`\\\n`more`\n\n# a<br>b\n",
             "<https://a.org/b_c> <me@x.org> [a](https://a.org/b_c)\n",
+            // Addresses with no signs around them, and in brackets.
+            "See https://a.org/b_c. Or (https://a.org/d), **https://a.org/e** and [https://a.org/f] here\n",
+            "[https://a.org/b](https://c.org) ![At https://a.org/b](c.png)\n",
+            "**[a](b.md)** - *see [c](d.md) or **[e](f.md)** for more*\n",
+            "![crates.io - v1.0 *new*](a.svg) [![x]()]() [text]()\n",
+            "[a](x.md) [b](x.md) **c** **d** <u>e</u> <u>f</u>\n",
+            "- `>` child\n- ` ` any\n",
+            "| a   | b   |\n| :-- | --- |\n| 1   | 2   |\n",
+            "````\n```\na\n    ```\n[b]: c\n````\n\n[b] and [d]: not an address\n",
+            "1. a\n   1. b\n   2. c\n2. d\n\n   text\n\n   1. e\n",
         ] {
             let (all, lost) = open(text, &none);
             all.check();
@@ -2325,6 +2467,12 @@ mod tests {
         }
         // The same said in another way.
         for (text, wanted) in [
+            ("[`a`] and [`b` *c*][] and [the\nd][]\n\n[`a`]: x\n[`b` *c*]: <y z>\n[the d]: w\n[e]: v\n", "[`a`](x) and [`b` *c*](<y z>) and [the d](w)\n\n[e]: v\n"),
+            ("- # a\nb\n", "- # a\n\nb\n"),
+            ("-     a\n         b\n- c\n", "- ```\n  a\n     b\n  ```\n- c\n"),
+            ("**Text:**\n| a |\n|---|\n| b |\n", "**Text:**\n\n| a   |\n| --- |\n| b   |\n"),
+            ("[https://a.org/b](https://a.org/b)\n", "<https://a.org/b>\n"),
+            ("text\n[a]: b\n\n[a]\n", "text [a]: b\n\n[a]\n"),
             ("[a *b*][s] and [S]\n\n[s]: http://s.org 'title'\n", "[a *b*](http://s.org) and [S](http://s.org)\n"),
             ("[a] [b]\n\n> [a]: c\n\n    [b]: d\n", "[a](c) [b]\n\n```\n[b]: d\n```\n"),
             ("caf&eacute; &rarr; x\n", "café → x\n"),
@@ -2350,7 +2498,15 @@ mod tests {
             ("> | a |\n> |---|\n", vec![IN_QUOTES]),
             ("> a\n>> b\n", vec![DEEP_QUOTES]),
             ("[a](b \"c\")\n", vec![TITLES]),
-            ("- a\n\n  | a |\n  |---|\n", vec!["tables in lists"]),
+            ("[a]\n\n[a]: b 'c'\n", vec![TITLES]),
+            ("[a]: b 'c'\n", vec![]),
+            ("1. a\n   1. b\n\n   text\n\n   1. c\n", vec![LISTED]),
+            ("- a\n\n  # b\n", vec![IN_LISTS]),
+            ("- a\n\n  b\n  ===\n", vec![IN_LISTS]),
+            ("- | a |\n  |---|\n", vec![IN_LISTS]),
+            ("- a\n\n# b\n\n---\n", vec![]),
+            ("1. a\n   1. b\n2. c\n\n   text\n\n   1. d\n", vec![]),
+            ("- a\n\n  | a |\n  |---|\n", vec![IN_LISTS]),
             ("- a\n\n  > - b\n", vec!["what quotes in lists hold"]),
         ] {
             assert_eq!(open(text, &none).1, wanted, "{text}");
@@ -2403,7 +2559,7 @@ mod tests {
             assert!(is_same, "seed {seed}\n{text}\n{again}\n{:#?}\n{:#?}", told(&first), told(&second));
         }
         // A search for the end of something doesn't go through all of a long line each time.
-        for unit in ["<", "&", "<a ", "<!--", "<?", "$", "&#", "`<b>"] {
+        for unit in ["<", "&", "<a ", "<!--", "<?", "$", "&#", "`<b>", "- ```\n", "> ```\n\n"] {
             let start = std::time::Instant::now();
             doc(&unit.repeat(1_000_000 / unit.len()));
             assert!(start.elapsed().as_secs_f32() < 3.0, "{unit}");
