@@ -140,6 +140,25 @@ fn the_tape_can_be_used_again() {
 }
 
 #[test]
+fn a_very_long_answer_can_be_used_again() {
+    for text in ["10^400/3", "2^-3000", "1e-400", "2^20000/7"] {
+        let mut r = start();
+        r.type_text(text);
+        press(&mut r, Key::Enter);
+        let answer = last(&r);
+        r.click("answer/0");
+        press(&mut r, Key::Enter);
+        assert!(r.state.problem.is_none(), "{text}: {:?}", r.state.problem);
+        assert_eq!(last(&r), answer, "{text}");
+        control(&mut r, 'c');
+        let copied = r.take_copied().unwrap();
+        r.type_text(&copied);
+        press(&mut r, Key::Enter);
+        assert_eq!(last(&r), answer, "{copied}");
+    }
+}
+
+#[test]
 fn mistakes_show_after_enter() {
     let mut r = start();
     r.type_text("1/0");

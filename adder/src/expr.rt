@@ -257,11 +257,9 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
                     end += 1;
                 }
                 if end > first {
-                    let power = text[at(first)..at(end)].parse::<i32>().ok().filter(|p| *p <= 9999)
-                        .ok_or(problem("That number is too large", at(start)))?;
+                    let power = text[at(first)..at(end)].parse::<i32>().unwrap_or(i32::MAX);
                     let power = if has_sign && peek(i + 1) != '+' { -power } else { power };
-                    value = Value::whole(10).power(&Value::whole(power as i128)).and_then(|p| value.times(&p))
-                        .map_err(|text| problem(&text, at(start)))?;
+                    value = value.shifted(power).map_err(|text| problem(&text, at(start)))?;
                     i = end;
                 } else if end == characters.len() && peek(i) == 'E' && !(reading.knows)("E") {
                     // The key of the window puts it there before the digits come.

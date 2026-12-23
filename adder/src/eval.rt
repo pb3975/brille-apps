@@ -111,8 +111,7 @@ impl Setting {
             return Ok(value);
         };
         // A processor keeps the lowest bits of a whole number, and drops what is behind the point.
-        let whole = if value.is_negative() { value.negated().floor()?.negated() } else { value.floor()? };
-        let whole = match &whole {
+        let whole = match &value.trunc()? {
             Value::Real(x) if x.abs() < 1e37 => *x as i128,
             Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
             Value::Exact(r) => {
@@ -130,6 +129,11 @@ impl Setting {
             Op::Minus => a.minus(b),
             Op::Times => a.times(b),
             Op::Over => a.over(b),
+            // What is left has the sign of the first number in a processor, so that a ÷ b × b + a mod b is a.
+            Op::Modulo if self.word.is_some() => match bits(b)? {
+                0 => Err(super::value::BY_ZERO.to_string()),
+                by => Ok(Value::whole(bits(a)? % by)),
+            },
             Op::Modulo => a.modulo(b),
             Op::Power => a.power(b),
             Op::And => Ok(Value::whole(bits(a)? & bits(b)?)),
@@ -276,7 +280,7 @@ mod tests {
     fn functions() {
         all(&Setting::new(), &[
             ("sin 30", "0.5"), ("cos(60)", "0.5"), ("tan 45", "1"), ("tan 90", "! tan has no value there"), ("sin⁻¹(0.5)", "30"),
-            ("acos(−1)", "180"), ("atan 1", "45"), ("sin 45", "≈0.707106781186547"), ("sin² 30", "0.25"), ("√9 + 1", "4"), ("√(9 + 16)", "5"),
+            ("acos(−1)", "180"), ("atan 1", "45"), ("sin 45", "≈0.707106781186548"), ("sin² 30", "0.25"), ("√9 + 1", "4"), ("√(9 + 16)", "5"),
             ("√2^2", "2"), ("√4 × 2", "4"), ("2√9", "6"), ("cbrt(−27)", "−3"), ("root(32, 5)", "2"), ("log 1000", "3"), ("log(8, 2)", "3"),
             ("log2 1024", "10"), ("ln 1", "0"), ("ln e", "1"), ("ln(0)", "! A logarithm needs a number above 0"), ("max(1,234)", "234"),
             ("min(3, 1, 2)", "1"), ("round(2.345, 2)", "2.35"), ("round(−2.5)", "−3"), ("floor(−1.5)", "−2"), ("ceil 1.2", "2"),
@@ -286,7 +290,36 @@ mod tests {
         let radians = Setting { is_degrees: false, ..Setting::new() };
         all(&radians, &[
             ("sin π", "0"), ("sin 2π", "0"), ("cos π", "−1"), ("sin(π ÷ 6)", "0.5"), ("cos(π ÷ 3)", "0.5"), ("tan(π/4)", "1"),
-            ("sin(100π)", "0"), ("sin 3.14159", "≈0.00000265358979335273"), ("cos 0", "1"), ("π r", "! “r” has no value"),
+            ("sin(100π)", "0"), ("sin 3.14159", "≈0.00000265358979323535"), ("cos 0", "1"), ("π r", "! “r” has no value"),
+        ]);
+    }
+
+    #[test]
+    fn functions_keep_the_digits_of_exact_numbers() {
+        // Worked out elsewhere, with 60 digits.
+        all(&Setting::new(), &[
+            ("sin(10^10)", "≈−0.984807753012208"), ("cos(77163332.15)", "≈−0.846657866138248"), ("tan(89.9999999999)", "≈572,957,795,130.823"),
+            ("sin(−750)", "−0.5"), ("ln(1 + 1 ÷ 10^20)", "1×10⁻²⁰"), ("log(1.0000001)", "≈4.34294460188529×10⁻⁸"), ("exp(204.3)", "≈5.32552775989559×10⁸⁸"),
+            ("e^148.85", "≈4.41299699074837×10⁶⁴"), ("root(4086 × 10^228, 5)", "≈2.10019525268838×10⁴⁶"), ("log(10^400)", "400"), ("log2(2^2000)", "2,000"),
+            ("ln(10^400)", "≈921.034037197618"), ("log(10^400, 10^100)", "4"), ("cbrt(−(10^402))", "−1×10¹³⁴"),
+            ("√(3000!)", "! That is too large"), ("e^−1000", "! That is too small"), ("sin(10^−400)", "! That is too small"), ("log(e ÷ e)", "0"),
+        ]);
+        let radians = Setting { is_degrees: false, ..Setting::new() };
+        all(&radians, &[
+            ("sin 99.9", "≈−0.589924161317407"), ("cos(3331.34)", "≈0.313625839322976"), ("tan(−68982.667)", "≈0.451965849135203"), ("acos 1", "0"),
+            // An answer from the tape is as good a π as the float that it was.
+            ("sin 3.141592653589793", "0"), ("cos 1.5707963267948966", "0"), ("sin 3.14159265358979", "≈3.23846264338328×10⁻¹⁵"),
+        ]);
+    }
+
+    #[test]
+    fn bases_and_roots_that_make_no_sense() {
+        let (base, root) = ("! The base of a logarithm has to be above 0, and not 1", "! A root needs a second number that isn't 0");
+        all(&Setting::new(), &[
+            ("log(8, 0)", base), ("log(8, 1)", base), ("log(8, −2)", base), ("log(8, e ÷ e)", base), ("log(8, 0.5)", "−3"), ("log(1 ÷ 8, 2)", "−3"),
+            ("root(0.5, 0)", root), ("root(32, 0)", root), ("root(10^20, −2)", "1×10⁻¹⁰"), ("root(0, −2)", "! Can't divide by zero"),
+            ("root(−8, 3)", "−2"), ("root(−8, −3)", "−0.5"), ("root(−8, 2)", "! That isn't a real number"), ("root(2.25, 2)", "1.5"), ("root(3, 0.5)", "9"),
+            ("round(2.5, 0.5)", "! round needs a whole number of digits"), ("round(1234, −2)", "1,200"),
         ]);
     }
 
@@ -389,7 +422,10 @@ mod tests {
         all(&byte, &[
             ("127 + 1", "−128"), ("−128 − 1", "127"), ("7 ÷ 2", "3"), ("−7 ÷ 2", "−3"), ("not 0", "−1"), ("12 and 10", "8"),
             ("12 or 3", "15"), ("12 xor 10", "6"), ("1 << 7", "−128"), ("−128 >> 3", "−16"), ("1 << 8", "0"), ("2^200 + 5", "5"),
+            // What is left after division has the sign of the first number.
+            ("−7 mod 2", "−1"), ("7 mod −2", "1"), ("−7 ÷ 2 × 2 + −7 mod 2", "−7"), ("−128 mod −1", "0"), ("5 mod 0", "! Can't divide by zero"),
         ]);
+        all(&Setting::new(), &[("−7 mod 2", "1"), ("7 mod −2", "−1")]);
         let hex = Setting { base: 16, word: Some(Word { bits: 32, is_signed: false }), ..Setting::new() };
         all(&hex, &[("FF + 1", "256"), ("dead and ff", "173"), ("not 0", "4,294,967,295"), ("0b11", "2,833"), ("10", "16")]);
         let binary = Setting { base: 2, ..Setting::new() };
@@ -416,7 +452,8 @@ mod tests {
     fn programs_agree_with_values() {
         let mut setting = Setting { is_degrees: false, ..Setting::new() };
         let mut stack = Vec::new();
-        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x"] {
+        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x",
+            "log(x + 4, x)", "log(x + 4, x − 1)", "root(x, x − 1)", "root(x, 3)", "root(x, −3)", "root(x + 4, x − 2)"] {
             let Ok(program) = setting.compile(text) else {
                 assert_eq!(text, "|");
                 continue;

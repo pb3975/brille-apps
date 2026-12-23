@@ -8,7 +8,7 @@ A calculator that keeps numbers exact, shows the result while you type, and draw
 tools/build.sh --o3 apps/adder && build/o3/adder
 ```
 
-- **Numbers stay exact.** Results are fractions of whole numbers of any size, so `0.1 + 0.2` is 0.3, `1 ÷ 3 × 3` is 1, and `2^200` has all of its 61 digits on the clipboard. What can't be exact, such as `√2`, has 15 digits and says ≈.
+- **Numbers stay exact.** Results are fractions of whole numbers of any size, so `0.1 + 0.2` is 0.3, `1 ÷ 3 × 3` is 1, and `2^200` has all of its 61 digits on the clipboard. What can't be exact, such as `√2`, has 15 digits and says ≈. Such a result can go from about 10⁻³⁰⁸ to 10³⁰⁸, and an exact one much further. Beyond that it says so, and doesn't show 0.
 - **It reads what people write**: `2πr`, `sin² 30`, `√(3² + 4²)`, `200 + 10%`, `15% of 80`, `5!`, `1,249.50`, `root(32, 5)`. Brackets at the end can be left out. `r = 6.5` keeps a number under a name.
 - **The tape** keeps what you worked out. Click a sum or a result to use it again, or press Up.
 - **Bits** calculates as a processor does, in words of 8 to 64 bits, signed or not. It shows sixteen, ten, eight and two at once, and each bit can be flipped. Changing the base rewrites what you have typed.
@@ -38,6 +38,7 @@ Most of it is as on paper. These are the places where two readings are possible:
 | `log10 5`, `log2 8` | are to base 10 and base 2. By itself `log10` is the logarithm of 10, and `log256` is that of 256 |
 | `1,249.50` | is one number, if the commas are where thousands end. Brackets of `max`, `min`, `gcd`, `lcm`, `root`, `choose` and `arrange` hold several, so there each comma parts two. In `log` and `round`, put a space behind a comma that does |
 | `1 000`, `1 1/2` | Two numbers with no sign between them are a mistake, and not a product |
+| `−7 mod 2` | is 1, with the sign of the second number. In Bits it is −1, as in a processor |
 | `x² = 9` | is a mistake too. A name has letters, digits and `_`, and can't be a word that means something, such as `mod` |
 
 [whole.rt](src/whole.rt) has the whole numbers, [value.rt](src/value.rt) the fractions and how they are written, [expr.rt](src/expr.rt) the parser, [eval.rt](src/eval.rt) what a tree is worth, [graph.rt](src/graph.rt) the curves, and [view.rt](src/view.rt) the window. The `demo`, `scientific`, `programmer`, `graph` and `mistake` scenes show each part.

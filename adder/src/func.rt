@@ -1,7 +1,8 @@
 //! The functions that have names.
 
-use super::value::{NOT_REAL, TOO_LARGE, Value};
+use super::value::{NOT_REAL, TOO_LARGE, TOO_SMALL, Value};
 use super::whole::Whole;
+use std::f64::consts::{LN_2, LN_10};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Func {
@@ -123,7 +124,7 @@ impl Func {
             Func::Tanh => x.tanh(),
             Func::Ln => x.ln(),
             Func::Log => match y {
-                Some(base) => x.ln() / base.ln(),
+                Some(base) => if base > 0.0 { x.ln() / base.ln() } else { f64::NAN },
                 None => x.log10(),
             },
             Func::Log2 => x.log2(),
@@ -132,7 +133,13 @@ impl Func {
             Func::Cbrt => x.cbrt(),
             Func::Root => {
                 let n = y.unwrap_or(2.0);
-                if x < 0.0 && n % 2.0 == 1.0 { -(-x).powf(1.0 / n) } else { x.powf(1.0 / n) }
+                if n == 0.0 {
+                    f64::NAN
+                } else if x < 0.0 && (n % 2.0).abs() == 1.0 {
+                    -(-x).powf(1.0 / n)
+                } else {
+                    x.powf(1.0 / n)
+                }
             }
             Func::Abs => x.abs(),
             Func::Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x },
@@ -160,6 +167,9 @@ impl Func {
             Func::Floor => return x.floor(),
             Func::Ceil => return x.negated().floor().map(|v| v.negated()),
             Func::Round => {
+                if given.get(1).map_or(false, |digits| digits.to_i128().is_none()) {
+                    return Err("round needs a whole number of digits".to_string());
+                }
                 let by = Value::whole(10).power(given.get(1).unwrap_or(&Value::whole(0)))?;
                 let half = Value::whole(1).over(&Value::whole(2))?;
                 let size = if x.is_negative() { x.negated() } else { x.clone() };
@@ -197,20 +207,33 @@ impl Func {
             Func::Asin | Func::Acos if x.to_real().abs() > 1.0 => {
                 return Err(format!("{} needs a number from −1 to 1", self.name()));
             }
+            Func::Exp if !x.is_zero() => return x.exp(),
+            Func::Root => return root(x, given.get(1).unwrap_or(x)),
+            Func::Cbrt if !x.to_real().is_normal() => return root(x, &Value::whole(3)),
             _ => {}
         }
-        let floats: Vec<f64> = given.iter().map(|v| v.to_real()).collect();
-        let guess = self.float(&floats, is_degrees);
+        let guess = match (self, given.get(1)) {
+            (Func::Sin | Func::Cos | Func::Tan, _) => self.of_angle(x, is_degrees)?,
+            (Func::Ln, _) => x.log(|x| x.ln(), 1.0),
+            (Func::Log2, _) => x.log(|x| x.log2(), LN_2),
+            (Func::Log, None) => x.log(|x| x.log10(), LN_10),
+            (Func::Log, Some(base)) => {
+                if base.is_zero() || base.is_negative() || *base == Value::whole(1) || base.to_real() == 1.0 && matches!(base, Value::Real(_)) {
+                    return Err("The base of a logarithm has to be above 0, and not 1".to_string());
+                }
+                x.log(|x| x.ln(), 1.0) / base.log(|x| x.ln(), 1.0)
+            }
+            _ => self.float(&[x.to_real()], is_degrees),
+        };
         // A whole number that is right when it is put to the test is exact.
         let whole = Value::whole(if guess.abs() < 1e15 { guess.round() as i128 } else { 0 });
         let is_right = if (guess - guess.round()).abs() > 1e-6 || guess.abs() >= 1e15 {
             false
         } else {
             match self {
-                Func::Log => given.get(1).unwrap_or(&Value::whole(10)).power(&whole)? == *x,
-                Func::Log2 => Value::whole(2).power(&whole)? == *x,
-                Func::Cbrt => whole.power(&Value::whole(3))? == *x,
-                Func::Root => whole.power(given.get(1).unwrap_or(&whole))? == *x,
+                Func::Log => given.get(1).unwrap_or(&Value::whole(10)).power(&whole).as_ref() == Ok(x),
+                Func::Log2 => Value::whole(2).power(&whole).as_ref() == Ok(x),
+                Func::Cbrt => whole.power(&Value::whole(3)).as_ref() == Ok(x),
                 Func::Exp => x.is_zero(),
                 Func::Ln => *x == Value::whole(1),
                 Func::Asin => is_degrees && Func::Sin.value(&[whole.clone()], true)? == *x,
@@ -219,7 +242,33 @@ impl Func {
                 _ => false,
             }
         };
-        if is_right { Ok(whole) } else { Value::from_real(guess) }
+        if is_right {
+            return Ok(whole);
+        }
+        // An exact number that isn't 0 may be too small for a float. Then 0 isn't the answer.
+        if guess == 0.0 && self != Func::Acos && !x.is_zero() && matches!(x, Value::Exact(_)) {
+            return Err(TOO_SMALL.to_string());
+        }
+        Value::from_real(guess)
+    }
+
+    /// The sine, cosine or tangent. The quarters of a turn are taken from an exact angle before it becomes a float.
+    fn of_angle(self, x: &Value, is_degrees: bool) -> Result<f64, String> {
+        let Value::Exact(_) = x else {
+            return Ok(self.float(&[if is_degrees { x.to_real() % 360.0 } else { x.to_real() }], is_degrees));
+        };
+        let quarter = if is_degrees { Value::whole(90) } else { Value::read(QUARTER).ok_or(NOT_REAL)? };
+        let (quarters, rest) = x.split(&quarter)?;
+        let quarters = quarters.modulo(&Value::whole(4))?.to_i128().unwrap_or(0);
+        let rest = if is_degrees { rest.to_radians() } else { rest };
+        Ok(match (self, if self == Func::Cos { (quarters + 1) % 4 } else { quarters }) {
+            (Func::Tan, 0 | 2) => rest.tan(),
+            (Func::Tan, _) => -1.0 / rest.tan(),
+            (_, 0) => rest.sin(),
+            (_, 1) => rest.cos(),
+            (_, 2) => -rest.sin(),
+            _ => -rest.cos(),
+        })
     }
 
     /// The exact value for an angle that is a multiple of a twelfth of a turn, or an eighth, if it is a fraction.
@@ -230,12 +279,11 @@ impl Func {
         } else if x.is_zero() {
             0
         } else {
-            // An angle that was typed as digits isn't a multiple of π. One that was worked out from π may be.
-            let Value::Real(x) = x else {
-                return None;
-            };
-            let steps = x / (std::f64::consts::PI / 12.0);
-            if steps.abs() > 1e9 || (steps - steps.round()).abs() > 1e-14 * steps.abs().max(1.0) {
+            // One that was worked out from π may be such a multiple. Of an angle that was typed, all the digits of a float
+            // have to be right, as they are when an answer goes from the tape into the entry. 3.14159 isn't π.
+            let most = if let Value::Real(_) = x { 1e-14 } else { 4e-16 };
+            let steps = x.to_real() / (std::f64::consts::PI / 12.0);
+            if steps.abs() > 1e9 || (steps - steps.round()).abs() > most * steps.abs().max(1.0) {
                 return None;
             }
             (steps.round() as i128).rem_euclid(24)
@@ -285,6 +333,27 @@ impl Func {
         }
         Value::from_whole(if self == Func::Choose { product.divide(&divisor).0 } else { product })
     }
+}
+
+/// A quarter of a turn in radians, with digits enough for angles up to a googol.
+const QUARTER: &str =
+    "1.57079632679489661923132169163975144209858469968755291048747229615390820314310449931401741267105853399107404325664115332354";
+
+/// The `n`th root. Below 0 there is one if `n` is odd.
+fn root(x: &Value, n: &Value) -> Result<Value, String> {
+    if n.is_zero() {
+        return Err("A root needs a second number that isn't 0".to_string());
+    }
+    if x.is_negative() {
+        let is_odd = n.to_i128().map_or(false, |n| n % 2 != 0);
+        return if is_odd { Ok(root(&x.negated(), n)?.negated()) } else { Err(NOT_REAL.to_string()) };
+    }
+    let guess = x.power(&Value::whole(1).over(n)?)?;
+    // A whole number that is right when it is put to the test is exact.
+    let near = guess.to_real();
+    let whole = Value::whole(if near < 1e15 { near.round() as i128 } else { 0 });
+    let is_right = (near - near.round()).abs() < 1e-6 && whole.power(n).as_ref() == Ok(x);
+    Ok(if is_right { whole } else { guess })
 }
 
 fn whole(value: &Value, func: Func) -> Result<Whole, String> {

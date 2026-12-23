@@ -42,17 +42,6 @@ impl Whole {
         Some(self.0.iter().rev().fold(0, |all, part| all << 32 | *part as u128))
     }
 
-    /// A number from 0.5 up to 1, and how many times to double it.
-    pub fn to_float(&self) -> (f64, i32) {
-        let mut value = 0.0;
-        for part in self.0.iter().rev().take(4) {
-            value = value * 4294967296.0 + *part as f64;
-        }
-        let bits = self.bits();
-        let taken = bits - self.0.len().saturating_sub(4) * 32;
-        (value / 2f64.powi(taken as i32), bits as i32)
-    }
-
     pub fn compare(&self, other: &Whole) -> Ordering {
         match self.0.len().cmp(&other.0.len()) {
             Ordering::Equal => {}
@@ -114,6 +103,26 @@ impl Whole {
             rest >>= 1;
             if rest > 0 {
                 base = base.times(&base);
+            }
+        }
+        result
+    }
+
+    /// The first bits of a power, and how many more would follow. Each step keeps 160 bits or more, so that all the digits
+    /// of a float are right in the end. `times` has to be below 2^100.
+    pub fn front_of_power(&self, times: u128) -> (Whole, i128) {
+        let cut = |value: Whole, more: i128| {
+            let extra = value.0.len().saturating_sub(6);
+            (Whole(value.0[extra..].to_vec()), more + 32 * extra as i128)
+        };
+        let (mut result, mut base, mut rest) = ((Whole::from(1), 0), cut(self.clone(), 0), times);
+        while rest > 0 {
+            if rest & 1 != 0 {
+                result = cut(result.0.times(&base.0), result.1 + base.1);
+            }
+            rest >>= 1;
+            if rest > 0 {
+                base = cut(base.0.times(&base.0), 2 * base.1);
             }
         }
         result
@@ -321,10 +330,14 @@ mod tests {
     }
 
     #[test]
-    fn it_becomes_a_float() {
-        for value in [1u128, 3, 1 << 53, u128::MAX, 123_456_789_012_345_678_901] {
-            let (part, twice) = Whole::from(value).to_float();
-            assert!((part * 2f64.powi(twice) / value as f64 - 1.0).abs() < 1e-15 && part >= 0.5 && part <= 1.0, "{value}");
+    fn the_front_of_a_power_is_that_of_all_of_it() {
+        for (value, times) in [(3u128, 5u128), (10, 0), (0, 3), (u128::MAX, 40), (1_000_001, 900)] {
+            let (front, more) = Whole::from(value).front_of_power(times);
+            let all = Whole::from(value).power(times as u32);
+            let (whole, rest) = all.divide(&Whole::from(2).power(more as u32));
+            // What was cut on the way is less than the last few bits.
+            assert!(whole.compare(&front) != Ordering::Less && (more > 0 || rest.is_zero()), "{value}");
+            assert!(whole.minus(&front).bits() + 140 <= whole.bits().max(140), "{value}");
         }
     }
 }
