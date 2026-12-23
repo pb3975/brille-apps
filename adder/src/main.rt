@@ -230,7 +230,7 @@ impl State {
     pub fn put_bracket(&mut self) {
         let before = &self.entry.text()[..self.entry.caret()];
         let open = before.matches('(').count() > before.matches(')').count();
-        let has_value = before.trim_end().ends_with(|c: char| c.is_alphanumeric() || ")!%.²³".contains(c));
+        let has_value = before.trim_end().ends_with(|c: char| c.is_alphanumeric() || ")!%.²³…".contains(c));
         self.put(if open && has_value { ")" } else { "(" });
     }
 
@@ -324,9 +324,11 @@ impl State {
         let shown = line.answer.value.show();
         let here = self.setting.clone();
         let there = Setting { names: here.names.clone(), ..own.clone() };
+        // Basic doesn't show which angles it has, so other ones would come back unseen.
+        let with_angles = if self.mode == Mode::Basic { Mode::Scientific } else { self.mode };
         let places = [
             (self.mode, here.clone()),
-            (self.mode, Setting { is_degrees: own.is_degrees, ..here }),
+            (with_angles, Setting { is_degrees: own.is_degrees, ..here }),
             (line.mode, Setting { base: if own.word.is_some() { self.base } else { 10 }, ..there.clone() }),
             (line.mode, there.clone()),
         ];

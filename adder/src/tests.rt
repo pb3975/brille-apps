@@ -142,6 +142,12 @@ fn the_tape_can_be_used_again() {
     assert_eq!(r.state.entry.text(), "");
     control(&mut r, 'c');
     assert_eq!(r.take_copied().as_deref(), Some("1"));
+    // The key for brackets takes the dots of a long answer for a part of the number.
+    enter(&mut r, "√2");
+    r.type_text("2×(");
+    r.click("answer/3");
+    r.click("cap/( )");
+    assert_eq!(r.state.entry.text(), "2×(1.4142135623730951…)");
 }
 
 #[test]
@@ -222,6 +228,12 @@ fn a_sum_comes_back_with_the_mode_that_it_needs() {
     assert!(!r.state.setting.is_degrees);
     r.click("sum/0");
     assert!(r.state.setting.is_degrees && r.find_text("0.5").is_some() && r.state.mode == Mode::Scientific);
+    // Basic has no key that shows the angles.
+    control(&mut r, '1');
+    r.click("sum/1");
+    assert_eq!((r.state.entry.text(), r.state.mode, r.state.setting.is_degrees), ("cos 0", Mode::Basic, true));
+    r.click("sum/2");
+    assert_eq!((r.state.entry.text(), r.state.mode, r.state.setting.is_degrees), ("sin 1", Mode::Scientific, false));
     // In Bits, 200 + 100 of 8 bits is 44, and 7 ÷ 2 is 3.
     control(&mut r, '3');
     r.click("bits/0");
