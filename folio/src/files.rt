@@ -1,6 +1,6 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Document, Format, Image, Level, OBJECT, Object, Para, Setup, Shape, StyleId, name};
+use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
@@ -342,9 +342,20 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
     if (setup.page, &setup.styles, &setup.header, &setup.footer) != (usual.page, &usual.styles, &usual.header, &usual.footer) {
         return true;
     }
-    // How deep the list is that a paragraph can belong to.
+    // How deep the list is that a paragraph can belong to, and the side that each column of the tables has.
     let mut depth = 0;
+    let mut sides: HashMap<(u32, usize), Option<Align>> = HashMap::new();
     doc.paras.iter().any(|para| {
+        if let (Some(cell), false) = (&para.cell, is_text) {
+            // A cell is a line of plain text there.
+            let side = para.shape.align.filter(|a| *a != Align::Left);
+            if para.style != StyleId::Body || para.list.is_some() || cell.table.lines != Lines::Rows || *sides.entry((cell.table.id, cell.col)).or_insert(side) != side {
+                return true;
+            }
+        }
+        if para.list.is_some() && !is_text && para.style != StyleId::Body && para.style != StyleId::Quote {
+            return true;
+        }
         let belongs = !is_text && para.list.is_none() && markdown::depth_of(para, doc).map_or(false, |d| d <= depth);
         depth = match para.list {
             Some(list) => list.depth as usize + 1,
@@ -354,7 +365,6 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
         let shape = Shape {
             starts_page: para.shape.starts_page && !is_text,
             left: para.shape.left.filter(|_| !belongs),
-            // Each column of a table has a side there.
             align: para.shape.align.filter(|_| is_text || para.cell.is_none()),
             ..para.shape
         };
@@ -583,6 +593,15 @@ mod tests {
         let head = markdown::read("# Head\n\n1. *a*\n\n`b`\n", &|_| None);
         assert!(loses(Kind::Text, &head) && !loses(Kind::Markdown, &head));
         assert!(!loses(Kind::Markdown, &markdown::read("H<sub>2</sub>O <u>a</u> <mark>b</mark> ~~c~~\n", &|_| None)));
+        // A cell or an item is one line of plain text in Markdown, and each column has one side.
+        let table = "| a | b |\n| - | -: |\n| 1 | 2 |\n\n- c\n";
+        let changed = |i: usize, change: &dyn Fn(&mut Para)| {
+            let mut doc = markdown::read(table, &|_| None);
+            change(Rc::make_mut(&mut doc.paras[i]));
+            loses(Kind::Markdown, &doc)
+        };
+        assert!(!changed(0, &|_| {}) && changed(2, &|p| p.shape.align = Some(Align::Center)) && changed(1, &|p| p.shape.align = None));
+        assert!(changed(3, &|p| p.style = StyleId::Heading2) && changed(4, &|p| p.style = StyleId::Code));
         let mut para = Para::body("x");
         para.shape.starts_page = true;
         let page = Document::from(vec![para], Setup::default());

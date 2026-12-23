@@ -587,3 +587,27 @@ fn a_file_that_asks_for_too_much_is_refused() {
     assert!(table(50).is_ok());
     assert_eq!(table(100_000).err(), Some("it has more paragraphs and cells than Folio can hold".to_string()));
 }
+
+#[test]
+fn mixed_lists_count_as_they_did() {
+    let count = |doc: &Document| -> Vec<(u32, Option<(Marker, u8)>)> {
+        let numbers = super::layout::count_items(doc.paras.iter().map(|p| p.list));
+        numbers.into_iter().zip(doc.paras.iter().map(|p| p.list.map(|l| (l.marker, l.depth)))).collect()
+    };
+    for text in [
+        "- a\n  - b\n- c\n  1. d\n  2. e\n- f\n  1. g\n  - h\n  1. i\n",
+        "1. a\n   1. b\n2. c\n   - d\n     1. e\n3. f\n   1. g\n     1. h\n",
+    ] {
+        let doc = super::markdown::read(text, &|_| None);
+        assert_eq!(count(&opened(write(&doc)).doc), count(&doc), "{text}");
+    }
+    for seed in 0..200 {
+        let mut dice = Dice::new(seed + 40);
+        let item = |dice: &mut Dice| Para {
+            list: (dice.below(8) > 0).then(|| List { id: 1 + dice.below(2) as u32, marker: [Marker::Bullet, Marker::Number][dice.below(2)], depth: dice.below(4) as u8 }),
+            ..Para::body("x")
+        };
+        let doc = Document::from((0..20).map(|_| item(&mut dice)).collect(), Setup::default());
+        assert_eq!(count(&opened(write(&doc)).doc), count(&doc), "seed {seed}");
+    }
+}

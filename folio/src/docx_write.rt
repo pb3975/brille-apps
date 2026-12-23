@@ -60,10 +60,14 @@ pub const ABOUT: [&str; 9] = [
     "dc:creator", "dc:subject", "dc:description", "dc:language", "dc:identifier", "cp:keywords", "cp:category", "cp:contentStatus", "dcterms:created",
 ];
 
+const LEVELS: usize = DEEPEST_LIST as usize + 1;
+
 struct Writer<'a> {
     doc: &'a Document,
-    /// The lists in the order in which they appear, each with the marker of every level.
-    lists: Vec<(u32, [Option<Marker>; DEEPEST_LIST as usize + 1])>,
+    /// The lists of the file, each with the marker of every level.
+    lists: Vec<[Option<Marker>; LEVELS]>,
+    /// Which of them each list of the document is at now, on every level that is open.
+    parts: HashMap<u32, [Option<usize>; LEVELS]>,
     images: Vec<Rc<Image>>,
     links: Vec<String>,
     link_places: HashMap<String, usize>,
@@ -73,8 +77,7 @@ struct Writer<'a> {
 }
 
 pub fn write(doc: &Document) -> Vec<u8> {
-    let mut writer = Writer { doc, lists: Vec::new(), images: Vec::new(), links: Vec::new(), link_places: HashMap::new(), pictures: 0, out: String::new() };
-    writer.find_lists();
+    let mut writer = Writer { doc, lists: Vec::new(), parts: HashMap::new(), images: Vec::new(), links: Vec::new(), link_places: HashMap::new(), pictures: 0, out: String::new() };
     let body = writer.document();
     let setup = &doc.setup;
     let has = |band: &super::doc::Band| band.iter().any(|b| !b.is_empty());
@@ -301,44 +304,25 @@ fn run_xml(format: &Format) -> String {
 // ---- The text
 
 impl Writer<'_> {
-    fn find_lists(&mut self) {
-        for para in &self.doc.paras {
-            let Some(list) = para.list else {
-                continue;
-            };
-            let i = match self.lists.iter().rposition(|l| l.0 == list.id) {
-                Some(i) => i,
-                None => {
-                    self.lists.push((list.id, [None; DEEPEST_LIST as usize + 1]));
-                    self.lists.len() - 1
-                }
-            };
-            let level = &mut self.lists[i].1[list.depth.min(DEEPEST_LIST) as usize];
-            if level.is_none() {
-                *level = Some(list.marker);
-            }
-        }
-        // A level can have only one kind of marker in a file. The other kind becomes a list of its own.
-        let count = self.lists.len();
-        for i in 0..count {
-            let (id, levels) = self.lists[i];
-            let is_mixed = self.doc.paras.iter().filter_map(|p| p.list)
-                .any(|l| l.id == id && levels[l.depth.min(DEEPEST_LIST) as usize] != Some(l.marker));
-            if is_mixed {
-                let other = levels.map(|l| l.map(|m| if m == Marker::Bullet { Marker::Number } else { Marker::Bullet }));
-                self.lists.push((id, other));
-            }
-            if count > 400 {
-                // Looking through all of it for each of many lists would take too long, and mixed ones are rare.
-                break;
-            }
-        }
-    }
-
-    fn list_number(&self, list: List) -> usize {
+    /// The number in the file of the list that the next item belongs to. There, a level has only one kind of marker, and
+    /// it starts over only below an item of the same list. So what would count on by itself becomes a list of its own.
+    fn list_number(&mut self, list: List) -> usize {
         let depth = list.depth.min(DEEPEST_LIST) as usize;
-        let fits = |l: &(u32, [Option<Marker>; DEEPEST_LIST as usize + 1])| l.0 == list.id && l.1[depth] == Some(list.marker);
-        self.lists.iter().position(fits).or(self.lists.iter().position(|l| l.0 == list.id)).map_or(1, |i| i + 1)
+        let parts = self.parts.entry(list.id).or_insert([None; LEVELS]);
+        let near = parts[..depth + 1].iter().rev().chain(&parts[depth + 1..]).find_map(|p| *p);
+        let i = match near.filter(|p| self.lists[*p][depth].map_or(true, |m| m == list.marker)) {
+            Some(i) => i,
+            None => {
+                self.lists.push([None; LEVELS]);
+                self.lists.len() - 1
+            }
+        };
+        self.lists[i][depth] = Some(list.marker);
+        parts[depth] = Some(i);
+        for deeper in &mut parts[depth + 1..] {
+            *deeper = None;
+        }
+        i + 1
     }
 
     fn document(&mut self) -> String {
@@ -605,7 +589,7 @@ impl Writer<'_> {
 
     fn numbering(&self) -> String {
         let mut out = format!("{HEAD}<w:numbering {NAMES}>");
-        for (i, (_, levels)) in self.lists.iter().enumerate() {
+        for (i, levels) in self.lists.iter().enumerate() {
             out.push_str(&format!("<w:abstractNum w:abstractNumId=\"{i}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>"));
             let usual = levels.iter().find_map(|l| *l).unwrap_or(Marker::Bullet);
             for (depth, marker) in levels.iter().enumerate() {
