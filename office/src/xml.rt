@@ -71,11 +71,15 @@ impl Node {
 
 /// How deep elements may be inside each other.
 const DEEPEST: usize = 256;
+/// The most elements in one document. They take far more memory than a short tag does in a file, and a long novel in Word
+/// has a tenth of these.
+const MOST_NODES: usize = 3_000_000;
 
 /// Reads a whole document, and gives its outermost element. The error says what is wrong.
 pub fn parse(text: &str) -> Result<Node, String> {
     let mut open: Vec<Node> = Vec::new();
     let mut rest = text;
+    let mut count = 0;
     loop {
         let Some(at) = rest.find('<') else {
             return Err("the XML ends too early".to_string());
@@ -112,6 +116,10 @@ pub fn parse(text: &str) -> Result<Node, String> {
         } else {
             let (node, is_empty, after) = read_tag(&rest[1..])?;
             rest = after;
+            count += 1;
+            if count > MOST_NODES {
+                return Err("the XML has too many elements".to_string());
+            }
             if !is_empty {
                 if open.len() >= DEEPEST {
                     return Err("the XML is too deep".to_string());
@@ -281,6 +289,13 @@ mod tests {
         assert_eq!(unescape(&escape(text)), text);
         assert_eq!(unescape("&#65;&#x42;&apos;"), "AB'");
         assert_eq!(unescape("&&amp;; &none; &#x110000; &"), "&&; &none; &#x110000; &");
+    }
+
+    #[test]
+    fn a_document_with_too_many_elements_is_refused() {
+        let many = |count: usize| parse(&format!("<a>{}</a>", "<b/>".repeat(count))).map(|a| a.children.len());
+        assert_eq!(many(100_000), Ok(100_000));
+        assert_eq!(many(MOST_NODES), Err("the XML has too many elements".to_string()));
     }
 
     #[test]

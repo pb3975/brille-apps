@@ -2,7 +2,7 @@
 
 use super::doc::tests::Dice;
 use super::doc::*;
-use super::docx_read::{Opened, read};
+use super::docx_read::{DAMAGED, DAMAGED_PICTURES, Opened, read};
 use super::docx_write::write;
 use super::sample;
 use super::type_;
@@ -553,6 +553,40 @@ fn damaged_files_are_errors() {
         }
     }
     assert!(read(Vec::new()).is_err() && read(b"PK\x03\x04".to_vec()).is_err() && read(vec![0xd0, 0xcf, 0x11, 0xe0, 1]).is_err());
+}
+
+/// Only the text itself has to be whole. A document opens without another part that is damaged, and says so.
+#[test]
+fn a_part_that_is_damaged_is_told() {
+    let picture = String::from_utf8_lossy(b"not a picture, but whole").to_string();
+    let parts = [
+        ("word/numbering.xml", "numbering", "<w:numbering></w:numbering>"), ("word/theme.xml", "theme", "<a:theme></a:theme>"),
+        ("word/comments.xml", "comments", "<w:comments></w:comments>"), ("word/header1.xml", "header", "<w:hdr><w:p/></w:hdr>"),
+        ("word/settings.xml", "settings", "<w:settings></w:settings>"), ("word/one.png", "image", &picture),
+    ];
+    let relations: String = parts.iter().map(|p| format!("<Relationship Id=\"{}\" Type=\"x/{}\" Target=\"{}\"/>", p.1, p.1, &p.0[5..])).collect();
+    let mut others: Vec<(&str, &str)> = parts.iter().map(|p| (p.0, p.2)).collect();
+    others.push(("@", &relations));
+    let body = "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:drawing><a:blip r:embed=\"image\"/></w:drawing></w:r></w:p>\
+        <w:sectPr><w:headerReference w:type=\"default\" r:id=\"header\"/></w:sectPr>";
+    let whole = file(body, STYLED, &others);
+    assert_eq!(opened(whole.clone()).lost, vec!["pictures that aren't PNG, which are kept but not shown"]);
+    let damaged = |name: &str| {
+        let mut bytes = whole.clone();
+        let at = bytes.windows(name.len()).position(|w| w == name.as_bytes()).unwrap();
+        bytes[at + name.len() + 6] ^= 1;
+        bytes
+    };
+    for name in ["word/styles.xml", "word/_rels/document.xml.rels"].into_iter().chain(parts.iter().map(|p| p.0)) {
+        let all = opened(damaged(name));
+        let told = if name.ends_with(".png") { DAMAGED_PICTURES } else { DAMAGED };
+        assert!(all.lost.contains(&told) && all.doc.paras[0].text.starts_with("text"), "{name}: {:?}", all.lost);
+        assert!(!name.ends_with(".png") || all.lost == vec![told], "{:?}", all.lost);
+    }
+    assert_eq!(read(damaged("word/document.xml")).err(), Some("word/document.xml in it is damaged".to_string()));
+    // Whole, but no XML.
+    others[0].1 = "<w:numbering>";
+    assert!(opened(file(body, STYLED, &others)).lost.contains(&DAMAGED));
 }
 
 /// The archive is whole, but what is in it says strange things.

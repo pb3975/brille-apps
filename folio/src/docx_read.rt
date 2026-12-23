@@ -605,6 +605,26 @@ impl Lists {
 
 // ---- Relations and other files
 
+/// What is told of a part that is there but can't be read. What isn't there at all is no loss.
+pub(crate) const DAMAGED: &str = "parts that are damaged";
+pub(crate) const DAMAGED_PICTURES: &str = "pictures that are damaged";
+const ELSEWHERE: &str = "pictures from elsewhere";
+
+/// A part of the file as a tree. The document opens without one that is damaged, and that is noted.
+fn part_at(archive: &Archive, path: &str, lost: &mut Vec<&'static str>) -> Option<Node> {
+    let found = archive.find_text(path, MOST).and_then(|text| text.map(|t| parse(&t)).transpose());
+    found.unwrap_or_else(|_| {
+        note(lost, DAMAGED);
+        None
+    })
+}
+
+fn note(lost: &mut Vec<&'static str>, what: &'static str) {
+    if !lost.contains(&what) {
+        lost.push(what);
+    }
+}
+
 struct Relations {
     /// The id, the last word of the kind, the target, and whether that is outside the file.
     all: Vec<(String, String, String, bool)>,
@@ -612,11 +632,11 @@ struct Relations {
 }
 
 impl Relations {
-    fn read(archive: &Archive, part: &str) -> Relations {
+    fn read(archive: &Archive, part: &str, lost: &mut Vec<&'static str>) -> Relations {
         let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
         let path = if folder.is_empty() { format!("_rels/{file}.rels") } else { format!("{folder}/_rels/{file}.rels") };
         let mut all = Vec::new();
-        if let Some(xml) = archive.text(&path, MOST).and_then(|t| parse(&t).ok()) {
+        if let Some(xml) = part_at(archive, &path, lost) {
             for node in xml.all("Relationship") {
                 let get = |name: &str| node.get(name).unwrap_or("").to_string();
                 let is_outside = node.get("TargetMode") == Some("External");
@@ -690,7 +710,7 @@ struct Reader<'a> {
     styles: Styles,
     lists: Lists,
     setup: Setup,
-    images: HashMap<String, Rc<Image>>,
+    images: HashMap<String, Result<Rc<Image>, &'static str>>,
     lost: Vec<&'static str>,
     paras: Vec<Para>,
     /// How many paragraphs and cells there were so far.
@@ -716,16 +736,17 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         return Err("it is from an old Word, or it has a password".to_string());
     }
     let archive = Archive::read(bytes).ok_or("it isn't a Word document")?;
-    let outer = Relations::read(&archive, "");
+    let mut lost = Vec::new();
+    let outer = Relations::read(&archive, "", &mut lost);
     let main = outer.of_kind("officeDocument").unwrap_or("word/document.xml").to_string();
-    let about = outer.of_kind("core-properties").and_then(|p| archive.text(p, MOST)).and_then(|t| parse(&t).ok());
-    let text = archive.text(&main, MOST).ok_or("it has no text in it that can be read")?;
+    let about = outer.of_kind("core-properties").and_then(|p| part_at(&archive, p, &mut lost));
+    let text = archive.find_text(&main, MOST)?.ok_or("it has no text in it that can be read")?;
     let xml = parse(&text).map_err(|e| format!("it is damaged: {e}"))?;
     drop(text);
     let body = xml.child("w:body").ok_or("it has no text in it")?;
 
-    let relations = Relations::read(&archive, &main);
-    let part = |kind: &str| relations.of_kind(kind).and_then(|p| archive.text(p, MOST)).and_then(|t| parse(&t).ok());
+    let relations = Relations::read(&archive, &main, &mut lost);
+    let mut part = |kind: &str| relations.of_kind(kind).and_then(|p| part_at(&archive, p, &mut lost));
     let theme = part("theme");
     let styles = Styles::read(part("styles").as_ref(), theme_fonts(theme.as_ref()));
     let lists = Lists::read(part("numbering").as_ref());
@@ -738,7 +759,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         lists,
         setup: Setup::default(),
         images: HashMap::new(),
-        lost: Vec::new(),
+        lost,
         paras: Vec::new(),
         made: 0,
         flows: Vec::new(),
@@ -768,8 +789,10 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         reader.paras.push(last);
     }
     if let Some(comments) = reader.relations.of_kind("comments") {
-        if reader.archive.text(comments, MOST).map_or(false, |t| t.contains("<w:comment ")) {
-            reader.lose("comments");
+        match reader.archive.find_text(comments, MOST) {
+            Ok(text) if text.as_ref().map_or(false, |t| t.contains("<w:comment ")) => reader.lose("comments"),
+            Ok(_) => {}
+            Err(_) => reader.lose(DAMAGED),
         }
     }
     if xml.child("w:background").is_some() && asks("w:displayBackgroundShape") {
@@ -876,9 +899,7 @@ fn page_of(node: &Node, usual: Page) -> Page {
 
 impl Reader<'_> {
     fn lose(&mut self, what: &'static str) {
-        if !self.lost.contains(&what) {
-            self.lost.push(what);
-        }
+        note(&mut self.lost, what);
     }
 
     /// All that a paragraph of a style starts from: what holds for the file, for the table that it is in, and the style.
@@ -1005,7 +1026,7 @@ impl Reader<'_> {
         let mut read: HashMap<String, (Band, Vec<&'static str>)> = HashMap::new();
         let mut band_at = |path: &Option<String>| match path {
             Some(path) => {
-                let found = || self.archive.text(path, MOST).and_then(|t| parse(&t).ok()).map(|xml| band(&xml)).unwrap_or_default();
+                let found = || part_at(self.archive, path, &mut self.lost).map(|xml| band(&xml)).unwrap_or_default();
                 read.entry(path.clone()).or_insert_with(found).clone()
             }
             None => Default::default(),
@@ -1479,6 +1500,7 @@ impl Reader<'_> {
         let mut size: Option<(f32, f32)> = None;
         let mut about = String::new();
         let mut has_any = false;
+        let mut is_told = false;
         let mut own_link: Option<Name> = None;
         // Whether it is somewhere else than in the text, or only a part of it is shown, or it is turned.
         let mut is_placed = false;
@@ -1504,14 +1526,18 @@ impl Reader<'_> {
                 "a:blip" | "v:imagedata" => {
                     let id = part.get("r:embed").or(part.get("r:id")).or(part.get("r:link"));
                     let found = id.and_then(|i| self.relations.target(i)).filter(|r| !r.3).map(|r| r.2.clone());
-                    if let Some(image) = found.and_then(|path| self.image(&path)) {
-                        has_any = true;
-                        self.place(image, size, &about, draft, own_link.as_ref().or(link));
-                        if is_placed {
-                            self.lose(PLACED);
+                    match found.ok_or(ELSEWHERE).and_then(|path| self.image(&path)) {
+                        Ok(image) => {
+                            has_any = true;
+                            self.place(image, size, &about, draft, own_link.as_ref().or(link));
+                            if is_placed {
+                                self.lose(PLACED);
+                            }
                         }
-                    } else {
-                        self.lose("pictures from elsewhere");
+                        Err(what) => {
+                            is_told = true;
+                            self.lose(what);
+                        }
                     }
                 }
                 "w:txbxContent" => {
@@ -1554,21 +1580,26 @@ impl Reader<'_> {
                 }
             }
         }
-        if !has_any {
+        if !has_any && !is_told {
             self.lose("drawings");
         }
     }
 
-    fn image(&mut self, path: &str) -> Option<Rc<Image>> {
+    /// The picture at a path, or what is told of it if there is none.
+    fn image(&mut self, path: &str) -> Result<Rc<Image>, &'static str> {
         if let Some(image) = self.images.get(path) {
-            return Some(image.clone());
+            return image.clone();
         }
-        let bytes = self.archive.get(path, MOST)?;
+        let image = self.read_image(path);
+        self.images.insert(path.to_string(), image.clone());
+        image
+    }
+
+    fn read_image(&self, path: &str) -> Result<Rc<Image>, &'static str> {
+        let bytes = self.archive.find(path, MOST).map_err(|_| DAMAGED_PICTURES)?.ok_or(ELSEWHERE)?;
         let picture = png::decode(&bytes, Color::WHITE).map(Picture::new);
         let ending = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("png", |(_, e)| e).to_lowercase();
-        let image = Rc::new(Image { bytes, ending, picture, from: None });
-        self.images.insert(path.to_string(), image.clone());
-        Some(image)
+        Ok(Rc::new(Image { bytes, ending, picture, from: None }))
     }
 
     fn place(&mut self, image: Rc<Image>, size: Option<(f32, f32)>, about: &str, draft: &mut Draft, link: Option<&Name>) {
