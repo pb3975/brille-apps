@@ -281,6 +281,37 @@ fn another_base_and_back_changes_nothing() {
     assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("1,249.5 × a", "3,748.5"));
 }
 
+#[test]
+fn what_was_typed_for_another_base_is_forgotten_once_the_entry_changes() {
+    let mut r = start();
+    control(&mut r, '3');
+    enter(&mut r, "2");
+    r.type_text("1.5");
+    r.click("base/16");
+    assert_eq!(r.state.entry.text(), "1");
+    // Looking at an earlier sum and back changes nothing.
+    press(&mut r, Key::Up);
+    press(&mut r, Key::Down);
+    r.click("base/10");
+    assert_eq!(r.state.entry.text(), "1.5");
+    r.click("base/16");
+    r.click("cap/AC");
+    r.type_text("1");
+    r.click("base/10");
+    assert_eq!(r.state.entry.text(), "1");
+}
+
+#[test]
+fn a_sum_that_can_not_be_written_again_comes_back_as_its_answer() {
+    let mut r = start();
+    // Then sinπ was a sine, and now it is a name.
+    for text in ["sinπ", "sinπ = 5"] {
+        enter(&mut r, text);
+    }
+    r.click("sum/0");
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("0.05480366514878953…", "0.0548036651487895"));
+}
+
 /// Whatever is on the tape gives the same answer when it is taken again, no matter what has changed since.
 #[test]
 fn every_line_of_the_tape_gives_its_answer_again() {
@@ -289,6 +320,7 @@ fn every_line_of_the_tape_gives_its_answer_again() {
         "100+a%", "e+1", "7/2", "-a mod 3", "not 5", "1<<9", "ans", "ans^2", "sqrt2", "ans*ans", "1,249+1", "1.5e3*a", "fe = 12", "fe+1", "100+11",
         "2^70+a", "a!", "log10 100", "logb", "max(1,234)*b", "4atan1", "sin ans", "3-ans", "a b c", "1/7^30", "ans*7^30", "10^400/3", "ans/10^399", "200+100",
         "log2 ans²", "ans+ans", "round(ans, 2)", "abs(-ans)", "-ans^2", "sin^2 a", "ln b a", "200-ans%", "2^b", "b^-1",
+        "sin² 2a", "sin^2 3b", "cos^-1 b", "log(b,100)", "log(8,ans)", "round(ans,100)", "log2^2 3b",
     ];
     let mut seed = 7u32;
     let mut pick = |most: usize| {

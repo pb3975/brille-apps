@@ -99,6 +99,10 @@ impl Func {
         matches!(self, Func::Sqrt | Func::Cbrt)
     }
 
+    pub fn is_hyperbolic(self) -> bool {
+        matches!(self, Func::Sinh | Func::Cosh | Func::Tanh)
+    }
+
     fn takes_angle(self) -> bool {
         matches!(self, Func::Sin | Func::Cos | Func::Tan)
     }

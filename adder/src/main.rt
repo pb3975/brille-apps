@@ -52,6 +52,9 @@ pub struct Line {
     setting: Setting,
 }
 
+/// The entry as it was written for the base of now, what was typed before that, and the setting of then.
+type Retold = (String, String, Setting);
+
 pub struct State {
     pub mode: Mode,
     pub entry: TextEdit,
@@ -69,9 +72,9 @@ pub struct State {
     /// How many lines back the entry was taken from.
     recalled: usize,
     /// What was being typed before that, and where.
-    draft: Option<(String, Mode, Setting)>,
-    /// The entry as it was written for the base of now, what was typed before that, and the setting of then.
-    retold: Option<(String, String, Setting)>,
+    draft: Option<(String, Mode, Setting, Option<Retold>)>,
+    /// There only until the entry is changed.
+    retold: Option<Retold>,
     was_empty: bool,
     pub graph: Graph,
 }
@@ -170,6 +173,7 @@ impl State {
         self.was_empty = self.entry.is_empty();
         self.problem = None;
         self.is_partial = false;
+        self.retold = self.retold.take().filter(|retold| retold.0.as_str() == self.entry.text());
         // A float that is too large has no bits to show in Bits.
         let last = self.tape.last().map(|line| &line.answer.value).filter(|_| self.was_empty);
         self.result = last.filter(|value| self.setting.word.map_or(true, |word| word.cut(value).is_ok())).map(|value| self.answer(value.clone()));
@@ -338,7 +342,11 @@ impl State {
                 }
             }
         }
-        close.unwrap_or((line.mode, there, line.typed.clone()))
+        // If no way of writing the sum has its answer, the answer alone does.
+        close.unwrap_or_else(|| {
+            let text = there.in_digits(&line.answer.value, true).map_or(line.typed.clone(), |digits| digits.0);
+            (line.mode, there, text)
+        })
     }
 
     /// Takes an earlier line into the entry. More steps go further back, and 0 is what was being typed.
@@ -347,13 +355,14 @@ impl State {
             return;
         }
         if self.recalled == 0 {
-            self.draft = Some((self.entry.text().to_string(), self.mode, self.setting.clone()));
+            self.draft = Some((self.entry.text().to_string(), self.mode, self.setting.clone(), self.retold.clone()));
         }
         if steps > 0 {
             self.take(self.tape.len() - steps);
-        } else if let Some((text, mode, setting)) = self.draft.take() {
+        } else if let Some((text, mode, setting, retold)) = self.draft.take() {
             self.go(mode, &setting);
             self.replace(&text);
+            self.retold = retold;
         }
         self.recalled = steps;
     }
@@ -389,8 +398,8 @@ impl State {
         if base != self.setting.base {
             // From what was typed, so that there and back again changes nothing.
             let (typed, from) = match self.retold.take() {
-                Some((text, typed, from)) if text.as_str() == self.entry.text() => (typed, from),
-                _ => (self.entry.text().to_string(), self.setting.clone()),
+                Some((_, typed, from)) => (typed, from),
+                None => (self.entry.text().to_string(), self.setting.clone()),
             };
             self.setting.base = base;
             let text = from.write_for(&typed, &self.setting, false, false).0;

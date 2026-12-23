@@ -31,12 +31,12 @@ Most of it is as on paper. These are the places where two readings are possible:
 | | |
 |---|---|
 | `6 ÷ 2(1 + 2)` | is 9. A product with no sign is like one with `×`, and goes from the left |
-| `sin 2π`, `sin x cos x` | Without brackets, a function takes what is multiplied with no sign, up to the next function. So the first is sin(2π), and the second a product of two |
-| `sin² x`, `sin^2 x` | are the square of sin x. `sin⁻¹` and `sin^-1` are the inverse |
+| `sin 2π`, `sin x cos x` | Without brackets, a function takes what is multiplied with no sign, roots too, up to the next function. So the first is sin(2π), and the second a product of two |
+| `sin² x`, `sin^2 x` | are the square of sin x. `sin⁻¹` and `sin^-1` are the inverse. There is none for `sinh`, `cosh` and `tanh` |
 | `200 + 10%` | is 220. Behind `+` and `−`, a percentage is one of what comes before |
 | `2E3`, `2e3`, `2e+3` | are all 2000. The e key puts Euler's number, with a space before it if it has to: `2 e+3` |
 | `5 EXP 3` | The EXP key makes one number, so `2 ÷ 5E3` is 0.0004 |
-| `log10 5`, `log2 8` | are to base 10 and base 2. By itself `log10` is the logarithm of 10, and `log256` is that of 256 |
+| `log10 5`, `log2 8` | are to base 10 and base 2. By itself `log10` is the logarithm of 10, and `log256` is that of 256. So `log10² 1000` is 9, and `log10²` alone is 2 |
 | `1,249.50` | is one number, if the commas are where thousands end. Brackets of `max`, `min`, `gcd`, `lcm`, `root`, `choose` and `arrange` hold several, so there each comma parts two. In `log` and `round`, put a space behind a comma that does |
 | `1 000`, `1 1/2` | Two numbers with no sign between them are a mistake, and not a product |
 | `−7 mod 2` | is 1, with the sign of the second number. In Bits it is −1, as in a processor |

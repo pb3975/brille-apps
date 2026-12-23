@@ -159,17 +159,42 @@ pub fn ends_in_digits(text: &str, reading: &Reading) -> bool {
     })
 }
 
+/// Where the function is that takes what comes after these tokens. It may have a power of its own, as in sin² x and sin^2 x.
+fn taker(before: &[(Token, usize)]) -> Option<usize> {
+    let last = |by: usize| before.len().checked_sub(by).map(|i| &before[i].0);
+    let power = match (last(1), last(2), last(3)) {
+        (Some(Token::Raised(_)), _, _) => 1,
+        (Some(Token::Number(_)), Some(Token::Op(Op::Power)), _) => 2,
+        (Some(Token::Number(_)), Some(Token::Op(Op::Minus)), Some(Token::Op(Op::Power))) => 3,
+        _ => 0,
+    };
+    let i = before.len().checked_sub(power + 1)?;
+    matches!(before[i].0, Token::Func(_)).then(|| i)
+}
+
 fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem> {
     let characters: Vec<(usize, char)> = text.char_indices().collect();
     let at = |i: usize| characters.get(i).map_or(text.len(), |c| c.0);
     let peek = |i: usize| characters.get(i).map_or('\0', |c| c.1);
     let mut out: Vec<(Token, usize)> = Vec::new();
+    // The first place from `i` on that isn't one of these.
+    let past = |i: usize, these: &dyn Fn(char) -> bool| {
+        let mut i = i;
+        while these(peek(i)) {
+            i += 1;
+        }
+        i
+    };
     // Whether something that a function can take comes at `i`, and not the rest of a number.
     let takes_next = |i: usize| {
-        let number_goes_on = matches!(peek(i), '.' | ',') && peek(i + 1).is_ascii_digit();
-        let mut next = i;
-        while peek(next) == ' ' || peek(next) == '⁻' || raised_digit(peek(next)).is_some() {
-            next += 1;
+        let mut number_goes_on = matches!(peek(i), '.' | ',') && peek(i + 1).is_ascii_digit();
+        let mut next = past(i, &|c| c == ' ' || c == '⁻' || raised_digit(c).is_some());
+        // The function may have a typed power before that, as in log2^2 8. By itself log2^3 is the logarithm of 2^3.
+        if peek(next) == '^' {
+            next = past(past(next + 1, &|c| matches!(c, ' ' | '-' | '−')), &|c| c.is_ascii_digit());
+            let has_power_of_ten = matches!(peek(next), 'e' | 'E') && (peek(next + 1).is_ascii_digit() || matches!(peek(next + 1), '+' | '-' | '−'));
+            number_goes_on |= has_power_of_ten || matches!(peek(next), '.' | ',');
+            next = past(next, &|c| c == ' ');
         }
         let mut end = next;
         while is_letter(peek(end)) {
@@ -349,8 +374,8 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
             '√' => Token::Func(Func::Sqrt),
             '∛' => Token::Func(Func::Cbrt),
             '(' | '[' => {
-                let func = out.iter().rev().find(|t| !matches!(t.0, Token::Raised(_)));
-                brackets.push(matches!(func, Some((Token::Func(f), _)) if f.takes_list()));
+                let func = taker(&out).map(|i| &out[i].0);
+                brackets.push(matches!(func, Some(Token::Func(f)) if f.takes_list()));
                 Token::Open
             }
             ')' | ']' => {
@@ -385,6 +410,7 @@ pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) 
     };
     let mut out = text[..all.first().map_or(0, |t| t.1)].to_string();
     let mut is_all = true;
+    let mut was_changed = false;
     let gives_name = matches!(all.get(1), Some((Token::Equals, _)));
     for (i, (token, at)) in all.iter().enumerate() {
         let end = all.get(i + 1).map_or(text.len(), |next| next.1);
@@ -401,6 +427,11 @@ pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) 
             Token::Name(name) if i > 0 || !gives_name => instead(name).map(|(new, all_of_it)| (between(text, &all, i, &out, new), all_of_it)),
             _ => None,
         };
+        // Without a space, log(8,ans) could become log(8,256), which is that of 8,256.
+        if out.ends_with(',') && (was_changed || new.is_some()) && matches!(i.checked_sub(1).map(|i| &all[i].0), Some(Token::Comma)) {
+            out.push(' ');
+        }
+        was_changed = new.is_some() || was_changed && *token == Token::Comma;
         match new {
             Some((new, all_of_it)) => {
                 out.push_str(&new);
@@ -417,18 +448,19 @@ pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) 
 fn between(text: &str, all: &[(Token, usize)], i: usize, before: &str, new: String) -> String {
     let last = i.checked_sub(1).and_then(|i| all.get(i)).map(|t| &t.0);
     let next = all.get(i + 1).map_or(&Token::End, |t| &t.0);
-    // A function without brackets takes what follows, perhaps with a power of its own before that. With −5 for r, sin r² can't
-    // become sin (−5)², which is the square of a sine. A plus keeps the brackets from being the function's own.
+    // A function without brackets takes what follows, perhaps with a sign before that. With −5 for r, sin r² can't become
+    // sin (−5)², which is the square of a sine. A plus keeps the brackets from being the function's own.
     let mut from = i;
-    while from > 0 && matches!(all[from - 1].0, Token::Raised(_) | Token::Number(_) | Token::Op(Op::Power | Op::Minus)) {
+    while from > 0 && matches!(all[from - 1].0, Token::Op(Op::Plus | Op::Minus) | Token::Not) {
         from -= 1;
     }
-    let is_taken = from > 0 && matches!(all[from - 1].0, Token::Func(_)) && !matches!(all[from].0, Token::Number(_));
+    let func = taker(&all[..from]);
+    let is_taken = func.is_some();
     let starts = matches!(next, Token::Number(_) | Token::Name(_) | Token::Func(_) | Token::Open | Token::Not);
     let goes_on = starts || matches!(next, Token::Raised(_) | Token::Bang | Token::Percent | Token::Op(Op::Power));
     let is_plain = !new.starts_with('−') && !new.contains('÷');
     // With a space, or logr would become log2.
-    let space = if before.ends_with(|c: char| c.is_alphanumeric()) { " " } else { "" };
+    let space = if before.ends_with(|c: char| c.is_alphanumeric() || c == '.') { " " } else { "" };
     if is_plain && !starts && (is_taken || matches!(last, None | Some(Token::Op(_) | Token::Not | Token::Open | Token::Comma | Token::Equals))) {
         return format!("{space}{new}");
     }
@@ -436,7 +468,7 @@ fn between(text: &str, all: &[(Token, usize)], i: usize, before: &str, new: Stri
         return format!("({new})");
     }
     // log2 with a plus behind it is the logarithm of 2, so there it is once the value.
-    let has_digits = text[all[from - 1].1..all[from].1].trim_end().ends_with(|c: char| c.is_ascii_digit());
+    let has_digits = func.map_or(false, |i| text[all[i].1..all[i + 1].1].trim_end().ends_with(|c: char| c.is_ascii_digit()));
     if has_digits { format!("{space}1({new})") } else { format!("+({new})") }
 }
 
@@ -605,6 +637,8 @@ impl Parser {
             self.next += length;
             match func.inverse() {
                 Some(inverse) if times == -1 => func = inverse,
+                // On paper this is an inverse too, and not one divided by it.
+                None if times == -1 && func.is_hyperbolic() => return Err(problem(&format!("{}⁻¹ isn't known here", func.name()), at)),
                 _ => power = Some(times),
             }
         }
