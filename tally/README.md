@@ -20,7 +20,7 @@ Everything can be undone, up to 200 steps, or fewer if they are very large.
 
 ## Keys
 
-They are as in Excel, and F1 shows them all.
+They are as in Excel. F1 shows those that are used most, and the menus show others beside their commands.
 
 | | |
 |---|---|
@@ -35,6 +35,7 @@ They are as in Excel, and F1 shows them all.
 | Filter, chart | Ctrl+Shift+L, F11 |
 | Find, replace, go to a cell or a name | Ctrl+F, Ctrl+H, Ctrl+G |
 | The next sheet, the one before | Ctrl+Page Down, Ctrl+Page Up |
+| To the menus and tools, and back to the cells | F6 |
 
 ## What it doesn't do
 
