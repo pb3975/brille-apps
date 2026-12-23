@@ -135,6 +135,17 @@ impl Node {
         if slot >= inputs && slot < self.spec().slots() { Some(slot - inputs) } else { None }
     }
 
+    /// The slot that goes on to the output when the node is off or gone.
+    pub fn main_slot(&self) -> Option<usize> {
+        let inputs = self.spec().inputs.len();
+        match self.kind {
+            Kind::Time => self.spec().param("from").map(|param| inputs + param),
+            Kind::Math => self.spec().param("a").map(|param| inputs + param),
+            _ if inputs == 0 => None,
+            _ => Some(0),
+        }
+    }
+
     /// The slots that have a socket, from top to bottom.
     pub fn sockets(&self) -> Vec<usize> {
         let inputs = self.spec().inputs.len();
@@ -255,7 +266,7 @@ impl Graph {
             let Some(node) = self.get(*id) else {
                 continue;
             };
-            let first = if node.spec().inputs.is_empty() { None } else { node.wires[0] };
+            let first = node.main_slot().and_then(|slot| node.wires[slot]);
             if let (Some(tap), true) = (first, node.kind != Kind::Output) {
                 for end in self.ends_of(*id) {
                     let _ = self.connect(tap, end);
@@ -351,7 +362,10 @@ impl Graph {
 
     pub fn input_for(&self, id: u32, tap: Tap) -> Option<End> {
         let node = self.get(id)?;
-        let free = node.sockets().into_iter().filter(|s| node.wires[*s].is_none());
+        let open = node.sockets();
+        // A node that joins numbers has no socket at first, and a wire that comes makes one.
+        let hidden: Vec<usize> = (0..node.spec().slots()).filter(|s| !node.spec().is_picture() && !open.contains(s)).collect();
+        let free = open.into_iter().chain(hidden).filter(|s| node.wires[*s].is_none());
         free.map(|slot| End { node: id, slot }).find(|end| self.fits(tap, *end).is_ok())
     }
 
@@ -575,7 +589,9 @@ impl Graph {
             }
             let get = |id: &str| self.setting(node, id, &numbers);
             let kind = node.value("kind").choice();
-            let result = if node.kind == Kind::Time {
+            let result = if let (Some(slot), true) = (node.main_slot(), node.is_off) {
+                self.setting_at(node, slot, &numbers)
+            } else if node.kind == Kind::Time {
                 let (from, to) = (get("from"), get("to"));
                 let turns = time / get("seconds").max(0.01);
                 let share = match kind {
@@ -748,5 +764,48 @@ mod tests {
         g.edit(math).unwrap().values[0] = Value::Choice(3);
         g.edit(math).unwrap().values[2] = Value::Number(0.0);
         assert_eq!(g.numbers(2.0)[&math], 0.0);
+    }
+
+    /// As with pictures: what is off hands on the first of what comes in, and what is deleted leaves that wire.
+    #[test]
+    fn numbers_go_through_what_is_off_or_gone() {
+        let mut g = Graph::new();
+        let (time, math, blur) = (g.add(Kind::Time, 0.0, 0.0), g.add(Kind::Math, 0.0, 0.0), g.add(Kind::Blur, 0.0, 0.0));
+        g.edit(math).unwrap().values[2] = Value::Number(3.0);
+        g.connect(tap(time), end(math, 1)).unwrap();
+        g.connect(tap(math), end(blur, 1)).unwrap();
+        assert_eq!(g.numbers(2.0)[&math], 3.5);
+        g.edit(math).unwrap().is_off = true;
+        assert_eq!(g.numbers(2.0)[&math], 0.5);
+        g.edit(time).unwrap().values[1] = Value::Number(-2.0);
+        g.edit(time).unwrap().is_off = true;
+        for at in [0.0, 1.0, 2.7] {
+            assert_eq!((g.numbers(at)[&time], g.numbers(at)[&math]), (-2.0, -2.0));
+        }
+        g.dissolve(&[math]);
+        assert_eq!(g.wire(end(blur, 1)), Some(tap(time)));
+        g.dissolve(&[time]);
+        assert_eq!(g.wire(end(blur, 1)), None);
+    }
+
+    #[test]
+    fn a_number_finds_its_way_into_a_node_without_sockets() {
+        let mut g = Graph::new();
+        let (time, blur) = (g.add(Kind::Time, 0.0, 0.0), g.add(Kind::Blur, 0.0, 0.0));
+        let math = g.add(Kind::Math, 0.0, 0.0);
+        g.connect(tap(time), end(blur, 1)).unwrap();
+        assert!(g.can_insert(math, end(blur, 1)) && g.insert(math, end(blur, 1)));
+        assert_eq!((g.wire(end(math, 1)), g.wire(end(blur, 1))), (Some(tap(time)), Some(tap(math))));
+        // The next one goes to the other number, and after that all are taken.
+        assert_eq!(g.input_for(math, tap(time)), Some(end(math, 2)));
+        g.connect(tap(time), end(math, 2)).unwrap();
+        assert_eq!(g.input_for(math, tap(time)), None);
+        // One that has a socket is meant.
+        let other = g.add(Kind::Math, 0.0, 0.0);
+        g.edit(other).unwrap().open[2] = true;
+        assert_eq!(g.input_for(other, tap(time)), Some(end(other, 2)));
+        // The many settings of a picture don't all wait for a number.
+        let noise = g.add(Kind::Noise, 0.0, 0.0);
+        assert_eq!(g.input_for(noise, tap(time)), None);
     }
 }

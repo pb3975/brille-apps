@@ -221,7 +221,6 @@ pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
     let only = s.only();
     let is_output = only.is_some_and(|n| n.kind == Kind::Output);
     let can_show = only.is_some_and(|n| n.spec().is_picture());
-    let is_off = !s.selected.is_empty() && s.selected.iter().all(|id| s.graph.get(*id).is_none_or(|n| n.is_off));
     type Run = fn(&mut State, &mut Tx);
     let mut items: Vec<(&str, &str, bool, Run)> = Vec::new();
     items.push(("Show in the preview", "E", can_show, |s, _| {
@@ -229,7 +228,7 @@ pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
             s.show(id);
         }
     }));
-    items.push((if is_off { "Turn on" } else { "Turn off" }, "O", !is_output, |s, _| s.turn_off()));
+    items.push((if s.are_off() { "Turn on" } else { "Turn off" }, "O", !is_output, |s, _| s.turn_off()));
     items.push(("Bring into view", "Shift+F", true, |s, _| s.frame_all(true, true)));
     items.push(("", "", true, |_, _| {}));
     items.push(("Copy", "Ctrl+C", !is_output, |s, tx| s.copy(tx)));

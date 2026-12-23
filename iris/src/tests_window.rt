@@ -722,3 +722,72 @@ fn a_long_name_covers_no_button() {
         wide += 40.0;
     }
 }
+
+/// Adds a node by its name, as with Space.
+fn add(r: &mut Runtime<State>, name: &str) -> u32 {
+    key(r, Key::Char(' '), Mods::NONE);
+    r.type_text(name);
+    key(r, Key::Enter, Mods::NONE);
+    run(r, 0.6);
+    r.state.only().unwrap().id
+}
+
+#[test]
+fn a_number_goes_into_the_math_that_is_made_for_it() {
+    let mut r = few();
+    // After the selected node.
+    let at = head(&mut r, TIME);
+    press(&mut r, at);
+    let math = add(&mut r, "math");
+    assert_eq!(wire(&r, math, 1), tap(TIME));
+    // A clock isn't what comes after a number.
+    let clock = add(&mut r, "time");
+    assert!(r.state.graph.get(clock).unwrap().wires.iter().all(|w| w.is_none()));
+
+    // From a wire that is dropped on nothing.
+    r.state.graph.remove(&[math, clock]);
+    let (from, to) = (output(&mut r, TIME), nowhere(&mut r));
+    drag(&mut r, from, to);
+    r.type_text("math");
+    key(&mut r, Key::Enter, Mods::NONE);
+    run(&mut r, 0.6);
+    let math = r.state.only().unwrap().id;
+    assert_eq!((wire(&r, math, 1), wire(&r, math, 2)), (tap(TIME), None));
+    // And on the node itself, where the other number is still free.
+    let to = head(&mut r, math);
+    lead(&mut r, from, to);
+    assert!(matches!(&r.state.action, Some(Action::Wire(l)) if l.target == Some(super::place::Spot::Input(End { node: math, slot: 2 }))));
+    r.pointer_up(to.0, to.1);
+    assert_eq!((wire(&r, math, 1), wire(&r, math, 2)), (tap(TIME), tap(TIME)));
+
+    // Without it, its first number goes on to where it went.
+    r.state.graph.connect(Tap { node: math, out: 0 }, End { node: NOISE, slot: 1 }).unwrap();
+    assert_eq!(r.state.selected, [math]);
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert_eq!(wire(&r, NOISE, 1), tap(TIME));
+}
+
+#[test]
+fn nodes_turn_off_and_on_again() {
+    let mut r = few();
+    let off = |r: &Runtime<State>| r.state.graph.nodes.iter().filter(|n| n.is_off).count();
+    assert!(r.state.has_time());
+    // With the output among them, which is never off.
+    key(&mut r, Key::Char('a'), Mods::CTRL);
+    key(&mut r, Key::Char('o'), Mods::NONE);
+    assert_eq!((off(&r), r.state.are_off(), r.state.has_time()), (4, true, false));
+    let at = head(&mut r, NOISE);
+    r.button_down(Button::Right, at.0, at.1);
+    r.button_up(Button::Right, at.0, at.1);
+    run(&mut r, 0.3);
+    assert!(r.rect("menu/Turn on").is_some());
+    r.click("menu/Turn on");
+    assert_eq!((off(&r), r.state.are_off(), r.state.has_time()), (0, false, true));
+
+    // The output alone can't be turned at all, and that is no step.
+    r.state.select(vec![OUTPUT]);
+    let before = r.state.history.undoes().map(|n| n.to_string());
+    r.state.turn_off();
+    assert_eq!((off(&r), r.state.are_off()), (0, false));
+    assert_eq!(r.state.history.undoes().map(|n| n.to_string()), before);
+}

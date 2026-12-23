@@ -48,9 +48,9 @@ pub fn window(node: &Node, shape: (f32, f32)) -> Rect {
     Rect::new(node.x, node.y + HEAD, WIDE, if node.spec().is_picture() { thumb(shape).1 } else { DIAL })
 }
 
-/// The middle of a socket. A slot that has none gives the place of the first.
+/// The middle of a socket. A slot that has none gives the place where it would be.
 pub fn input(node: &Node, slot: usize, shape: (f32, f32)) -> Point {
-    let row = node.sockets().iter().position(|s| *s == slot).unwrap_or(0);
+    let row = node.sockets().iter().filter(|s| **s < slot).count();
     Point { x: node.x, y: node.y + rows_top(node, shape) + (row as f32 + 0.5) * ROW }
 }
 

@@ -538,13 +538,23 @@ impl State {
         Some(graph)
     }
 
+    /// The selected nodes that can be off, which the output can't.
+    fn turnable(&self) -> impl Iterator<Item = &Node> {
+        self.selected.iter().filter_map(|id| self.graph.get(*id)).filter(|n| n.kind != Kind::Output)
+    }
+
+    /// Whether there is only something to turn on.
+    pub fn are_off(&self) -> bool {
+        self.turnable().count() > 0 && self.turnable().all(|n| n.is_off)
+    }
+
     /// Turns nodes off, or on if all of them are off.
     pub fn turn_off(&mut self) {
-        let ids = self.selected.clone();
-        let is_off = ids.iter().all(|id| self.graph.get(*id).is_none_or(|n| n.is_off));
+        let is_off = self.are_off();
+        let ids: Vec<u32> = self.turnable().map(|n| n.id).collect();
         self.change(if is_off { "Turn on" } else { "Turn off" }, None, |s| {
             for id in ids {
-                if let Some(node) = s.graph.edit(id).filter(|n| n.kind != Kind::Output) {
+                if let Some(node) = s.graph.edit(id) {
                     node.is_off = !is_off;
                 }
             }
@@ -621,7 +631,9 @@ impl State {
             match palette.purpose {
                 Purpose::Add => {}
                 Purpose::After(before) => {
-                    if let Some(end) = s.graph.input_for(id, Tap { node: before, out: 0 }) {
+                    // A clock is where something begins, and not what comes next.
+                    let end = s.graph.input_for(id, Tap { node: before, out: 0 }).filter(|_| kind != Kind::Time);
+                    if let Some(end) = end {
                         let _ = s.graph.connect(Tap { node: before, out: 0 }, end);
                         if let Some(before) = s.graph.get(before) {
                             to = Point { x: before.x + place::WIDE + 56.0, y: before.y };
@@ -906,7 +918,7 @@ impl State {
     }
 
     pub fn has_time(&self) -> bool {
-        self.graph.nodes.iter().any(|n| n.kind == Kind::Time)
+        self.graph.nodes.iter().any(|n| n.kind == Kind::Time && !n.is_off)
     }
 
     /// The size that the picture is computed at: just as many pixels as the preview shows of it.
