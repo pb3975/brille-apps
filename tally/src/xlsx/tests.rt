@@ -155,6 +155,9 @@ fn what_is_saved_comes_back() {
     doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9")], cursor: At::new(8, 2), tip: At::new(2, 3) };
     let back = read(&write(&doc, false).unwrap()).unwrap().doc();
     assert_eq!((back.sheet, back.selection.clone()), (0, doc.selection.clone()));
+    // Enter takes the cursor to the other area.
+    doc.selection.cursor = At::new(1, 1);
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(" activeCell=\"B2\" sqref=\"A1:B2 C3:D9\"/>"));
     // The cursor may be in two of the areas.
     doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9"), area("4:5")], cursor: At::new(3, 2), tip: At::new(4, COLUMNS - 1) };
     let back = read(&write(&doc, false).unwrap()).unwrap().doc();

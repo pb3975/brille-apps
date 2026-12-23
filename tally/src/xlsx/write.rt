@@ -374,8 +374,9 @@ impl<'a> Writer<'a> {
         }
         if let Some(selection) = self.doc.selection_on(sheet.id) {
             let areas: Vec<String> = selection.areas.iter().map(|a| a.name()).collect();
-            // The cursor is in the last one, and Excel looks for it in the first if nothing is said.
-            let own = if areas.len() > 1 { format!(" activeCellId=\"{}\"", areas.len() - 1) } else { String::new() };
+            // Excel looks for the cursor in the first one if nothing is said. It is in the last, unless Enter or Tab took it on.
+            let own = selection.areas.iter().rposition(|a| a.has(selection.cursor)).unwrap_or(0);
+            let own = if own > 0 { format!(" activeCellId=\"{own}\"") } else { String::new() };
             let _ = write!(out, "<selection{part} activeCell=\"{}\"{own} sqref=\"{}\"/>", selection.cursor.name(), areas.join(" "));
         } else if !part.is_empty() {
             let _ = write!(out, "<selection{part}/>");
