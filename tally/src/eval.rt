@@ -82,6 +82,8 @@ impl Digester {
 
     fn add_value(&mut self, value: &Value) {
         match value {
+            // Other programs may round the last digits of a result in another way. Whole numbers can be long ones that count.
+            Value::Number(n) if *n != n.trunc() => self.add(n.to_bits().saturating_add(128) & !255),
             Value::Number(n) => self.add((n + 0.0).to_bits()),
             Value::Text(text) => self.add(&**text),
             // Files have no others for these.

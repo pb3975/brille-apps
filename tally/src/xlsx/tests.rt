@@ -1,7 +1,7 @@
 //! Files that are written and read again, and files that are damaged.
 
 use super::*;
-use crate::cell::{Area, At, COLUMNS, Value, read_at};
+use crate::cell::{Area, At, COLUMNS, Error, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
 use crate::doc::{Doc, Selection};
 use crate::filter::Pick;
@@ -467,6 +467,21 @@ fn results_that_cant_be_computed_here_stay_in_their_own_cells() {
     assert_eq!(all(&doc), "2 ? ? 5 9 ? ? ? ? 6 ");
     doc.undo();
     assert_eq!(all(&doc), wanted);
+}
+
+#[test]
+fn the_last_digits_of_what_others_computed_make_no_difference() {
+    let mut doc = with_sheet(
+        "<sheetData><row><c><v>0.1</v></c><c><f>A1*3</f><v>0.3</v></c><c><f>_xlfn.LET(_xlpm.x,B1,_xlpm.x*2)</f><v>0.6</v></c></row>\
+        <row><c><v>4915112345678</v></c><c r='C2'><f>_xlfn.LET(_xlpm.x,A2,_xlpm.x)</f><v>4915112345678</v></c></row></sheetData>",
+    ).doc();
+    let value = |doc: &Doc, name: &str| doc.now().value(read_at(name).unwrap()).clone();
+    doc.recalculate();
+    assert_ne!(value(&doc, "B1"), Value::Number(0.3));
+    assert_eq!((value(&doc, "C1"), value(&doc, "C2")), (Value::Number(0.6), Value::Number(4915112345678.0)));
+    doc.enter(At::new(1, 0), "4915112345679", &[]).unwrap();
+    doc.enter(At::new(0, 0), "0.10000000001", &[]).unwrap();
+    assert_eq!((value(&doc, "C1"), value(&doc, "C2")), (Value::Error(Error::Name), Value::Error(Error::Name)));
 }
 
 /// Each cell of a table can have another result for the same text.
