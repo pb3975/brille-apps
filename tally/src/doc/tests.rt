@@ -268,6 +268,42 @@ fn sorting_and_filtering() {
 }
 
 #[test]
+fn a_wide_table_is_sorted_as_fast_as_what_is_in_it() {
+    let mut own = doc(&[]);
+    let id = own.id();
+    for row in 0..60_000u32 {
+        own.put(id, At::new(row, 0), Value::Number((row * 7919 % 60_013) as f64), None);
+    }
+    for col in 0..COLUMNS {
+        own.put(id, At::new(0, col), Value::Number(col as f64), None);
+    }
+    own.sort(Area { top: 0, left: 0, bottom: 59_999, right: COLUMNS - 1 }, &[(0, true)]).unwrap();
+    assert_eq!((own.all("A1 A59999 B1"), own.get("XFD60000")), ("60012 1 ".into(), "16383".into()));
+}
+
+/// Every cell goes with its row, and so does what a row looks like where it has no cells.
+#[test]
+fn sorting_moves_whole_rows() {
+    for has_looks in [false, true] {
+        let mut own = doc(&[("A1", "3"), ("B1", "c"), ("A2", "1"), ("D2", "=A2*2"), ("A4", "2"), ("B4", "b"), ("C4", "x"), ("D4", "=A4*2")]);
+        own.selection = Selection::area(area("C:C"));
+        own.restyle("Italic", |s| s.italic = true);
+        if has_looks {
+            own.selection = Selection::area(area("2:2"));
+        } else {
+            own.selection = several("A2 C2");
+        }
+        own.restyle("Bold", |s| s.bold = true);
+        own.sort(area("A1:D4"), &[(0, false)]).unwrap();
+        assert_eq!(own.all("A1 A2 A3 A4 B1 B2 B3 B4"), "1 2 3   b c ");
+        assert_eq!((own.all("C1 C2 C3 C4"), own.src("D1"), own.src("D2"), own.all("D1 D2 D3")), (" x  ".into(), "=A1*2".into(), "=A2*2".into(), "2 4 ".into()));
+        let look = |name: &str| (own.style_at(at(name)).bold, own.style_at(at(name)).italic);
+        assert_eq!([look("A1"), look("B1"), look("C1")], [(true, false), (has_looks, false), (true, true)]);
+        assert_eq!([look("A2"), look("B2"), look("C2"), look("C3")], [(false, false), (false, false), (false, true), (false, true)]);
+    }
+}
+
+#[test]
 fn finding_and_replacing() {
     let mut doc = doc(&[("A1", "Total cost"), ("A2", "Costs"), ("B1", "=SUM(C1:C2)"), ("B2", "cost"), ("C1", "10")]);
     let mut query = Query { text: "cost".to_string(), ..Query::default() };
@@ -502,4 +538,10 @@ fn copies_of_sheets_have_names_that_fit() {
         doc.duplicate_sheet(0);
         assert_eq!(doc.now().name, wanted);
     }
+}
+
+fn several(names: &str) -> Selection {
+    let areas: Vec<Area> = names.split(' ').map(area).collect();
+    let last = areas[areas.len() - 1];
+    Selection { areas, cursor: last.first(), tip: last.last() }
 }

@@ -124,20 +124,40 @@ impl Doc {
         if order.iter().enumerate().all(|(i, k)| i == *k) {
             return Ok(());
         }
+        // Where each row goes to.
+        let mut goes = vec![0; rows.len()];
+        for (to, from) in order.iter().enumerate() {
+            goes[*from] = to;
+        }
+        // Rows with a look of their own take it along to cells that aren't there.
+        let has_looks = sheet.row_styles.all().iter().any(|b| b.0 <= area.bottom && b.1 > area.top);
         self.begin("Sorting");
         let id = self.id();
         for col in area.left..area.right + 1 {
             let sheet = self.now();
-            let old: Vec<Cell> = rows.iter().map(|r| {
-                let at = At::new(*r, col);
+            let get = |k: usize| {
+                let at = At::new(rows[k], col);
                 sheet.cell(at).cloned().unwrap_or(Cell::new(sheet.usual_style(at)))
-            }).collect();
-            for (row, from) in rows.iter().zip(&order) {
-                let at = At::new(*row, col);
-                let mut cell = old[*from].clone();
-                if *row == rows[*from] {
+            };
+            let mut new: Vec<(usize, Cell)> = Vec::new();
+            if has_looks {
+                new = (0..rows.len()).map(|k| (goes[k], get(k))).collect();
+            } else {
+                // Only cells that are there have to move. A wide table can have many that aren't.
+                let mut there: Vec<usize> = Vec::new();
+                sheet.each(Area { left: col, right: col, ..area }, |at, _| there.extend(rows.binary_search(&at.row).ok()));
+                for k in &there {
+                    new.push((goes[*k], get(*k)));
+                    if there.binary_search(&order[*k]).is_err() {
+                        new.push((*k, Cell::new(sheet.usual_style(At::new(rows[*k], col)))));
+                    }
+                }
+            }
+            for (k, mut cell) in new {
+                if order[k] == k {
                     continue;
                 }
+                let at = At::new(rows[k], col);
                 cell.formula = cell.formula.map(|f| Formula::copied_to(&f, at));
                 if cell.is_spilled() {
                     cell.value = Value::Empty;
