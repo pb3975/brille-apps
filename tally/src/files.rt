@@ -86,13 +86,13 @@ pub fn open(path: &str) -> Result<Opened, String> {
     }
     let (text, letters, is_damaged) = csv::decode(&bytes);
     let usual = usual_sign(path).unwrap_or(',');
-    let mut form = Form::of(&text, usual, letters);
-    let mut cells = text.as_str();
-    if let Some((sign, rest)) = csv::named_sign(&text) {
-        (form.between, form.names_sign, cells) = (sign, true, rest);
-    } else if ending(path) != "tsv" {
-        form.between = csv::sign(&text).unwrap_or(usual);
-    }
+    let named = csv::named_sign(&text);
+    let (between, cells) = match named {
+        Some(named) => named,
+        None if ending(path) == "tsv" => (usual, text.as_str()),
+        None => (csv::sign(&text).unwrap_or(usual), text.as_str()),
+    };
+    let mut form = Form { names_sign: named.is_some(), ..Form::of(&text, between, letters) };
     let (doc, mut missing) = plain::read(cells, &mut form, stem(path));
     if is_damaged {
         missing.push("some characters that are damaged");
@@ -291,7 +291,8 @@ mod tests {
         let folder = folder("form");
         let plain: &[u8] = b"\xef\xbb\xbfName;Preis\r\nTee;1,50\r\n";
         let named: &[u8] = b"sep=|\r\nName,x;y|\r\nTee|1,50\r\n";
-        for (name, old) in [("a.csv", plain), ("a.txt", plain), ("a.dat", plain), ("b.csv", named), ("b.tsv", named)] {
+        let lines: &[u8] = b"Rohr;Notiz\r\n\"5\"\" kurz\";\"a\nb\nc\nd\"\r\n";
+        for (name, old) in [("a.csv", plain), ("a.txt", plain), ("a.dat", plain), ("b.csv", named), ("b.tsv", named), ("c.csv", lines)] {
             let path = format!("{folder}/{name}");
             fs::write(&path, old).unwrap();
             let found = open(&path).unwrap();

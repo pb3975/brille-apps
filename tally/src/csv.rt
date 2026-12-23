@@ -34,6 +34,38 @@ pub struct Form {
 /// The ways to write yes and no, with that of a new file first.
 const BOOLS: [[&str; 2]; 3] = [["TRUE", "FALSE"], ["true", "false"], ["True", "False"]];
 
+/// Where text is in quotes. They only count from the start of a cell, and not in `5" pipe`.
+#[derive(Default)]
+struct Quotes {
+    is_in: bool,
+    /// Whether all of the cell so far is in them.
+    is_quoted: bool,
+    is_inside_cell: bool,
+    /// Whether the cell goes on after they closed. Nobody writes that, so another sign may be the right one.
+    is_odd: bool,
+    /// Whether there was one that doesn't count.
+    has_loose: bool,
+}
+
+impl Quotes {
+    /// Goes on by a character. It says whether that is outside of them.
+    fn pass(&mut self, c: char, between: char) -> bool {
+        if c == '"' && (self.is_quoted || !self.is_inside_cell) {
+            // Two of them stand for one, and close and open at once.
+            (self.is_in, self.is_quoted, self.is_inside_cell) = (!self.is_in, true, true);
+            return false;
+        }
+        if self.is_in {
+            return false;
+        }
+        self.is_inside_cell = c != between && c != '\n' && c != '\r';
+        self.has_loose |= c == '"';
+        self.is_odd = self.is_quoted && self.is_inside_cell;
+        self.is_quoted = false;
+        true
+    }
+}
+
 impl Form {
     /// That of a new file.
     pub fn new(between: char) -> Form {
@@ -44,12 +76,11 @@ impl Form {
     pub fn of(text: &str, between: char, letters: Letters) -> Form {
         // A new line in a cell is often another one than those between the rows.
         let mut ends = [("\n", 0), ("\r\n", 0), ("\r", 0)];
-        let mut is_quoted = false;
+        let mut quotes = Quotes::default();
         let mut last = ' ';
         for c in text.chars() {
             match c {
-                '"' => is_quoted = !is_quoted,
-                _ if is_quoted => {}
+                _ if !quotes.pass(c, between) => {}
                 '\n' if last == '\r' => {
                     ends[1].1 += 1;
                     ends[2].1 -= 1;
@@ -140,30 +171,32 @@ pub fn sign(text: &str) -> Option<char> {
     // Commas are the last, as many countries write 1,5 between semicolons.
     for sign in ['\t', ';', '|', ','] {
         let mut counts: Vec<usize> = Vec::new();
-        let mut is_quoted = false;
+        let mut quotes = Quotes::default();
         let mut count = 0;
+        let mut is_odd = false;
         let mut last = '\n';
         for c in text.chars().take(20_000) {
-            if c == '"' {
-                is_quoted = !is_quoted;
-            } else if (c == '\n' && last != '\r' || c == '\r') && !is_quoted {
-                counts.push(count);
-                count = 0;
-            } else if c == sign && !is_quoted {
+            let is_outside = quotes.pass(c, sign);
+            is_odd |= quotes.is_odd;
+            if (c == '\n' && last != '\r' || c == '\r') && is_outside {
+                counts.push(if is_odd { 0 } else { count });
+                (count, is_odd) = (0, false);
+            } else if c == sign && is_outside {
                 count += 1;
             }
             last = c;
         }
         // The last line may have no end.
         if counts.is_empty() || !matches!(last, '\n' | '\r') {
-            counts.push(count);
+            counts.push(if is_odd { 0 } else { count });
         }
         // There may be a title above the table, so the first line doesn't decide.
         let mut sorted = counts.clone();
         sorted.retain(|c| *c > 0);
         sorted.sort();
         let most = sorted.chunk_by(|a, b| a == b).map(|same| same.len()).max().unwrap_or(0);
-        let score = most * 10 / counts.len() + (most > 0) as usize;
+        // If two are as good, the one that leaves no quotes inside of cells is right.
+        let score = if most > 0 { (most * 10 / counts.len() + 1) * 2 + !quotes.has_loose as usize } else { 0 };
         if score > best.1 {
             best = (Some(sign), score);
         }
@@ -171,10 +204,11 @@ pub fn sign(text: &str) -> Option<char> {
     best.0
 }
 
-/// A cell as a file needs it. With `more`, quotes are also around what could pass for the sign between the cells.
+/// A cell as a file needs it. With `more`, quotes are also around what could pass for the sign between the cells, or for
+/// a line that names it.
 pub fn quoted(text: &str, between: char, more: bool) -> String {
     let is_risky = text.contains([between, '"', '\n', '\r']);
-    if is_risky || (more && text.contains([',', ';', '\t', '|'])) {
+    if is_risky || (more && (text.contains([',', ';', '\t', '|']) || named_sign(&format!("{text}\n")).is_some())) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_string()
@@ -266,6 +300,10 @@ mod tests {
         assert_eq!(sign("Report, all of 2026\n\na\tb\n1,5\t2\n2,5\t3\n"), Some('\t'));
         assert_eq!(sign("1,5;2,5\r\n2,5;3,5\r\n"), Some(';'));
         assert_eq!(sign("a,b\r1,2;\r3,4"), Some(','));
+        assert_eq!((sign("5\" pipe;1\n6\";2\n1,5;3\n1,5;4"), sign("\"a;b\"\"\n;c\",1\n2,3")), (Some(';'), Some(',')));
+        // The text after `"1,5"` isn't in the same cell, so semicolons aren't between them.
+        assert_eq!((sign("\"1,5\"|\";b\"\n\"2;\"\"\"|\"3;\"\"\""), sign("\"a\",\"b;c\"\n\"d\",\"e;f\"")), (Some('|'), Some(',')));
+        assert_eq!((sign("1,\"2;3\""), sign("1,5;5\" pipe")), (Some(','), Some(';')));
         assert_eq!((sign("a\nb;c"), sign("a;b\n1;2")), (Some(';'), Some(';')));
         // Fewer cells in some lines.
         assert_eq!(sign("a,b,c\n1,2,3\n1,2\n4,5,6; and more\n"), Some(','));
@@ -299,6 +337,11 @@ mod tests {
         assert_eq!((form("a\r\nb\r\n"), form("a\nb"), form("a\rb\r")), (("\r\n", true), ("\n", false), ("\r", true)));
         assert_eq!((form("a\nb\n\"c\r\nd\"\n"), form("")), (("\n", true), ("\n", true)));
         assert_eq!((form("\"a\nb\"\rc\r"), form("\"a\nb\nc\"\r\nd")), (("\r", true), ("\r\n", false)));
+        assert_eq!((form("5\" pipe,2\r\n3,4\r\n"), form("\"5\"\" pipe\",\"a\n\"\"b\"\r\n3")), (("\r\n", true), ("\r\n", false)));
+        // The cells and the form agree on what is in quotes.
+        for text in ["\"a\"b\"c\r\n1\r\n", "\"a\"\"\n\"\"b\"\r\n", "\"\"\"\n\"\r\n", "a\"\r\n\"\"\r\n\"\n\"\r\n", "\"a\" \"\r\nb"] {
+            assert_eq!((form(text).0, read(text, ',').len()), ("\r\n", text.matches("\r\n").count() + !text.ends_with('\n') as usize), "{text}");
+        }
         let fitted = |text: &str| {
             let mut form = Form::new(',');
             form.fit(&read(text, ','));

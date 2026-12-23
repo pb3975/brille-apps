@@ -314,18 +314,20 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
         }
         out
     };
-    let out = put(form.is_even, false);
+    let mut out = put(form.is_even, false);
     if form.names_sign {
         return format!("sep={}{}{out}", form.between, form.ending);
     }
-    let is_clear = |out: &String| csv::sign(out).map_or(used.0 == 0 || form.is_even, |sign| sign == form.between);
-    if is_clear(&out) {
-        return out;
+    let is_clear = |out: &String| csv::named_sign(out).is_none() && csv::sign(out).map_or(used.0 == 0 || form.is_even, |sign| sign == form.between);
+    // A reader may take the wrong sign for that between the cells. Then what else could pass for it gets quotes, or all
+    // rows get as many of them.
+    for (is_even, quotes_more) in [(form.is_even, true), (true, false), (true, true)] {
+        if is_clear(&out) {
+            break;
+        }
+        out = put(is_even, quotes_more);
     }
-    // A reader would take the wrong sign for that between the cells. So all rows get as many of them, and what else could
-    // pass for it gets quotes.
-    let out = put(true, false);
-    if is_clear(&out) { out } else { put(true, true) }
+    out
 }
 
 /// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
@@ -595,9 +597,12 @@ mod tests {
         let (mut doc, _) = super::read("a\n,b\n", &mut form, "x");
         assert_eq!(write(&doc, doc.now(), &form), "a\n,b\n");
         doc.enter(At::new(1, 1), "b;c", &[]).unwrap();
-        assert_eq!(write(&doc, doc.now(), &form), "a,\n,b;c\n");
+        assert_eq!(write(&doc, doc.now(), &form), "a\n,\"b;c\"\n");
         doc.enter(At::new(0, 0), "a;b", &[]).unwrap();
-        assert_eq!(write(&doc, doc.now(), &form), "\"a;b\",\n,\"b;c\"\n");
+        assert_eq!(write(&doc, doc.now(), &form), "\"a;b\"\n,\"b;c\"\n");
+        assert_eq!(again("1,5\n\"a;b\"\nTea\n", ','), "1,5\n\"a;b\"\nTea\n");
+        // A cell that says what the sign is doesn't mean it.
+        assert_eq!(again("\"sep=-\"\n1-2-x\n", ','), "\"sep=-\"\n1-2-x\n");
     }
 
     #[test]
