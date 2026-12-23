@@ -2,7 +2,8 @@
 
 use super::{Function, f};
 use crate::cell::{Error, Value};
-use crate::eval::{Answer, Arg, Machine, find_wild, flag, number, text, to_text};
+use crate::eval::{Answer, Arg, Machine, find_wild, flag, is_given, number, text, to_text};
+use crate::format::Decimal;
 use crate::formula::Array;
 use crate::input;
 use std::rc::Rc;
@@ -162,13 +163,13 @@ pub static ALL: &'static [Function] = &[
         if pattern.is_empty() {
             return text("");
         }
-        let shown = format.value(&value, 11);
+        let shown = format.value(&value, 40);
         if shown.is_too_long { Err(Error::Value) } else { text(&shown.text) }
     }),
-    f("TEXTAFTER", "sssss", 2, 5, "text, delimiter, [which], [any_case], [to_end]", "What comes after a part of a text.", |m, a| around(m, a, false)),
-    f("TEXTBEFORE", "sssss", 2, 5, "text, delimiter, [which], [any_case], [to_end]", "What comes before a part of a text.", |m, a| around(m, a, true)),
+    f("TEXTAFTER", "srssse", 2, 6, "text, delimiter, [which], [any_case], [to_end], [if_not_found]", "What comes after a part of a text.", |m, a| around(m, a, false)),
+    f("TEXTBEFORE", "srssse", 2, 6, "text, delimiter, [which], [any_case], [to_end], [if_not_found]", "What comes before a part of a text.", |m, a| around(m, a, true)),
     f("TEXTJOIN", "ss*r", 3, 252, "delimiter, ignore_empty, text1, …", "Puts texts together, with something between them.", |m, a| {
-        let (between, no_empty) = (m.text(a, 0)?, m.flag(a, 1)?);
+        let (between, no_empty) = (m.text(a, 0)?, m.flag_if(a, 1, true)?);
         let mut result = String::new();
         let mut is_first = true;
         for value in m.all_values(&a[2..])? {
@@ -242,11 +243,12 @@ fn fixed(x: f64, places: i64, has_commas: bool) -> Result<String, Error> {
     if places > 127 {
         return Err(Error::Value);
     }
-    let rounded = super::math::round(x, places.max(-300) as i32);
-    let digits = format!("{:.*}", places.max(0) as usize, rounded.abs());
+    let mut decimal = Decimal::new(x.abs());
+    decimal.round(places.max(-300) as i32);
+    let digits = decimal.fixed(places.max(0) as i32);
     let (whole, rest) = digits.split_once('.').unwrap_or((&digits, ""));
     let mut result = String::new();
-    if rounded < 0.0 {
+    if x < 0.0 && !decimal.is_zero() {
         result.push('-');
     }
     for (i, c) in whole.chars().enumerate() {
@@ -263,39 +265,67 @@ fn fixed(x: f64, places: i64, has_commas: bool) -> Result<String, Error> {
 }
 
 fn around(m: &mut Machine, args: &[Arg], is_before: bool) -> Answer {
-    let (all, wanted) = (m.text(args, 0)?, m.text(args, 1)?);
-    let which = m.whole_or(args, 2, 1)?;
+    let all = m.text(args, 0)?;
+    let mut wanted = Vec::new();
+    for value in m.all_values(&args[1..2])? {
+        wanted.push(to_text(&value)?);
+    }
+    let which = m.whole_if(args, 2, 1)?;
     let any_case = m.flag_or(args, 3, false)?;
     let to_end = m.flag_or(args, 4, false)?;
     if which == 0 {
         return Err(Error::Value);
     }
-    let (hay, needle) = if any_case { (all.to_lowercase(), wanted.to_lowercase()) } else { (all.to_string(), wanted.to_string()) };
-    let mut places: Vec<(usize, usize)> = if needle.is_empty() { vec![(0, 0)] } else { hay.match_indices(&needle).map(|f| (f.0, needle.len())).collect() };
+    let mut places = if wanted.iter().all(|w| w.is_empty()) { vec![(0, 0)] } else { places_of(&all, &wanted, any_case) };
     if to_end {
-        places.push((hay.len(), 0));
+        places.push((all.len(), 0));
     }
     let i = if which > 0 { which - 1 } else { places.len() as i64 + which };
-    let (at, length) = usize::try_from(i).ok().and_then(|i| places.get(i).copied()).ok_or(Error::NA)?;
-    let result = if is_before { all.get(..at) } else { all.get(at + length..) };
-    result.map_or(Err(Error::Value), text)
+    match usize::try_from(i).ok().and_then(|i| places.get(i).copied()) {
+        Some((at, length)) => text(if is_before { &all[..at] } else { &all[at + length..] }),
+        None if is_given(args, 5) => Ok(Arg::Value(m.value(args, 5))),
+        None => Err(Error::NA),
+    }
+}
+
+/// How much of a text is another one, if it starts with that.
+fn start_of(all: &str, wanted: &str, any_case: bool) -> Option<usize> {
+    if !any_case {
+        return if all.starts_with(wanted) { Some(wanted.len()) } else { None };
+    }
+    let mut rest = all.chars();
+    for c in wanted.chars() {
+        let own = rest.next()?;
+        if own != c && !own.to_lowercase().eq(c.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(all.len() - rest.as_str().len())
+}
+
+/// Where a text has any of some others, whichever comes first, and how much of it each is.
+fn places_of(all: &str, wanted: &[Rc<String>], any_case: bool) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut next = 0;
+    for (i, _) in all.char_indices() {
+        if i < next {
+            continue;
+        }
+        if let Some(length) = wanted.iter().filter(|w| !w.is_empty()).find_map(|w| start_of(&all[i..], w, any_case)) {
+            found.push((i, length));
+            next = i + length;
+        }
+    }
+    found
 }
 
 /// Cuts at whichever of the texts comes first.
 fn cut<'a>(all: &'a str, at: &[Rc<String>], any_case: bool) -> Vec<&'a str> {
-    let hay = if any_case && all.to_lowercase().len() == all.len() { all.to_lowercase() } else { all.to_string() };
     let mut parts = Vec::new();
-    let (mut start, mut i) = (0, 0);
-    while i < hay.len() {
-        let found = at.iter().find(|d| !d.is_empty() && hay.is_char_boundary(i) && hay[i..].starts_with(&***d));
-        match found {
-            Some(found) => {
-                parts.push(&all[start..i]);
-                i += found.len();
-                start = i;
-            }
-            None => i += 1,
-        }
+    let mut start = 0;
+    for (i, length) in places_of(all, at, any_case) {
+        parts.push(&all[start..i]);
+        start = i + length;
     }
     parts.push(&all[start..]);
     parts
@@ -305,14 +335,13 @@ fn split(m: &mut Machine, args: &[Arg]) -> Answer {
     let all = m.text(args, 0)?;
     let no_empty = m.flag_or(args, 3, false)?;
     let any_case = m.number_or(args, 4, 0.0)? != 0.0;
-    let pad = if args.len() > 5 { m.value(args, 5) } else { Value::Error(Error::NA) };
+    let pad = if is_given(args, 5) { m.value(args, 5) } else { Value::Error(Error::NA) };
     let mut signs: Vec<Vec<Rc<String>>> = Vec::new();
     for i in 1..3 {
         let mut own = Vec::new();
         if let Some(arg) = args.get(i).filter(|a| **a != Arg::Missing) {
             for value in &m.table(arg)?.data {
-                let sign = to_text(value)?;
-                own.push(if any_case { Rc::new(sign.to_lowercase()) } else { sign });
+                own.push(to_text(value)?);
             }
             if own.iter().any(|s| s.is_empty()) && !m.is_blocked() {
                 return Err(Error::Value);

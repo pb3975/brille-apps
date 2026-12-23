@@ -36,6 +36,11 @@ const DEEPEST: u32 = 16;
 /// How often one formula may work out names. Only those with random numbers in them count more than once.
 const MOST_NAMES: u32 = 10_000;
 
+/// Whether an argument is there, and not left empty between two commas.
+pub fn is_given(args: &[Arg], i: usize) -> bool {
+    args.get(i).is_some_and(|a| *a != Arg::Missing)
+}
+
 /// What an exact search looks for.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Wanted {
@@ -271,6 +276,19 @@ impl<'a> Machine<'a> {
 
     pub fn whole_or(&mut self, args: &[Arg], i: usize, usual: i64) -> Result<i64, Error> {
         if i < args.len() { self.whole(args, i) } else { Ok(usual) }
+    }
+
+    /// The same for the newer functions, where an empty argument, as in `SORT(A1:A9,,-1)`, is the usual one too.
+    pub fn whole_if(&mut self, args: &[Arg], i: usize, usual: i64) -> Result<i64, Error> {
+        if is_given(args, i) { self.whole(args, i) } else { Ok(usual) }
+    }
+
+    pub fn number_if(&mut self, args: &[Arg], i: usize, usual: f64) -> Result<f64, Error> {
+        if is_given(args, i) { self.number(args, i) } else { Ok(usual) }
+    }
+
+    pub fn flag_if(&mut self, args: &[Arg], i: usize, usual: bool) -> Result<bool, Error> {
+        if is_given(args, i) { self.flag(args, i) } else { Ok(usual) }
     }
 
     pub fn text(&mut self, args: &[Arg], i: usize) -> Result<Rc<String>, Error> {
@@ -637,6 +655,10 @@ impl<'a> Machine<'a> {
         }
         match (function.run)(self, args) {
             Ok(Arg::Value(Value::Number(n))) if !n.is_finite() => Arg::Value(Value::Error(Error::Num)),
+            Ok(Arg::Array(array)) if array.data.iter().any(is_endless) => {
+                let data = array.data.iter().map(|v| if is_endless(v) { Value::Error(Error::Num) } else { v.clone() }).collect();
+                Arg::Array(Rc::new(Array { rows: array.rows, cols: array.cols, data }))
+            }
             // Only `OFFSET` and `INDIRECT` are volatile and give cells.
             Ok(Arg::Area(sheet, area)) if function.is_volatile => {
                 self.cache.sought.push((sheet, area));
@@ -651,7 +673,8 @@ impl<'a> Machine<'a> {
         let mut tables: Vec<Option<Rc<Array>>> = Vec::new();
         let (mut rows, mut cols) = (1, 1);
         for (i, arg) in args.iter().enumerate() {
-            if function.takes_one(i) && self.is_many(arg) {
+            // What `CHOOSE` has to give for several numbers is spread over them, so that it can put columns together.
+            if (function.takes_one(i) || function.name == "CHOOSE") && self.is_many(arg) {
                 match self.table(arg) {
                     Ok(table) => {
                         rows = rows.max(table.rows);
@@ -775,6 +798,11 @@ pub fn spread(table: &Array, row: u32, col: u32) -> &Value {
     let row = if table.rows == 1 { 0 } else { row };
     let col = if table.cols == 1 { 0 } else { col };
     if row < table.rows && col < table.cols { table.at(row, col) } else { NOT_THERE }
+}
+
+/// Whether it is a number that no cell can have.
+fn is_endless(value: &Value) -> bool {
+    matches!(value, Value::Number(n) if !n.is_finite())
 }
 
 fn matches(key: &Wanted, value: &Value) -> bool {
@@ -965,7 +993,62 @@ pub fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
         }
         return a.len().cmp(&b.len());
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    // Accents only count if there is no other difference.
+    letters(a).cmp(letters(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+}
+
+/// What a small letter with an accent or the like is in order.
+fn unmarked(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ'
+        | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ỉ' | 'ị' => "i",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ'
+        | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' | 'ơ' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ụ' | 'ủ'
+        | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'ư' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        'ά' => "α",
+        'έ' => "ε",
+        'ή' => "η",
+        'ί' | 'ϊ' | 'ΐ' => "ι",
+        'ό' => "ο",
+        'ς' => "σ",
+        'ύ' | 'ϋ' | 'ΰ' => "υ",
+        'ώ' => "ω",
+        'ґ' => "г",
+        'ё' | 'ѐ' | 'є' => "е",
+        'ѝ' => "и",
+        'ї' => "і",
+        'ў' => "у",
+        _ => return None,
+    })
+}
+
+/// The small letters of a text without accents, by which it is put in order.
+pub fn letters(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(|c| c.to_lowercase()).flat_map(|c| match if c.is_ascii() { None } else { unmarked(c) } {
+        Some(letters) => letters.chars().chain(None),
+        None => "".chars().chain(Some(c)),
+    })
 }
 
 /// What `COUNTIF` and the like look for, such as `>5`, `a*` or 7.
@@ -1026,6 +1109,8 @@ impl Criterion {
             (Value::Empty, _) => value.is_empty() != is_not,
             (Value::Text(text), Value::Empty) if text.is_empty() => !is_not,
             (_, Value::Empty) => is_not,
+            // Errors have no order, but are different.
+            (Value::Error(a), Value::Error(b)) => (a == b) != is_not,
             (Value::Number(_), Value::Text(text)) if matches!(self.two, Two::Equal | Two::NotEqual) => {
                 let found = input::to_number(text).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
                 found != is_not

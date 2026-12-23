@@ -1,8 +1,12 @@
 //! Totals of the cells that meet conditions.
 
 use super::{Function, f};
-use crate::cell::{Area, Error, Value};
+use crate::cell::{Area, At, Error, Value};
 use crate::eval::{Answer, Arg, Criterion, Machine, number};
+use std::collections::HashMap;
+
+/// The most places that are looked at one by one, whether they have a cell or not.
+const MOST_PLACES: u64 = 4_000_000;
 
 pub static ALL: &'static [Function] = &[
     f("AVERAGEIF", "rer", 2, 3, "range, criteria, [average_range]", "The average of the cells that meet a condition.", |m, a| {
@@ -40,6 +44,63 @@ struct Found {
     sum: f64,
     least: f64,
     most: f64,
+}
+
+/// Which places of a rectangle meet all conditions so far.
+struct Hits {
+    cols: u64,
+    /// One for each place.
+    all: Vec<bool>,
+    /// In a rectangle too large for that, only the places with a cell are known, and the others are all the same.
+    some: HashMap<u64, bool>,
+    others: bool,
+    is_large: bool,
+}
+
+impl Hits {
+    fn new(rows: u32, cols: u32) -> Hits {
+        let size = rows as u64 * cols as u64;
+        let is_large = size > MOST_PLACES;
+        Hits { cols: cols as u64, all: vec![true; if is_large { 0 } else { size as usize }], some: HashMap::new(), others: true, is_large }
+    }
+
+    /// Adds a condition for the cells of an area.
+    fn narrow(&mut self, m: &mut Machine, sheet: u32, area: Area, criterion: &Criterion) {
+        let cols = self.cols;
+        let place = |at: At| (at.row - area.top) as u64 * cols + (at.col - area.left) as u64;
+        let is_empty_fine = criterion.finds_empty();
+        if self.is_large {
+            let mut own: HashMap<u64, bool> = HashMap::new();
+            m.each(sheet, area, |at, value| {
+                own.insert(place(at), criterion.finds(value));
+            });
+            for (place, hit) in self.some.iter_mut() {
+                *hit &= own.remove(place).unwrap_or(is_empty_fine);
+            }
+            for (place, hit) in own {
+                self.some.insert(place, hit && self.others);
+            }
+        } else {
+            let mut own = vec![is_empty_fine; self.all.len()];
+            m.each(sheet, area, |at, value| own[place(at) as usize] = criterion.finds(value));
+            for (hit, other) in self.all.iter_mut().zip(&own) {
+                *hit &= *other;
+            }
+        }
+        self.others &= is_empty_fine;
+    }
+
+    fn has(&self, row: u32, col: u32) -> bool {
+        let place = row as u64 * self.cols + col as u64;
+        if self.is_large { self.some.get(&place).copied().unwrap_or(self.others) } else { self.all[place as usize] }
+    }
+
+    /// How many there are among so many places, of which those outside of the rectangle are empty.
+    fn count(&self, places: u64) -> u64 {
+        let known = if self.is_large { self.some.len() } else { self.all.len() } as u64;
+        let hits = self.all.iter().chain(self.some.values()).filter(|h| **h).count() as u64;
+        hits + if self.others { places - known } else { 0 }
+    }
 }
 
 /// Goes through pairs of a range and a condition. The range of the numbers is made as large as the others if `is_loose`.
@@ -88,34 +149,16 @@ fn chosen(m: &mut Machine, pairs: &[Arg], numbers: Option<&Arg>, is_loose: bool)
         right: area.right.min(area.left + used_cols - 1),
         ..area
     };
-    let size = used_rows as usize * used_cols as usize;
-    let mut hits: Vec<bool> = Vec::new();
-    let mut finds_empty = true;
+    let mut hits = Hits::new(used_rows, used_cols);
     for (i, (sheet, area)) in ranges.iter().enumerate() {
         let value = m.value(pairs, i * 2 + 1);
-        let criterion = Criterion::read(&value);
-        let is_empty_fine = criterion.finds_empty();
-        finds_empty &= is_empty_fine;
-        let mut own = vec![is_empty_fine; size];
-        m.each(*sheet, part(*area), |at, value| {
-            own[((at.row - area.top) * used_cols + at.col - area.left) as usize] = criterion.finds(value);
-        });
-        if hits.is_empty() {
-            hits = own;
-        } else {
-            for (hit, other) in hits.iter_mut().zip(&own) {
-                *hit &= *other;
-            }
-        }
+        hits.narrow(m, *sheet, part(*area), &Criterion::read(&value));
     }
-    let mut found = Found { rows: hits.iter().filter(|h| **h).count() as u64, count: 0, sum: 0.0, least: f64::INFINITY, most: f64::NEG_INFINITY };
-    if finds_empty {
-        found.rows += first.1.count() - size as u64;
-    }
+    let mut found = Found { rows: hits.count(first.1.count()), count: 0, sum: 0.0, least: f64::INFINITY, most: f64::NEG_INFINITY };
     if let Some((sheet, area)) = wanted {
         let mut error = None;
         m.each(sheet, part(area), |at, value| {
-            if !hits[((at.row - area.top) * used_cols + at.col - area.left) as usize] {
+            if !hits.has(at.row - area.top, at.col - area.left) {
                 return;
             }
             match value {

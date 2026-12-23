@@ -138,6 +138,16 @@ fn operators_and_conversions() {
         ("1E+20&\"\"", "\"100000000000000000000\""),
         ("1E+21&\"\"", "\"1E+21\""),
         ("0.00001&\"\"", "\"0.00001\""),
+        ("123456789012345678&\"\"", "\"123456789012345000\""),
+        ("0.1234567890123456789=0.123456789012345", "TRUE"),
+        ("SUM({1234567890123456,-1234567890123450})", "0"),
+        ("(\"1234567890123456\"+0)&\"\"", "\"1234567890123450\""),
+        ("\"é\"<\"f\"", "TRUE"),
+        ("\"é\"=\"e\"", "FALSE"),
+        ("\"É\"=\"é\"", "TRUE"),
+        ("\"e\"<\"é\"", "TRUE"),
+        ("\"éa\"<\"eb\"", "TRUE"),
+        ("\"Straße\"<\"Strasz\"", "TRUE"),
         ("foo", "#NAME?"),
         ("FOO(1)", "#NAME?"),
         ("'Other page'!A1*2", "84"),
@@ -319,6 +329,24 @@ fn math() {
         ("AND(RAND()>=0,RAND()<1)", "TRUE"),
         ("AND(RANDBETWEEN(3,5)>=3,RANDBETWEEN(3,5)<=5)", "TRUE"),
         ("ROWS(RANDARRAY(3,2))", "3"),
+        ("COLUMNS(RANDARRAY(,3))", "3"),
+        ("AND(RANDARRAY(9,,5,,FALSE)<=5)", "#VALUE!"),
+        ("SEQUENCE(2,,5)", "\"5;6\""),
+        ("SEQUENCE(,3)", "\"1,2,3\""),
+        ("SEQUENCE(2,2,,10)", "\"1,11;21,31\""),
+        ("SEQUENCE(1,3,1E+308,1E+308)", "\"1E+308,#NUM!,#NUM!\""),
+        ("MMULT({1E+200},{1E+200,1})", "\"#NUM!,1E+200\""),
+        ("CEILING.MATH(5.5,,1)", "6"),
+        ("FLOOR.MATH(-5.5,,1)", "-5"),
+        ("ROMAN(499,0)", "\"CDXCIX\""),
+        ("ROMAN(499,1)", "\"LDVLIV\""),
+        ("ROMAN(499,2)", "\"XDIX\""),
+        ("ROMAN(499,3)", "\"VDIV\""),
+        ("ROMAN(499,4)", "\"ID\""),
+        ("ROMAN(499,TRUE)", "\"CDXCIX\""),
+        ("ROMAN(499,FALSE)", "\"ID\""),
+        ("ROMAN(1999,4)", "\"MIM\""),
+        ("ROMAN(499,5)", "#VALUE!"),
     ]);
 }
 
@@ -405,10 +433,24 @@ fn statistics() {
         ("CONFIDENCE.NORM(0.05,2.5,50)", "0.69295191217483919"),
         ("BINOM.DIST(6,10,0.5,FALSE)", "0.205078125"),
         ("BINOM.DIST(6,10,0.5,TRUE)", "0.828125"),
+        ("BINOM.DIST(500000,1000000,0.5,TRUE)", "0.5003989421806654"),
+        ("BINOM.DIST(499000,1000000,0.5,TRUE)", "0.0228041499326948"),
+        ("BINOM.DIST(10,1000000,0.00001,TRUE)", "0.5830397501940283"),
+        ("BINOM.DIST(999990,1000000,0.99999,TRUE)", "0.5420709110761774"),
+        ("BINOM.DIST(700000,1000000,0.5,TRUE)=1", "TRUE"),
+        ("BINOM.DIST(20,20,0.3,TRUE)=1", "TRUE"),
+        ("BINOM.DIST(5,10,0,TRUE)", "1"),
+        ("BINOM.DIST(5,10,1,TRUE)", "0"),
         ("POISSON.DIST(2,5,TRUE)", "0.12465201948308113"),
         ("POISSON.DIST(2,5,FALSE)", "0.084224337488568321"),
         ("EXPON.DIST(0.2,10,TRUE)", "0.8646647167633873"),
         ("FREQUENCY({79,85,78,85,50,81,95,88,97},{70,79,89})", "\"1;2;4;2\""),
+        ("FREQUENCY({1,2,3,3},{3,1,3})", "\"3;1;0;0\""),
+        ("TREND({1;3;5})", "\"1;3;5\""),
+        ("TREND({1;3;5},,4)", "7"),
+        ("TREND({1;3;5},{2;3;4},{5;6})", "\"7;9\""),
+        ("TREND({2;4;6},{1;2;3},5,TRUE)", "10"),
+        ("TREND({1;2;4},,1,FALSE)", "1.21428571428571"),
     ]);
 }
 
@@ -429,6 +471,8 @@ fn conditions() {
         ("COUNTIF(E2:E7,\">=2024-03-05\")", "4"),
         ("COUNTIF(A10:D10,TRUE)", "1"),
         ("COUNTIF(A10:D10,\"#N/A\")", "1"),
+        ("COUNTIF(A10:D10,\"#DIV/0!\")", "0"),
+        ("COUNTIF(A10:D10,\"<>#N/A\")", "3"),
         ("COUNTIF(H:H,\"\")", "1048576"),
         ("COUNTIF(D:D,\"North\")", "2"),
         ("COUNTIFS(D2:D7,\"North\",C2:C7,\">100\")", "1"),
@@ -555,6 +599,24 @@ fn text() {
         ("TEXTAFTER(\"Red Riding Hood\",\" \")", "\"Riding Hood\""),
         ("TEXTAFTER(\"Red\",\"x\")", "#N/A"),
         ("TEXTSPLIT(\"a,b;c\",\",\",\";\")", "\"a,b;c,#N/A\""),
+        ("TEXTSPLIT(\"aXbxc\",\"x\",,,1)", "\"a,b,c\""),
+        ("TEXTSPLIT(\"İx1X2\",\"x\",,,1)", "\"İ,1,2\""),
+        ("TEXTBEFORE(\"a-b|c\",{\"|\",\"-\"})", "\"a\""),
+        ("TEXTAFTER(\"a-b|c\",{\"|\",\"-\"},-1)", "\"c\""),
+        ("TEXTAFTER(\"a-b\",\"-\",,,,\"none\")", "\"b\""),
+        ("TEXTAFTER(\"a-b\",\"+\",,,,\"none\")", "\"none\""),
+        ("TEXTBEFORE(\"a-b\",\"+\",,,1)", "\"a-b\""),
+        ("TEXTBEFORE(\"İaXb\",\"x\",,1)", "\"İa\""),
+        ("TEXTJOIN(\"-\",,\"a\",\"\",\"b\")", "\"a-b\""),
+        ("TEXTJOIN(\"-\",FALSE,\"a\",\"\",\"b\")", "\"a--b\""),
+        ("FIXED(0.1,20)", "\"0.10000000000000000000\""),
+        ("FIXED(1/3,18)", "\"0.333333333333333000\""),
+        ("FIXED(-0.001,2)", "\"0.00\""),
+        ("DOLLAR(1E+17/3,2)", "\"$33,333,333,333,333,300.00\""),
+        ("TEXT(1/3,\"General\")", "\"0.333333333\""),
+        ("TEXT(-1/3,\"General\")", "\"-0.333333333\""),
+        ("TEXT(-1234567.891,\"General\")", "\"-1234567.891\""),
+        ("TEXT(-1/3,\"@\")", "\"-0.333333333\""),
     ]);
 }
 
@@ -618,6 +680,12 @@ fn dates_and_times() {
         ("WORKDAY(DATE(2024,5,20),-1)", "45429"),
         ("WORKDAY.INTL(DATE(2012,1,1),30,17)", "40944"),
         ("WORKDAY.INTL(DATE(2012,1,1),90,11)", "41013"),
+        ("YEARFRAC(DATE(1986,2,28),DATE(1986,3,31))", "0.0861111111111111"),
+        ("YEARFRAC(DATE(1986,2,28),DATE(1987,2,28))", "1"),
+        ("YEARFRAC(DATE(1986,1,30),DATE(1986,3,31))", "0.166666666666667"),
+        ("DAYS360(DATE(1986,2,28),DATE(1986,3,31))", "30"),
+        ("TIMEVALUE(\"3 pm\")", "0.625"),
+        ("TIMEVALUE(\"3pm\")", "#VALUE!"),
     ]);
 }
 
@@ -704,6 +772,37 @@ fn lookups() {
         ("TOCOL({1,2;3,4})", "\"1;2;3;4\""),
         ("TOROW({1,2;3,4},0,TRUE)", "\"1,3,2,4\""),
         ("HYPERLINK(\"https://example.org\",\"Here\")", "\"Here\""),
+        ("TAKE(A2:C7,,1)", "\"Apple;Banana;Cherry;Date;Elderberry;apple\""),
+        ("TAKE(A2:C7,1,)", "\"Apple,0.5,120\""),
+        ("SORT({1;3;2},,-1)", "\"3;2;1\""),
+        ("SORT({2,\"b\";1,\"b\";3,\"a\"},{2,1})", "\"3,a;1,b;2,b\""),
+        ("SORT({2,\"b\";1,\"b\";3,\"a\"},{2,1},{1,-1})", "\"3,a;2,b;1,b\""),
+        ("SORT({2,\"b\";1,\"b\";3,\"a\"},{2,1},-1)", "\"2,b;1,b;3,a\""),
+        ("SORT({1,2;3,4},{1,2},{1,1,1})", "#VALUE!"),
+        ("SORT({\"zoo\";\"élan\";\"fox\"})", "\"élan;fox;zoo\""),
+        ("SORTBY({1;2;3},{5;4;6},,{1;1;1})", "\"2;1;3\""),
+        ("XLOOKUP(\"pear\",A2:A7,B2:B7,,,)", "#N/A"),
+        ("XLOOKUP(\"APPLE\",A2:A7,B2:B7,,0,)", "0.5"),
+        ("XMATCH(\"apple\",A2:A7,,)", "1"),
+        ("ADDRESS(2,3,,TRUE)", "\"$C$2\""),
+        ("ADDRESS(2,3,4,,\"Data\")", "\"Data!C2\""),
+        ("ADDRESS(2,3,1,TRUE,\"R2D2\")", "\"'R2D2'!$C$2\""),
+        ("VLOOKUP(0.25,CHOOSE({1,2},B2:B7,A2:A7),2,FALSE)", "\"Banana\""),
+        ("CHOOSE({2,1},C2:C3,A2:A3)", "\"Apple,120;Banana,200\""),
+        ("INDIRECT(\"R2C1\",FALSE)", "\"Apple\""),
+        ("INDIRECT(\"r[-18]c[-7]\",FALSE)", "\"Apple\""),
+        ("SUM(INDIRECT(\"R12C1:R[-8]C3\",FALSE))", "7"),
+        ("SUM(INDIRECT(\"R12\",FALSE))", "41"),
+        ("ROWS(INDIRECT(\"C1:C2\",FALSE))", "1048576"),
+        ("INDIRECT(\"'Other page'!R1C1\",FALSE)", "42"),
+        ("ROW(INDIRECT(\"RC\",FALSE))", "20"),
+        ("INDIRECT(\"A2\",FALSE)", "#REF!"),
+        ("INDIRECT(\"R[-20]C1\",FALSE)", "#REF!"),
+        ("INDIRECT(\"R0C1\",FALSE)", "#REF!"),
+        ("INDIRECT(\"R2C1\")", "#REF!"),
+        ("SUMPRODUCT((A:A=\"Apple\")*('Other page'!A:A=\"\"))", "2"),
+        ("ROWS('Other page'!A:A&\"\")", "1"),
+        ("SUM((1:1<>\"\")*(2:2<>\"\"))", "5"),
         ("FORMULATEXT(A1)", "#N/A"),
     ]);
 }
@@ -785,7 +884,34 @@ fn finance() {
         ("PDURATION(0.025,2000,2200)", "3.85986616262"),
         ("ISPMT(0.1/12,1,36,8000000)", "-64814.8148148148"),
         ("FVSCHEDULE(1,{0.09,0.11,0.1})", "1.33089"),
+        ("RATE(10,0,-1000,2000)", "0.07177346253629324"),
+        ("RATE(300,-500,50000)", "0.00939517001649173"),
+        ("RATE(5,-300,1000,0,1)", "0.2567933694012544"),
+        ("RATE(12,-10,1000,-1100)", "0.017558880724082272"),
+        ("RATE(24,100,-3000,500)", "-0.002327155425789999"),
+        ("RATE(120,-1000,60000)", "0.013220013223227384"),
+        ("ROUND(RATE(4,-250,1000),9)", "0"),
+        ("RATE(10,100,1000)", "#NUM!"),
     ]);
+}
+
+/// The largest rectangle that a sheet has, with only two cells in it.
+#[test]
+fn conditions_on_cells_that_are_far_apart() {
+    let mut book = Book::new();
+    book.sheet(0).set_value(At::new(0, 0), Value::Number(5.0));
+    book.sheet(0).set_value(At::new(1_048_575, 16_383), Value::Number(7.0));
+    for (text, wanted) in [
+        ("COUNTIF(A1:XFD1048576,\">4\")", 2.0),
+        ("COUNTIF(A1:XFD1048576,\"\")", 17_179_869_182.0),
+        ("COUNTIFS(A:XFD,\">4\",A:XFD,\"<6\")", 1.0),
+        ("COUNTIFS(A:XFD,\"\",A:XFD,\"<>5\")", 17_179_869_182.0),
+        ("SUMIF(A:XFD,\">5\")", 7.0),
+        ("SUMIFS(A1:XFD1048576,A1:XFD1048576,\"<>7\")", 5.0),
+        ("AVERAGEIF(A:XFD,\"<>\")", 6.0),
+    ] {
+        assert_eq!(run(&book, text), Value::Number(wanted), "{text}");
+    }
 }
 
 #[test]
@@ -848,9 +974,12 @@ fn odd_arguments() {
                     let mut seed = 1;
                     let mut machine = Machine::new(&book, &mut cache, &mut seed, 45_000.0);
                     let result = machine.run(&formula, book.sheets[0].id, host);
-                    if let Arg::Value(Value::Number(n)) = &result {
-                        assert!(n.is_finite(), "{text}");
-                    }
+                    let is_fine = |value: &Value| !matches!(value, Value::Number(n) if !n.is_finite());
+                    assert!(match &result {
+                        Arg::Value(value) => is_fine(value),
+                        Arg::Array(table) => table.data.iter().all(is_fine),
+                        _ => true,
+                    }, "{text}");
                     assert!(!matches!(result, Arg::Value(Value::Error(Error::Circle))));
                 }
             }

@@ -2,7 +2,9 @@
 
 use super::{Function, f};
 use crate::cell::{Error, Value};
-use crate::eval::{Answer, Arg, Machine, down, number, to_number};
+use crate::eval::{Answer, Arg, Machine, down, is_given, number, to_number};
+use crate::formula::Array;
+use std::rc::Rc;
 
 pub static ALL: &'static [Function] = &[
     f("AVEDEV", "*r", 1, 255, "number1, [number2], …", "How far numbers are from their average, on average.", |m, a| {
@@ -29,11 +31,8 @@ pub static ALL: &'static [Function] = &[
         if k < 0 || k > n || !(0.0..=1.0).contains(&p) || n > 1_000_000 {
             return Err(Error::Num);
         }
-        let mut sum = 0.0;
-        for i in (if is_total { 0 } else { k })..k + 1 {
-            sum += binomial(i, n, p);
-        }
-        number(sum.min(1.0))
+        let ratio = |i: i64| (n - i + 1) as f64 / i as f64 * (p / (1.0 - p));
+        number(if is_total { chances(k, n as f64 * p, n, |i| binomial(i, n, p), ratio) } else { binomial(k, n, p) })
     }),
     f("CONFIDENCE.NORM", "sss", 3, 3, "alpha, deviation, size", "How far from the average the true one can be.", |m, a| {
         let (alpha, deviation, size) = (m.number(a, 0)?, m.number(a, 1)?, m.whole(a, 2)?);
@@ -109,7 +108,7 @@ pub static ALL: &'static [Function] = &[
         order.sort_by(|x, y| limits[*x].total_cmp(&limits[*y]));
         let mut counts = vec![0u32; limits.len() + 1];
         for n in data {
-            let place = order.iter().find(|i| n <= limits[**i]).copied().unwrap_or(limits.len());
+            let place = order.get(order.partition_point(|i| limits[*i] < n)).copied().unwrap_or(limits.len());
             counts[place] += 1;
         }
         down(counts.iter().map(|c| Value::Number(*c as f64)).collect())
@@ -198,17 +197,7 @@ pub static ALL: &'static [Function] = &[
         if k < 0 || mean < 0.0 || k > 1_000_000 {
             return Err(Error::Num);
         }
-        let mut sum = 0.0;
-        let (mut log, step) = (-mean, mean.ln());
-        for i in 0..k + 1 {
-            if i > 0 {
-                log += step - (i as f64).ln();
-            }
-            if is_total || i == k {
-                sum += if mean == 0.0 { (i == 0) as u8 as f64 } else { log.exp() };
-            }
-        }
-        number(sum)
+        number(if is_total { chances(k, mean, i64::MAX, |i| poisson(i, mean), |i| mean / i as f64) } else { poisson(k, mean) })
     }),
     f("QUARTILE", "rs", 2, 2, "array, quarter", "The value below which so many quarters are.", |m, a| ordered(m, a, 17)),
     f("QUARTILE.EXC", "rs", 2, 2, "array, quarter", "The same, without 0 and 4.", |m, a| ordered(m, a, 19)),
@@ -250,18 +239,7 @@ pub static ALL: &'static [Function] = &[
         }
         number(((line.yy - line.xy * line.xy / line.xx).max(0.0) / (line.count - 2.0)).sqrt())
     }),
-    f("TREND", "rrr", 2, 3, "known_y, known_x, [new_x]", "Where a line through points is at each x.", |m, a| {
-        let line = Line::new(m, a, 1, 0)?;
-        if line.xx == 0.0 {
-            return Err(Error::Div0);
-        }
-        let new = if a.len() > 2 { &a[2] } else { &a[1] };
-        let slope = line.xy / line.xx;
-        Ok(m.each_value(new, |value| match to_number(value) {
-            Ok(x) => Value::Number(line.y + slope * (x - line.x)),
-            Err(error) => Value::Error(error),
-        }))
-    }),
+    f("TREND", "rrrs", 1, 4, "known_y, [known_x], [new_x], [free_start]", "Where a line through points is at each x.", trend),
     f("TRIMMEAN", "rs", 2, 2, "array, part", "The average without a part of the highest and lowest.", |m, a| {
         let mut numbers = m.all_numbers(&a[..1])?;
         let part = m.number(a, 1)?;
@@ -516,6 +494,29 @@ fn forecast(m: &mut Machine, args: &[Arg]) -> Answer {
     if line.xx == 0.0 { Err(Error::Div0) } else { number(line.y + line.xy / line.xx * (x - line.x)) }
 }
 
+fn trend(m: &mut Machine, args: &[Arg]) -> Answer {
+    let y = m.table(&args[0])?;
+    // Without any x they count 1, 2, 3 and so on.
+    let x = if is_given(args, 1) {
+        args[1].clone()
+    } else {
+        let data = (0..y.data.len()).map(|i| Value::Number(i as f64 + 1.0)).collect();
+        Arg::Array(Rc::new(Array { rows: y.rows, cols: y.cols, data }))
+    };
+    let line = Line::new(m, &[x.clone(), Arg::Array(y)], 0, 1)?;
+    let is_free = m.flag_if(args, 3, true)?;
+    // A line that has to go through 0 has another slope.
+    let (x0, y0) = if is_free { (line.x, line.y) } else { (0.0, 0.0) };
+    let (xx, xy) = if is_free { (line.xx, line.xy) } else { (line.xx + line.count * line.x * line.x, line.xy + line.count * line.x * line.y) };
+    if xx == 0.0 {
+        return Err(Error::Div0);
+    }
+    Ok(m.each_value(if is_given(args, 2) { &args[2] } else { &x }, |value| match to_number(value) {
+        Ok(x) => Value::Number(y0 + xy / xx * (x - x0)),
+        Err(error) => Value::Error(error),
+    }))
+}
+
 fn binomial(k: i64, n: i64, p: f64) -> f64 {
     if p == 0.0 || p == 1.0 {
         return if (p == 0.0 && k == 0) || (p == 1.0 && k == n) { 1.0 } else { 0.0 };
@@ -524,11 +525,73 @@ fn binomial(k: i64, n: i64, p: f64) -> f64 {
     if ways < 1.0e200 && n < 500 {
         return ways * p.powi(k as i32) * (1.0 - p).powi((n - k) as i32);
     }
-    let mut log = k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln();
-    for i in 1..k.min(n - k) + 1 {
-        log += ((n - k.min(n - k) + i) as f64 / i as f64).ln();
+    let (x, y, all) = (k as f64, (n - k) as f64, n as f64);
+    if k == 0 || k == n {
+        return (x * p.ln() + y * (-p).ln_1p()).exp();
     }
-    log.exp()
+    // By Loader's formula, since the logarithms of so many factors would add up to too large an error.
+    let log = beyond_stirling(n) - beyond_stirling(k) - beyond_stirling(n - k) - apart(x, all * p) - apart(y, all * (1.0 - p));
+    log.exp() * (all / (2.0 * std::f64::consts::PI * x * y)).sqrt()
+}
+
+fn poisson(k: i64, mean: f64) -> f64 {
+    if k == 0 || mean == 0.0 {
+        return if k == 0 { (-mean).exp() } else { 0.0 };
+    }
+    let x = k as f64;
+    (-beyond_stirling(k) - apart(x, mean)).exp() / (2.0 * std::f64::consts::PI * x).sqrt()
+}
+
+/// How much larger the logarithm of `n!` is than Stirling's formula says.
+fn beyond_stirling(n: i64) -> f64 {
+    let x = n as f64;
+    if n < 16 {
+        let factorial: f64 = (1..n + 1).map(|i| i as f64).product();
+        return factorial.ln() - (x + 0.5) * x.ln() + x - 0.5 * (2.0 * std::f64::consts::PI).ln();
+    }
+    let part = 1.0 / (x * x);
+    (1.0 / 12.0 - (1.0 / 360.0 - (1.0 / 1260.0 - part / 1680.0) * part) * part) / x
+}
+
+/// `x ln(x / y) + y - x`, also if they are so near to each other that most digits would be lost.
+fn apart(x: f64, y: f64) -> f64 {
+    if (x - y).abs() > 0.1 * (x + y) {
+        return x * (x / y).ln() + y - x;
+    }
+    let part = (x - y) / (x + y);
+    let mut sum = (x - y) * part;
+    let mut term = 2.0 * x * part;
+    for i in 1..100 {
+        term *= part * part;
+        let next = sum + term / (2 * i + 1) as f64;
+        if next == sum {
+            break;
+        }
+        sum = next;
+    }
+    sum
+}
+
+/// The chances of all numbers up to k together. `chance` is that of one number, and `ratio` how much likelier it is than
+/// the one before it. `last` is the largest number there is.
+///
+/// Below the mean it adds those from k down, and otherwise takes those above k from 1, so that they only get smaller.
+fn chances(k: i64, mean: f64, last: i64, chance: impl Fn(i64) -> f64, ratio: impl Fn(i64) -> f64) -> f64 {
+    let is_low = (k as f64) < mean;
+    let mut i = if is_low { k } else { k + 1 };
+    let mut one = if i > last { 0.0 } else { chance(i) };
+    let mut sum = one;
+    while one > sum * 1.0e-18 && i > 0 && i < last {
+        if is_low {
+            one /= ratio(i);
+            i -= 1;
+        } else {
+            i += 1;
+            one *= ratio(i);
+        }
+        sum += one;
+    }
+    if is_low { sum } else { 1.0 - sum }
 }
 
 // ---- The normal distribution

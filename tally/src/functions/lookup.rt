@@ -2,15 +2,15 @@
 
 use super::{Function, f, volatile};
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, column_name};
-use crate::eval::{Answer, Arg, MOST, Machine, compare, down, fits, number, text};
+use crate::eval::{Answer, Arg, MOST, Machine, compare, down, fits, is_given, number, text};
 use crate::formula::{Array, HERE, Sheets, Written, quoted};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
 pub static ALL: &'static [Function] = &[
     f("ADDRESS", "sssss", 2, 5, "row, column, [fixed], [a1], [sheet]", "The name of a cell as text.", |m, a| {
-        let (row, col, fixed) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole_or(a, 2, 1)?);
-        let is_a1 = m.flag_or(a, 3, true)?;
+        let (row, col, fixed) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole_if(a, 2, 1)?);
+        let is_a1 = m.flag_if(a, 3, true)?;
         if row < 1 || row > ROWS as i64 || col < 1 || col > COLUMNS as i64 || !(1..=4).contains(&fixed) {
             return Err(Error::Value);
         }
@@ -65,7 +65,7 @@ pub static ALL: &'static [Function] = &[
             }
         }
         if keep.is_empty() {
-            return if a.len() > 2 { Ok(Arg::Value(m.value(a, 2))) } else { Err(Error::Calc) };
+            return if is_given(a, 2) { Ok(Arg::Value(m.value(a, 2))) } else { Err(Error::Calc) };
         }
         lines(&table, &keep, is_rows)
     }),
@@ -118,9 +118,7 @@ pub static ALL: &'static [Function] = &[
     }),
     volatile(f("INDIRECT", "ss", 1, 2, "text, [a1]", "The cells that a text names.", |m, a| {
         let written = m.text(a, 0)?;
-        if !m.flag_or(a, 1, true)? {
-            return Err(Error::Ref);
-        }
+        let is_a1 = m.flag_or(a, 1, true)?;
         let book = m.book;
         if let Some(name) = book.name(written.trim(), m.sheet) {
             let formula = name.formula.clone();
@@ -129,13 +127,12 @@ pub static ALL: &'static [Function] = &[
                 None => Err(Error::Ref),
             };
         }
-        let found = Written::read(written.trim()).ok_or(Error::Ref)?;
+        let found = if is_a1 { Written::read(written.trim()) } else { Written::read_numbered(written.trim(), m.host) }.ok_or(Error::Ref)?;
         let sheet = match &found.sheet {
             Some(name) => book.sheet_named(name).ok_or(Error::Ref)?,
             None => m.sheet,
         };
-        let to = found.to.map_or(found.from.0, |to| to.0);
-        Ok(Arg::Area(sheet, Area::between(found.from.0, to)))
+        Ok(Arg::Area(sheet, found.area()))
     })),
     f("LOOKUP", "srr", 2, 3, "value, lookup_range, [result_range]", "Finds the nearest value below in an ordered range.", |m, a| {
         let wanted = m.value(a, 0);
@@ -214,16 +211,24 @@ pub static ALL: &'static [Function] = &[
         Arg::Value(Value::Error(error)) => Err(*error),
         _ => number(1.0),
     }),
-    f("SORT", "rsss", 1, 4, "array, [column], [order], [by_column]", "A table in order. An order of -1 is from high to low.", |m, a| {
+    f("SORT", "rrrs", 1, 4, "array, [column], [order], [by_column]", "A table in order. An order of -1 is from high to low.", |m, a| {
         let table = m.table(&a[0])?;
-        let (key, order, is_across) = (m.whole_or(a, 1, 1)?, m.whole_or(a, 2, 1)?, m.flag_or(a, 3, false)?);
-        let (count, keys) = if is_across { (table.cols, table.rows) } else { (table.rows, table.cols) };
-        if key < 1 || key > keys as i64 || order.abs() != 1 {
+        let (columns, orders, is_across) = (whole_list(m, a, 1)?, whole_list(m, a, 2)?, m.flag_or(a, 3, false)?);
+        let (count, most) = if is_across { (table.cols, table.rows) } else { (table.rows, table.cols) };
+        // One order counts for all columns.
+        if orders.len() != 1 && orders.len() != columns.len() {
             return Err(Error::Value);
         }
-        let key = key as u32 - 1;
-        let values: Vec<Value> = (0..count).map(|i| if is_across { table.at(key, i) } else { table.at(i, key) }.clone()).collect();
-        lines(&table, &in_order(count, &[(values, order < 0)]), !is_across)
+        let mut keys = Vec::new();
+        for (key, order) in columns.iter().zip(orders.iter().cycle()) {
+            if *key < 1 || *key > most as i64 || order.abs() != 1 {
+                return Err(Error::Value);
+            }
+            let key = *key as u32 - 1;
+            let values: Vec<Value> = (0..count).map(|i| if is_across { table.at(key, i) } else { table.at(i, key) }.clone()).collect();
+            keys.push((values, *order < 0));
+        }
+        lines(&table, &in_order(count, &keys), !is_across)
     }),
     f("SORTBY", "r*rs", 2, 253, "array, by1, [order1], …", "A table in the order of other values.", |m, a| {
         let table = m.table(&a[0])?;
@@ -231,7 +236,7 @@ pub static ALL: &'static [Function] = &[
         let mut is_rows = true;
         for (i, pair) in a[1..].chunks(2).enumerate() {
             let by = m.table(&pair[0])?;
-            let order = if pair.len() > 1 { m.whole(pair, 1)? } else { 1 };
+            let order = m.whole_if(pair, 1, 1)?;
             let own = by.cols == 1 && by.rows == table.rows;
             if (!own && !(by.rows == 1 && by.cols == table.cols)) || (i > 0 && own != is_rows) || order.abs() != 1 {
                 return Err(Error::Value);
@@ -248,8 +253,8 @@ pub static ALL: &'static [Function] = &[
             let count = n.abs().min(all as i64) as u32;
             (if n < 0 { all - count } else { 0 }, count)
         };
-        let rows = if a[1] == Arg::Missing { (0, table.rows) } else { part(m.whole(a, 1)?, table.rows) };
-        let cols = if a.len() > 2 { part(m.whole(a, 2)?, table.cols) } else { (0, table.cols) };
+        let rows = if is_given(a, 1) { part(m.whole(a, 1)?, table.rows) } else { (0, table.rows) };
+        let cols = if is_given(a, 2) { part(m.whole(a, 2)?, table.cols) } else { (0, table.cols) };
         cut(&table, rows, cols)
     }),
     f("TOCOL", "rss", 1, 3, "array, [ignore], [by_column]", "A table as one column.", |m, a| {
@@ -304,13 +309,13 @@ pub static ALL: &'static [Function] = &[
         }
         let is_down = cols == 1;
         let line = Line::new(m, &a[1], is_down, 0)?;
-        let (matching, searching) = (m.whole_or(a, 4, 0)?, m.whole_or(a, 5, 1)?);
+        let (matching, searching) = (m.whole_or(a, 4, 0)?, m.whole_if(a, 5, 1)?);
         let found = search(m, &line, &wanted, matching, searching)?;
         if m.is_blocked() {
             return number(0.0);
         }
         let Some(i) = found else {
-            return if a.len() > 3 && a[3] != Arg::Missing { Ok(Arg::Value(m.value(a, 3))) } else { Err(Error::NA) };
+            return if is_given(a, 3) { Ok(Arg::Value(m.value(a, 3))) } else { Err(Error::NA) };
         };
         match &a[2] {
             Arg::Area(sheet, area) => {
@@ -333,7 +338,7 @@ pub static ALL: &'static [Function] = &[
             return Err(Error::Value);
         }
         let line = Line::new(m, &a[1], cols == 1, 0)?;
-        let (matching, searching) = (m.whole_or(a, 2, 0)?, m.whole_or(a, 3, 1)?);
+        let (matching, searching) = (m.whole_or(a, 2, 0)?, m.whole_if(a, 3, 1)?);
         search(m, &line, &wanted, matching, searching)?.map_or(Err(Error::NA), |i| number(i as f64 + 1.0))
     }),
 ];
@@ -590,6 +595,18 @@ fn pick_lines(m: &mut Machine, args: &[Arg], is_rows: bool) -> Answer {
         which.push(if n > 0 { n - 1 } else { count + n } as u32);
     }
     lines(&table, &which, is_rows)
+}
+
+/// The whole numbers of an argument, or only 1 if it isn't given.
+fn whole_list(m: &mut Machine, args: &[Arg], i: usize) -> Result<Vec<i64>, Error> {
+    if !is_given(args, i) {
+        return Ok(vec![1]);
+    }
+    let mut found = Vec::new();
+    for value in m.all_values(&args[i..i + 1])? {
+        found.push(m.whole(&[Arg::Value(value)], 0)?);
+    }
+    Ok(found)
 }
 
 /// Empty values are last, whichever way the order goes.

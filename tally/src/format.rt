@@ -94,11 +94,15 @@ impl Decimal {
 
     /// As in `1234.5`, with as many digits after the point as there are.
     fn plain(&self) -> String {
+        self.fixed(self.places())
+    }
+
+    /// As in `1234.50`, with this many digits after the point.
+    pub fn fixed(&self, places: i32) -> String {
         let mut out = String::new();
         for place in (0..self.point.max(1)).rev() {
             out.push((b'0' + self.digit(place)) as char);
         }
-        let places = self.places();
         if places > 0 {
             out.push('.');
             for place in 1..places + 1 {
@@ -884,7 +888,7 @@ impl Format {
             Kind::Fraction => section.fraction(value.abs(), sign),
             Kind::Date => section.date(value),
             Kind::Text => {
-                let text = general(value, 11).unwrap_or_default();
+                let text = general(value, 40).unwrap_or_default();
                 section.text(&text)
             }
         }

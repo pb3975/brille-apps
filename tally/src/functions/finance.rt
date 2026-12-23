@@ -296,7 +296,13 @@ fn rate(m: &mut Machine, args: &[Arg]) -> Answer {
     if n <= 0.0 {
         return Err(Error::Num);
     }
-    let off = |rate: f64| -future(rate, n, each, present, start) + last;
+    // What all payments are worth today, which stays small where the worth at the end is huge.
+    let off = |rate: f64| {
+        let log = -n * rate.ln_1p();
+        let (part, all) = (log.exp(), if rate == 0.0 { n } else { -log.exp_m1() / rate });
+        present + each * if start { 1.0 + rate } else { 1.0 } * all + last * part
+    };
+    let least = 1.0e-10 * (present.abs() + each.abs() * n + last.abs());
     let (mut a, mut b) = (guess, guess * 1.1 + 0.001);
     let (mut at_a, mut at_b) = (off(a), off(b));
     for _ in 0..100 {
@@ -308,8 +314,30 @@ fn rate(m: &mut Machine, args: &[Arg]) -> Answer {
         b = next;
         at_b = off(b);
         if (b - a).abs() < 1.0e-14 || at_b == 0.0 {
-            return if b.is_finite() { number(b) } else { Err(Error::Num) };
+            break;
         }
     }
-    if at_b.abs() < 1.0e-6 && b.is_finite() { number(b) } else { Err(Error::Num) }
+    if at_b.abs() <= least && b.is_finite() {
+        return number(b);
+    }
+    // Where the steps lead nowhere, the change of sign that is nearest to the guess.
+    let places = [-0.9, -0.5, -0.2, -0.1, -0.05, -0.02, 0.0, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 3.0, 10.0];
+    let mut best: Option<(f64, f64)> = None;
+    for pair in places.windows(2) {
+        let distance = |pair: (f64, f64)| (pair.0 - guess).abs().min((pair.1 - guess).abs());
+        let own = (pair[0], pair[1]);
+        if off(own.0) * off(own.1) <= 0.0 && best.map_or(true, |b| distance(own) < distance(b)) {
+            best = Some(own);
+        }
+    }
+    let (mut low, mut high) = best.ok_or(Error::Num)?;
+    for _ in 0..100 {
+        let middle = (low + high) / 2.0;
+        if off(middle) * off(high) <= 0.0 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    number((low + high) / 2.0)
 }
