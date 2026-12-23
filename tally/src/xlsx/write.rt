@@ -32,7 +32,7 @@ const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spre
     <xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>\
     <cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
 
-/// More parts than these aren't read again.
+/// More parts than these aren't written. The archive has room for 65,535.
 const MOST_PARTS: usize = 20_000;
 
 /// The two characters that XML has no place for and that `office` lets through.
