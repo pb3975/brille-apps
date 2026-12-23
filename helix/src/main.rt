@@ -323,6 +323,29 @@ impl State {
         self.hidden_elements.iter().any(|&h| h)
     }
 
+    /// Is the samples panel on screen? In a narrow window the right one wins.
+    fn left_shows(&self) -> bool {
+        self.show_left && !(self.is_narrow.get() && self.show_right)
+    }
+
+    /// Opens or closes the samples panel. In a narrow window it takes the
+    /// place of the right one.
+    fn toggle_left(&mut self) {
+        if self.left_shows() {
+            self.show_left = false;
+        } else {
+            self.reveal_left();
+        }
+    }
+
+    /// Shows the samples panel, for the search key.
+    fn reveal_left(&mut self) {
+        self.show_left = true;
+        if self.is_narrow.get() {
+            self.show_right = false;
+        }
+    }
+
     /// The theme the picture was last drawn in, dark until the first frame.
     fn dark_now(&self) -> bool {
         self.cache.borrow().key.map_or(true, |k| k.is_dark)
@@ -427,31 +450,6 @@ impl State {
                     self.mol.atoms[d].short_label(d),
                 ))
             }
-        }
-    }
-}
-
-impl State {
-    /// Is the samples panel on screen? In a narrow window the right one wins.
-    fn left_shows(&self) -> bool {
-        self.show_left && !(self.is_narrow.get() && self.show_right)
-    }
-
-    /// Opens or closes the samples panel. In a narrow window it takes the
-    /// place of the right one.
-    fn toggle_left(&mut self) {
-        if self.left_shows() {
-            self.show_left = false;
-        } else {
-            self.reveal_left();
-        }
-    }
-
-    /// Shows the samples panel, for the search key.
-    fn reveal_left(&mut self) {
-        self.show_left = true;
-        if self.is_narrow.get() {
-            self.show_right = false;
         }
     }
 }
