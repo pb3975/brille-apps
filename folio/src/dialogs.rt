@@ -189,7 +189,7 @@ const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ]),
     ("Files", &[
         ("New, open, save", "Ctrl+N O S"), ("Save as", "F12, Ctrl+Shift+S"), ("Quit", "Ctrl+Q"), ("Undo, redo", "Ctrl+Z Y"),
-        ("Cut, copy, paste, select all", "Ctrl+X C V A"), ("Zoom", "Ctrl+wheel, Ctrl+Alt++ -"), ("Scroll sideways", "Shift+wheel"),
+        ("Cut, copy, paste, select all", "Ctrl+X C V A"), ("Delete a word", "Ctrl+Backspace, Ctrl+Delete"), ("Zoom", "Ctrl+wheel, Ctrl+Alt++ -"), ("Scroll sideways", "Shift+wheel"),
     ]),
 ];
 
