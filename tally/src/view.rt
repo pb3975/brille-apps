@@ -956,6 +956,12 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
             .fill(t.control.fade(0.0)).hover_fill(t.control).child(icon(picture, 14.0))
     };
     let mut bar = row().key("tabs").role("tablist").h(TABS).px(8.0).gap(2.0).items_center().fill(if t.is_dark { t.sunken } else { t.bg })
+        // The last tab may move away from under a double click, when a field for another name closes at its first half.
+        .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| if p.act == Act::Down {
+            if std::mem::replace(&mut s.on_tab, false) && p.clicks == 2 && s.editor.is_none() {
+                s.run(Do::RenameSheet, tx);
+            }
+        })
         .child(small("sheets", Icon::More, "All sheets").on_press(|s: &mut State| toggle_popup(s, Popup::Sheets)))
         .child(small("tab/add", Icon::Plus, "Add a sheet (Shift+F11)").on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::AddSheet, tx)))
         .child(el().w(4.0));
@@ -1027,6 +1033,7 @@ impl State {
                     return;
                 }
                 self.popup = None;
+                self.on_tab = true;
                 tx.focus(SHEET_KEY);
                 // The first click showed the sheet that is meant. By the second, the tabs may have moved, since a field
                 // for another name closed.

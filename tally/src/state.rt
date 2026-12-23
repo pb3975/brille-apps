@@ -198,6 +198,8 @@ pub struct State {
     pub name_box: TextEdit,
     pub in_name_box: bool,
     pub tab_name: Option<TextEdit>,
+    /// Whether the last click among the tabs was on one of them.
+    pub on_tab: bool,
     pub caches: RefCell<Caches>,
     pub is_dark: Cell<bool>,
     pub caret_shows: bool,
@@ -262,6 +264,7 @@ impl State {
             name_box: TextEdit::new(""),
             in_name_box: false,
             tab_name: None,
+            on_tab: false,
             caches: RefCell::new(Caches::default()),
             is_dark: Cell::new(false),
             caret_shows: true,

@@ -1692,6 +1692,22 @@ fn a_click_keeps_the_name_of_a_sheet_and_does_its_work() {
     press(&mut app, place);
     app.render();
     assert_eq!((app.state.doc.sheet, app.state.tab_name.as_ref().map(|n| n.text().to_string())), (1, Some("Sheet1".to_string())));
+    // The last tab may leave nothing there. Two clicks beside the tabs are about none of them.
+    write(&mut app, "U");
+    app.frame(1.0);
+    let place = app.find("tab/2").unwrap();
+    press(&mut app, place);
+    app.finish_motion();
+    assert!(app.rect("tab/2").unwrap().right() < place.0);
+    press(&mut app, place);
+    app.render();
+    assert_eq!((names(&app).as_str(), app.state.doc.sheet, app.state.tab_name.is_some()), ("T U Sheet2", 2, true));
+    keys(&mut app, &[Key::Escape]);
+    app.frame(1.0);
+    press(&mut app, (500.0, place.1));
+    press(&mut app, (500.0, place.1));
+    app.render();
+    assert!(app.state.tab_name.is_none());
     // A name that can't be is given up. What the click does leaves the note about that.
     let mut app = rename("a/b");
     assert!(app.click("tool/bold"));
