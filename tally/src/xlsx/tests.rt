@@ -542,6 +542,22 @@ fn charts_say_what_they_lose() {
 }
 
 #[test]
+fn a_chart_whose_cells_are_gone_stays_empty() {
+    let mut doc = full();
+    doc.show_sheet(0);
+    let kept = doc.now().charts.len();
+    let named: Vec<u32> = doc.book.sheets.iter().map(|s| s.id).collect();
+    for id in named {
+        doc.show_sheet(doc.book.sheets.iter().position(|s| s.id == id).unwrap());
+        doc.change_lines(true, 0, 60, false).unwrap();
+    }
+    doc.show_sheet(0);
+    assert!(kept > 0 && doc.now().charts.iter().all(|c| c.series.is_empty()));
+    let opened = read(&write(&doc, false).unwrap()).unwrap();
+    assert_eq!((opened.lost.len(), opened.doc().now().charts.len()), (0, kept));
+}
+
+#[test]
 fn charts_are_as_high_as_the_rows_that_they_cover() {
     let opened = with_parts(&[
         ("xl/s.xml", "<worksheet><sheetData><row r='2' ht='60' customHeight='1'/><row r='3' ht='90'/></sheetData><drawing r:id='d'/></worksheet>"),

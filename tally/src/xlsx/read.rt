@@ -1333,7 +1333,9 @@ impl Reader {
                 own.labels = own.labels.or(labels);
             }
         }
-        let mut found = found.filter(|c| !c.series.is_empty())?;
+        // Without any series it is a chart whose cells were deleted. It stays, as an empty one.
+        let is_empty = plot.nodes().into_iter().all(|group| group.child("ser").is_none());
+        let mut found = found.filter(|c| is_empty || !c.series.is_empty())?;
         if let Some(title) = chart.child("title") {
             found.title = match title.find(&["tx", "rich"]) {
                 Some(rich) => rich.all("p").iter().map(|p| words_of(p)).filter(|line| !line.is_empty()).collect::<Vec<String>>().join(" "),

@@ -125,6 +125,23 @@ impl Block {
         None
     }
 
+    /// The last row up to `to` with something in it besides its look.
+    fn last_filled(&self, to: u32) -> Option<u32> {
+        let mut at = self.cells.len();
+        for word in (0..4u32).rev() {
+            let mut bits = self.bits[word as usize];
+            while bits != 0 {
+                let i = 63 - bits.leading_zeros();
+                bits &= !(1u64 << i);
+                at -= 1;
+                if word * 64 + i <= to && !self.cells[at].is_blank() {
+                    return Some(word * 64 + i);
+                }
+            }
+        }
+        None
+    }
+
     fn first(&self) -> Option<u32> {
         for word in 0..4 {
             if self.bits[word] != 0 {
@@ -204,6 +221,23 @@ impl Column {
     fn last(&self) -> Option<u32> {
         let (block, cells) = self.blocks.last()?;
         Some(block * BLOCK + cells.last()?)
+    }
+
+    /// The last row from `top` up to `bottom` with something in it besides its look.
+    fn last_filled(&self, top: u32, bottom: u32) -> Option<u32> {
+        for (block, cells) in self.blocks.iter().rev() {
+            let first = block * BLOCK;
+            if first > bottom {
+                continue;
+            }
+            if first + (BLOCK - 1) < top {
+                break;
+            }
+            if let Some(row) = cells.last_filled((bottom - first).min(BLOCK - 1)) {
+                return Some(first + row).filter(|r| *r >= top);
+            }
+        }
+        None
     }
 
     fn first(&self) -> Option<u32> {
@@ -467,17 +501,12 @@ impl Sheet {
         found
     }
 
-    /// The last row and the last column in which an area has a cell.
+    /// The last row and the last column in which an area has something. Looks don't count, since nothing is computed
+    /// again when they change.
     pub fn last_in(&self, area: Area) -> Option<At> {
         let mut last: Option<At> = None;
         for col in area.left..(area.right + 1).min(self.columns.len() as u32) {
-            let column = &self.columns[col as usize];
-            let mut row = column.last();
-            if row.is_some_and(|r| r > area.bottom) {
-                row = None;
-                column.each(area.top, area.bottom, &mut |r: u32, _: &Cell| row = Some(r));
-            }
-            if let Some(row) = row.filter(|r| *r >= area.top) {
+            if let Some(row) = self.columns[col as usize].last_filled(area.top, area.bottom) {
                 last = Some(At::new(last.map_or(row, |l| l.row.max(row)), col));
             }
         }

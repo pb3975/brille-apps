@@ -792,12 +792,13 @@ impl Doc {
         }
     }
 
-    /// Moves the first thing in an area to its first cell and empties the others.
+    /// Moves the first thing in an area to its first cell and empties the others. What a formula elsewhere fills is not
+    /// there by itself, and goes when the formula is computed again.
     pub fn keep_first(&mut self, area: Area) {
         let id = self.id();
         let there = self.now().list(area);
-        let mut filled = there.into_iter().filter(|c| !c.1.is_blank());
-        let Some((at, cell)) = filled.next() else {
+        let mut filled = there.into_iter().filter(|c| !c.1.is_blank() && !c.1.is_spilled());
+        let Some((at, mut cell)) = filled.next() else {
             return;
         };
         for (other, _) in filled {
@@ -805,6 +806,10 @@ impl Doc {
         }
         if at != area.first() {
             self.put(id, at, Value::Empty, None);
+            // It reads the same cells as before.
+            if let Some(moved) = cell.formula.as_ref().and_then(|f| f.moved(at, area.first(), |sheet, area| Some((sheet, area)))) {
+                cell.formula = Some(Rc::new(moved));
+            }
             self.put_cell(id, area.first(), cell);
         }
     }
