@@ -72,8 +72,8 @@ pub struct State {
 const MOST_LINES: usize = 200;
 
 /// With one of these first, the last answer is what comes before it.
-const AFTER_A_VALUE: [&str; 17] = [
-    "+", "−", "×", "÷", "^", "%", "!", "²", "³", "⁻¹", " mod ", " and ", " or ", " xor ", " << ", " >> ", "^(",
+const AFTER_A_VALUE: [&str; 18] = [
+    "+", "−", "×", "÷", "^", "%", "!", "²", "³", "⁻¹", " mod ", " and ", " or ", " xor ", " << ", " >> ", "^(", "×10^",
 ];
 
 /// The signs that people type, as they are written.
@@ -232,6 +232,20 @@ impl State {
         let open = before.matches('(').count() > before.matches(')').count();
         let has_value = before.trim_end().ends_with(|c: char| c.is_alphanumeric() || ")!%.²³".contains(c));
         self.put(if open && has_value { ")" } else { "(" });
+    }
+
+    fn is_after_digits(&self) -> bool {
+        self.setting.ends_in_digits(&self.entry.text()[..self.entry.range().0])
+    }
+
+    /// Goes on with a power of ten. It is a part of the number, so that 2 ÷ 5E3 divides by 5000.
+    pub fn put_power(&mut self) {
+        self.put(if self.is_after_digits() { "E" } else { "×10^" });
+    }
+
+    /// Puts Euler's number. Right behind a digit, the letter and a sign would be a power of ten, as in 2e+3.
+    pub fn put_euler(&mut self) {
+        self.put(if self.is_after_digits() { " e" } else { "e" });
     }
 
     pub fn back(&mut self) {

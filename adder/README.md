@@ -23,4 +23,21 @@ tools/build.sh --o3 apps/adder && build/o3/adder
 | Ctrl+L | clear the tape |
 | Arrows, +, −, 0 | on a graph: move, zoom, start again |
 
+## How a sum is read
+
+Most of it is as on paper. These are the places where two readings are possible:
+
+| | |
+|---|---|
+| `6 ÷ 2(1 + 2)` | is 9. A product with no sign is like one with `×`, and goes from the left |
+| `sin 2π`, `sin x cos x` | Without brackets, a function takes what is multiplied with no sign, up to the next function. So the first is sin(2π), and the second a product of two |
+| `sin² x`, `sin^2 x` | are the square of sin x. `sin⁻¹` and `sin^-1` are the inverse |
+| `200 + 10%` | is 220. Behind `+` and `−`, a percentage is one of what comes before |
+| `2E3`, `2e3`, `2e+3` | are all 2000. The e key puts Euler's number, with a space before it if it has to: `2 e+3` |
+| `5 EXP 3` | The EXP key makes one number, so `2 ÷ 5E3` is 0.0004 |
+| `log10 5`, `log2 8` | are to base 10 and base 2. By itself `log10` is the logarithm of 10, and `log256` is that of 256 |
+| `1,249.50` | is one number, if the commas are where thousands end. Brackets of `max`, `min`, `gcd`, `lcm`, `root`, `choose` and `arrange` hold several, so there each comma parts two. In `log` and `round`, put a space behind a comma that does |
+| `1 000`, `1 1/2` | Two numbers with no sign between them are a mistake, and not a product |
+| `x² = 9` | is a mistake too. A name has letters, digits and `_`, and can't be a word that means something, such as `mod` |
+
 [whole.rt](src/whole.rt) has the whole numbers, [value.rt](src/value.rt) the fractions and how they are written, [expr.rt](src/expr.rt) the parser, [eval.rt](src/eval.rt) what a tree is worth, [graph.rt](src/graph.rt) the curves, and [view.rt](src/view.rt) the window. The `demo`, `scientific`, `programmer`, `graph` and `mistake` scenes show each part.

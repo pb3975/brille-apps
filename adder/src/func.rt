@@ -46,7 +46,7 @@ const ALL: [(Func, &[&str], usize, usize); 27] = [
     (Func::Cosh, &["cosh"], 1, 1),
     (Func::Tanh, &["tanh"], 1, 1),
     (Func::Ln, &["ln"], 1, 1),
-    (Func::Log, &["log"], 1, 2),
+    (Func::Log, &["log", "log10"], 1, 2),
     (Func::Log2, &["log2", "lb"], 1, 1),
     (Func::Exp, &["exp"], 1, 1),
     (Func::Sqrt, &["sqrt"], 1, 1),
@@ -87,6 +87,15 @@ impl Func {
             Func::Tan => Some(Func::Atan),
             _ => None,
         }
+    }
+
+    /// Whether a comma in its brackets always parts two numbers, as in max(1,234). In the others 1,234 is one number.
+    pub fn takes_list(self) -> bool {
+        self.takes().1 > 1 && self != Func::Log && self != Func::Round
+    }
+
+    pub fn is_root(self) -> bool {
+        matches!(self, Func::Sqrt | Func::Cbrt)
     }
 
     fn takes_angle(self) -> bool {

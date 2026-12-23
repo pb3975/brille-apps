@@ -75,6 +75,43 @@ fn keys_of_the_window_do_the_same() {
     assert_eq!(r.state.entry.text(), "√(9+16)");
 }
 
+/// Presses keys of the window, and gives what the entry is worth. `()` is the one for brackets.
+fn pressed(r: &mut Runtime<State>, keys: &str) -> String {
+    r.click("cap/AC");
+    for name in keys.split(' ') {
+        assert!(r.click(&format!("cap/{}", if name == "()" { "( )" } else { name })), "{name}");
+    }
+    r.state.preview.as_ref().map_or(String::new(), |answer| answer.text.clone())
+}
+
+#[test]
+fn the_exponent_key_is_a_part_of_the_number() {
+    let mut r = start();
+    r.click("mode/1");
+    assert_eq!(pressed(&mut r, "2 ÷ 5 EXP 3").as_str(), "0.0004");
+    assert_eq!(pressed(&mut r, "6 EXP − 3 4 × 3 EXP 8 ÷ 5 EXP − 7").as_str(), "3.6×10⁻¹⁹");
+    // The number has its value until the digits come.
+    assert_eq!(pressed(&mut r, "5 EXP").as_str(), "5");
+    assert_eq!(pressed(&mut r, "5 EXP −").as_str(), "5");
+    // Behind anything else it is a product.
+    assert_eq!(pressed(&mut r, "() 2 + 3 () EXP 4").as_str(), "50,000");
+    r.click("cap/AC");
+    r.type_text("7");
+    press(&mut r, Key::Enter);
+    assert_eq!(pressed(&mut r, "ans EXP 3").as_str(), "7,000");
+    assert_eq!(pressed(&mut r, "EXP 3").as_str(), "7,000");
+}
+
+#[test]
+fn the_key_of_eulers_number_is_never_an_exponent() {
+    let mut r = start();
+    r.click("mode/1");
+    assert_eq!(pressed(&mut r, "2 e + 3").as_str(), "8.43656365691809");
+    assert_eq!(pressed(&mut r, "2 . 5 e − 1").as_str(), "5.79570457114761");
+    assert_eq!(pressed(&mut r, "e × 1").as_str(), "2.71828182845905");
+    assert_eq!(pressed(&mut r, "sin 2 e").as_str(), pressed(&mut r, "sin 2 × e").as_str());
+}
+
 #[test]
 fn the_tape_can_be_used_again() {
     let mut r = start();

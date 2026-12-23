@@ -1,6 +1,6 @@
 //! Works out what a tree is worth, exactly where it can, or in floats where it has to be quick.
 
-use super::expr::{Entry, Node, Op, Problem, Reading, constant, read, rebase};
+use super::expr::{self, Entry, Node, Op, Problem, Reading, constant, read, rebase};
 use super::func::Func;
 use super::value::Value;
 use std::collections::BTreeMap;
@@ -50,6 +50,10 @@ impl Setting {
         let text = rebase(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) }, base);
         self.base = base;
         text
+    }
+
+    pub fn ends_in_digits(&self, text: &str) -> bool {
+        expr::ends_in_digits(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) })
     }
 
     /// The value of what was typed, and the name to keep it under if it has one.
@@ -287,6 +291,67 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_ends_in_digits_is_only_taken_whole() {
+        all(&Setting::new(), &[
+            ("log10(1000)", "3"), ("log10 1000", "3"), ("LOG10(100)", "2"), ("log256", "≈2.40823996531185"), ("log200", "≈2.30102999566398"),
+            ("log2.5", "≈0.397940008672038"), ("log10,000", "4"), ("log2 8", "3"), ("log2(8)", "3"), ("log2√16", "2"), ("log2² 8", "9"),
+            // By itself, the digits are what it takes.
+            ("log10", "1"), ("log10 + 5", "6"), ("log10 × 2", "2"), ("log10²", "2"), ("log10 mod 3", "1"), ("log2", "≈0.301029995663981"),
+        ]);
+        let names = [("x1", 5)].iter().map(|(name, value)| (name.to_string(), Value::whole(*value))).collect();
+        all(&Setting { names, ..Setting::new() }, &[("2x1", "10"), ("x12", "! “x12” has no value")]);
+    }
+
+    #[test]
+    fn two_numbers_side_by_side_are_a_mistake() {
+        let why = "! A sign is missing between these numbers";
+        all(&Setting::new(), &[
+            ("1 000 + 5", why), ("1 1/2", why), ("3 .5", why), ("sin^2 30 40", why), ("0b11 5", why), ("(5)3", "15"), ("2(3)4", "24"),
+            ("5! 3", "360"), ("50% 3", "1.5"), ("2² 3", "12"), ("2 π 0", "0"),
+        ]);
+        all(&Setting { base: 2, ..Setting::new() }, &[("1111 0000", why), ("1.1", "! A number in base 2 has no point"), ("1111(10)", "30")]);
+        all(&Setting { base: 16, ..Setting::new() }, &[("DEAD BEEF", why), (".5", "! A number in base 16 has no point")]);
+    }
+
+    #[test]
+    fn functions_side_by_side_are_a_product() {
+        all(&Setting::new(), &[
+            ("sin 30 cos 60", "0.25"), ("2 sin 30 cos 60", "0.5"), ("sin² 30 cos² 60", "0.0625"), ("log 100 log 100", "4"),
+            ("log 10 × 10 log 100", "20"), ("√4 sin 30", "1"), ("sin cos 90", "0"), ("sin √900", "0.5"), ("log 5√400", "2"),
+        ]);
+    }
+
+    #[test]
+    fn a_comma_is_a_part_of_a_number_or_parts_two() {
+        let why = "! This comma isn't in a function";
+        all(&Setting::new(), &[
+            ("log(1,000)", "3"), ("round(1,249.50)", "1,250"), ("round(1,249.55, 1)", "1,249.6"), ("√(1,024)", "32"), ("abs(1,234 − 2)", "1,232"),
+            ("log(1,024, 2)", "10"), ("log(8,2)", "3"), ("log(1000,100)", "1.5"), ("max(1,234)", "234"), ("max²(1,234)", "54,756"),
+            ("max((1,234), 5)", "1,234"), ("1,234,567", "1,234,567"), ("1000,100", why), ("12345,678", why), ("1,23", why), ("1,2345", why),
+            ("1,234,56", why), ("0,125", why),
+        ]);
+    }
+
+    #[test]
+    fn a_power_after_a_function_can_be_typed() {
+        all(&Setting::new(), &[
+            ("sin^2 30", "0.25"), ("sin^2(30)", "0.25"), ("sin^-1(0.5)", "30"), ("log^2 100", "4"), ("cos^−2(60)", "4"), ("2^-1", "0.5"),
+            ("sin^2.5 30", "! A number is missing here"), ("sin^2", "! Something is missing at the end"),
+        ]);
+    }
+
+    #[test]
+    fn e_is_a_power_of_ten_behind_digits_only() {
+        all(&Setting::new(), &[
+            ("2e+3", "2,000"), ("2e−1", "0.2"), ("2 e+3", "≈8.43656365691809"), ("2e", "≈5.43656365691809"), ("2 ÷ 5E3", "0.0004"),
+        ]);
+        assert!(Setting::new().work_out("5E").unwrap_err().is_unfinished && Setting::new().work_out("5E−").unwrap_err().is_unfinished);
+        for (text, wanted) in [("2", true), ("1 + 2.5", true), ("1,000", true), ("5E3", false), ("ans", false), ("(2)", false), ("2 ", false), ("x1", false), ("", false)] {
+            assert_eq!(Setting::new().ends_in_digits(text), wanted, "{text}");
+        }
+    }
+
+    #[test]
     fn names() {
         let mut setting = Setting::new();
         let (name, value) = setting.work_out("r = 5").unwrap();
@@ -296,6 +361,9 @@ mod tests {
         all(&setting, &[
             ("2r", "10"), ("ans + 1", "8"), ("rr", "25"), ("r²", "25"), ("πr²", "≈78.5398163397448"), ("area", "! “area” has no value"),
             ("sin = 3", "! sin already has a meaning"), ("e = 3", "! e already has a meaning"), ("5 = 3", "! Only a name can be before ="),
+            ("mod = 5", "! mod already has a meaning"), ("AND = 5", "! AND already has a meaning"), ("ans = 5", "! ans already has a meaning"),
+            // A raised digit is a power and not a letter.
+            ("r² = 9", "! Only a name can be before ="), ("foo²", "! “foo” has no value"), ("r = 6", "6"), ("r_1 = 3", "3"), ("mod2 = 4", "4"),
         ]);
     }
 
