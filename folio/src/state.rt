@@ -770,7 +770,6 @@ impl State {
             }),
             Do::PageSetup => {
                 self.open_page_form();
-                tx.focus("setup/top");
                 goes_back = false;
             }
             Do::Bands => {

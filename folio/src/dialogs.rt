@@ -59,18 +59,20 @@ fn page_setup(cx: &Cx, form: &PageForm) -> El<State> {
     };
     // Paper of another size from a file can stay as it is.
     let papers: &[&str] = if form.is_other { &["A4", "Letter", "Other"] } else { &["A4", "Letter"] };
+    let paper = labeled(cx, "Paper", segmented(cx, "setup/paper", papers, form.paper, |s: &mut State, i| {
+        if let Some(form) = page_form(s) {
+            form.paper = i;
+        }
+    }), None, None);
+    let turn = labeled(cx, "Orientation", segmented(cx, "setup/turn", &["Portrait", "Landscape"], form.is_landscape as usize, |s: &mut State, i| {
+        if let Some(form) = page_form(s) {
+            form.is_landscape = i == 1;
+        }
+    }), None, None);
+    // Three kinds of paper leave no room beside them, and nor does a narrow window.
+    let above = if form.is_other || cx.width < 432.0 { col().gap(16.0).items_start() } else { row().gap(20.0) };
     let body = col().gap(16.0).pt(4.0)
-        .child(row().gap(20.0)
-            .child(labeled(cx, "Paper", segmented(cx, "setup/paper", papers, form.paper, |s: &mut State, i| {
-                if let Some(form) = page_form(s) {
-                    form.paper = i;
-                }
-            }), None, None))
-            .child(labeled(cx, "Orientation", segmented(cx, "setup/turn", &["Portrait", "Landscape"], form.is_landscape as usize, |s: &mut State, i| {
-                if let Some(form) = page_form(s) {
-                    form.is_landscape = i == 1;
-                }
-            }), None, None)))
+        .child(above.child(paper).child(turn))
         .child(col().gap(6.0)
             .child(text("Margins in millimeters").font(ui::CAPTION).color(cx.theme.muted))
             .child(row().gap(8.0).child(margin(0, "setup/top", "Top")).child(margin(1, "setup/bottom", "Bottom")))

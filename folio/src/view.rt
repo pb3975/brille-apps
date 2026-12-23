@@ -319,8 +319,8 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
         .child(act(cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo).disabled(!s.editor.can_undo()))
         .child(act(cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo).disabled(!s.editor.can_redo()))
         .child(tool_gap(cx))
-        .child(chooser(s, cx, "tool/style", style, "Style of the paragraph", 108.0, Popup::Styles));
-    if room >= 760.0 {
+        .child(chooser(s, cx, "tool/style", style, "Style of the paragraph", if room < 600.0 { 98.0 } else { 108.0 }, Popup::Styles));
+    if room >= 800.0 {
         bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/font", &font, "Font", 126.0, Popup::Fonts));
     }
     bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/size", &size, "Size of the letters", 58.0, Popup::Sizes))
@@ -328,8 +328,10 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
         .child(letter_tool(cx, "tool/bold", "B", type_::face(type_::Family::Sans, true, false), "Bold (Ctrl+B)", shown.bold)
             .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Bold, tx)))
         .child(letter_tool(cx, "tool/italic", "I", type_::face(type_::Family::Serif, false, true), "Italic (Ctrl+I)", shown.italic)
-            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Italic, tx)))
-        .child(act(cx, "tool/underline", sign(Sign::Underline, 16.0), "Underline (Ctrl+U)", shown.underline, Do::Underline));
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Italic, tx)));
+    if room >= 600.0 {
+        bar = bar.child(act(cx, "tool/underline", sign(Sign::Underline, 16.0), "Underline (Ctrl+U)", shown.underline, Do::Underline));
+    }
     if room >= 1040.0 {
         bar = bar.child(act(cx, "tool/strike", sign(Sign::Strike, 16.0), "Strikethrough (Ctrl+Shift+X)", shown.strike, Do::Strike));
     }
@@ -615,7 +617,9 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
             _ => false,
         });
     let glass = row().inset(Some(10.0), Some(0.0), None, Some(0.0)).items_center().color(t.muted).child(icon(Icon::Search, 15.0));
-    let mut first = row().gap(4.0).items_center().child(row().w(220.0).child(field).child(glass))
+    // The buttons beside it need the rest.
+    let width = (cx.width - 282.0).max(90.0).min(220.0);
+    let mut first = row().gap(4.0).items_center().child(row().w(width).child(field).child(glass))
         .child(row().w(74.0).justify(brille::Justify::Center).child(
             text(&count).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
         ))
@@ -636,7 +640,7 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
     let is_wide = cx.width >= 980.0;
     let close = icon_button(cx, Icon::Close, "Close (Escape)").key("find/close").size(28.0, 28.0)
         .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_find(tx));
-    let field = brille_kit::input(cx, "find/with", &find.with, with).placeholder("Replace with").w(220.0)
+    let field = brille_kit::input(cx, "find/with", &find.with, with).placeholder("Replace with").w(width)
         .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
             Key::Enter => {
                 s.replace_one();
@@ -699,7 +703,9 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         bar = bar.child(text(&place_name(s)).color(t.faint).truncate());
     }
     bar.child(spacer()).child(step("zoom/out", Icon::Minus, "Zoom out", false))
-        .child(slider(cx, "zoom/slider", "Zoom", zoom * 100.0, 50.0..=200.0, 5.0, |s: &mut State, zoom| s.zoom_to(zoom / 100.0, None)).w(110.0))
+        .maybe((cx.width >= 480.0).then(|| {
+            slider(cx, "zoom/slider", "Zoom", zoom * 100.0, 50.0..=200.0, 5.0, |s: &mut State, zoom| s.zoom_to(zoom / 100.0, None)).w(110.0)
+        }))
         .child(step("zoom/in", Icon::Plus, "Zoom in", true))
         .child(row().key("zoom").role("button").label("Zoom").help("Zoom").expanded(is_open).h(20.0).w(44.0).center().radius(radius::SMALL)
             .fill(t.control.fade(0.0)).hover_fill(t.control)

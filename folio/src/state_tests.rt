@@ -1,9 +1,9 @@
 //! Tests of the whole window, with the keys, the pointer and the clicks that a person would use.
 
-use super::doc::{Align, Document, Format, Image, Level, Marker, OBJECT, Object, Para, StyleId, name, plain_lines};
+use super::doc::{A4, Align, Document, Format, Image, Level, Marker, OBJECT, Object, Para, StyleId, name, plain_lines};
 use super::files::{self, Form, Kind};
 use super::layout::Pos;
-use super::state::{After, Dialog, Drag, Popup, State};
+use super::state::{After, Dialog, Do, Drag, Popup, State};
 use super::{sample, type_, view};
 use brille::{Env, Key, KeyPress, Mods, Runtime, Tx};
 use std::fs;
@@ -846,4 +846,43 @@ fn arrow_keys_go_along_the_menu_bar_and_not_through_the_text() {
     d.key(Key::Down, PLAIN);
     assert_eq!(d.r.state.menu, Some(1));
     assert!(d.r.state.editor.caret == caret);
+}
+
+#[test]
+fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
+    let mut d = Desk::with(&["The one and the other"]);
+    d.ctrl('f');
+    d.type_("the");
+    for width in (400..1320).step_by(8) {
+        d.r.resize(width as f32, 700.0, 1.0);
+        d.r.frame(0.0);
+        for key in ["find/close", "find/words", "find/all", "zoom"] {
+            let rect = d.r.rect(key).unwrap();
+            assert!(rect.right() <= width as f32 - 8.0, "{width} {key}: {rect:?}");
+        }
+        // It can't be made narrower than this, unless a desktop does it without asking.
+        if width >= 560 {
+            let rect = d.r.rect("tool/find").unwrap();
+            assert!(rect.right() <= width as f32 - 8.0, "{width}: {rect:?}");
+        }
+    }
+}
+
+#[test]
+fn all_of_the_page_setup_can_be_read_with_any_paper() {
+    let other = (482.0, 680.0);
+    for (paper, width, height) in [(A4, 560.0, 400.0), (other, 560.0, 400.0), (other, 1240.0, 860.0), (A4, 400.0, 300.0)] {
+        let mut d = Desk::with(&["One"]);
+        let page = &mut Rc::make_mut(&mut d.r.state.editor.doc.setup).page;
+        (page.width, page.height) = paper;
+        d.r.resize(width, height, 1.0);
+        d.r.state.run(Do::PageSetup, &mut Tx::new());
+        d.r.touch();
+        d.r.finish_motion();
+        let (dialog, body, turn) = (d.r.rect("setup").unwrap(), d.r.rect("setup/body").unwrap(), d.r.rect("setup/turn").unwrap());
+        assert!(turn.right() <= dialog.right() - 20.0, "{paper:?} {width}: {turn:?} in {dialog:?}");
+        // It opens at its start, with the focus on the first thing there.
+        assert!(d.focused().starts_with("setup/paper/"), "{}", d.focused());
+        assert!(d.r.rect("setup/paper").unwrap().y > body.y);
+    }
 }
