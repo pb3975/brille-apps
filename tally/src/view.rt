@@ -897,7 +897,9 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
             s.find_changed();
         })
     };
-    let first = row().gap(4.0).items_center().child(row().w(220.0).child(field).child(glass))
+    // The buttons beside it need the rest.
+    let width = (cx.width - 304.0).max(90.0).min(220.0);
+    let first = row().gap(4.0).items_center().child(row().w(width).child(field).child(glass))
         .child(row().w(74.0).justify(brille::Justify::Center).child(
             text(&shown).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
         ))
@@ -908,7 +910,7 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
         .child(option("find/formulas", sign(Sign::Function, 15.0), "Look in formulas", find.how.in_formulas, |q| q.in_formulas = !q.in_formulas));
     let close = icon_button(cx, Icon::Close, "Close (Escape)").key("find/close").size(28.0, 28.0)
         .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_find(tx));
-    let field = brille_kit::input(cx, "find/with", &find.with, with).label("Replace with").placeholder("Replace with").w(220.0)
+    let field = brille_kit::input(cx, "find/with", &find.with, with).label("Replace with").placeholder("Replace with").w(width)
         .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
             Key::Enter => {
                 s.replace_found(false);

@@ -1576,6 +1576,22 @@ fn long_sums_leave_the_zoom_in_the_window() {
 }
 
 #[test]
+fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
+    let mut app = sheet(TABLE);
+    run(&mut app, Do::Find);
+    for width in (400..1320).step_by(8) {
+        app.resize(width as f32, 700.0, 1.0);
+        app.render();
+        // It can't be made narrower than 560, unless a desktop does it without asking.
+        let tools: &[&str] = if width >= 560 { &["tool/find", "tool/filter"] } else { &[] };
+        for key in ["find/close", "find/formulas", "find/all", "zoom"].iter().chain(tools) {
+            let rect = app.rect(key).unwrap();
+            assert!(rect.right() <= width as f32 - 8.0, "{width} {key}: {rect:?}");
+        }
+    }
+}
+
+#[test]
 fn a_click_keeps_the_name_of_a_sheet_and_does_its_work() {
     let names = |app: &App| app.state.doc.book.sheets.iter().map(|s| s.name.clone()).collect::<Vec<String>>().join(" ");
     let rename = |name: &str| {
