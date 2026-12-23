@@ -133,6 +133,8 @@ pub struct BandForm {
 pub struct LinkForm {
     pub text: TextEdit,
     pub address: TextEdit,
+    /// The address that it has so far.
+    was: String,
     pub has_link: bool,
 }
 
@@ -1108,7 +1110,7 @@ impl State {
         let text = if from.para == to.para { self.editor.para(from.para).text[from.at..to.at].to_string() } else { String::new() };
         let address = self.editor.shown().link.map_or(String::new(), |l| l.to_string());
         let has_link = !address.is_empty();
-        self.dialog = Dialog::Link(LinkForm { text: TextEdit::new(&text), address: TextEdit::new(&address), has_link });
+        self.dialog = Dialog::Link(LinkForm { text: TextEdit::new(&text), address: TextEdit::new(&address), was: address, has_link });
         tx.focus("link/address");
     }
 
@@ -1118,7 +1120,8 @@ impl State {
         };
         let (text, mut address) = (form.text.text().to_string(), form.address.text().trim().to_string());
         // Someone who types only a domain means a page there.
-        let is_whole = address.contains(':') || address.starts_with('#') || address.starts_with('/');
+        // One that stays as it was may be a file beside this one.
+        let is_whole = address == form.was || address.contains(':') || address.starts_with('#') || address.starts_with('/');
         if !address.is_empty() && !is_whole {
             address = if address.contains('@') { format!("mailto:{address}") } else { format!("https://{address}") };
         }

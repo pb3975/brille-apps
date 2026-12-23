@@ -729,3 +729,23 @@ fn nonsense_does_no_harm() {
         }
     }
 }
+
+#[test]
+fn a_link_to_a_file_stays_one_when_its_text_changes() {
+    let doc = super::markdown::read("[the notes](notes/b.md) end\n", &|_| None);
+    let mut d = Desk::new(doc);
+    d.key(Key::Right, PLAIN);
+    let link = |d: &Desk| d.para(0).runs[0].format.link.as_ref().map(|l| l.to_string());
+    d.ctrl('k');
+    assert!(d.r.click("link/text"));
+    d.ctrl('a');
+    d.type_("notes");
+    d.key(Key::Enter, PLAIN);
+    assert_eq!((d.text().as_str(), link(&d).as_deref()), ("notes end", Some("notes/b.md")));
+    // A domain that is typed is still a page there.
+    d.ctrl('k');
+    d.ctrl('a');
+    d.type_("a.org");
+    d.key(Key::Enter, PLAIN);
+    assert_eq!(link(&d).as_deref(), Some("https://a.org"));
+}
