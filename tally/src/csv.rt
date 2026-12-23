@@ -71,7 +71,8 @@ impl Form {
         // An empty line is as good as one of any length.
         self.is_even = rows.iter().all(|row| row.len() == first || (row.len() == 1 && row[0].is_empty()));
         self.extra = if self.is_even { (first - rows.iter().map(filled).max().unwrap_or(0).max(1)) as u32 } else { 0 };
-        self.fills_empty = rows.iter().any(|row| row.len() > 1 && filled(row) == 0);
+        let empty: Vec<usize> = rows.iter().filter(|row| filled(row) == 0).map(|row| row.len()).collect();
+        self.fills_empty = !empty.is_empty() && !empty.contains(&1);
         let mut bools = rows.iter().flatten().filter(|cell| matches!(cell.len(), 4 | 5)).filter_map(|cell| BOOLS.iter().find(|both| both.contains(&cell.as_str())));
         if let Some(first) = bools.next() {
             self.bools = if bools.all(|both| both == first) { *first } else { BOOLS[0] };
@@ -302,6 +303,7 @@ mod tests {
             (form.is_even, form.extra, form.fills_empty)
         };
         assert_eq!((fitted("a,b\n,\n"), fitted("a,b\n\n1,2\n"), fitted("")), ((true, 0, true), (true, 0, false), (true, 0, false)));
+        assert_eq!((fitted("a,b\n,\n\n"), fitted("\n")), ((true, 0, false), (true, 0, false)));
         assert_eq!((fitted("a,b,\n1,2,\n"), fitted("a\n1,2\n"), fitted("a\nb\n")), ((true, 1, false), (false, 0, false), (true, 0, false)));
     }
 
