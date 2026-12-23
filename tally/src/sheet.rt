@@ -568,6 +568,20 @@ impl Sheet {
         self.spills[..end].iter().rev().find(|s| s.has(at)).map(|s| s.first())
     }
 
+    /// A cell as it is copied to another place. A formula that can't be read can't be fitted to one, so only its result
+    /// comes. What a formula elsewhere fills in comes with that formula if `comes` says so, and else by itself.
+    pub fn copied<F: Fn(At) -> bool>(&self, at: At, comes: F) -> Cell {
+        let mut cell = self.cell(at).cloned().unwrap_or(Cell::new(self.usual_style(at)));
+        let can_read = |at: At| self.formula(at).is_some_and(|f| !f.is_unread());
+        if cell.formula.is_some() && !can_read(at) {
+            cell.formula = None;
+        }
+        if cell.is_spilled() && !self.source(at).is_some_and(|s| comes(s) && can_read(s)) {
+            cell.flags = 0;
+        }
+        cell
+    }
+
     /// Empties all cells that formulas in others fill.
     pub fn drop_spills(&mut self) {
         for area in std::mem::take(&mut self.spills).iter() {

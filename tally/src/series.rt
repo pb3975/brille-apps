@@ -220,7 +220,7 @@ impl Doc {
             for i in first..first + count {
                 let at = place(line, i);
                 let sheet = self.now();
-                let cell = sheet.cell(at).cloned().unwrap_or(Cell::new(sheet.usual_style(at)));
+                let cell = sheet.copied(at, |source| from.has(source));
                 is_date.push(self.styles.format_of(self.styles.get(cell.style)).is_date());
                 seeds.push(cell);
             }

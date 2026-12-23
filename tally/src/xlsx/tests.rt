@@ -428,6 +428,40 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     assert_eq!(all(&doc, 0), wanted);
 }
 
+/// Each cell of a table can have another result for the same text.
+#[test]
+fn results_of_formulas_that_cant_be_read_go_with_them() {
+    let mut doc = with_sheet(
+        "<sheetData><row><c><f>SUM((A9,A9))</f><v>4</v></c><c><f>SUM((A9,A9))</f><v>5</v></c><c><f t='array' ref='C1:C3'>TRANSPOSE((A9,A9))</f><v>1</v></c><c><f>SUM(C1:C3)</f><v>6</v></c></row>\
+        <row><c r='C2'><v>2</v></c></row><row><c r='C3'><v>3</v></c></row></sheetData>",
+    ).doc();
+    let all = |doc: &Doc, names: &str| {
+        let value = |name: &str| match doc.now().value(read_at(name).unwrap()) {
+            Value::Number(n) => n.to_string(),
+            other => format!("{other:?}"),
+        };
+        names.split(' ').map(value).collect::<Vec<String>>().join(" ")
+    };
+    doc.recalculate();
+    assert_eq!(all(&doc, "A1 B1 C1 C2 C3 D1"), "4 5 1 2 3 6");
+    doc.change_lines(true, 1, 1, true).unwrap();
+    doc.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!(all(&doc, "A2 B2 C2 C3 C4 D2"), "4 5 1 2 3 6");
+    doc.move_cells(doc.id(), area("C2"), At::new(5, 5)).unwrap();
+    assert_eq!(all(&doc, "C2 C3 F6 F7 F8"), "Empty Empty 1 2 3");
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f t=\"array\" ref=\"F6:F8\">TRANSPOSE((A9,A9))</f><v>1</v>"));
+    // Nobody knows what it would be in another cell, so only the result comes there.
+    doc.selection = Selection::area(area("F6:F8"));
+    let clip = doc.copy(false).unwrap();
+    doc.select(At::new(0, 7));
+    doc.paste(&clip, crate::moves::Paste::All, false).unwrap();
+    assert_eq!((all(&doc, "H1 H2 H3"), doc.now().formula(At::new(0, 7))), ("1 2 3".to_string(), None));
+    doc.enter(At::new(6, 5), "9", &[]).unwrap();
+    assert_eq!(all(&doc, "F6 F7 F8"), "Error(Spill) 9 Empty");
+    doc.enter(At::new(6, 5), "", &[]).unwrap();
+    assert_eq!(all(&doc, "F6 F7 F8"), "1 2 3");
+}
+
 #[test]
 fn files_that_ask_for_it_are_computed() {
     let cells = "<worksheet><sheetData><row><c><v>5</v></c><c><f>A1*2</f><v>0</v></c><c><f>NEWER(A1)</f><v>7</v></c><c><f>C1+B1</f><v>0</v></c></row></sheetData></worksheet>";

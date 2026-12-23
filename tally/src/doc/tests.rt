@@ -789,6 +789,27 @@ fn only_the_first_of_merged_cells_gets_something() {
 }
 
 #[test]
+fn a_part_of_what_a_formula_fills_is_copied_as_values() {
+    let start = || doc(&[("A1", "=SEQUENCE(3,2)"), ("D1", "x")]);
+    let copy = |own: &mut Doc, from: &str, to: &str| {
+        own.selection = Selection::area(area(from));
+        let clip = own.copy(false).unwrap();
+        own.select(at(to));
+        own.paste(&clip, Paste::All, false).unwrap();
+    };
+    let mut own = start();
+    copy(&mut own, "A2:B2", "D1");
+    assert_eq!((own.all("D1 E1 A2 B2"), own.src("D1")), ("3 4 3 4".into(), "3".into()));
+    // With its formula it fills the cells again.
+    let mut own = start();
+    copy(&mut own, "A1:B2", "D1");
+    assert_eq!((own.all("D1 E1 D3 E3"), own.src("D1")), ("1 2 5 6".into(), "=SEQUENCE(3,2)".into()));
+    let mut own = start();
+    own.fill(area("A2:A3"), area("A2:A5"), true, false).unwrap();
+    assert_eq!((own.all("A4 A5"), own.src("A5")), ("3 5".into(), "5".into()));
+}
+
+#[test]
 fn merging_moves_a_formula_and_leaves_what_others_fill() {
     let mut own = doc(&[("A1", "5"), ("B1", "7"), ("C3", "=B1+$A$1"), ("F1", "=SEQUENCE(3)")]);
     own.selection = Selection::area(area("A3:C4"));

@@ -154,6 +154,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         lost: Vec::new(),
         damaged: Vec::new(),
         has_unknown: false,
+        unread: 0,
         is_1904: false,
         computes_all: false,
         count: 0,
@@ -267,7 +268,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                 continue;
             }
             // Such as several areas at once.
-            Err(_) => Formula::unread_name(&text),
+            Err(_) => Formula::unread(&text, reader.next_unread()),
         };
         reader.has_unknown |= formula.is_unread() || formula.has_unknown();
         found.push(Name { name, sheet, formula: Rc::new(formula) });
@@ -345,6 +346,8 @@ struct Reader {
     lost: Vec<&'static str>,
     damaged: Vec<&'static str>,
     has_unknown: bool,
+    /// How many formulas couldn't be read.
+    unread: u32,
     is_1904: bool,
     /// Whether the program that wrote the file left it to others to compute it.
     computes_all: bool,
@@ -975,6 +978,11 @@ impl Reader {
         Ok(())
     }
 
+    fn next_unread(&mut self) -> u32 {
+        self.unread += 1;
+        self.unread
+    }
+
     /// Cells that an array formula in another one fills.
     fn mark_filled(&mut self, place: usize, id: u32, filled: Vec<Area>) {
         let sheet = self.book.sheet(place);
@@ -1077,7 +1085,7 @@ impl Reader {
                     let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
-                        Err(_) => Formula::unread(text.trim()),
+                        Err(_) => Formula::unread(text.trim(), self.next_unread()),
                     });
                     if let Some(i) = index.filter(|_| is_shared) {
                         shared.insert(i, formula.clone());
@@ -1098,8 +1106,9 @@ impl Reader {
         if let (Value::Number(n), true) = (&cell.value, is_day) {
             cell.value = Value::Number(n + 1462.0);
         }
-        // Results that say that something was in the way may be out of date.
-        let is_unsure = cell.flags & ARRAY != 0 && matches!(cell.value, Value::Error(_));
+        // Results that say that something was in the way may be out of date. Files also have no other words for that and
+        // for some newer errors.
+        let is_unsure = matches!(cell.value, Value::Error(error) if cell.flags & ARRAY != 0 || error == Error::Value);
         if cell.formula.as_ref().is_some_and(|f| f.is_unread()) {
             // It can't be computed, so what the file says stays.
             if !has_value {

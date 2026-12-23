@@ -552,6 +552,7 @@ impl<'a> Machine<'a> {
                 Op::Text(text) => Arg::Value(Value::Text(text.clone())),
                 Op::Bool(value) => Arg::Value(Value::Bool(*value)),
                 Op::Error(error) => Arg::Value(Value::Error(*error)),
+                Op::Unread(_) => Arg::Value(Value::Error(Error::Name)),
                 Op::Array(array) => Arg::Array(array.clone()),
                 Op::Missing => Arg::Missing,
                 Op::Cell(sheet, spot) => match spot.at(host) {

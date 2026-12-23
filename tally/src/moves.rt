@@ -54,7 +54,7 @@ impl Clip {
         let own = |sheet: u32, area: Area| if sheet == HERE || sheet == self.sheet { Some((HERE, area)) } else { None };
         let brought = |formula: &Rc<Formula>, at: At| -> Option<Rc<Formula>> {
             let new = formula.moved(at, at, own).map_or(formula.clone(), Rc::new);
-            if lost(&new) > lost(formula) || !new.names().is_empty() { None } else { Some(new) }
+            if lost(&new) > lost(formula) || !new.names().is_empty() || formula.is_unread() { None } else { Some(new) }
         };
         let mut sheet = source.clone();
         sheet.id = ELSEWHERE;
@@ -63,19 +63,10 @@ impl Clip {
                 bands.set(from, to, Some(style(id)));
             }
         }
-        let mut left: Vec<Area> = Vec::new();
         for (at, mut cell) in source.list(self.area) {
             cell.style = style(cell.style);
             if let Some(formula) = &cell.formula {
                 cell.formula = brought(formula, at);
-                if cell.formula.is_none() {
-                    cell.flags = 0;
-                    left.extend(source.spills.iter().filter(|s| s.first() == at));
-                }
-            }
-            // What a formula filled in has to come by itself if the formula doesn't.
-            if cell.is_spilled() && left.iter().any(|s| s.has(at)) {
-                cell.flags = 0;
             }
             sheet.put(at, cell);
         }
@@ -663,6 +654,7 @@ impl Doc {
             let (r, c) = if turned { (c, r) } else { (r, c) };
             At::new(clip.rows[r as usize], cols[c as usize])
         };
+        let is_copied = |at: At| clip.area.has(at) && clip.rows.binary_search(&at.row).is_ok();
         // One cell for all of them is there once for each merged one. Of several cells some would get lost.
         if (what == Paste::Values || what == Paste::Formulas) && (high, wide) != (1, 1) {
             for target in &targets {
@@ -688,7 +680,7 @@ impl Doc {
                     continue;
                 }
                 let from = origin(target, at);
-                let cell = source.cell(from).cloned().unwrap_or(Cell::new(source.usual_style(from)));
+                let cell = source.copied(from, is_copied);
                 self.paste_cell(id, at, from, &cell, clip.sheet, what, turned);
             }
             if (what == Paste::All || what == Paste::Looks) && !turned && (is_whole || high == clip.area.rows()) {
@@ -725,7 +717,6 @@ impl Doc {
             }
             _ => None,
         };
-        // What a formula elsewhere filled in comes again with that formula, if it is copied too.
         if cell.is_spilled() && what != Paste::Values {
             let is_there = self.book.by_id(id).is_some_and(|s| s.cell(at).is_some_and(|c| !c.is_blank()));
             if is_there {

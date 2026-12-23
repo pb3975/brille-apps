@@ -146,6 +146,8 @@ pub enum Op {
     /// The function, as `functions::find` numbers them, and how many arguments it gets.
     Call(u16, u8),
     Unknown(Rc<String>, u8),
+    /// All of a formula that can't be read, by its number.
+    Unread(u32),
 
     // The rest only decides what is computed, and isn't written.
     /// After the condition of an `IF`: if it doesn't hold, go on there.
@@ -935,14 +937,10 @@ impl Formula {
         Ok(Formula { ops: r.ops, is_volatile, raw: None })
     }
 
-    /// Only a name for text from a file that isn't understood.
-    pub fn unread(text: &str) -> Formula {
-        Formula { ops: Vec::new(), is_volatile: false, raw: Some(text.to_string()) }
-    }
-
-    /// The same for what a name stands for. It gives an error to those who use it.
-    pub fn unread_name(text: &str) -> Formula {
-        Formula { ops: vec![Op::Error(Error::Name)], is_volatile: false, raw: Some(text.to_string()) }
+    /// Only a name for text from a file that isn't understood. The same text can have another result in each cell, so
+    /// each has a number of its own.
+    pub fn unread(text: &str, number: u32) -> Formula {
+        Formula { ops: vec![Op::Unread(number)], is_volatile: false, raw: Some(text.to_string()) }
     }
 
     pub fn is_unread(&self) -> bool {
@@ -958,9 +956,6 @@ impl Formula {
 
     /// The formula's text without an equals sign. `for_file` gives new functions the names that files have.
     pub fn write(&self, host: At, sheets: &dyn Sheets, for_file: bool) -> String {
-        if let Some(raw) = &self.raw {
-            return raw.clone();
-        }
         let mut stack: Vec<String> = Vec::new();
         for op in &self.ops {
             let text = match op {
@@ -979,6 +974,7 @@ impl Formula {
                     _ => Error::Ref.name().to_string(),
                 },
                 Op::Name(name) => name.to_string(),
+                Op::Unread(_) => self.raw.clone().unwrap_or_default(),
                 Op::Negative | Op::Positive | Op::Percent | Op::Paren | Op::Single | Op::Spilled => {
                     let inner = stack.pop().unwrap_or_default();
                     match op {

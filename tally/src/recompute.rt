@@ -282,12 +282,13 @@ impl Engine {
         }
     }
 
-    /// Keeps the results that formulas have which can't be computed here, such as those with functions that aren't known.
+    /// Keeps the results that formulas have which can't be computed here: those that can't be read, and those with
+    /// functions or names that aren't known.
     pub fn remember(&mut self, book: &Book) {
         let mut found = Vec::new();
         for sheet in &book.sheets {
             sheet.each(Area::ALL, |at, cell| {
-                let Some(formula) = cell.formula.as_ref().filter(|f| !cell.value.is_empty() && !f.is_unread() && !book.can_compute(f, sheet.id)) else {
+                let Some(formula) = cell.formula.as_ref().filter(|f| !cell.value.is_empty() && !book.can_compute(f, sheet.id)) else {
                     return;
                 };
                 let result = match sheet.spill(at) {
@@ -302,7 +303,10 @@ impl Engine {
         }
         for (formula, place, result, is_array) in found {
             let digest = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
-            self.known.insert(digest, (result, is_array));
+            // The same formula may have had no room in another place, which says nothing about its result.
+            if !matches!(result, Arg::Value(Value::Error(_))) || !self.known.contains_key(&digest) {
+                self.known.insert(digest, (result, is_array));
+            }
         }
     }
 
@@ -427,7 +431,7 @@ impl Engine {
 
     /// Marks a formula, with the cells that it fills. `false` if there is none or it is marked already.
     fn mark(&mut self, book: &mut Book, place: Place) -> bool {
-        let is_new = book.cell(place).is_some_and(|c| c.formula.as_ref().is_some_and(|f| !f.is_unread()) && !c.is_dirty());
+        let is_new = book.cell(place).is_some_and(|c| c.formula.is_some() && !c.is_dirty());
         if !is_new || (!self.stuck.is_empty() && self.stuck.contains(&place)) {
             return false;
         }
