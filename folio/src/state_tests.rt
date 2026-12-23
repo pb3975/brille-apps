@@ -826,3 +826,24 @@ fn a_link_to_a_file_stays_one_when_its_text_changes() {
     d.key(Key::Enter, PLAIN);
     assert_eq!(link(&d).as_deref(), Some("https://a.org"));
 }
+
+#[test]
+fn arrow_keys_go_along_the_menu_bar_and_not_through_the_text() {
+    let mut d = Desk::with(&["One", "Two"]);
+    d.ctrl('f');
+    // Tab comes to the menus from the bar to search.
+    for _ in 0..60 {
+        if d.r.focused().as_deref() == Some("menu/8") {
+            break;
+        }
+        d.key(Key::Tab, SHIFT);
+    }
+    assert_eq!(d.r.focused().as_deref(), Some("menu/8"));
+    let caret = d.r.state.editor.caret;
+    d.key(Key::Right, PLAIN);
+    d.key(Key::Right, PLAIN);
+    assert_eq!((d.r.focused().as_deref(), d.r.state.menu), (Some("menu/1"), None));
+    d.key(Key::Down, PLAIN);
+    assert_eq!(d.r.state.menu, Some(1));
+    assert!(d.r.state.editor.caret == caret);
+}

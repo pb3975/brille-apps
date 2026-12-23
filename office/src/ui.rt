@@ -1,7 +1,7 @@
 //! The parts that make Folio and Tally look like one suite.
 
 use brille::tok::{radius, type_};
-use brille::{Color, Cx, El, Font, Tx, col, el, row, text};
+use brille::{Color, Cx, El, Font, Key, KeyPress, Mods, Tx, col, el, row, text};
 use brille_kit::{button, danger, dialog, primary};
 use std::rc::Rc;
 
@@ -11,13 +11,37 @@ pub use brille_kit::{MENU_BAR, MenuItem as Item, context_menu};
 pub const TOOL_BAR: f32 = 44.0;
 pub const STATUS_BAR: f32 = 26.0;
 
-/// The same with the key that both apps give it.
+/// The same with the key that both apps give it. While no menu is open and a name in the bar has the focus, Left and Right
+/// go to the next one, and Down and Up open it. In an open menu, the kit does that.
 pub fn menu_bar<S: 'static, O, F>(cx: &Cx, menus: &[(&str, Vec<Item>)], open: Option<usize>, set_open: O, run: F) -> El<S>
 where
     O: Fn(&mut S, Option<usize>) + 'static,
     F: Fn(&mut S, usize, usize, &mut Tx) + 'static,
 {
-    brille_kit::menu_bar(cx, "menu", menus, open, set_open, run)
+    let count = menus.len();
+    let at = (0..count).find(|m| cx.has_focus(&format!("menu/{m}")));
+    let set_open = Rc::new(set_open);
+    let by_key = set_open.clone();
+    let bar = brille_kit::menu_bar(cx, "menu", menus, open, move |s: &mut S, to| set_open(s, to), run);
+    let (Some(at), None) = (at, open) else {
+        return bar;
+    };
+    bar.on_key(move |s: &mut S, press: KeyPress, tx: &mut Tx| {
+        if press.mods != Mods::NONE {
+            return false;
+        }
+        let to = match press.key {
+            Key::Left => (at + count - 1) % count,
+            Key::Right => (at + 1) % count,
+            Key::Down | Key::Up => {
+                by_key(s, Some(at));
+                return true;
+            }
+            _ => return false,
+        };
+        tx.focus(&format!("menu/{to}"));
+        true
+    })
 }
 
 /// The bar that tools are on.
@@ -92,4 +116,62 @@ where
         primary(cx, "Save").key("unsaved/save").on_press_tx(save),
     ];
     dialog(cx, "unsaved", &format!("Save changes to {name}?"), body, actions, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brille::{Env, Runtime};
+
+    #[derive(Default)]
+    struct Desk {
+        open: Option<usize>,
+        /// The menus and lines that were picked.
+        picked: Vec<(usize, usize)>,
+        /// How many keys came to the page.
+        typed: usize,
+    }
+
+    fn view(s: &Desk, cx: &Cx) -> El<Desk> {
+        let line = |name: &str| Item::new(name, "");
+        let menus = [("File", vec![line("New")]), ("Edit", vec![line("Undo").off(true), line("Cut")]), ("Help", vec![line("Keys")])];
+        let page = el().key("page").grow(1.0).focusable(true).autofocus();
+        // As a sheet or a text does, the page takes all keys that nothing else uses.
+        col().full().child(menu_bar(cx, &menus, s.open, |s: &mut Desk, open| s.open = open, |s: &mut Desk, m, i, _: &mut Tx| s.picked.push((m, i))))
+            .child(page)
+            .on_key(|s: &mut Desk, press: KeyPress, tx: &mut Tx| {
+                let is_for_menus = press.key == Key::F(6);
+                s.typed += !is_for_menus as usize;
+                tx.focus(if is_for_menus { "menu/0" } else { "page" });
+                press.key != Key::Enter
+            })
+    }
+
+    #[test]
+    fn arrow_keys_go_along_the_menu_bar_and_open_its_menus() {
+        let mut app = Runtime::new(Desk::default(), view, (400.0, 300.0), Env { is_dark: false, scale: 1.0 });
+        let mut press = |key: Key, mods: Mods| {
+            app.key(KeyPress { key, mods });
+            app.frame(0.1);
+            (app.focused().unwrap_or(String::new()), app.state.open, app.state.typed)
+        };
+        let at = |name: &str, open: Option<usize>, typed: usize| (name.to_string(), open, typed);
+        assert_eq!(press(Key::Right, Mods::NONE), at("page", None, 1));
+        press(Key::F(6), Mods::NONE);
+        // Past the first name comes the last one, and the other way round.
+        assert_eq!(press(Key::Left, Mods::NONE), at("menu/2", None, 1));
+        assert_eq!(press(Key::Right, Mods::NONE), at("menu/0", None, 1));
+        assert_eq!(press(Key::Right, Mods::NONE), at("menu/1", None, 1));
+        // The first line that can be picked has the focus then, and from there Left and Right open the next menu.
+        assert_eq!(press(Key::Down, Mods::NONE), at("menu/1/1", Some(1), 1));
+        assert_eq!(press(Key::Right, Mods::NONE), at("menu/2/0", Some(2), 1));
+        assert_eq!(press(Key::Escape, Mods::NONE), at("menu/1", None, 1));
+        assert_eq!(press(Key::Up, Mods::NONE), at("menu/1/1", Some(1), 1));
+        assert_eq!(press(Key::Enter, Mods::NONE), at("menu/1", None, 1));
+        // Any other key is for the page, and so are the arrows with Ctrl or Shift.
+        assert_eq!(press(Key::Right, Mods::CTRL), at("page", None, 2));
+        press(Key::F(6), Mods::NONE);
+        assert_eq!(press(Key::Char('a'), Mods::NONE), at("page", None, 3));
+        assert_eq!(app.state.picked, [(1, 1)]);
+    }
 }

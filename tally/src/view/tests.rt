@@ -1143,13 +1143,14 @@ fn everything_can_be_reached_with_keys() {
     assert_eq!((key_of(&mut app).as_str(), cursor(&app).as_str()), (SHEET_KEY, "A3"));
     keys(&mut app, &[Key::F(6), Key::Escape]);
     assert_eq!((key_of(&mut app).as_str(), cursor(&app).as_str()), (SHEET_KEY, "A3"));
-    // A menu opens and works with keys alone.
+    // A menu opens and works with keys alone. In the bar the arrows go from menu to menu, and the cells stay.
     keys(&mut app, &[Key::F(6)]);
     let sheets = menus(&app.state).iter().position(|m| m.0 == "Sheet").unwrap();
     for _ in 0..sheets {
-        keys(&mut app, &[Key::Tab]);
+        keys(&mut app, &[Key::Right]);
     }
-    keys(&mut app, &[Key::Enter]);
+    keys(&mut app, &[Key::Right, Key::Left, Key::Down]);
+    assert_eq!(cursor(&app), "A3");
     assert_eq!(app.state.menu, Some(sheets));
     assert!(app.find_text("Duplicate").is_some());
     let line = format!("menu/{sheets}/1");
