@@ -15,7 +15,7 @@ It starts with eight pictures to take apart: marble, a planet, a neon sign, a ma
 
 - **Add a node** with Space or the right button, and type a part of its name. Or drag a wire to an empty place, and only what fits is offered.
 - **Wire** by dragging from one socket to another. Gray wires carry one level, amber ones a color, and violet ones a number. Pull a wire off its end to let it go, or drop a node onto it to put the node in between.
-- **Settings** of the selected node are on the right. Drag a slider or a number, or click a number to type, also `3/4` or `2*0.3`. A click on its name sets it back. The small ring beside a setting gives it a socket, so that a Time or a Math node can move it.
+- **Settings** of the selected node are on the right. Drag a slider or a number, or click a number to type, also `3/4` or `2*0.3`. A click on the name of a setting sets it back. The small ring beside a setting gives it a socket, so that a Time or a Math node can move it.
 - **The preview** shows the output. Double click a node, or press E, to see that one. The wheel zooms in, down to the pixels and their values.
 - **Time**: P plays a picture that has a Time node.
 - **Files** are short texts that can be read and edited. Export writes a PNG with a longer side of up to 4096 pixels.
