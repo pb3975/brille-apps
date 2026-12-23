@@ -699,3 +699,26 @@ fn it_asks_before_an_export_is_lost() {
     assert!(std::fs::metadata(&picture).is_err());
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_long_name_covers_no_button() {
+    let long = "The mountains behind our house in the winter of the year in which it snowed until May, seen from the kitchen";
+    let mut wide = 780.0;
+    while wide < 1500.0 {
+        for name in ["A", "The mountains behind", long] {
+            let mut r = open_at((wide, 600.0), scenes::few);
+            r.state.name = name.to_string();
+            // With the dot that says that it isn't saved.
+            r.state.select(vec![NOISE]);
+            r.state.nudge(4.0, 0.0);
+            r.touch();
+            run(&mut r, 0.1);
+            let (own, dot) = (r.rect("bar/name").unwrap(), r.rect("bar/unsaved").unwrap());
+            let (left, right, last) = (r.rect("bar/tidy").unwrap(), r.rect("bar/rewind").unwrap(), r.rect("bar/export").unwrap());
+            // The clock is to the left of the button that sets it back.
+            assert!(own.x >= left.right() + 4.0 && dot.right() <= right.x - 60.0, "{wide} {name}: {own:?} {left:?} {right:?}");
+            assert!(dot.right() <= own.right() + 0.5 && dot.w == 7.0 && last.right() <= wide - 7.0 && own.w > 7.0, "{wide} {name}");
+        }
+        wide += 40.0;
+    }
+}
