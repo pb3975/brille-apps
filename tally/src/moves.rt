@@ -891,35 +891,61 @@ impl Doc {
     }
 }
 
-/// How many cells of a rule are asked what its formula is now.
+/// How many cells of a rule are asked what its formula is now, and how many that agree are enough.
 const MOST_HOSTS: usize = 300;
+const ENOUGH: u32 = 20;
 
 /// The formula of a conditional format after its cells moved from one area to another. It says for the first cell what
-/// is meant for each. But that cell may be gone, or what it reads, and then one of those after it knows better.
+/// is meant for each. But that cell may be gone, or what it reads, or a row may have come in just between the two. So
+/// the others are asked too.
 fn follow_rule(formula: &Rc<Formula>, old: Area, new: Area, own: Follow, place: Follow) -> Rc<Formula> {
     let down = |col: u32| (old.top..old.bottom + 1).map(move |row| At { row, col });
     let right = (old.left + 1..old.right + 1).map(|col| At { row: old.top, col });
+    let ends = [At { row: old.bottom, col: old.left }, old.last()];
     // Where each is now.
     let now = |at: At| place(HERE, Area::one(at)).map(|t| t.1.first()).filter(|to| new.has(*to));
-    let mut hosts: Vec<(At, At)> = down(old.left).chain(right).chain(down(old.right).skip(1)).filter_map(|at| Some((at, now(at)?))).take(MOST_HOSTS).collect();
-    // If only some cells moved within the area, those that stayed say what is meant.
-    let stays = old == new && hosts.iter().any(|h| h.0 == h.1);
-    hosts.retain(|h| !stays || h.0 == h.1);
+    let some = down(old.left).chain(right).chain(down(old.right).skip(1)).filter_map(|at| Some((at, now(at)?))).take(MOST_HOSTS);
     let before = lost(formula);
-    let mut best: Option<Rc<Formula>> = None;
-    for (at, to) in hosts {
-        let own_formula = Formula::copied_to(formula, at);
-        let moved = own_formula.moved(at, to, own).map_or(own_formula.clone(), Rc::new);
+    let mut stays = false;
+    let mut gone: Option<Rc<Formula>> = None;
+    let mut votes: Vec<(Rc<Formula>, u32)> = Vec::new();
+    for (at, to) in some.chain(ends.into_iter().filter_map(|at| Some((at, now(at)?)))) {
+        let read = Formula::copied_to(formula, at);
+        if lost(&read) > before {
+            // It reads something beyond the sheet's edge, and did so before.
+            continue;
+        }
+        stays |= old == new && at == to;
+        let moved = read.moved(at, to, own).map_or(read.clone(), Rc::new);
         if lost(&moved) > before {
-            best = best.or(Some(moved));
-        } else if stays && best.is_some() {
-            // Only a few of the cells that it reads are gone, so it is still right for the others.
+            gone = gone.or(Some(moved));
+            continue;
+        }
+        if moved == *formula {
+            // What it reads is as far away as ever, so that is what was meant, even if a few cells lost theirs.
             return formula.clone();
-        } else {
-            return moved;
+        }
+        match votes.iter_mut().find(|v| v.0 == moved) {
+            Some(vote) => {
+                vote.1 += 1;
+                if vote.1 >= ENOUGH {
+                    break;
+                }
+            }
+            None => votes.push((moved, 1)),
         }
     }
-    best.unwrap_or(formula.clone())
+    if stays && gone.is_some() && !votes.is_empty() {
+        // Only a few of the cells that it reads are gone, so it is still right for the others.
+        return formula.clone();
+    }
+    let mut best: Option<(Rc<Formula>, u32)> = None;
+    for vote in votes {
+        if best.as_ref().map_or(true, |b| vote.1 > b.1) {
+            best = Some(vote);
+        }
+    }
+    best.map(|b| b.0).or(gone).unwrap_or(formula.clone())
 }
 
 /// A formula whose references go across where they went down before.

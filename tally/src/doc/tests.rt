@@ -668,6 +668,45 @@ fn a_rule_goes_on_without_its_first_cells() {
 }
 
 #[test]
+fn a_rule_about_the_cell_above_stays_one() {
+    let start = |name: &str, formula: &str| {
+        let mut own = doc(&[("A1", "x"), ("A2", "500"), ("A3", "600"), ("A4", "7"), ("A5", "800")]);
+        with_rule(&mut own, name, formula);
+        own
+    };
+    // A row that comes in right above the first cell parts only that one from what it reads.
+    let mut own = start("A2:A50", "A2=A1");
+    own.change_lines(true, 1, 3, true).unwrap();
+    assert_eq!(rule(&own), "A5:A53 A5=A4");
+    own.undo();
+    own.change_lines(true, 9, 1, true).unwrap();
+    assert_eq!(rule(&own), "A2:A51 A2=A1");
+    own.undo();
+    own.change_lines(true, 3, 1, false).unwrap();
+    assert_eq!(rule(&own), "A2:A49 A2=A1");
+    own.undo();
+    // One cell that goes elsewhere says nothing about the others.
+    for from in ["A1", "A2", "A3", "A50"] {
+        own.move_cells(own.id(), area(from), at("F9")).unwrap();
+        assert_eq!(rule(&own), "A2:A50 A2=A1", "{from}");
+        own.undo();
+    }
+    // All of them do.
+    own.move_cells(own.id(), area("A1:A50"), at("F1")).unwrap();
+    assert_eq!(rule(&own), "F2:F50 F2=F1");
+    // Here most of them are parted from what they read, but the last still says what was meant.
+    let mut own = start("A4:A7", "A4=A1");
+    own.change_lines(true, 3, 1, true).unwrap();
+    assert_eq!(rule(&own), "A5:A8 A5=A2");
+    let mut own = start("A:A", "A1=A2");
+    own.change_lines(true, 1, 1, true).unwrap();
+    assert_eq!(rule(&own), "A:A A1=A2");
+    let mut own = start("A2:A50", "A2>C2");
+    own.change_lines(false, 1, 1, true).unwrap();
+    assert_eq!(rule(&own), "A2:A50 A2>D2");
+}
+
+#[test]
 fn a_rule_stays_one_wherever_it_is_copied() {
     let mut own = doc(&[("A2", "500"), ("A3", "600"), ("A4", "7"), ("A5", "800")]);
     with_rule(&mut own, "A2:B5", "$A2>100");
