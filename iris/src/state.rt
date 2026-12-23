@@ -240,6 +240,9 @@ const GLIDE: Spring = Spring::new(0.32, 0.0);
 /// How long the pictures may take in a frame.
 const LIMIT: Duration = Duration::from_micros(6500);
 
+/// The most pixels that the pictures on all nodes have together. Each takes 4 bytes, or 12 with colors.
+const MOST_THUMBS: f32 = 100.0e6;
+
 impl State {
     pub fn new() -> State {
         State {
@@ -926,10 +929,13 @@ impl State {
         Size::new(side(sw), side(sh))
     }
 
-    /// The size of the pictures on nodes. Close up they get finer.
+    /// The size of the pictures on nodes. Close up they get finer, and with very many nodes coarser.
     fn thumb_size(&self) -> Size {
         let (w, h) = place::thumb(place::shape_of(&self.graph));
-        let scale = self.scale.get() * if self.camera.zoom > 1.3 { 2.0 } else { 1.0 };
+        let mut scale = self.scale.get() * if self.camera.zoom > 1.3 { 2.0 } else { 1.0 };
+        while scale > 1.0 && w * h * scale * scale * self.graph.nodes.len() as f32 > MOST_THUMBS {
+            scale /= 2.0;
+        }
         Size::new((w * scale).round() as usize, (h * scale).round() as usize)
     }
 

@@ -5,6 +5,7 @@
 
 use super::nodes::{Form, Gives, Kind, Param, Spec, Type, spec};
 use brille::{Color, rgb};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -421,6 +422,37 @@ impl Graph {
         order
     }
 
+    /// All that this node is made of, and itself last. One input is followed up to its start before the next, and first
+    /// the one that has to hold the most pictures at a time. So only few results wait for others, even in a wide graph.
+    pub fn order_for(&self, id: u32) -> Vec<usize> {
+        let place: HashMap<u32, usize> = self.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        let mut held = vec![0usize; self.nodes.len()];
+        let mut inputs: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for i in self.order() {
+            let mut own: Vec<usize> = self.nodes[i].wires.iter().flatten().filter_map(|w| place.get(&w.node).copied()).collect();
+            own.sort_by_key(|from| (Reverse(held[*from]), *from));
+            own.dedup();
+            // While the next one is made, those before it are held.
+            let most = own.iter().enumerate().map(|(k, from)| held[*from] + k).max().unwrap_or(0);
+            held[i] = if self.nodes[i].spec().is_picture() { most.max(1) } else { 0 };
+            inputs[i] = own;
+        }
+        let mut order = Vec::new();
+        let mut is_seen = vec![false; self.nodes.len()];
+        // A node comes twice: before its inputs, and once they are all there.
+        let mut left: Vec<(usize, bool)> = place.get(&id).map(|i| (*i, false)).into_iter().collect();
+        while let Some((i, is_ready)) = left.pop() {
+            if is_ready {
+                order.push(i);
+            } else if !is_seen[i] {
+                is_seen[i] = true;
+                left.push((i, true));
+                left.extend(inputs[i].iter().rev().map(|from| (*from, false)));
+            }
+        }
+        order
+    }
+
     /// The type of every output.
     pub fn types(&self) -> HashMap<Tap, Type> {
         let mut types: HashMap<Tap, Type> = HashMap::new();
@@ -786,6 +818,33 @@ mod tests {
         assert_eq!(g.wire(end(blur, 1)), Some(tap(time)));
         g.dissolve(&[time]);
         assert_eq!(g.wire(end(blur, 1)), None);
+    }
+
+    #[test]
+    fn few_results_wait_for_others() {
+        // The blend of the ones before is below in every other one, and above in the rest.
+        let mut g = Graph::new();
+        let mut last = g.add(Kind::Noise, 0.0, 0.0);
+        let others: Vec<u32> = (0..60).map(|_| g.add(Kind::Noise, 0.0, 0.0)).collect();
+        for (i, other) in others.into_iter().enumerate() {
+            let blend = g.add(Kind::Blend, 0.0, 0.0);
+            g.connect(tap(last), end(blend, i % 2)).unwrap();
+            g.connect(tap(other), end(blend, 1 - i % 2)).unwrap();
+            last = blend;
+        }
+        let unused = g.add(Kind::Blur, 0.0, 0.0);
+        g.connect(tap(last), end(unused, 0)).unwrap();
+        let order: Vec<u32> = g.order_for(last).into_iter().map(|i| g.nodes[i].id).collect();
+        assert_eq!((order.len(), order.last()), (121, Some(&last)));
+        let mut held: HashSet<u32> = HashSet::new();
+        for id in order {
+            for wire in g.get(id).unwrap().wires.iter().flatten() {
+                assert!(held.remove(&wire.node), "{id} comes too early");
+            }
+            held.insert(id);
+            assert!(held.len() <= 2, "{held:?}");
+        }
+        assert!(g.order_for(999).is_empty());
     }
 
     #[test]

@@ -239,8 +239,7 @@ where
     F: FnMut(f32) -> bool,
 {
     let numbers = graph.numbers(time);
-    let needed = graph.above(tap.node);
-    let order: Vec<usize> = graph.order().into_iter().filter(|i| needed.contains(&graph.nodes[*i].id)).collect();
+    let order = graph.order_for(tap.node);
     let mut left: HashMap<u32, usize> = HashMap::new();
     for i in &order {
         for wire in graph.nodes[*i].wires.iter().flatten() {
@@ -501,7 +500,7 @@ impl Engine {
         self.numbers = wish.graph.numbers(wish.time);
         let order = wish.graph.order();
         let marks = marks(wish.graph, &self.numbers, &self.assets, &order);
-        let is_late = self.update_large(wish, &order, &marks);
+        let is_late = self.update_large(wish, &marks);
         if wish.small.w == 0 {
             return is_loading || is_late;
         }
@@ -510,7 +509,7 @@ impl Engine {
         is_loading || is_late || are_late
     }
 
-    fn update_large(&mut self, wish: &Wish, order: &[usize], marks: &HashMap<u32, u64>) -> bool {
+    fn update_large(&mut self, wish: &Wish, marks: &HashMap<u32, u64>) -> bool {
         let Some(own) = marks.get(&wish.tap.node) else {
             self.shown = None;
             return false;
@@ -522,10 +521,9 @@ impl Engine {
             self.stop();
             return false;
         }
-        let needed = wish.graph.above(wish.tap.node);
-        let order: Vec<usize> = order.iter().copied().filter(|i| needed.contains(&wish.graph.nodes[*i].id)).collect();
         if !self.way.as_ref().is_some_and(|w| w.mark == mark && w.size == wish.size) {
             self.stop();
+            let order = wish.graph.order_for(wish.tap.node);
             let way = self.plan(wish, &self.large, &order, marks, wish.size, mark);
             let time = self.guess(&way);
             self.way = Some(way);

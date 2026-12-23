@@ -640,6 +640,22 @@ fn a_drag_whose_place_goes_away_is_a_step_too() {
     std::fs::remove_file(&path).unwrap();
 }
 
+#[test]
+fn pictures_on_very_many_nodes_are_coarser() {
+    for (count, zoom, wide) in [(5, 1.0, 444), (5, 2.0, 888), (999, 2.0, 222), (300, 2.0, 444)] {
+        let mut r = Runtime::new(State::new(), view, (1200.0, 760.0), Env { is_dark: true, scale: 3.0 });
+        scenes::few(&mut r.state);
+        while r.state.graph.nodes.len() < count {
+            r.state.graph.add(Kind::Color, 0.0, 9000.0);
+        }
+        r.state.camera.zoom = zoom;
+        r.on_frame(|s: &mut State, dt: f32| s.tick(dt));
+        r.touch();
+        run(&mut r, 0.5);
+        assert_eq!(r.state.engine.pictures[&NOISE].image.size.w, wide, "{count} nodes at {zoom}");
+    }
+}
+
 /// Begins to export a large picture, which takes a while.
 fn begin_export(r: &mut Runtime<State>, path: &str) {
     key(r, Key::Char('e'), Mods::CTRL);
