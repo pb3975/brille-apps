@@ -559,6 +559,9 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     let is_dark = t.is_dark;
     let compact = cx.width < 920.0;
     let narrow = cx.width < 760.0;
+    // The smallest window has no room for every button. Resetting and the theme are left to
+    // their keys there, because Controls names those keys.
+    let tight = cx.width < 600.0;
     let mode_labels: &[&str] = if compact { &ViewMode::SHORT } else { &ViewMode::NAMES };
 
     let left_toggle = icon_button(cx, if s.left_shows() { Icon::Left } else { Icon::Right }, "Toggle samples panel")
@@ -600,8 +603,9 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
                 .gap(8.0)
                 .items_center()
                 .shrink()
-                .maybe((cx.width >= 600.0).then(|| text("Helix").font(type_::HEADING)))
-                .maybe((!narrow).then(|| {
+                .maybe((cx.width >= 660.0).then(|| text("Helix").font(type_::HEADING)))
+                // Below this only the dots of a cut name would show.
+                .maybe((cx.width >= 860.0).then(|| {
                     text(&s.mol.name).font(type_::SMALL).color(t.muted).max_w(if compact { 120.0 } else { 190.0 }).truncate()
                 })),
         )
@@ -618,12 +622,15 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
                 .gap(if narrow { 2.0 } else { 4.0 })
                 .items_center()
                 .child(open_btn)
-                .maybe((!narrow).then(|| {
-                    button(cx, "Export")
-                        .key("export")
-                        .help("Export a PNG image (Ctrl+E)")
-                        .on_press(move |s: &mut State| s.open_export_dialog(is_dark))
-                }))
+                .child(
+                    if narrow {
+                        icon_button(cx, Icon::File, "Export a PNG image (Ctrl+E)")
+                    } else {
+                        button(cx, "Export").help("Export a PNG image (Ctrl+E)")
+                    }
+                    .key("export")
+                    .on_press(move |s: &mut State| s.open_export_dialog(is_dark)),
+                )
                 .child(
                     icon_button(cx, spin_icon, spin_label)
                         .key("spin")
@@ -635,28 +642,28 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
                             }
                         }),
                 )
-                .child(
+                .maybe((!tight).then(|| {
                     icon_button(cx, Icon::Undo, "Reset camera (R)")
                         .key("reset")
                         .on_press(|s: &mut State| {
                             s.cam.reset();
                             s.dirty_interactive();
-                        }),
-                )
-                .maybe((!narrow).then(|| {
-                    icon_button(cx, Icon::Info, "Controls and shortcuts (?)")
-                        .key("help")
-                        .on_press(|s: &mut State| s.show_help = !s.show_help)
+                        })
                 }))
                 .child(
+                    icon_button(cx, Icon::Info, "Controls and shortcuts (?)")
+                        .key("help")
+                        .on_press(|s: &mut State| s.show_help = !s.show_help),
+                )
+                .maybe((!tight).then(|| {
                     icon_button(
                         cx,
                         if is_dark { Icon::Sun } else { Icon::Moon },
                         if is_dark { "Switch to light theme (T)" } else { "Switch to dark theme (T)" },
                     )
                     .key("theme")
-                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.set_dark(!is_dark)),
-                )
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.set_dark(!is_dark))
+                }))
                 .child(right_toggle),
         )
 }
@@ -1018,6 +1025,14 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
         .child(settings)
 }
 
+/// What the mouse does, from the longest wording to the shortest. The view shows the first that fits.
+const HINTS: [&str; 4] = [
+    "Drag turn \u{00b7} Right-drag pan \u{00b7} Wheel zoom \u{00b7} Click to measure",
+    "Drag turn \u{00b7} Wheel zoom \u{00b7} Click measure",
+    "Drag turn \u{00b7} Wheel zoom",
+    "Drag turn",
+];
+
 fn viewport(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     let is_dark = t.is_dark;
@@ -1027,6 +1042,8 @@ fn viewport(s: &State, cx: &Cx) -> El<State> {
     let hovered = s.hovered_atom;
     let view_mode = s.view_mode;
     let has_toast = s.toast.is_some();
+    let summary = s.measurement_summary();
+    let measured = summary.clone();
 
     let canvas_el = canvas(cx, "viewport", |p: &mut Painter| {
         *s.viewport_size.borrow_mut() = (p.width, p.height);
@@ -1037,31 +1054,50 @@ fn viewport(s: &State, cx: &Cx) -> El<State> {
         // Draw 3D measurement overlays (selected atom markers, lines, arcs and badges).
         draw_measurements(p, &mol, &cam, &selected, t);
 
-        // Draw subtle 3D orientation triad (top-right) and Angstrom scale bar (bottom-right).
-        draw_triad(p, &cam, t);
-        draw_scale_bar(p, &cam, t);
+        // The axes sit at the top right. They leave when a measurement's bar needs that room.
+        // The bar is its text with the dot, Clear and the edges around it.
+        let bar_end = measured.as_ref().map_or(0.0, |m| 12.0 + p.width_of(type_::LABEL, m) + 100.0);
+        if bar_end < p.width - 72.0 {
+            draw_triad(p, &cam, t);
+        }
+        let mut bar = scale_bar(p.width, p.height, &cam);
 
         // Bottom-left HUD: hovered atom description or quiet interaction hint (hidden behind toast on narrow windows).
         let show_hud = hovered.is_some() || !has_toast || p.width > 640.0;
         if show_hud {
-            let hud_text = if let Some(idx) = hovered.filter(|&i| i < mol.atoms.len()) {
-                let a = &mol.atoms[idx];
-                format!("{} \u{00b7} ({:.2}, {:.2}, {:.2}) \u{00c5}", a.describe(idx), a.pos.x, a.pos.y, a.pos.z)
-            } else if view_mode == ViewMode::Ribbon && !mol.has_backbone() {
-                "No protein or DNA backbone \u{2014} showing Ball & Stick".to_string()
-            } else if p.width < 460.0 {
-                "Drag turn \u{00b7} Wheel zoom \u{00b7} Click measure".to_string()
-            } else {
-                "Drag turn \u{00b7} Right-drag pan \u{00b7} Wheel zoom \u{00b7} Click to measure".to_string()
-            };
             let font = type_::CAPTION;
-            let tw = p.width_of(font, &hud_text).min((p.width - 120.0).max(80.0));
-            let pill = Rect::new(12.0, p.height - 34.0, tw + 20.0, 24.0);
-            let pill_bg = if is_dark { rgb(0x16191a).fade(0.84) } else { rgb(0xffffff).fade(0.88) };
-            p.round(pill, radius::FULL, pill_bg);
-            p.border(pill, radius::FULL, 1.0, t.border);
-            let text_col = if hovered.is_some() { t.text } else { t.muted };
-            p.text_in(font, &hud_text, Rect::new(pill.x + 10.0, pill.y, tw, pill.h), Align::Start, text_col);
+            // What is left of the scale bar, without the pill's own edges.
+            let room = p.width - 16.0 - bar.map_or(0.0, |(_, w)| w.max(36.0)) - 12.0 - 12.0 - 20.0;
+            let news = if let Some(idx) = hovered.filter(|&i| i < mol.atoms.len()) {
+                let a = &mol.atoms[idx];
+                Some(format!("{} \u{00b7} ({:.2}, {:.2}, {:.2}) \u{00c5}", a.describe(idx), a.pos.x, a.pos.y, a.pos.z))
+            } else if view_mode == ViewMode::Ribbon && !mol.has_backbone() {
+                Some("No protein or DNA backbone \u{2014} showing Ball & Stick".to_string())
+            } else {
+                None
+            };
+            let hud_text = match news {
+                Some(text) => {
+                    // This matters more than the scale, which makes way for it in a small view.
+                    if p.width_of(font, &text) > room {
+                        bar = None;
+                    }
+                    text
+                }
+                None => HINTS.iter().find(|h| p.width_of(font, h) <= room).unwrap_or(&"").to_string(),
+            };
+            if !hud_text.is_empty() {
+                let tw = p.width_of(font, &hud_text).min(p.width - 44.0);
+                let pill = Rect::new(12.0, p.height - 34.0, tw + 20.0, 24.0);
+                let pill_bg = if is_dark { rgb(0x16191a).fade(0.84) } else { rgb(0xffffff).fade(0.88) };
+                p.round(pill, radius::FULL, pill_bg);
+                p.border(pill, radius::FULL, 1.0, t.border);
+                let text_col = if hovered.is_some() { t.text } else { t.muted };
+                p.text_in(font, &hud_text, Rect::new(pill.x + 10.0, pill.y, tw, pill.h), Align::Start, text_col);
+            }
+        }
+        if let Some((angstroms, w)) = bar {
+            draw_scale_bar(p, angstroms, w, t);
         }
     })
     .grow(1.0)
@@ -1078,7 +1114,7 @@ fn viewport(s: &State, cx: &Cx) -> El<State> {
     .on_wheel(handle_wheel);
 
     // Floating top-left measurement summary bar when 1+ atoms are selected.
-    let meas_pill = s.measurement_summary().map(|summary| {
+    let meas_pill = summary.map(|summary| {
         // Keep Clear inside the view, however long the residue names are.
         let room = (s.viewport_size.borrow().0 - 24.0).max(120.0);
         row()
@@ -1263,16 +1299,16 @@ pub fn scale_bar_length(px_per_a: f32) -> Option<f32> {
     best.filter(|a| a * px_per_a >= 20.0)
 }
 
-fn draw_scale_bar(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
-    if p.width < 260.0 || p.height < 160.0 {
-        return;
+/// The scale bar of a view this large: how many angstroms it shows, and its length in points.
+fn scale_bar(width: f32, height: f32, cam: &Camera) -> Option<(f32, f32)> {
+    if width < 260.0 || height < 160.0 {
+        return None;
     }
-    let f = cam.focal(p.width.min(p.height));
-    let px_per_a = f / cam.distance.max(0.1);
-    let Some(best_a) = scale_bar_length(px_per_a) else {
-        return;
-    };
-    let bar_w = best_a * px_per_a;
+    let px_per_a = cam.focal(width.min(height)) / cam.distance.max(0.1);
+    scale_bar_length(px_per_a).map(|a| (a, a * px_per_a))
+}
+
+fn draw_scale_bar(p: &mut Painter, best_a: f32, bar_w: f32, t: brille::tok::Theme) {
     let right = p.width - 16.0;
     let left = right - bar_w;
     let y = p.height - 18.0;
@@ -1391,8 +1427,14 @@ fn help_dialog(cx: &Cx) -> El<State> {
             .child(text(desc).font(type_::SMALL).color(t.muted))
             .child(keys(cx, shortcut))
     };
+    // The smallest window is lower than the list, and Done has to stay inside it. The list then
+    // scrolls, and its keys make way for the scroll bar.
     let body = col()
+        .key("help_list")
         .gap(4.0)
+        .max_h(cx.height - 170.0)
+        .pr(if cx.height < 590.0 { 12.0 } else { 0.0 })
+        .scroll()
         .child(item("Turn molecule", &["Drag", "Arrows"]))
         .child(item("Pan view", &["Right-drag", "Shift+Arrows"]))
         .child(item("Zoom toward pointer", &["Wheel", "+", "-"]))
@@ -1403,6 +1445,8 @@ fn help_dialog(cx: &Cx) -> El<State> {
         .child(item("View styles", &["1", "2", "3", "4"]))
         .child(item("Cycle coloring", &["C"]))
         .child(item("Toggle hydrogens", &["H"]))
+        .child(item("Light or dark theme", &["T"]))
+        .child(item("Search samples", &["/"]))
         .child(item("Toggle panels", &["[", "]", "F"]))
         .child(item("Open / Export PNG", &["Ctrl+O", "Ctrl+E"]));
     let close = |s: &mut State| s.show_help = false;

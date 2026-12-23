@@ -1452,7 +1452,7 @@ fn every_part_is_reachable_in_a_narrow_window() {
     assert!(r.rect("sample_search").is_some());
 
     // The toolbar fits at every width, with a long name in it.
-    for width in [520.0f32, 600.0, 700.0, 760.0, 800.0, 920.0, 1000.0, 1160.0] {
+    for width in [520.0f32, 599.0, 600.0, 659.0, 660.0, 700.0, 759.0, 760.0, 800.0, 860.0, 920.0, 1000.0, 1160.0] {
         let mut r = Runtime::new(State::new(), view, (width, 740.0), Env { is_dark: true, scale: 1.0 });
         r.on_frame(State::step);
         let mut named = (*r.state.mol).clone();
@@ -1460,11 +1460,83 @@ fn every_part_is_reachable_in_a_narrow_window() {
         r.state.mol = std::rc::Rc::new(named);
         r.touch();
         r.render();
-        for key in ["toggle_left", "mode", "open", "spin", "reset", "theme", "toggle_right"] {
+        let mut end = 0.0;
+        for key in ["toggle_left", "mode", "open", "export", "spin", "reset", "help", "theme", "toggle_right"] {
+            // The smallest window leaves these two to their keys.
+            if width < 600.0 && (key == "reset" || key == "theme") {
+                continue;
+            }
             let b = r.rect(key).unwrap_or_else(|| panic!("{key} is missing at {width}"));
-            assert!(b.x >= 0.0 && b.x + b.w <= width, "{key} at {width} is {}..{}", b.x, b.x + b.w);
+            assert!(b.x >= end && b.x + b.w <= width, "{key} at {width} is {}..{}", b.x, b.x + b.w);
+            end = b.x + b.w;
         }
     }
+}
+
+#[test]
+fn the_controls_fit_in_the_smallest_window() {
+    let mut r = Runtime::new(State::new(), view, (520.0, 400.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    r.render();
+    r.click("help");
+    r.finish_motion();
+    r.render();
+    let dialog = r.rect("help_dialog").unwrap();
+    assert!(dialog.y >= 0.0 && dialog.y + dialog.h <= 400.0, "the dialog is {}..{}", dialog.y, dialog.y + dialog.h);
+    let done = r.rect("help_done").unwrap();
+    assert!(done.y + done.h < dialog.y + dialog.h, "Done ends at {}", done.y + done.h);
+    r.click("help_done");
+    r.render();
+    assert!(!r.state.show_help);
+}
+
+/// Where a text of the canvas starts and ends. Its line in the tree ends with its place and its size.
+fn text_span(r: &mut Runtime<State>, part: &str) -> Option<(f32, f32)> {
+    let tree = r.tree();
+    let words: Vec<&str> = tree.lines().find(|l| l.contains(part))?.split_whitespace().rev().collect();
+    let x: f32 = words[1].split_once(',')?.0.parse().ok()?;
+    let w: f32 = words[0].split_once('x')?.0.parse().ok()?;
+    Some((x, x + w))
+}
+
+#[test]
+fn the_hint_and_the_scale_bar_never_touch() {
+    let mut bars = 0;
+    for width in [520.0f32, 560.0, 600.0, 660.0, 759.0, 760.0, 820.0, 1160.0] {
+        for zoom in [1.0f32, 0.8, 0.64, 0.51, 0.41] {
+            for case in 0..3 {
+                let mut r = Runtime::new(State::new(), view, (width, 500.0), Env { is_dark: true, scale: 1.0 });
+                r.on_frame(State::step);
+                r.state.load_sample(if case == 1 { "porphyrin" } else { "protein" });
+                r.state.view_mode = if case == 1 { ViewMode::Ribbon } else { ViewMode::Sticks };
+                r.state.hovered_atom = (case == 2).then_some(100);
+                r.state.toast = None;
+                r.state.cam.distance *= zoom;
+                r.touch();
+                r.render();
+                let vp = r.rect("viewport").unwrap();
+                let starts = match case {
+                    0 => "\"Drag turn",
+                    1 => "\"No protein or DNA",
+                    _ => " \u{00b7} Chain A \u{00b7} (",
+                };
+                // The description of an atom is the only one of the two with a comma.
+                let tree = r.tree();
+                let has_bar = tree.lines().any(|l| l.contains(" \u{00c5}\"") && !l.contains(", "));
+                let (from, to) = text_span(&mut r, starts).unwrap_or_else(|| panic!("no text at {width}, case {case}"));
+                assert!(from >= vp.x && to <= vp.x + vp.w, "{from}..{to} at {width}, case {case}");
+                if has_bar {
+                    bars += 1;
+                    let (_, w) = scale_bar(vp.w, vp.h, &r.state.cam).unwrap();
+                    let bar = vp.x + vp.w - 16.0 - w;
+                    assert!(to + 10.0 < bar, "the text ends at {to} and the bar starts at {bar}, {width}, case {case}");
+                } else {
+                    assert!(case > 0, "the scale is missing at {width}");
+                }
+            }
+        }
+    }
+    assert!(bars > 60, "{bars} bars");
 }
 
 #[test]
