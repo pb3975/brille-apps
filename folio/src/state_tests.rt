@@ -864,6 +864,8 @@ fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
         if width >= 560 {
             let rect = d.r.rect("tool/find").unwrap();
             assert!(rect.right() <= width as f32 - 8.0, "{width}: {rect:?}");
+            // No menu has it.
+            assert!(d.r.rect("tool/font").is_some(), "{width}");
         }
     }
 }

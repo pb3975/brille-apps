@@ -310,7 +310,7 @@ pub fn size_text(half_points: u16) -> String {
 
 fn tools(s: &State, cx: &Cx) -> El<State> {
     let shown = s.editor.shown();
-    // What a narrow window has no room for is still in the menus.
+    // What a narrow window has no room for is still in the menus. The font isn't in one, so it goes last.
     let room = cx.width;
     let style = shown.style.map_or("", |s| s.label());
     let font = shown.font.as_ref().map_or(String::new(), |f| f.to_string());
@@ -320,7 +320,7 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
         .child(act(cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo).disabled(!s.editor.can_redo()))
         .child(tool_gap(cx))
         .child(chooser(s, cx, "tool/style", style, "Style of the paragraph", if room < 600.0 { 98.0 } else { 108.0 }, Popup::Styles));
-    if room >= 800.0 {
+    if room >= 560.0 {
         bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/font", &font, "Font", 126.0, Popup::Fonts));
     }
     bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/size", &size, "Size of the letters", 58.0, Popup::Sizes))
@@ -355,9 +355,11 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
             act(cx, &format!("tool/{key}"), sign(picture, 16.0), help, shown.align == Some(align), Do::Align(align))
         }));
     }
-    bar = bar.child(tool_gap(cx))
-        .child(act(cx, "tool/bullets", sign(Sign::Bullets, 16.0), "Bulleted list (Ctrl+Shift+L)", shown.list == Some(Marker::Bullet), Do::List(Marker::Bullet)))
-        .child(act(cx, "tool/numbers", sign(Sign::Numbers, 16.0), "Numbered list (Ctrl+Shift+7)", shown.list == Some(Marker::Number), Do::List(Marker::Number)));
+    if room >= 700.0 {
+        bar = bar.child(tool_gap(cx))
+            .child(act(cx, "tool/bullets", sign(Sign::Bullets, 16.0), "Bulleted list (Ctrl+Shift+L)", shown.list == Some(Marker::Bullet), Do::List(Marker::Bullet)))
+            .child(act(cx, "tool/numbers", sign(Sign::Numbers, 16.0), "Numbered list (Ctrl+Shift+7)", shown.list == Some(Marker::Number), Do::List(Marker::Number)));
+    }
     if room >= 1160.0 {
         bar = bar.child(act(cx, "tool/outdent", sign(Sign::Outdent, 16.0), "Indent less (Ctrl+Shift+M)", false, Do::Indent(false)))
             .child(act(cx, "tool/indent", sign(Sign::Indent, 16.0), "Indent more (Ctrl+M)", false, Do::Indent(true)));
@@ -365,13 +367,17 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
     if room >= 980.0 {
         bar = bar.child(opens(s, cx, "tool/spacing", sign(Sign::Spacing, 16.0), "Line spacing", Popup::Spacing));
     }
-    bar = bar.child(tool_gap(cx));
-    if room >= 700.0 {
+    if room >= 750.0 {
+        bar = bar.child(tool_gap(cx));
+    }
+    if room >= 800.0 {
         bar = bar.child(act(cx, "tool/link", sign(Sign::Link, 16.0), "Link (Ctrl+K)", shown.link.is_some(), Do::Link))
             .child(act(cx, "tool/picture", sign(Sign::Picture, 16.0), "Picture from a file", false, Do::Picture));
     }
-    bar.child(opens(s, cx, "tool/table", with_arrow(sign(Sign::Table, 16.0), cx), "Table", Popup::Table))
-        .child(spacer())
+    if room >= 750.0 {
+        bar = bar.child(opens(s, cx, "tool/table", with_arrow(sign(Sign::Table, 16.0), cx), "Table", Popup::Table));
+    }
+    bar.child(spacer())
         .child(act(cx, "tool/find", icon(Icon::Search, 16.0), "Find and replace (Ctrl+F)", s.find.is_some(), Do::Find))
 }
 
