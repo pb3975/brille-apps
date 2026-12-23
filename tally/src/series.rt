@@ -69,7 +69,8 @@ impl<'a> Seeds<'a> {
             return Kind::Copy;
         }
         match &cell.value {
-            Value::Number(n) if self.is_date[i] => if *n < 1.0 { Kind::Time } else { Kind::Date },
+            // Beyond the last day it is a number, whatever its look says.
+            Value::Number(n) if self.is_date[i] && *n < dates::END => if *n < 1.0 { Kind::Time } else { Kind::Date },
             Value::Number(_) => Kind::Number,
             Value::Text(text) => if self.list(i, i + 1).is_some() || numbered(text).is_some() { Kind::Text } else { Kind::Copy },
             _ => Kind::Copy,
@@ -394,6 +395,19 @@ mod tests {
         assert_eq!(last(&["a1", "a999999999999999"], 4), "a4999999999999991");
         assert_eq!(last(&["Item 9223372036854775807"], 3), "9223372036854775807");
         assert_eq!(fill(&["-1E+308", "1E+308"], 2), "#NUM! #NUM!");
+    }
+
+    #[test]
+    fn a_number_after_the_last_day_is_no_date() {
+        for (text, wanted) in [("1E+300", "1E+300"), ("3000000", "3000000"), ("-1E+300", "-1E+300")] {
+            let mut doc = Doc::new();
+            doc.paste_text(&format!("{text}\n{text}")).unwrap();
+            let from = Area { top: 0, left: 0, bottom: 1, right: 0 };
+            doc.selection = Selection::area(from);
+            doc.set_pattern("yyyy-mm-dd");
+            doc.fill(from, Area { bottom: 4, ..from }, false, false).unwrap();
+            assert_eq!(doc.now().value(At::new(4, 0)), &Value::Number(wanted.parse().unwrap()), "{text}");
+        }
     }
 
     #[test]
