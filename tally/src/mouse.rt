@@ -306,7 +306,8 @@ impl State {
             }
             Hit::Border => {
                 let area = self.doc.selection.last();
-                let grab = self.frame().at(p.x, p.y);
+                let at = self.frame().at(p.x, p.y);
+                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
                 self.drag = Some(Drag::Move { from: area, grab, to: area.first() });
             }
             Hit::Filter(col) => self.open_filter(col, tx),
@@ -391,7 +392,8 @@ impl State {
         if let Hit::Reference(i) | Hit::ReferenceCorner(i) = hit {
             if let Some(mark) = editor.references().get(i) {
                 let area = mark.written.area();
-                let grab = self.frame().at(p.x, p.y);
+                let at = self.frame().at(p.x, p.y);
+                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
                 self.drag = Some(if matches!(hit, Hit::Reference(_)) {
                     Drag::Reference { i, area, grab }
                 } else {
@@ -504,7 +506,11 @@ impl State {
                 };
                 self.drag = Some(Drag::Fill { from, to });
             }
-            Drag::Move { from, grab, .. } => {
+            Drag::Move { from, grab, to } => {
+                // The border may be pressed from outside, so the first points don't count.
+                if to == from.first() && dx.abs().max(dy.abs()) < 5.0 {
+                    return;
+                }
                 let row = (from.top as i64 + at.row as i64 - grab.row as i64).max(0).min((ROWS - from.rows()) as i64);
                 let col = (from.left as i64 + at.col as i64 - grab.col as i64).max(0).min((COLUMNS - from.cols()) as i64);
                 self.drag = Some(Drag::Move { from, grab, to: At::new(row as u32, col as u32) });

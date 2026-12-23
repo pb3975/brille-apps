@@ -372,7 +372,7 @@ fn loan(page: &mut Page) {
         page.put(&format!("B{row}"), if i == 0 { "=B4-B5".to_string() } else { format!("=E{}", row - 1) }.as_str());
         page.put(&format!("C{row}"), &format!("=-CUMIPMT($B$6/12,$B$7*12,$B$4-$B$5,A{row}*12-11,A{row}*12,0)"));
         page.put(&format!("D{row}"), &format!("=12*$B$8-C{row}"));
-        page.put(&format!("E{row}"), &format!("=ROUND(B{row}-D{row},2)"));
+        page.put(&format!("E{row}"), &format!("=MAX(0,B{row}-D{row})"));
     }
     page.look("A11:A17", |s| s.across = Across::Left);
     page.pattern("B11:E17", "#,##0.00");
