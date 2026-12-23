@@ -263,7 +263,8 @@ pub enum Tab {
 pub enum Over {
     Text,
     Column,
-    Corner,
+    /// The lower right one, or the lower left one.
+    Corner { is_right: bool },
     Link,
     Other,
 }
@@ -1485,8 +1486,8 @@ impl State {
             return Over::Other;
         }
         if let Some((_, rect)) = self.picture_rect() {
-            if corner(rect, x, y).is_some() {
-                return Over::Corner;
+            if let Some(side) = corner(rect, x, y) {
+                return Over::Corner { is_right: side > 0.0 };
             }
         }
         let (sheet, px, py) = self.on_page(x, y);

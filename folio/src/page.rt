@@ -43,7 +43,8 @@ pub fn pages(s: &State, cx: &Cx) -> El<State> {
     let has_focus = cx.has_focus("page");
     let cursor = match (&s.drag, s.over) {
         (Drag::Column { .. }, _) | (_, Over::Column) => Cursor::ResizeX,
-        (Drag::Picture { .. }, _) | (_, Over::Corner) => Cursor::Move,
+        (Drag::Picture { side, .. }, _) => if *side > 0.0 { Cursor::ResizeDown } else { Cursor::ResizeUp },
+        (_, Over::Corner { is_right }) => if is_right { Cursor::ResizeDown } else { Cursor::ResizeUp },
         (_, Over::Text) => Cursor::Text,
         (_, Over::Link) => Cursor::Hand,
         (_, Over::Other) => Cursor::Arrow,

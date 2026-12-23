@@ -32,7 +32,10 @@ fn main() -> u8 {
         .fonts(fonts)
         .every(0.5, State::tick)
         .on_frame(State::frame)
-        .on_open(State::open_path)
+        .on_open(|s: &mut State, path: &str, tx: &mut Tx| {
+            s.open_path(path);
+            s.show_title(tx);
+        })
         .on_close(|s: &mut State, tx: &mut Tx| s.leave(state::After::Quit, tx))
         .scene("letter", sample::letter_scene)
         .scene("report", sample::report_scene)

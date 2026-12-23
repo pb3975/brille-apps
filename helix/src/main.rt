@@ -1556,7 +1556,7 @@ fn main() -> u8 {
     App::new("Helix", (1160.0, 740.0), State::new(), view)
         .min_size(520.0, 400.0)
         .on_frame(State::step)
-        .on_open(State::open_file)
+        .on_open(|s, path, _| s.open_file(path))
         .scene("dna", |s| {
             s.load_sample("dna");
             s.view_mode = ViewMode::BallAndStick;
