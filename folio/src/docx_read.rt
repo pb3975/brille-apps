@@ -148,6 +148,11 @@ fn has_fill(node: &Node) -> bool {
     matches!(node.child("w:shd").and_then(|s| color_of(s.get("w:fill"))), Some(Some(color)) if color != Color::WHITE)
 }
 
+/// Whether text of this color can hardly be seen on paper.
+fn is_pale(color: Option<Color>) -> bool {
+    color.map_or(false, |c| c.lightness() > 0.92)
+}
+
 fn color_of(text: Option<&str>) -> Option<Option<Color>> {
     let text = text?;
     if text.eq_ignore_ascii_case("auto") || text == "none" {
@@ -700,6 +705,8 @@ struct Reader<'a> {
     /// The cell that is being read, and what its table's style says.
     cell: Option<Cell>,
     table_says: Option<(ParaSays, RunSays)>,
+    /// Whether there was a color behind the text that is being read, which it doesn't have here.
+    had_ground: bool,
     /// Paragraphs of text boxes, which go after the one that they are fixed to.
     boxed: Vec<Para>,
 }
@@ -741,6 +748,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         tables: 0,
         cell: None,
         table_says: None,
+        had_ground: false,
         boxed: Vec::new(),
     };
     reader.set_styles();
@@ -910,7 +918,7 @@ impl Reader<'_> {
             style.size = run.size.unwrap_or(20);
             style.bold = run.bold.unwrap_or(false);
             style.italic = run.italic.unwrap_or(false);
-            style.color = run.color.unwrap_or(None);
+            style.color = run.color.unwrap_or(None).filter(|c| para.asks[FILL] != Some(true) || !is_pale(Some(*c)));
             style.align = para.align.unwrap_or(Align::Left);
             style.line = times(para.line, style.size, &style.font);
             style.before = para.before.unwrap_or(0.0);
@@ -1153,6 +1161,8 @@ impl Reader<'_> {
             found.map(|f| f.0)
         };
 
+        let had_ground = self.had_ground;
+        self.had_ground |= para.asks[FILL] == Some(true);
         let mark = own.and_then(|o| o.child("w:rPr"));
         let mut draft = Draft { text: String::new(), runs: Vec::new(), starts_page: std::mem::replace(&mut self.breaks, false), is_rest: false };
         draft.starts_page |= para.starts_page == Some(true);
@@ -1218,6 +1228,7 @@ impl Reader<'_> {
             let done = shape_of(self, draft, is_empty);
             self.paras.push(done);
         }
+        self.had_ground = had_ground;
         let boxed = std::mem::take(&mut self.boxed);
         self.paras.extend(boxed);
         if own.map_or(false, |o| o.child("w:sectPr").is_some()) && self.cell.is_none() {
@@ -1251,7 +1262,9 @@ impl Reader<'_> {
     /// How a run looks, as what differs from its paragraph's style.
     fn format(&self, says: &RunSays, id: StyleId, link: Option<&Name>) -> Format {
         let style = self.setup.style(id);
-        let color = says.color.unwrap_or(None);
+        // White text needs the dark color that was behind it, and without that no one could read it.
+        let has_ground = !self.had_ground || says.highlight.map_or(false, |h| h.is_some() && !is_pale(h));
+        let color = says.color.unwrap_or(None).filter(|c| has_ground || !is_pale(Some(*c)));
         // The head of a table is bold by itself.
         let is_head = self.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head);
         Format {
@@ -1491,7 +1504,9 @@ impl Reader<'_> {
                     let outer = std::mem::take(&mut self.paras);
                     let boxed = std::mem::take(&mut self.boxed);
                     let (breaks, ended) = (self.breaks, self.ended);
+                    let had_ground = std::mem::replace(&mut self.had_ground, true);
                     self.blocks(part);
+                    self.had_ground = had_ground;
                     let inner = std::mem::replace(&mut self.paras, outer);
                     self.breaks = breaks;
                     self.ended = ended;
@@ -1668,6 +1683,8 @@ impl Reader<'_> {
 
         let outer = std::mem::take(&mut self.paras);
         let outer_says = self.table_says.take();
+        let had_ground = self.had_ground;
+        self.had_ground |= has_colors;
         let breaks = std::mem::replace(&mut self.breaks, false);
         let mut all: Vec<Para> = Vec::new();
         for (row, line) in cells.iter().enumerate() {
@@ -1705,6 +1722,7 @@ impl Reader<'_> {
         }
         self.paras = outer;
         self.table_says = outer_says;
+        self.had_ground = had_ground;
         self.breaks = breaks;
         if breaks {
             // A table can't start a page itself, so a paragraph before it does.
@@ -1722,7 +1740,10 @@ impl Reader<'_> {
     fn cell(&mut self, node: &Node, cell: &Cell, all: &mut Vec<Para>) {
         self.paras.clear();
         let outer = self.cell.replace(cell.clone());
+        let had_ground = self.had_ground;
+        self.had_ground |= node.child("w:tcPr").map_or(false, has_fill);
         self.blocks(node);
+        self.had_ground = had_ground;
         self.cell = outer;
         let mut own = std::mem::take(&mut self.paras);
         if own.iter().any(|p| p.cell.as_ref().map(|c| c.table.id) != Some(cell.table.id) && p.cell.is_some()) {

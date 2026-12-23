@@ -420,6 +420,27 @@ fn what_is_lost_is_told() {
     }
 }
 
+/// Heads of tables are often white on a dark color, and that color is lost.
+#[test]
+fn white_text_is_dark_where_the_color_behind_it_is_lost() {
+    let styles = "<w:styles><w:style w:styleId=\"dark\" w:type=\"table\"><w:name w:val=\"dark\"/><w:tblStylePr w:type=\"firstRow\"><w:rPr><w:color w:val=\"FFFFFF\"/></w:rPr>\
+<w:tcPr><w:shd w:fill=\"4472C4\"/></w:tcPr></w:tblStylePr></w:style></w:styles>";
+    let run = |says: &str| format!("<w:p><w:r><w:rPr>{says}</w:rPr><w:t>text</w:t></w:r></w:p>");
+    let table = |own: &str, cell: &str, inner: &str| format!("<w:tbl><w:tblPr>{own}</w:tblPr><w:tr><w:tc><w:tcPr>{cell}</w:tcPr>{inner}</w:tc></w:tr></w:tbl>");
+    let (white, dark) = ("<w:color w:val=\"FFFFFF\"/>", "<w:shd w:fill=\"102030\"/>");
+    for (body, wanted) in [
+        (table("", dark, &run(white)), None),
+        (table("<w:tblStyle w:val=\"dark\"/>", "", &run("")), None),
+        (run(white).replace("<w:p>", &format!("<w:p><w:pPr>{dark}</w:pPr>")), None),
+        // Here it stays.
+        (table("", dark, &run("<w:color w:val=\"00FF00\"/>")), Some(rgb(0x00ff00))),
+        (table("", dark, &run(&format!("{white}{dark}"))), Some(rgb(0xffffff))),
+        (run(white), Some(rgb(0xffffff))),
+    ] {
+        assert_eq!(opened(file(&body, styles, &[])).doc.paras[0].runs[0].format.color, wanted, "{body}");
+    }
+}
+
 #[test]
 fn a_picture_that_was_not_found_becomes_a_link() {
     let doc = super::markdown::read("a ![The view](view.jpg) b ![](https://a.org/b.png)\n", &|_| None);
