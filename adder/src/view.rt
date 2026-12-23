@@ -249,7 +249,7 @@ fn programmer(s: &State, cx: &Cx, has_bits: bool) -> El<State> {
     let word = s.word;
     let size = SIZES.iter().position(|bits| *bits == word.bits).unwrap_or(2);
     let sizes = row().h(44.0).gap(12.0).items_center().between()
-        .child(segmented(cx, "bits", &["8 bit", "16 bit", "32 bit", "64 bit"], size, move |s: &mut State, i| s.set_word(Word { bits: SIZES[i], ..word })).align_self(Align::Center))
+        .child(segmented(cx, "bits", &["8 bit", "16 bit", "32 bit", "64 bit"], size, move |s: &mut State, i| s.set_word(Word { bits: SIZES[i], ..word })))
         .child(switch(cx, "signed", "Signed", word.is_signed, move |s: &mut State, is_signed| s.set_word(Word { is_signed, ..word })));
 
     let pattern = word.pattern(number);

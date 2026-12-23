@@ -534,8 +534,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
             segmented(cx, "mode", mode_labels, s.view_mode.index(), |s: &mut State, i| {
                 s.view_mode = ViewMode::from_index(i);
                 s.dirty_sharp();
-            })
-            .align_self(Align::Center),
+            }),
         )
         .child(spacer())
         .child(
