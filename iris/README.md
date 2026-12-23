@@ -28,7 +28,7 @@ Pixels are 32-bit floats until they are drawn, and may be below 0 or above 1 on 
 
 | | |
 |---|---|
-| `nodes`, `graph`, `history`, `file`, `disk` | What there is, how it is wired, undo, the text format, and how it is written |
+| `nodes`, `graph`, `history`, `file`, `disk` | What there is, how it is wired, undo, the text format, and how files are read and written |
 | `make`, `adjust`, `space`, `filter`, `combine`, `noise` | The nodes' pixels |
 | `evaluate`, `work`, `image`, `pack`, `export` | What to compute, on which threads, and into what |
 | `sheet`, `place`, `tidy`, `preview`, `inspector`, `palette` | What is seen |

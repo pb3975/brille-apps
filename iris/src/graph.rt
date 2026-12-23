@@ -432,8 +432,8 @@ impl Graph {
             let mut own: Vec<usize> = self.nodes[i].wires.iter().flatten().filter_map(|w| place.get(&w.node).copied()).collect();
             own.sort_by_key(|from| (Reverse(held[*from]), *from));
             own.dedup();
-            // While the next one is made, those before it are held.
-            let most = own.iter().enumerate().map(|(k, from)| held[*from] + k).max().unwrap_or(0);
+            // While the next one is made, those before it are held. Numbers take no room, and come last.
+            let most = own.iter().enumerate().map(|(k, from)| if held[*from] > 0 { held[*from] + k } else { 0 }).max().unwrap_or(0);
             held[i] = if self.nodes[i].spec().is_picture() { most.max(1) } else { 0 };
             inputs[i] = own;
         }
@@ -827,6 +827,10 @@ mod tests {
         let mut last = g.add(Kind::Noise, 0.0, 0.0);
         let others: Vec<u32> = (0..60).map(|_| g.add(Kind::Noise, 0.0, 0.0)).collect();
         for (i, other) in others.into_iter().enumerate() {
+            for slot in 1..5 {
+                let time = g.add(Kind::Time, 0.0, 0.0);
+                g.connect(tap(time), end(other, slot)).unwrap();
+            }
             let blend = g.add(Kind::Blend, 0.0, 0.0);
             g.connect(tap(last), end(blend, i % 2)).unwrap();
             g.connect(tap(other), end(blend, 1 - i % 2)).unwrap();
@@ -835,14 +839,15 @@ mod tests {
         let unused = g.add(Kind::Blur, 0.0, 0.0);
         g.connect(tap(last), end(unused, 0)).unwrap();
         let order: Vec<u32> = g.order_for(last).into_iter().map(|i| g.nodes[i].id).collect();
-        assert_eq!((order.len(), order.last()), (121, Some(&last)));
+        assert_eq!((order.len(), order.last()), (361, Some(&last)));
         let mut held: HashSet<u32> = HashSet::new();
         for id in order {
             for wire in g.get(id).unwrap().wires.iter().flatten() {
                 assert!(held.remove(&wire.node), "{id} comes too early");
             }
             held.insert(id);
-            assert!(held.len() <= 2, "{held:?}");
+            let pictures = held.iter().filter(|id| g.get(**id).unwrap().spec().is_picture()).count();
+            assert!(pictures <= 2, "{held:?}");
         }
         assert!(g.order_for(999).is_empty());
     }
