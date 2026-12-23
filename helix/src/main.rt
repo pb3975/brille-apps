@@ -4,6 +4,7 @@
 
 mod bonds;
 mod camera;
+mod crambin;
 mod molecule;
 mod parse;
 mod render;

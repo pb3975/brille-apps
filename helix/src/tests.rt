@@ -89,8 +89,23 @@ fn formulas_and_masses_match_chemistry() {
     assert_eq!(c60.atoms.len(), 60);
     assert_eq!(c60.bonds.len(), 90);
 
+    // The bonds between two hexagons are double and shorter, and each atom has one.
+    let mut doubles = [0; 60];
+    for b in &c60.bonds {
+        let d = c60.atoms[b.a].pos.dist(c60.atoms[b.b].pos);
+        assert!((d - if b.order == 2 { 1.40 } else { 1.45 }).abs() < 1e-3, "order {} at {d}", b.order);
+        if b.order == 2 {
+            doubles[b.a] += 1;
+            doubles[b.b] += 1;
+        }
+    }
+    assert_eq!(doubles, [1; 60]);
+
     let heme = build_sample("porphyrin", DEFAULT_DNA_SEQ);
     assert_eq!(heme.formula, "C20H12FeN4");
+
+    let diamond = build_sample("diamond", DEFAULT_DNA_SEQ);
+    assert_eq!((diamond.formula.as_str(), diamond.bonds.len()), ("C26H32", 68));
 
     let nacl = build_sample("nacl", DEFAULT_DNA_SEQ);
     assert_eq!(nacl.formula, "Cl32Na32"); // Formula without carbon: alphabetical order
@@ -159,10 +174,14 @@ fn near_in_bonds(mol: &Molecule, steps: usize) -> Vec<HashSet<usize>> {
     out
 }
 
-/// How near two atoms four or more bonds apart may come. A hydrogen bond is 2.8 A between the heavy atoms and 1.8 A
-/// to the hydrogen itself, and a methyl hydrogen of caffeine passes its own carbonyl oxygen at 2.3 A.
+/// How near two atoms four or more bonds apart may come. A hydrogen bond is 2.7 A or more between the heavy atoms, and
+/// aspirin's two oxygens are 2.65 A apart in its crystal. A hydrogen of caffeine's methyl is 2.34 A from an oxygen.
 fn closest_allowed(za: u8, zb: u8) -> f32 {
-    if za == 1 || zb == 1 { 1.8 } else { 2.5 }
+    match (za, zb) {
+        (1, 1) => 2.2,
+        (1, _) | (_, 1) => 2.3,
+        _ => 2.6,
+    }
 }
 
 /// The pair of atoms four or more bonds apart that is nearest to touching, as how far it is from the distance allowed.
@@ -236,9 +255,52 @@ fn carbon_never_has_more_than_four_bonds() {
                 _ => 8,
             };
             assert!(sum[i] <= most, "{}: {} has {} bonds", sample.id, a.describe(i), sum[i]);
-            // Where the hydrogens are drawn, carbon has to be full.
-            if a.z == 6 && hydrogens && sample.id != "nanotube" && sample.id != "diamond" {
+            // Where the hydrogens are drawn, carbon has to be full. The nanotube has none, and is full but at its ends.
+            let is_full = if sample.id == "nanotube" { (24..120).contains(&i) } else { hydrogens };
+            if a.z == 6 && (is_full || sample.id == "buckyball") {
                 assert_eq!(sum[i], 4, "{}: {} has {} bonds", sample.id, a.describe(i), sum[i]);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_angle_in_a_sample_is_one_that_molecules_have() {
+    for sample in &SAMPLES {
+        let mol = build_sample(sample.id, DEFAULT_DNA_SEQ);
+        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); mol.atoms.len()];
+        for b in &mol.bonds {
+            neighbors[b.a].push(b.b);
+            neighbors[b.b].push(b.a);
+        }
+        for (i, a) in mol.atoms.iter().enumerate() {
+            // Metals and salts have angles of their own.
+            if matches!(a.z, 11 | 17 | 26) {
+                continue;
+            }
+            for (k, &u) in neighbors[i].iter().enumerate() {
+                for &v in &neighbors[i][k + 1..] {
+                    let angle = measure_angle(mol.atoms[u].pos, a.pos, mol.atoms[v].pos).expect("an angle");
+                    // A disulfide has the narrowest, 99.5 degrees, and the outside of a five-membered ring the widest.
+                    assert!(
+                        angle > 99.0 && angle < 133.0,
+                        "{}: {} has {angle:.1} degrees between {} and {}",
+                        sample.id,
+                        a.describe(i),
+                        mol.atoms[u].name,
+                        mol.atoms[v].name
+                    );
+                }
+            }
+        }
+        // Atoms at the two ends of three bonds. Eclipsed groups come too near to each other here.
+        let near = near_in_bonds(&mol, 3);
+        let nearer = near_in_bonds(&mol, 2);
+        for i in 0..mol.atoms.len() {
+            for &j in near[i].iter().filter(|j| **j > i && !nearer[i].contains(j)) {
+                let least = if mol.atoms[i].z == 1 || mol.atoms[j].z == 1 { 2.2 } else { 2.55 };
+                let d = mol.atoms[i].pos.dist(mol.atoms[j].pos);
+                assert!(d > least, "{}: {} and {} are {d:.2} A apart", sample.id, mol.atoms[i].describe(i), mol.atoms[j].describe(j));
             }
         }
     }
@@ -265,13 +327,13 @@ fn sugars_turn_the_way_they_should() {
     assert!(!is_r(&glucose, 3, o4, 4, 2));
     assert!(is_r(&glucose, 4, o5, 3, c6));
 
-    // ATP's ribose is (2R,3S,4R,5R): C1' R, C2' R, C3' S, C4' R. Its atoms follow the adenine, which has 14.
+    // ATP's ribose is (2R,3S,4R,5R): C1' R, C2' R, C3' S, C4' R.
     let atp = build_sample("atp", DEFAULT_DNA_SEQ);
-    let (c1p, o4p, c2p, c4p, c3p, o2p, o3p, c5p, n9) = (14, 15, 16, 18, 19, 20, 23, 26, 8);
-    assert!(is_r(&atp, c1p, o4p, n9, c2p));
-    assert!(is_r(&atp, c2p, o2p, c1p, c3p));
-    assert!(!is_r(&atp, c3p, o3p, c4p, c2p));
-    assert!(is_r(&atp, c4p, o4p, c3p, c5p));
+    let at = |name: &str| atp.atoms.iter().position(|a| a.name == name).unwrap_or_else(|| panic!("ATP has no {name}"));
+    assert!(is_r(&atp, at("C1'"), at("O4'"), at("N9"), at("C2'")));
+    assert!(is_r(&atp, at("C2'"), at("O2'"), at("C1'"), at("C3'")));
+    assert!(!is_r(&atp, at("C3'"), at("O3'"), at("C4'"), at("C2'")));
+    assert!(is_r(&atp, at("C4'"), at("O4'"), at("C3'"), at("C5'")));
 
     // Every deoxyribose of the DNA is the same: C1' R, C3' S, C4' R.
     let dna = build_dna("ATGC").unwrap();
@@ -287,6 +349,69 @@ fn sugars_turn_the_way_they_should() {
         assert!(!is_r(&dna, get("C3'"), get("O3'"), get("C4'"), get("C2'")), "C3' of {chain}{seq}");
         assert!(is_r(&dna, get("C4'"), get("O4'"), get("C3'"), get("C5'")), "C4' of {chain}{seq}");
     }
+}
+
+/// The place of an atom of chain A by its residue's number and its name.
+fn place(mol: &Molecule, number: i32, name: &str) -> Vec3 {
+    let found = mol.atoms.iter().find(|a| a.chain == 'A' && a.res_seq == number && a.name == name);
+    found.unwrap_or_else(|| panic!("residue {number} has no {name}")).pos
+}
+
+#[test]
+fn amino_acids_are_left_handed() {
+    for id in ["protein", "alpha_helix"] {
+        let mol = build_sample(id, DEFAULT_DNA_SEQ);
+        let mut seen = 0;
+        for (i, a) in mol.atoms.iter().enumerate().filter(|(_, a)| a.name == "CB") {
+            let find = |name: &str| mol.atoms.iter().position(|b| b.res_seq == a.res_seq && b.name == name).unwrap();
+            // Seen with the hydrogen in front, C, the side chain and N go around clockwise.
+            assert!(is_r(&mol, find("CA"), find("C"), find("N"), i), "{} of {id}", a.describe(i));
+            seen += 1;
+        }
+        assert!(seen > 20);
+    }
+}
+
+#[test]
+fn the_alpha_helix_is_ideal() {
+    let mol = build_sample("alpha_helix", DEFAULT_DNA_SEQ);
+    // Each NH holds on to the oxygen four residues before it.
+    for i in 1..=20 {
+        let d = place(&mol, i, "O").dist(place(&mol, i + 4, "N"));
+        assert!(d > 2.8 && d < 3.0, "O{i} to N{} is {d:.2} A", i + 4);
+    }
+    // A residue goes up by 1.5 A, and 3.6 of them make a turn. The bends at two neighbors point at the axis.
+    let bend = |i: i32| {
+        let here = place(&mol, i, "CA");
+        place(&mol, i - 1, "CA").add(place(&mol, i + 1, "CA")).sub(here.scale(2.0)).norm()
+    };
+    for i in 3..=20 {
+        let (a, b) = (bend(i), bend(i + 1));
+        let turn = a.dot(b).acos().to_degrees();
+        assert!((360.0 / turn - 3.6).abs() < 0.05, "{} residues a turn", 360.0 / turn);
+        // The axis points up along the chain if the helix is right-handed.
+        let rise = place(&mol, i + 1, "CA").sub(place(&mol, i, "CA")).dot(a.cross(b).norm());
+        assert!((rise - 1.5).abs() < 0.02, "a rise of {rise:.2} A");
+    }
+}
+
+#[test]
+fn crambin_is_the_one_of_its_crystal() {
+    let mol = build_sample("protein", DEFAULT_DNA_SEQ);
+    assert_eq!(mol.formula, "C202N55O64S6");
+    assert_eq!(mol.chains[0].sequence, "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN");
+    // One less than the atoms for the chain, 8 rings and 3 disulfides.
+    assert_eq!((mol.atoms.len(), mol.bonds.len()), (327, 326 + 8 + 3));
+    for (a, b) in [(3, 40), (4, 32), (16, 26)] {
+        let d = place(&mol, a, "SG").dist(place(&mol, b, "SG"));
+        assert!(d > 1.98 && d < 2.08, "SG{a} to SG{b} is {d:.2} A");
+    }
+    // The two strands are held together, as those of a sheet are.
+    for (n, o) in [(3, 33), (33, 3), (35, 1), (4, 46), (46, 4)] {
+        let d = place(&mol, n, "N").dist(place(&mol, o, "O"));
+        assert!(d > 2.8 && d < 3.0, "N{n} to O{o} is {d:.2} A");
+    }
+    assert_eq!(mol.ribbons.len(), 1);
 }
 
 #[test]
@@ -331,6 +456,27 @@ fn the_dna_duplex_is_b_form() {
         // The phosphates lie on a cylinder of about 9.5 A, as fiber B-DNA has them.
         let p = at('A', i + 1, "P");
         assert!((p.x.hypot(p.z) - 9.6).abs() < 0.1, "P of {i} is at {:.2} A", p.x.hypot(p.z));
+    }
+    // Torsions of the backbone as B-DNA has them, in both strands: alpha, beta, gamma, delta, epsilon, zeta and chi.
+    for chain in ['A', 'B'] {
+        for i in 2..12 {
+            let n = if residues[&(chain, i)].contains_key("N9") { ("N9", "C4") } else { ("N1", "C2") };
+            let torsions = [
+                (-54.0, (i - 1, "O3'"), (i, "P"), (i, "O5'"), (i, "C5'")),
+                (178.0, (i, "P"), (i, "O5'"), (i, "C5'"), (i, "C4'")),
+                (46.0, (i, "O5'"), (i, "C5'"), (i, "C4'"), (i, "C3'")),
+                (140.0, (i, "C5'"), (i, "C4'"), (i, "C3'"), (i, "O3'")),
+                (-177.0, (i, "C4'"), (i, "C3'"), (i, "O3'"), (i + 1, "P")),
+                (-112.0, (i, "C3'"), (i, "O3'"), (i + 1, "P"), (i + 1, "O5'")),
+                (-114.0, (i, "O4'"), (i, "C1'"), (i, n.0), (i, n.1)),
+            ];
+            for (want, a, b, c, d) in torsions {
+                let p = |(k, name): (i32, &str)| at(chain, k, name);
+                let got = measure_torsion(p(a), p(b), p(c), p(d)).expect("a torsion");
+                let off = (got - want + 540.0).rem_euclid(360.0) - 180.0;
+                assert!(off.abs() < 3.0, "{} to {} of {chain}{i} is {got:.0} degrees, not {want}", a.1, d.1);
+            }
+        }
     }
     // The strands are antiparallel: B goes down where A goes up.
     assert!(at('B', 2, "C1'").y < at('B', 1, "C1'").y);
@@ -379,7 +525,7 @@ fn measurements_and_nerf_agree() {
         aspirin.atoms[15].pos,
     )
     .unwrap();
-    assert!((tor - 75.0).abs() < 0.5, "got {tor}");
+    assert!((tor - 81.9).abs() < 0.5, "got {tor}");
 
     // Round-trip NeRF across all quadrants of dihedral angles.
     let a = Vec3::new(0.0, 1.2, 0.3);

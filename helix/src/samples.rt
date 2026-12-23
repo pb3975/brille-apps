@@ -1,8 +1,9 @@
 //! Built-in molecules, a procedural B-DNA generator and macromolecular assemblies.
 //!
-//! All coordinates are generated analytically from standard bond lengths and angles.
+//! All coordinates but those of crambin are made here from standard bond lengths and angles.
 
 use crate::bonds::perceive_bonds;
+use crate::crambin::build_crambin;
 use crate::molecule::{Atom, Bond, Molecule, SecStruct, Vec3, element};
 use std::f32::consts::PI;
 
@@ -15,13 +16,13 @@ pub struct SampleMeta {
 
 pub const SAMPLES: [SampleMeta; 18] = [
     SampleMeta { id: "dna",         name: "B-DNA Double Helix",   category: "Biomolecules",    subtitle: "12 bp duplex (custom sequence)" },
-    SampleMeta { id: "protein",     name: "Hairpin and Helix",    category: "Biomolecules",    subtitle: "Ideal alpha-beta motif, two chains" },
+    SampleMeta { id: "protein",     name: "Crambin",              category: "Biomolecules",    subtitle: "46-residue protein (PDB 1CRN)" },
     SampleMeta { id: "alpha_helix", name: "Alpha Helix",          category: "Biomolecules",    subtitle: "24-residue amphipathic peptide" },
     SampleMeta { id: "caffeine",    name: "Caffeine",             category: "Small molecules", subtitle: "C8H10N4O2 · stimulant alkaloid" },
     SampleMeta { id: "aspirin",     name: "Aspirin",              category: "Small molecules", subtitle: "C9H8O4 · acetylsalicylic acid" },
     SampleMeta { id: "glucose",     name: "Beta-D-Glucose",       category: "Small molecules", subtitle: "C6H12O6 · chair pyranose" },
     SampleMeta { id: "atp",         name: "ATP",                  category: "Small molecules", subtitle: "C10H16N5O13P3 · energy carrier" },
-    SampleMeta { id: "porphyrin",   name: "Fe-Porphyrin (Heme)",  category: "Small molecules", subtitle: "C20H12FeN4 · iron macrocycle" },
+    SampleMeta { id: "porphyrin",   name: "Iron Porphyrin",       category: "Small molecules", subtitle: "C20H12FeN4 · the core of heme" },
     SampleMeta { id: "benzene",     name: "Benzene",              category: "Small molecules", subtitle: "C6H6 · aromatic ring" },
     SampleMeta { id: "cyclohexane", name: "Cyclohexane",          category: "Small molecules", subtitle: "C6H12 · chair conformation" },
     SampleMeta { id: "ethanol",     name: "Ethanol",              category: "Small molecules", subtitle: "C2H6O · staggered alcohol" },
@@ -29,7 +30,7 @@ pub const SAMPLES: [SampleMeta; 18] = [
     SampleMeta { id: "methane",     name: "Methane",              category: "Small molecules", subtitle: "CH4 · regular tetrahedron" },
     SampleMeta { id: "buckyball",   name: "Buckyball (C60)",      category: "Materials",       subtitle: "C60 · truncated icosahedron" },
     SampleMeta { id: "nanotube",    name: "Carbon Nanotube",      category: "Materials",       subtitle: "(6,6) armchair SWCNT" },
-    SampleMeta { id: "diamond",     name: "Diamond Cluster",      category: "Materials",       subtitle: "sp3 tetrahedral carbon" },
+    SampleMeta { id: "diamond",     name: "Diamond Cluster",      category: "Materials",       subtitle: "C26H32 · a piece of the lattice" },
     SampleMeta { id: "nacl",        name: "NaCl Crystal",         category: "Materials",       subtitle: "4x4x4 rock-salt lattice" },
     SampleMeta { id: "bench5k",     name: "Helix Ring (5k)",      category: "Assemblies",      subtitle: "~5,100 atoms · 26 ideal helices" },
 ];
@@ -43,7 +44,7 @@ const DNA_TWIST: f32 = 36.0;
 pub fn build_sample(id: &str, dna_seq: &str) -> Molecule {
     match id {
         "dna" => build_dna(dna_seq).unwrap_or_else(|_| build_dna(DEFAULT_DNA_SEQ).unwrap()),
-        "protein" => build_hairpin_motif(),
+        "protein" => build_crambin(),
         "alpha_helix" => build_alpha_helix(),
         "caffeine" => build_caffeine(),
         "aspirin" => build_aspirin(),
@@ -86,19 +87,9 @@ pub fn nerf(a: Vec3, b: Vec3, c: Vec3, len: f32, angle_deg: f32, torsion_deg: f3
     c.add(bc.scale(d_bc)).add(m.scale(d_m)).add(n.scale(d_n))
 }
 
-fn rot_z(v: Vec3, rad: f32) -> Vec3 {
-    let (s, c) = (rad.sin(), rad.cos());
-    Vec3::new(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
-}
-
 fn rot_y(v: Vec3, rad: f32) -> Vec3 {
     let (s, c) = (rad.sin(), rad.cos());
     Vec3::new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
-}
-
-fn rot_x(v: Vec3, rad: f32) -> Vec3 {
-    let (s, c) = (rad.sin(), rad.cos());
-    Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
 }
 
 /// Adds three tetrahedral hydrogens to a methyl carbon `c` bonded to `parent`, oriented using `ref_pt`.
@@ -116,6 +107,21 @@ fn push_atom(atoms: &mut Vec<Atom>, z: u8, p: Vec3) -> usize {
     let i = atoms.len();
     atoms.push(Atom::simple(z, p.x, p.y, p.z));
     i
+}
+
+/// The directions of the two bonds that a tetrahedral atom at `c` has besides those to `a` and `b`. The first is on the
+/// side that `(a - c) x (b - c)` points to.
+fn two_more(c: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
+    let (u, v) = (a.sub(c).norm(), b.sub(c).norm());
+    let half = (109.47f32 * 0.5).to_radians();
+    let out = u.add(v).norm().scale(-half.cos());
+    let up = u.cross(v).norm().scale(half.sin());
+    (out.add(up), out.sub(up))
+}
+
+/// The direction of the last bond of a tetrahedral atom at `c`, away from its three others.
+fn one_more(c: Vec3, a: Vec3, b: Vec3, d: Vec3) -> Vec3 {
+    a.sub(c).norm().add(b.sub(c).norm()).add(d.sub(c).norm()).norm().scale(-1.0)
 }
 
 // ---- Small Molecules ----
@@ -236,73 +242,56 @@ pub fn build_cyclohexane() -> Molecule {
     Molecule::new("Cyclohexane", "Strain-free chair conformation (C-C 1.53 A)", atoms, bonds)
 }
 
+/// The ring of a pyranose in the 4C1 chair, as C1 to C5 and O5. It was fitted to C-C of 1.523 A, C-O of 1.432 A, 112.5
+/// degrees at the oxygen and 109 to 110.5 at the carbons, as crystals of sugars have them.
+const PYRANOSE: [Vec3; 6] = [
+    Vec3::new(1.405, -0.051, 0.254),
+    Vec3::new(0.734, 1.229, -0.227),
+    Vec3::new(-0.727, 1.260, 0.204),
+    Vec3::new(-1.436, -0.019, -0.221),
+    Vec3::new(-0.657, -1.242, 0.247),
+    Vec3::new(0.682, -1.177, -0.256),
+];
+
 pub fn build_glucose() -> Molecule {
-    // Beta-D-Glucopyranose in ideal 4C1 chair conformation: all substituents equatorial!
+    // In beta-D-glucose every group but hydrogen is equatorial.
     let mut atoms = Vec::new();
     let mut bonds = Vec::new();
-    let l = 1.51f32;
-    let r = l * (8.0f32 / 9.0).sqrt();
-    let h = r / 32.0f32.sqrt();
-    // Ring atoms: 0=C1, 1=C2, 2=C3, 3=C4, 4=C5, 5=O5
-    for i in 0..6 {
-        let ang = i as f32 * PI / 3.0;
-        let z = if i % 2 == 0 { h } else { -h };
-        let elem_z = if i == 5 { 8 } else { 6 };
-        atoms.push(Atom::simple(elem_z, r * ang.cos(), r * ang.sin(), z));
-    }
-    // Pull ring oxygen O5 slightly inward so C1-O5 and C5-O5 match real pyranose 1.43 A C-O length.
-    let mid_15 = atoms[0].pos.lerp(atoms[4].pos, 0.5);
-    let half_15 = atoms[0].pos.dist(atoms[4].pos) * 0.5;
-    let o5_dir = atoms[5].pos.sub(mid_15).norm();
-    let o5_dist = (1.43f32 * 1.43 - half_15 * half_15).max(0.04).sqrt();
-    atoms[5].pos = mid_15.add(o5_dir.scale(o5_dist));
-    for i in 0..6 {
+    for (i, &p) in PYRANOSE.iter().enumerate() {
+        push_atom(&mut atoms, if i == 5 { 8 } else { 6 }, p);
         bonds.push(Bond { a: i, b: (i + 1) % 6, order: 1 });
     }
-    // For each ring carbon (0..5), place equatorial substituent and axial H.
-    let half = (109.47f32 * 0.5).to_radians();
     for i in 0..5 {
-        let prev = atoms[(i + 5) % 6].pos;
-        let curr = atoms[i].pos;
-        let next = atoms[(i + 1) % 6].pos;
-        let u = prev.sub(curr).norm();
-        let v = next.sub(curr).norm();
-        let out = u.add(v).scale(-1.0).norm();
-        let mut perp = u.cross(v).norm();
-        // Ensure perp points in +Z for even vertices (upward chair peak) and -Z for odd vertices.
-        let want_up = i % 2 == 0;
-        if (want_up && perp.z < 0.0) || (!want_up && perp.z > 0.0) {
-            perp = perp.scale(-1.0);
-        }
-        // Axial vector is nearly vertical (+perp), equatorial is angled outward (-perp).
-        let ax_dir = out.scale(half.cos()).add(perp.scale(half.sin())).norm();
-        let eq_dir = out.scale(half.cos()).add(perp.scale(-half.sin())).norm();
-        // Axial H on all 5 ring carbons (for beta-D-glucose, every OH & CH2OH is equatorial!).
-        let h_ax = push_atom(&mut atoms, 1, curr.add(ax_dir.scale(1.09)));
+        let (prev, curr, next) = (PYRANOSE[(i + 5) % 6], PYRANOSE[i], PYRANOSE[(i + 1) % 6]);
+        // The axial bonds point up and down in turn, along the axis of the ring.
+        let (one, other) = two_more(curr, prev, next);
+        let (axial, equatorial) = if (one.z > other.z) == (i % 2 == 0) { (one, other) } else { (other, one) };
+        let h_ax = push_atom(&mut atoms, 1, curr.add(axial.scale(1.09)));
         bonds.push(Bond { a: i, b: h_ax, order: 1 });
 
         if i < 4 {
-            // Equatorial -OH on C1, C2, C3, C4
-            let o_pos = curr.add(eq_dir.scale(1.42));
+            // The bond of C1 to its OH is the short one, as it is next to the ring's oxygen.
+            let o_pos = curr.add(equatorial.scale(if i == 0 { 1.39 } else { 1.42 }));
             let oi = push_atom(&mut atoms, 8, o_pos);
             bonds.push(Bond { a: i, b: oi, order: 1 });
-            let ho_pos = nerf(atoms[h_ax].pos, curr, o_pos, 0.96, 108.0, 60.0);
+            // All go around the ring the same way, so that each points at an oxygen and none at another hydrogen.
+            let turn = if i % 2 == 0 { 60.0 } else { -60.0 };
+            let ho_pos = nerf(atoms[h_ax].pos, curr, o_pos, 0.96, 108.0, turn);
             let hoi = push_atom(&mut atoms, 1, ho_pos);
             bonds.push(Bond { a: oi, b: hoi, order: 1 });
         } else {
-            // Equatorial -CH2OH on C5
-            let c6_pos = curr.add(eq_dir.scale(1.52));
+            let c6_pos = curr.add(equatorial.scale(1.52));
             let c6 = push_atom(&mut atoms, 6, c6_pos);
             bonds.push(Bond { a: i, b: c6, order: 1 });
-            let o6_pos = nerf(atoms[h_ax].pos, curr, c6_pos, 1.43, 110.0, 180.0);
+            // O6 is trans to C4 and gauche to O5, one of the two ways that crystals have it.
+            let o6_pos = nerf(prev, curr, c6_pos, 1.42, 111.0, 180.0);
             let o6 = push_atom(&mut atoms, 8, o6_pos);
             bonds.push(Bond { a: c6, b: o6, order: 1 });
-            let ho6_pos = nerf(curr, c6_pos, o6_pos, 0.96, 108.5, 180.0);
-            let ho6 = push_atom(&mut atoms, 1, ho6_pos);
+            let ho6 = push_atom(&mut atoms, 1, nerf(curr, c6_pos, o6_pos, 0.96, 108.5, 180.0));
             bonds.push(Bond { a: o6, b: ho6, order: 1 });
-            for phi in [60.0f32, -60.0] {
-                let hp = nerf(atoms[h_ax].pos, curr, c6_pos, 1.09, 109.5, phi);
-                let hi = push_atom(&mut atoms, 1, hp);
+            let (one, other) = two_more(c6_pos, curr, o6_pos);
+            for direction in [one, other] {
+                let hi = push_atom(&mut atoms, 1, c6_pos.add(direction.scale(1.09)));
                 bonds.push(Bond { a: c6, b: hi, order: 1 });
             }
         }
@@ -399,32 +388,31 @@ pub fn build_aspirin() -> Molecule {
         let hi = push_atom(&mut atoms, 1, hp);
         bonds.push(Bond { a: i, b: hi, order: 1 });
     }
-    // Carboxylic acid at C1(0): C1-C7(1.49 A), C7=O1(1.22 A), C7-O2(1.34 A), O2-H(0.97 A).
-    // It is turned 25 degrees out of the ring's plane, as in the crystal, so that its OH clears the ester oxygen.
-    let c7_pos = atoms[0].pos.add(atoms[0].pos.norm().scale(1.49));
+    // Lengths, angles and torsions of both groups are those of the crystal at 100 K (C. C. Wilson, New J. Chem. 26,
+    // 1733, 2002). The acid lies in the plane of the ring. The two groups lean away from each other, and the acetyl stands up.
+    let c7_pos = nerf(atoms[2].pos, atoms[1].pos, atoms[0].pos, 1.487, 125.3, 180.0);
     let c7 = push_atom(&mut atoms, 6, c7_pos);
     bonds.push(Bond { a: 0, b: c7, order: 1 });
-    let o1_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.22, 123.0, 40.0);
+    let o1_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.223, 120.8, 1.5);
     let o1 = push_atom(&mut atoms, 8, o1_pos);
     bonds.push(Bond { a: c7, b: o1, order: 2 });
-    let o2_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.34, 114.0, -140.0);
+    let o2_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.308, 116.5, -177.5);
     let o2 = push_atom(&mut atoms, 8, o2_pos);
     bonds.push(Bond { a: c7, b: o2, order: 1 });
-    let ho_pos = nerf(o1_pos, c7_pos, o2_pos, 0.97, 108.0, 0.0);
+    let ho_pos = nerf(o1_pos, c7_pos, o2_pos, 0.97, 110.0, 0.0);
     let ho = push_atom(&mut atoms, 1, ho_pos);
     bonds.push(Bond { a: o2, b: ho, order: 1 });
 
-    // Acetoxy group at C2(1): C2-O3(1.38 A), tilted out of plane (torsion 75 deg) to avoid ortho clash.
-    let o3_pos = atoms[1].pos.add(atoms[1].pos.norm().scale(1.38));
+    let o3_pos = nerf(atoms[5].pos, atoms[0].pos, atoms[1].pos, 1.389, 121.8, 180.0);
     let o3 = push_atom(&mut atoms, 8, o3_pos);
     bonds.push(Bond { a: 1, b: o3, order: 1 });
-    let c8_pos = nerf(atoms[0].pos, atoms[1].pos, o3_pos, 1.36, 118.0, 75.0);
+    let c8_pos = nerf(atoms[0].pos, atoms[1].pos, o3_pos, 1.358, 116.4, 81.9);
     let c8 = push_atom(&mut atoms, 6, c8_pos);
     bonds.push(Bond { a: o3, b: c8, order: 1 });
-    let o4_pos = nerf(atoms[1].pos, o3_pos, c8_pos, 1.21, 123.0, 0.0);
+    let o4_pos = nerf(atoms[1].pos, o3_pos, c8_pos, 1.202, 122.5, 3.6);
     let o4 = push_atom(&mut atoms, 8, o4_pos);
     bonds.push(Bond { a: c8, b: o4, order: 2 });
-    let c9_pos = nerf(atoms[1].pos, o3_pos, c8_pos, 1.50, 112.0, 180.0);
+    let c9_pos = nerf(atoms[1].pos, o3_pos, c8_pos, 1.489, 111.6, -176.5);
     let c9 = push_atom(&mut atoms, 6, c9_pos);
     bonds.push(Bond { a: c8, b: c9, order: 1 });
     add_methyl_h(&mut atoms, &mut bonds, c9, c8_pos, o4_pos, 60.0);
@@ -433,146 +421,90 @@ pub fn build_aspirin() -> Molecule {
 }
 
 pub fn build_atp() -> Molecule {
-    // Adenosine 5'-triphosphate (C10H16N5O13P3): Adenine + Ribose + Triphosphate chain.
-    let mut atoms = Vec::new();
-    let mut bonds = Vec::new();
-    // Adenine purine ring (planar in XY): 0=N1(150), 1=C2(210), 2=N3(270), 3=C4(330), 4=C5(30), 5=C6(90).
-    let r6 = 1.36f32;
-    let z6 = [7u8, 6, 7, 6, 6, 6];
-    for i in 0..6 {
-        let ang = (150.0 + i as f32 * 60.0).to_radians();
-        atoms.push(Atom::simple(z6[i], r6 * ang.cos(), r6 * ang.sin(), 0.0));
-    }
-    let edge = 1.36f32;
-    let c4 = atoms[3].pos;
-    let c5 = atoms[4].pos;
-    let n7_pos = Vec3::new(c5.x + edge * (18.0f32).to_radians().cos(), c5.y + edge * (18.0f32).to_radians().sin(), 0.0);
-    let n9_pos = Vec3::new(c4.x + edge * (18.0f32).to_radians().cos(), c4.y - edge * (18.0f32).to_radians().sin(), 0.0);
-    let c8_pos = Vec3::new(n7_pos.x + edge * (54.0f32).to_radians().cos(), 0.0, 0.0);
-    let n7 = push_atom(&mut atoms, 7, n7_pos);
-    let c8 = push_atom(&mut atoms, 6, c8_pos);
-    let n9 = push_atom(&mut atoms, 7, n9_pos);
-    bonds.push(Bond { a: 0, b: 1, order: 2 });
-    bonds.push(Bond { a: 1, b: 2, order: 1 });
-    bonds.push(Bond { a: 2, b: 3, order: 2 });
-    bonds.push(Bond { a: 3, b: 4, order: 1 });
-    bonds.push(Bond { a: 4, b: 5, order: 2 });
-    bonds.push(Bond { a: 5, b: 0, order: 1 });
-    bonds.push(Bond { a: 4, b: n7, order: 1 });
-    bonds.push(Bond { a: n7, b: c8, order: 2 });
-    bonds.push(Bond { a: c8, b: n9, order: 1 });
-    bonds.push(Bond { a: n9, b: 3, order: 1 });
-
-    // C2-H, C8-H, and C6-NH2
-    let p1_a = atoms[1].pos;
-    let h2 = push_atom(&mut atoms, 1, p1_a.add(p1_a.norm().scale(1.08)));
-    bonds.push(Bond { a: 1, b: h2, order: 1 });
-    let h8 = push_atom(&mut atoms, 1, c8_pos.add(Vec3::new(1.08, 0.0, 0.0)));
-    bonds.push(Bond { a: c8, b: h8, order: 1 });
-    let n6_pos = atoms[5].pos.add(atoms[5].pos.norm().scale(1.34));
-    let n6 = push_atom(&mut atoms, 7, n6_pos);
-    bonds.push(Bond { a: 5, b: n6, order: 1 });
-    for phi in [0.0f32, 180.0] {
-        let hp = nerf(atoms[0].pos, atoms[5].pos, n6_pos, 1.01, 120.0, phi);
-        let hi = push_atom(&mut atoms, 1, hp);
-        bonds.push(Bond { a: n6, b: hi, order: 1 });
-    }
-
-    // Ribose furanose attached at N9 (C1'-N9 = 1.47 A)
-    let n9_out = n9_pos.sub(c4.lerp(c8_pos, 0.5)).norm();
-    let c1p_pos = n9_pos.add(n9_out.scale(1.47));
-    let c1p = push_atom(&mut atoms, 6, c1p_pos);
-    bonds.push(Bond { a: n9, b: c1p, order: 1 });
-
-    // Build ribose 5-ring in a local plane angled ~60 deg from adenine ring.
-    let o4p_pos = nerf(c8_pos, n9_pos, c1p_pos, 1.42, 109.0, 60.0);
-    let c2p_pos = nerf(c8_pos, n9_pos, c1p_pos, 1.52, 113.0, -60.0);
-    let h1p_pos = nerf(c8_pos, n9_pos, c1p_pos, 1.09, 108.0, 180.0);
-    let o4p = push_atom(&mut atoms, 8, o4p_pos);
-    let c2p = push_atom(&mut atoms, 6, c2p_pos);
-    let h1p = push_atom(&mut atoms, 1, h1p_pos);
-    bonds.push(Bond { a: c1p, b: o4p, order: 1 });
-    bonds.push(Bond { a: c1p, b: c2p, order: 1 });
-    bonds.push(Bond { a: c1p, b: h1p, order: 1 });
-
-    // Close ribose 5-ring with C3' and C4' using exact inward direction between O4' and C2'.
-    let ring_n = o4p_pos.sub(c1p_pos).cross(c2p_pos.sub(c1p_pos)).norm();
-    let mid_24 = o4p_pos.lerp(c2p_pos, 0.5);
-    let fwd = mid_24.sub(c1p_pos).norm();
-    let to_c2 = c2p_pos.sub(o4p_pos).norm();
-    let c4p_pos = o4p_pos.add(fwd.scale(1.36)).add(to_c2.scale(0.42)).add(ring_n.scale(0.18));
-    let c3p_pos = c2p_pos.add(fwd.scale(1.42)).add(to_c2.scale(-0.44)).add(ring_n.scale(-0.18));
-    let c4p = push_atom(&mut atoms, 6, c4p_pos);
-    let c3p = push_atom(&mut atoms, 6, c3p_pos);
-    bonds.push(Bond { a: o4p, b: c4p, order: 1 });
-    bonds.push(Bond { a: c2p, b: c3p, order: 1 });
-    bonds.push(Bond { a: c3p, b: c4p, order: 1 });
-
-    // 2'-OH, 2'-H, 3'-OH, 3'-H, 4'-H
-    let o2p_pos = nerf(o4p_pos, c1p_pos, c2p_pos, 1.42, 110.0, 115.0);
-    let o2p = push_atom(&mut atoms, 8, o2p_pos);
-    bonds.push(Bond { a: c2p, b: o2p, order: 1 });
-    let ho2 = push_atom(&mut atoms, 1, nerf(c1p_pos, c2p_pos, o2p_pos, 0.96, 108.0, 180.0));
-    bonds.push(Bond { a: o2p, b: ho2, order: 1 });
-    let h2p = push_atom(&mut atoms, 1, nerf(o4p_pos, c1p_pos, c2p_pos, 1.09, 109.0, -125.0));
-    bonds.push(Bond { a: c2p, b: h2p, order: 1 });
-
-    let o3p_pos = nerf(c1p_pos, c2p_pos, c3p_pos, 1.42, 111.0, 120.0);
-    let o3p = push_atom(&mut atoms, 8, o3p_pos);
-    bonds.push(Bond { a: c3p, b: o3p, order: 1 });
-    let ho3 = push_atom(&mut atoms, 1, nerf(c2p_pos, c3p_pos, o3p_pos, 0.96, 108.0, 180.0));
-    bonds.push(Bond { a: o3p, b: ho3, order: 1 });
-    let h3p = push_atom(&mut atoms, 1, nerf(c1p_pos, c2p_pos, c3p_pos, 1.09, 109.0, -120.0));
-    bonds.push(Bond { a: c3p, b: h3p, order: 1 });
-
-    // C5' off C4'
-    let c5p_pos = nerf(c1p_pos, o4p_pos, c4p_pos, 1.52, 110.0, 115.0);
-    let c5p = push_atom(&mut atoms, 6, c5p_pos);
-    bonds.push(Bond { a: c4p, b: c5p, order: 1 });
-    let h4p = push_atom(&mut atoms, 1, nerf(c1p_pos, o4p_pos, c4p_pos, 1.09, 109.0, -125.0));
-    bonds.push(Bond { a: c4p, b: h4p, order: 1 });
-
-    let o5p_pos = nerf(o4p_pos, c4p_pos, c5p_pos, 1.43, 110.0, 145.0);
-    let o5p = push_atom(&mut atoms, 8, o5p_pos);
-    bonds.push(Bond { a: c5p, b: o5p, order: 1 });
-    for phi in [25.0f32, -95.0] {
-        let hi = push_atom(&mut atoms, 1, nerf(o4p_pos, c4p_pos, c5p_pos, 1.09, 109.5, phi));
-        bonds.push(Bond { a: c5p, b: hi, order: 1 });
-    }
-
-    // Triphosphate tail: O5' - Pa - O3a - Pb - O3b - Pg - OH (plus 2 pendant O on each P)
-    let mut prev_a = c4p_pos;
-    let mut prev_b = c5p_pos;
-    let mut prev_o_idx = o5p;
-    let mut prev_o_pos = o5p_pos;
-    let torsions = [165.0f32, -155.0, 165.0];
-    for step in 0..3 {
-        let p_pos = nerf(prev_a, prev_b, prev_o_pos, 1.60, 122.0, torsions[step]);
-        let p_idx = push_atom(&mut atoms, 15, p_pos);
-        bonds.push(Bond { a: prev_o_idx, b: p_idx, order: 1 });
-        // Double-bonded oxo and hydroxyl/anionic oxygen on P
-        let ox1_pos = nerf(prev_b, prev_o_pos, p_pos, 1.48, 112.0, 60.0);
-        let ox1 = push_atom(&mut atoms, 8, ox1_pos);
-        bonds.push(Bond { a: p_idx, b: ox1, order: 2 });
-        let ox2_pos = nerf(prev_b, prev_o_pos, p_pos, 1.56, 108.0, -60.0);
-        let ox2 = push_atom(&mut atoms, 8, ox2_pos);
-        bonds.push(Bond { a: p_idx, b: ox2, order: 1 });
-        let h_ox2 = push_atom(&mut atoms, 1, nerf(prev_o_pos, p_pos, ox2_pos, 0.96, 109.0, 180.0));
-        bonds.push(Bond { a: ox2, b: h_ox2, order: 1 });
-
-        let next_o_pos = nerf(prev_b, prev_o_pos, p_pos, if step < 2 { 1.60 } else { 1.56 }, 107.0, 180.0);
-        let next_o = push_atom(&mut atoms, 8, next_o_pos);
-        bonds.push(Bond { a: p_idx, b: next_o, order: 1 });
-        if step == 2 {
-            let h_end = push_atom(&mut atoms, 1, nerf(prev_o_pos, p_pos, next_o_pos, 0.96, 109.0, 60.0));
-            bonds.push(Bond { a: next_o, b: h_end, order: 1 });
+    // Adenosine 5'-triphosphate (C10H16N5O13P3): the adenine and sugar of the DNA, with a 2'-OH and three phosphates.
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut bonds: Vec<Bond> = Vec::new();
+    let mut add = |atoms: &mut Vec<Atom>, z: u8, name: &str, pos: Vec3, parent: Option<(usize, u8)>| -> usize {
+        let i = push_atom(atoms, z, pos);
+        atoms[i].name = name.to_string();
+        if let Some((a, order)) = parent {
+            bonds.push(Bond { a, b: i, order });
         }
-        prev_a = prev_o_pos;
-        prev_b = p_pos;
-        prev_o_idx = next_o;
-        prev_o_pos = next_o_pos;
+        i
+    };
+    // Turned so that the sugar is to the right of the base, and the chain runs down from it.
+    let turned = |x: f32, y: f32, z: f32| Vec3::new(y, -x, z);
+    for &(name, z, x, y) in &A_ATOMS {
+        add(&mut atoms, z, name, turned(x + BASE_PAIR_SHIFT, y, 0.0), None);
+    }
+    for &(name, z, x, y, zl) in SUGAR.iter().filter(|a| !a.0.contains('P')) {
+        add(&mut atoms, z, name, turned(x, y, zl), None);
+    }
+    let named = |atoms: &[Atom], name: &str| atoms.iter().position(|a| a.name == name).expect("an atom of ATP");
+    let at = |atoms: &[Atom], name: &str| atoms[named(atoms, name)].pos;
+
+    // The hydrogens of the adenine, in its plane.
+    for (name, on, a, b) in [("H2", "C2", "N1", "N3"), ("H8", "C8", "N7", "N9")] {
+        let c = at(&atoms, on);
+        let out = c.sub(at(&atoms, a)).norm().add(c.sub(at(&atoms, b)).norm()).norm();
+        let parent = named(&atoms, on);
+        add(&mut atoms, 1, name, c.add(out.scale(1.08)), Some((parent, 1)));
+    }
+    let n6 = named(&atoms, "N6");
+    for (name, torsion) in [("H61", 0.0f32), ("H62", 180.0)] {
+        let h = nerf(at(&atoms, "N1"), at(&atoms, "C6"), at(&atoms, "N6"), 1.01, 120.0, torsion);
+        add(&mut atoms, 1, name, h, Some((n6, 1)));
     }
 
+    // The sugar's hydrogens. The 2'-OH is on the side of the 3'-OH, away from the base.
+    for (name, on, a, b, c) in [
+        ("H1'", "C1'", "O4'", "C2'", "N9"), ("H3'", "C3'", "C2'", "C4'", "O3'"), ("H4'", "C4'", "C3'", "O4'", "C5'"),
+    ] {
+        let p = at(&atoms, on);
+        let direction = one_more(p, at(&atoms, a), at(&atoms, b), at(&atoms, c));
+        let parent = named(&atoms, on);
+        add(&mut atoms, 1, name, p.add(direction.scale(1.09)), Some((parent, 1)));
+    }
+    let (c2, c2_pos) = (named(&atoms, "C2'"), at(&atoms, "C2'"));
+    let (up, down) = two_more(c2_pos, at(&atoms, "C1'"), at(&atoms, "C3'"));
+    add(&mut atoms, 1, "H2'", c2_pos.add(up.scale(1.09)), Some((c2, 1)));
+    let o2 = add(&mut atoms, 8, "O2'", c2_pos.add(down.scale(1.42)), Some((c2, 1)));
+    let ho2 = nerf(at(&atoms, "C1'"), c2_pos, atoms[o2].pos, 0.96, 108.0, 180.0);
+    add(&mut atoms, 1, "HO2'", ho2, Some((o2, 1)));
+    let o3 = named(&atoms, "O3'");
+    let ho3 = nerf(at(&atoms, "C4'"), at(&atoms, "C3'"), at(&atoms, "O3'"), 0.96, 108.0, 180.0);
+    add(&mut atoms, 1, "HO3'", ho3, Some((o3, 1)));
+    let (c5, c5_pos) = (named(&atoms, "C5'"), at(&atoms, "C5'"));
+    let (one, other) = two_more(c5_pos, at(&atoms, "C4'"), at(&atoms, "O5'"));
+    add(&mut atoms, 1, "H5'", c5_pos.add(one.scale(1.09)), Some((c5, 1)));
+    add(&mut atoms, 1, "H5''", c5_pos.add(other.scale(1.09)), Some((c5, 1)));
+
+    // The chain: O5' - PA - O3A - PB - O3B - PG - O3G, with one double bonded oxygen and one OH on each phosphorus.
+    let mut chain = (at(&atoms, "C4'"), c5_pos, named(&atoms, "O5'"));
+    for (letter, angle) in [('A', 121.0f32), ('B', 130.0), ('G', 130.0)] {
+        let (before, last, oxygen) = chain;
+        let o_pos = atoms[oxygen].pos;
+        let p_pos = nerf(before, last, o_pos, 1.60, angle, 178.0);
+        let p = add(&mut atoms, 15, &format!("P{letter}"), p_pos, Some((oxygen, 1)));
+        add(&mut atoms, 8, &format!("O1{letter}"), nerf(last, o_pos, p_pos, 1.48, 110.0, 63.0), Some((p, 2)));
+        let oh = add(&mut atoms, 8, &format!("O2{letter}"), nerf(last, o_pos, p_pos, 1.56, 107.0, -61.0), Some((p, 1)));
+        let h = nerf(o_pos, p_pos, atoms[oh].pos, 0.96, 110.0, 180.0);
+        add(&mut atoms, 1, &format!("HO{letter}2"), h, Some((oh, 1)));
+        let is_last = letter == 'G';
+        let next = nerf(last, o_pos, p_pos, if is_last { 1.56 } else { 1.60 }, 103.0, 180.0);
+        let next = add(&mut atoms, 8, &format!("O3{letter}"), next, Some((p, 1)));
+        if is_last {
+            let h = nerf(o_pos, p_pos, atoms[next].pos, 0.96, 110.0, 60.0);
+            add(&mut atoms, 1, "HOG3", h, Some((next, 1)));
+        }
+        chain = (o_pos, p_pos, next);
+    }
+    for &(a, b, order) in A_BONDS.iter().chain(SUGAR_BONDS.iter()).chain([("C1'", "N9", 1)].iter()) {
+        // The sugar's table also has the phosphate of the DNA, which is not in here.
+        if !a.contains('P') && !b.contains('P') {
+            bonds.push(Bond { a: named(&atoms, a), b: named(&atoms, b), order });
+        }
+    }
     Molecule::new("ATP", "Adenosine 5'-triphosphate (C10H16N5O13P3)", atoms, bonds)
 }
 
@@ -623,42 +555,41 @@ pub fn build_fe_porphyrin() -> Molecule {
         bonds.push(Bond { a: cm, b: hm, order: 1 });
     }
 
-    Molecule::new("Fe-Porphyrin (Heme)", "Iron(II) porphyrin macrocycle core (C20H12FeN4)", atoms, bonds)
+    Molecule::new("Iron Porphyrin", "Iron(II) porphyrin, the macrocycle in heme (C20H12FeN4)", atoms, bonds)
 }
 
 pub fn build_buckyball() -> Molecule {
-    // Exact truncated icosahedron (C60): even permutations of (0, +-1, +-3*phi),
-    // (+-1, +-(2+phi), +-2*phi), (+-phi, +-2, +-(2*phi+1)), edge length = 2 -> scale to 1.42 A.
+    // An icosahedron with its corners cut off. The 60 bonds around the pentagons are single and 1.45 A long, and the 30
+    // between two hexagons are double and 1.40 A, as measured in C60.
+    let (single, double) = (1.45f32, 1.40f32);
+    let edge = 2.0 * single + double;
     let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
-    let scale = 1.42 / 2.0;
-    let mut coords: Vec<Vec3> = Vec::with_capacity(60);
-
-    let add_even_perms = |out: &mut Vec<Vec3>, a: f32, b: f32, c: f32| {
-        for (x, y, z) in [(a, b, c), (b, c, a), (c, a, b)] {
-            let p = Vec3::new(x * scale, y * scale, z * scale);
-            if !out.iter().any(|q| q.dist(p) < 0.05) {
-                out.push(p);
-            }
-        }
-    };
-
-    for s1 in [-1.0f32, 1.0] {
-        for s2 in [-1.0f32, 1.0] {
-            add_even_perms(&mut coords, 0.0, s1 * 1.0, s2 * 3.0 * phi);
-            for s3 in [-1.0f32, 1.0] {
-                add_even_perms(&mut coords, s1 * 1.0, s2 * (2.0 + phi), s3 * 2.0 * phi);
-                add_even_perms(&mut coords, s1 * phi, s2 * 2.0, s3 * (2.0 * phi + 1.0));
+    let mut corners: Vec<Vec3> = Vec::with_capacity(12);
+    for a in [-1.0f32, 1.0] {
+        for b in [-phi, phi] {
+            for p in [Vec3::new(0.0, a, b), Vec3::new(a, b, 0.0), Vec3::new(b, 0.0, a)] {
+                corners.push(p.scale(edge * 0.5));
             }
         }
     }
-
-    let atoms: Vec<Atom> = coords.into_iter().map(|p| Atom::simple(6, p.x, p.y, p.z)).collect();
-    let bonds = perceive_bonds(&atoms, &[]);
-    Molecule::new("Buckyball (C60)", "Buckminsterfullerene truncated icosahedron (C-C 1.42 A)", atoms, bonds)
+    let mut atoms = Vec::with_capacity(60);
+    let mut bonds = Vec::with_capacity(90);
+    for i in 0..12 {
+        for j in i + 1..12 {
+            if corners[i].dist(corners[j]) < edge * 1.1 {
+                let a = push_atom(&mut atoms, 6, corners[i].lerp(corners[j], single / edge));
+                let b = push_atom(&mut atoms, 6, corners[j].lerp(corners[i], single / edge));
+                bonds.push(Bond { a, b, order: 2 });
+            }
+        }
+    }
+    let bonds = perceive_bonds(&atoms, &bonds);
+    Molecule::new("Buckyball (C60)", "Buckminsterfullerene, a truncated icosahedron (C=C 1.40 A, C-C 1.45 A)", atoms, bonds)
 }
 
 pub fn build_nanotube() -> Molecule {
-    // (6,6) armchair carbon nanotube: exact graphene sheet rolled onto a cylinder (C-C = 1.42 A).
+    // (6,6) armchair carbon nanotube: a sheet of graphene rolled onto a cylinder (C-C = 1.42 A along the sheet). Both
+    // ends are open, where it was cut, and have no hydrogens.
     let a_cc = 1.42f32;
     let a = a_cc * 3.0f32.sqrt(); // lattice constant ~2.4595 A
     let n = 6usize;
@@ -666,6 +597,7 @@ pub fn build_nanotube() -> Molecule {
     let circum = n as f32 * 3.0 * a_cc;
     let radius = circum / (2.0 * PI);
     let mut atoms: Vec<Atom> = Vec::new();
+    let mut doubles: Vec<Bond> = Vec::new();
 
     for ring in 0..rings {
         let z0 = ring as f32 * a;
@@ -676,53 +608,55 @@ pub fn build_nanotube() -> Molecule {
                 let theta = (base_x + dx) / radius;
                 atoms.push(Atom::simple(6, radius * theta.cos(), radius * theta.sin(), z0 + dz));
             }
+            // Each atom has one bond around the tube, so with those double, every carbon has its four.
+            let k = atoms.len() - 4;
+            doubles.extend([Bond { a: k, b: k + 1, order: 2 }, Bond { a: k + 2, b: k + 3, order: 2 }]);
         }
     }
-    let bonds = perceive_bonds(&atoms, &[]);
+    let bonds = perceive_bonds(&atoms, &doubles);
     Molecule::new("Carbon Nanotube", "(6,6) armchair single-walled nanotube (C-C 1.42 A)", atoms, bonds)
 }
 
 pub fn build_diamond() -> Molecule {
-    // Diamond cubic lattice cluster (a = 3.567 A, C-C = 1.544 A), hydrogen-passivated dangling bonds.
+    // A piece of the diamond lattice (a = 3.567 A, C-C = 1.545 A) with hydrogen where it was cut. It is the hydrocarbon
+    // [1(2,3)4]pentamantane.
     let a = 3.567f32;
-    let basis = [
-        (0.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0),
-        (0.25, 0.25, 0.25), (0.25, 0.75, 0.75), (0.75, 0.25, 0.75), (0.75, 0.75, 0.25),
-    ];
-    let mut carbons: Vec<Vec3> = Vec::new();
+    let cc = a * 3.0f32.sqrt() * 0.25;
+    // Atoms of the first kind have their neighbors along these four, and atoms of the second kind the other way.
+    let along = [(1.0f32, 1.0f32, 1.0f32), (1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0)]
+        .map(|(x, y, z)| Vec3::new(x, y, z).norm());
+    let mut carbons: Vec<(Vec3, f32)> = Vec::new();
     for ix in -1..=1 {
         for iy in -1..=1 {
             for iz in -1..=1 {
-                for &(bx, by, bz) in &basis {
-                    let p = Vec3::new((ix as f32 + bx - 0.5) * a, (iy as f32 + by - 0.5) * a, (iz as f32 + bz - 0.5) * a);
-                    if p.len() <= 3.6 {
-                        carbons.push(p);
-                    }
+                for (bx, by, bz) in [(0.0f32, 0.0f32, 0.0f32), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0)] {
+                    let p = Vec3::new(ix as f32 + bx - 0.5, iy as f32 + by - 0.5, iz as f32 + bz - 0.5).scale(a);
+                    carbons.push((p, 1.0));
+                    carbons.push((p.add(along[0].scale(cc)), -1.0));
                 }
             }
         }
     }
-    let mut atoms: Vec<Atom> = carbons.into_iter().map(|p| Atom::simple(6, p.x, p.y, p.z)).collect();
-    let c_bonds = perceive_bonds(&atoms, &[]);
-    // Collect carbon neighbors to cap under-coordinated surface carbons cleanly along tetrahedral dirs.
-    let n_c = atoms.len();
-    let mut nbrs: Vec<Vec<Vec3>> = vec![Vec::new(); n_c];
-    for b in &c_bonds {
-        nbrs[b.a].push(atoms[b.b].pos);
-        nbrs[b.b].push(atoms[b.a].pos);
+    carbons.retain(|(p, _)| p.len() <= 3.2);
+    // Leave out those that hang on by one bond.
+    let near = carbons.clone();
+    carbons.retain(|(p, _)| near.iter().filter(|(q, _)| q.dist(*p) < 1.6).count() > 2);
+    let is_carbon = |p: Vec3| carbons.iter().any(|(q, _)| q.dist(p) < 0.1);
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut bonds: Vec<Bond> = Vec::new();
+    for &(p, _) in &carbons {
+        push_atom(&mut atoms, 6, p);
     }
-    // Keep only carbons with >= 2 neighbors so there are no stray leaves.
-    let mut kept_map = vec![None; n_c];
-    let mut kept_atoms: Vec<Atom> = Vec::new();
-    for i in 0..n_c {
-        if nbrs[i].len() >= 2 {
-            kept_map[i] = Some(kept_atoms.len());
-            kept_atoms.push(atoms[i].clone());
+    for (i, &(p, way)) in carbons.iter().enumerate() {
+        for &d in &along {
+            if !is_carbon(p.add(d.scale(way * cc))) {
+                let h = push_atom(&mut atoms, 1, p.add(d.scale(way * 1.10)));
+                bonds.push(Bond { a: i, b: h, order: 1 });
+            }
         }
     }
-    atoms = kept_atoms;
-    let bonds = perceive_bonds(&atoms, &[]);
-    Molecule::new("Diamond Cluster", "Tetrahedral sp3 carbon lattice (C-C 1.54 A)", atoms, bonds)
+    let bonds = perceive_bonds(&atoms, &bonds);
+    Molecule::new("Diamond Cluster", "Diamond lattice closed with hydrogen (C26H32, C-C 1.54 A)", atoms, bonds)
 }
 
 pub fn build_nacl() -> Molecule {
@@ -906,14 +840,14 @@ pub fn build_dna(seq_input: &str) -> Result<Molecule, String> {
         match u {
             'A' | 'T' | 'G' | 'C' => seq.push(u),
             'U' => seq.push('T'),
-            _ => return Err(format!("invalid DNA base '{c}'; use A, T, G or C")),
+            _ => return Err(format!("Invalid DNA base '{c}'; use A, T, G or C")),
         }
     }
     if seq.len() < 2 {
-        return Err("enter at least 2 DNA bases (A, T, G, C)".to_string());
+        return Err("Enter at least 2 DNA bases (A, T, G, C)".to_string());
     }
     if seq.len() > 80 {
-        return Err("sequence is too long (maximum is 80 base pairs)".to_string());
+        return Err("Sequence is too long (maximum is 80 base pairs)".to_string());
     }
 
     let n = seq.len();
@@ -1006,50 +940,39 @@ fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], 
 
 // ---- Procedural Protein Builder (Exact NeRF Peptide Geometry) ----
 
-struct ResidueSpec {
-    res: &'static str,
-    phi: f32,
-    psi: f32,
-    sec: SecStruct,
-}
+/// The torsions of the ideal alpha helix. With the angles below they give 3.6 residues a turn, 1.5 A of rise for each and
+/// hydrogen bonds of 2.9 A.
+const HELIX_PHI: f32 = -57.0;
+const HELIX_PSI: f32 = -47.0;
 
-/// Appends one polypeptide chain using exact NeRF forward kinematics from `(phi, psi)` torsions,
-/// including canonical heavy-atom side chains.
-fn build_peptide_chain(
-    atoms: &mut Vec<Atom>,
-    bonds: &mut Vec<Bond>,
-    chain: char,
-    specs: &[ResidueSpec],
-    origin: Vec3,
-    rot_angles: (f32, f32, f32),
-) {
-    if specs.is_empty() {
-        return;
-    }
-    let start_atom = atoms.len();
+/// Builds an ideal alpha helix with the heavy atoms of its side chains, and a carboxylate at its end.
+fn build_helix_chain(residues: &[&'static str]) -> (Vec<Atom>, Vec<Bond>) {
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut bonds: Vec<Bond> = Vec::new();
+    let sec = SecStruct::Helix;
+    let chain = 'A';
 
     // Seed first residue N, CA, C in local coordinates with exact bond lengths & angle.
     let mut prev_n = Vec3::new(0.0, 0.0, 0.0);
     let mut prev_ca = Vec3::new(1.458, 0.0, 0.0);
-    let angle_nca_c = 111.2f32.to_radians();
-    let mut prev_c = Vec3::new(1.458 - 1.525 * angle_nca_c.cos(), 1.525 * angle_nca_c.sin(), 0.0);
+    let n_ca_c = 109.7f32;
+    let mut prev_c = nerf(Vec3::new(0.0, 1.0, 0.0), prev_n, prev_ca, 1.525, n_ca_c, 0.0);
     let mut prev_c_idx = 0usize;
 
-    for (i, sp) in specs.iter().enumerate() {
+    for (i, &res) in residues.iter().enumerate() {
         let seq = (i + 1) as i32;
         let (p_n, p_ca, p_c) = if i == 0 {
             (prev_n, prev_ca, prev_c)
         } else {
-            let psi_prev = specs[i - 1].psi;
-            let p_n = nerf(prev_n, prev_ca, prev_c, 1.329, 116.2, psi_prev);
-            let p_ca = nerf(prev_ca, prev_c, p_n, 1.458, 121.7, 180.0);
-            let p_c = nerf(prev_c, p_n, p_ca, 1.525, 111.2, sp.phi);
+            let p_n = nerf(prev_n, prev_ca, prev_c, 1.329, 115.4, HELIX_PSI);
+            let p_ca = nerf(prev_ca, prev_c, p_n, 1.458, 121.9, 180.0);
+            let p_c = nerf(prev_c, p_n, p_ca, 1.525, n_ca_c, HELIX_PHI);
             (p_n, p_ca, p_c)
         };
 
-        let n_idx = add_bio_atom(atoms, 7, p_n, "N", sp.res, seq, chain, sp.sec);
-        let ca_idx = add_bio_atom(atoms, 6, p_ca, "CA", sp.res, seq, chain, sp.sec);
-        let c_idx = add_bio_atom(atoms, 6, p_c, "C", sp.res, seq, chain, sp.sec);
+        let n_idx = add_bio_atom(&mut atoms, 7, p_n, "N", res, seq, chain, sec);
+        let ca_idx = add_bio_atom(&mut atoms, 6, p_ca, "CA", res, seq, chain, sec);
+        let c_idx = add_bio_atom(&mut atoms, 6, p_c, "C", res, seq, chain, sec);
 
         if i > 0 {
             bonds.push(Bond { a: prev_c_idx, b: n_idx, order: 1 });
@@ -1058,16 +981,21 @@ fn build_peptide_chain(
         bonds.push(Bond { a: ca_idx, b: c_idx, order: 1 });
 
         // Carbonyl oxygen O (opposite next N: dihedral psi + 180)
-        let p_o = nerf(p_n, p_ca, p_c, 1.231, 120.8, sp.psi + 180.0);
-        let o_idx = add_bio_atom(atoms, 8, p_o, "O", sp.res, seq, chain, sp.sec);
+        let p_o = nerf(p_n, p_ca, p_c, 1.231, 120.8, HELIX_PSI + 180.0);
+        let o_idx = add_bio_atom(&mut atoms, 8, p_o, "O", res, seq, chain, sec);
         bonds.push(Bond { a: c_idx, b: o_idx, order: 2 });
 
         // L-amino acid side chain (CB and characteristic distal heavy atoms)
-        if sp.res != "GLY" {
+        if res != "GLY" {
             let p_cb = nerf(p_c, p_n, p_ca, 1.53, 110.5, -122.0);
-            let cb_idx = add_bio_atom(atoms, 6, p_cb, "CB", sp.res, seq, chain, sp.sec);
+            let cb_idx = add_bio_atom(&mut atoms, 6, p_cb, "CB", res, seq, chain, sec);
             bonds.push(Bond { a: ca_idx, b: cb_idx, order: 1 });
-            add_sidechain(atoms, bonds, sp.res, seq, chain, sp.sec, p_n, p_ca, p_cb, cb_idx);
+            add_sidechain(&mut atoms, &mut bonds, res, seq, chain, sec, p_n, p_ca, p_cb, cb_idx);
+        }
+        if i + 1 == residues.len() {
+            let oxt = nerf(p_n, p_ca, p_c, 1.25, 117.0, HELIX_PSI);
+            let oxt = add_bio_atom(&mut atoms, 8, oxt, "OXT", res, seq, chain, sec);
+            bonds.push(Bond { a: c_idx, b: oxt, order: 1 });
         }
 
         prev_n = p_n;
@@ -1076,21 +1004,16 @@ fn build_peptide_chain(
         prev_c_idx = c_idx;
     }
 
-    // Center chain at local origin, apply Euler rotation, then translate to `origin`.
-    let count = (atoms.len() - start_atom).max(1) as f32;
+    // Around the origin, where the view turns it.
     let mut c = Vec3::ZERO;
-    for a in &atoms[start_atom..] {
+    for a in &atoms {
         c = c.add(a.pos);
     }
-    c = c.scale(1.0 / count);
-    let (rx, ry, rz) = rot_angles;
-    for a in &mut atoms[start_atom..] {
-        let mut p = a.pos.sub(c);
-        p = rot_x(p, rx);
-        p = rot_y(p, ry);
-        p = rot_z(p, rz);
-        a.pos = p.add(origin);
+    c = c.scale(1.0 / atoms.len().max(1) as f32);
+    for a in &mut atoms {
+        a.pos = a.pos.sub(c);
     }
+    (atoms, bonds)
 }
 
 fn add_sidechain(
@@ -1203,41 +1126,8 @@ pub fn build_alpha_helix() -> Molecule {
         "VAL", "ALA", "GLU", "LYS", "LEU", "LYS", "GLU", "ALA",
         "PHE", "ARG", "LEU", "THR", "SER", "LYS", "GLU", "ALA",
     ];
-    let specs: Vec<ResidueSpec> = seq.iter().map(|&r| ResidueSpec {
-        res: r, phi: -57.0, psi: -47.0, sec: SecStruct::Helix,
-    }).collect();
-    let mut atoms = Vec::new();
-    let mut bonds = Vec::new();
-    build_peptide_chain(&mut atoms, &mut bonds, 'A', &specs, Vec3::ZERO, (0.0, 0.0, 0.0));
+    let (atoms, bonds) = build_helix_chain(&seq);
     Molecule::new("Alpha Helix", "24-residue amphipathic right-handed alpha helix", atoms, bonds)
-}
-
-/// An ideal alpha-beta motif: a beta hairpin with an alpha helix lying on one of its faces. The torsions of the turn
-/// and of the loop were searched for, so that no two atoms that aren't bonded come closer than 2.8 A.
-fn motif_specs() -> Vec<ResidueSpec> {
-    let strand = |r| ResidueSpec { res: r, phi: -139.0, psi: 135.0, sec: SecStruct::Sheet };
-    let helix = |r| ResidueSpec { res: r, phi: -57.0, psi: -47.0, sec: SecStruct::Helix };
-    let coil = |r, phi, psi| ResidueSpec { res: r, phi, psi, sec: SecStruct::Coil };
-    let mut s = Vec::with_capacity(31);
-    s.extend(["VAL", "THR", "VAL", "SER", "ALA", "THR"].map(strand));
-    s.push(coil("GLY", 59.8, -129.6));
-    s.push(coil("ALA", -98.0, 41.0));
-    s.extend(["LYS", "VAL", "ALA", "VAL", "SER", "VAL"].map(strand));
-    s.push(coil("GLY", 110.8, 1.3));
-    s.push(coil("SER", 62.3, 71.4));
-    s.push(coil("ALA", -98.0, 120.8));
-    s.extend(["GLU", "ALA", "LEU", "LYS", "ALA", "PHE", "GLU", "ARG", "LEU", "VAL", "LYS", "ALA", "TYR", "ALA"].map(helix));
-    s
-}
-
-pub fn build_hairpin_motif() -> Molecule {
-    let specs = motif_specs();
-    let mut atoms = Vec::new();
-    let mut bonds = Vec::new();
-    // Two copies of the motif, turned away from each other and far enough apart that nothing touches.
-    build_peptide_chain(&mut atoms, &mut bonds, 'A', &specs, Vec3::new(-14.0, 0.0, 0.0), (0.3, 0.0, 0.1));
-    build_peptide_chain(&mut atoms, &mut bonds, 'B', &specs, Vec3::new(14.0, 0.0, 0.0), (-0.3, PI, -0.1));
-    Molecule::new("Hairpin and Helix", "Two ideal alpha-beta motifs: a beta hairpin under an alpha helix", atoms, bonds)
 }
 
 /// Turns a chain so that it stands along +Z, around the origin, ready to be copied into an assembly.
@@ -1292,7 +1182,6 @@ fn place_unit(
     }
 }
 
-/// Hexagonal lattice sites, nearest first, every one `spacing` from its neighbors.
 /// A ring of 26 ideal helices (~5,100 atoms), for benchmarking.
 pub fn build_helix_ring_5k() -> Molecule {
     let unit = helix_unit();
