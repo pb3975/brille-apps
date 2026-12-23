@@ -71,9 +71,15 @@ impl Node {
 
 /// How deep elements may be inside each other.
 const DEEPEST: usize = 256;
-/// The most elements in one document. They take far more memory than a short tag does in a file, and a long novel in Word
-/// has a tenth of these.
-const MOST_NODES: usize = 3_000_000;
+/// The most elements in one document. They take far more memory than a short tag does in a file. A cell of a table in Word
+/// has ten or more, and Folio takes half a million of those.
+const MOST_NODES: usize = 8_000_000;
+const TOO_MANY: &str = "the XML has too many elements";
+
+/// Whether an error of `parse` says that there is too much in the document, and not that it is damaged.
+pub fn is_too_large(error: &str) -> bool {
+    error == TOO_MANY
+}
 
 /// Reads a whole document, and gives its outermost element. The error says what is wrong.
 pub fn parse(text: &str) -> Result<Node, String> {
@@ -118,7 +124,7 @@ pub fn parse(text: &str) -> Result<Node, String> {
             rest = after;
             count += 1;
             if count > MOST_NODES {
-                return Err("the XML has too many elements".to_string());
+                return Err(TOO_MANY.to_string());
             }
             if !is_empty {
                 if open.len() >= DEEPEST {
@@ -295,7 +301,8 @@ mod tests {
     fn a_document_with_too_many_elements_is_refused() {
         let many = |count: usize| parse(&format!("<a>{}</a>", "<b/>".repeat(count))).map(|a| a.children.len());
         assert_eq!(many(100_000), Ok(100_000));
-        assert_eq!(many(MOST_NODES), Err("the XML has too many elements".to_string()));
+        let error = many(MOST_NODES).unwrap_err();
+        assert!(is_too_large(&error) && !is_too_large(&parse("<a>").unwrap_err()), "{error}");
     }
 
     #[test]

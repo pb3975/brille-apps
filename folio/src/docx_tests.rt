@@ -661,6 +661,9 @@ fn a_file_that_asks_for_too_much_is_refused() {
     let breaks = |count: usize| read(file(&format!("<w:p><w:r>{}</w:r></w:p>", "<w:br w:type=\"page\"/>".repeat(count)), "", &[]));
     assert!(breaks(50).is_ok());
     assert_eq!(breaks(600_000).err(), refused);
+    // It isn't called damaged, since nothing is wrong with it.
+    let elements = read(file(&"<a/>".repeat(8_000_000), "", &[]));
+    assert_eq!(elements.err(), Some("it has more in it than Folio can hold".to_string()));
 }
 
 #[test]
