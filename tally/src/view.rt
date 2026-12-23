@@ -1079,7 +1079,8 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         let sheet = if circle.sheet() == s.doc.id() { String::new() } else { s.doc.book.by_id(circle.sheet()).map_or(String::new(), |k| format!("{}!", k.name)) };
         let words = format!("Circle at {sheet}{name}");
         room -= cx.text_width(ui::CAPTION, &words) + 14.0;
-        bar = bar.child(text(&words).font(ui::CAPTION).color(t.warning));
+        // The name of a sheet may be long, and the zoom has to stay in the window.
+        bar = bar.child(text(&words).key("status/circle").font(ui::CAPTION).color(t.warning).truncate().shrink());
     }
     // What the error in the cell means, where there is no room for it on the sheet.
     if let (Value::Error(error), true) = (s.doc.now().value(s.doc.cursor()), s.editor.is_none() && s.doc.selection.last().is_one()) {

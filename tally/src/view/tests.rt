@@ -1576,6 +1576,24 @@ fn long_sums_leave_the_zoom_in_the_window() {
 }
 
 #[test]
+fn a_circle_in_a_sheet_with_a_long_name_leaves_the_zoom_in_the_window() {
+    let mut app = sheet("");
+    app.state.doc.select(at("XFD1048576"));
+    write(&mut app, "=XFD1048576");
+    keys(&mut app, &[Key::Enter]);
+    app.state.doc.rename_sheet(0, "Quarterly numbers of all shops1");
+    run(&mut app, Do::AddSheet);
+    for width in [400.0, 560.0, 640.0, 900.0] {
+        app.resize(width, 400.0, 1.0);
+        app.touch();
+        app.render();
+        assert!(app.shows("Circle at Quarterly"));
+        let zoom = app.rect("zoom").unwrap();
+        assert!(zoom.right() <= width - 11.0, "{width}: {zoom:?}");
+    }
+}
+
+#[test]
 fn the_last_line_of_a_long_menu_can_be_reached_in_a_low_window() {
     let fits = |app: &mut App, line: &str, list: &str| {
         let (line, list) = (app.rect(line).unwrap(), app.rect(list).unwrap());
