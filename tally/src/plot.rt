@@ -17,9 +17,15 @@ pub fn color(i: usize, t: &Theme) -> Color {
     rgb(if t.is_dark { DARK } else { LIGHT }[i % 8])
 }
 
-/// More points than this can't be told apart, and would only take time.
-const MOST_POINTS: u32 = 4000;
+/// Of more points than this only some are drawn, as they can't be told apart and would only take time.
+const MOST_POINTS: usize = 4000;
+/// How many are drawn then. Lines between peaks are long, and take more time than others.
+const DRAWN: usize = 2000;
 const MOST_SERIES: usize = 32;
+/// More parts of a pie than there are colors would look alike.
+const PARTS: usize = 8;
+/// Numbers beyond this leave no room for sums and for the steps of an axis.
+const LARGEST: f64 = 1.0e300;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
@@ -39,15 +45,95 @@ pub struct Data {
     pub format: Rc<Format>,
 }
 
-/// The cells of an area in their order, along its longer side.
-fn list(doc: &Doc, cells: &Cells) -> Vec<At> {
-    let area = cells.1;
-    // Whole columns end where the data ends.
-    let area = doc.book.by_id(cells.0).and_then(|s| s.within_used(area)).unwrap_or(Area::one(area.first()));
-    let area = Area { left: cells.1.left.min(area.left), top: cells.1.top.min(area.top), ..area };
-    let is_down = area.rows() >= area.cols();
-    let count = if is_down { area.rows() } else { area.cols() }.min(MOST_POINTS);
-    (0..count).map(|i| if is_down { At::new(area.top + i, area.left) } else { At::new(area.top, area.left + i) }).collect()
+/// Cells one after another, along the longer side of an area.
+#[derive(Clone, Copy)]
+struct Run {
+    sheet: u32,
+    first: At,
+    is_down: bool,
+    count: usize,
+}
+
+impl Run {
+    fn new(doc: &Doc, cells: &Cells) -> Run {
+        // Whole columns end where the data ends.
+        let area = doc.book.by_id(cells.0).and_then(|s| s.within_used(cells.1)).unwrap_or(Area::one(cells.1.first()));
+        let area = Area { left: cells.1.left.min(area.left), top: cells.1.top.min(area.top), ..area };
+        let is_down = area.rows() >= area.cols();
+        Run { sheet: cells.0, first: area.first(), is_down, count: if is_down { area.rows() } else { area.cols() } as usize }
+    }
+
+    fn at(&self, i: usize) -> At {
+        if self.is_down { At::new(self.first.row + i as u32, self.first.col) } else { At::new(self.first.row, self.first.col + i as u32) }
+    }
+
+    /// The numbers in the first cells.
+    fn numbers(&self, doc: &Doc, count: usize) -> Vec<Option<f64>> {
+        let mut found = vec![None; count.min(self.count)];
+        if found.is_empty() {
+            return found;
+        }
+        let area = Area::between(self.first, self.at(found.len() - 1));
+        if let Some(sheet) = doc.book.by_id(self.sheet) {
+            sheet.each(area, |at, cell| {
+                if let Value::Number(n) = cell.value {
+                    let i = if self.is_down { at.row - self.first.row } else { at.col - self.first.col };
+                    found[i as usize] = Some(n.max(-LARGEST).min(LARGEST));
+                }
+            });
+        }
+        found
+    }
+}
+
+/// Which points are drawn if there are more than can be told apart: of each group of neighbors its first and its last,
+/// and the lowest and the highest of each list, so that no peak is lost. Every group has as many, so that each point stays
+/// where it would be.
+fn chosen(lists: &[&[Option<f64>]], count: usize) -> Vec<usize> {
+    let each = 2 + 2 * lists.len();
+    let groups = (DRAWN / each).max(1);
+    let mut all = Vec::with_capacity(groups * each);
+    for group in 0..groups {
+        let (from, to) = (count * group / groups, count * (group + 1) / groups);
+        let mut own = vec![from, to - 1];
+        for list in lists {
+            let (mut low, mut high) = (None, None);
+            for i in from..to {
+                if let Some(value) = list.get(i).copied().flatten() {
+                    if low.map_or(true, |(_, v)| value < v) {
+                        low = Some((i, value));
+                    }
+                    if high.map_or(true, |(_, v)| value > v) {
+                        high = Some((i, value));
+                    }
+                }
+            }
+            for (i, _) in low.into_iter().chain(high) {
+                if !own.contains(&i) {
+                    own.push(i);
+                }
+            }
+        }
+        for i in from..to {
+            if own.len() >= each {
+                break;
+            }
+            if !own.contains(&i) {
+                own.push(i);
+            }
+        }
+        own.sort();
+        all.extend(own);
+    }
+    all
+}
+
+/// A pie has only a few parts of its own, so the rest is added up in one.
+fn few_parts(values: &[Option<f64>]) -> (Vec<usize>, f64) {
+    let mut own: Vec<usize> = (0..values.len()).filter(|i| values[*i].is_some_and(|v| v > 0.0)).take(PARTS + 1).collect();
+    let last = if own.len() > PARTS { own.pop() } else { None };
+    let rest = last.map_or(0.0, |i| values[i..].iter().flatten().filter(|v| **v > 0.0).sum());
+    (own, rest)
 }
 
 fn text_at(doc: &Doc, sheet: u32, at: At) -> String {
@@ -58,72 +144,90 @@ fn text_at(doc: &Doc, sheet: u32, at: At) -> String {
 }
 
 pub fn data(doc: &Doc, chart: &Chart) -> Data {
-    let number = |sheet: u32, at: At| match doc.book.by_id(sheet).map(|s| s.value(at)) {
-        Some(Value::Number(n)) => Some(*n),
-        _ => None,
-    };
     // Rows that a filter hides aren't shown in a chart either.
     let shows = |sheet: u32, at: At| doc.book.by_id(sheet).map_or(true, |s| s.rows.is_shown(at.row) && s.cols.is_shown(at.col));
-    let mut series = Vec::new();
-    let mut format = None;
     // A point is left out if it is hidden in every series, and a series if all of it is hidden.
     let mut shown: Vec<bool> = Vec::new();
-    let all: Vec<(usize, Vec<At>)> = chart.series.iter().take(MOST_SERIES).map(|own| list(doc, &own.values)).enumerate().collect();
-    let all: Vec<(usize, Vec<At>)> = all.into_iter().filter(|(i, places)| {
-        let sheet = chart.series[*i].values.0;
-        if shown.len() < places.len() {
-            shown.resize(places.len(), false);
+    let mut runs: Vec<(usize, Run)> = Vec::new();
+    for (i, own) in chart.series.iter().take(MOST_SERIES).enumerate() {
+        let run = Run::new(doc, &own.values);
+        if shown.len() < run.count {
+            shown.resize(run.count, false);
         }
         let mut any = false;
-        for (k, at) in places.iter().enumerate() {
-            if shows(sheet, *at) {
+        for k in 0..run.count {
+            if shows(run.sheet, run.at(k)) {
                 shown[k] = true;
                 any = true;
             }
         }
-        any
-    }).collect();
-    for (i, places) in all {
-        let own = &chart.series[i];
-        if format.is_none() {
-            format = places.first().map(|at| {
-                let sheet = doc.book.by_id(own.values.0);
-                doc.styles.format_of(doc.styles.get(sheet.map_or(0, |s| s.style(*at)))).clone()
-            });
-        }
-        let name = own.name.map_or(String::new(), |n| text_at(doc, n.0, n.1.first()));
-        let is_kept = |k: usize| shown.get(k).copied().unwrap_or(true);
-        series.push(Line {
-            name: if name.is_empty() { format!("Series {}", i + 1) } else { name },
-            values: places.iter().enumerate().filter(|(k, _)| is_kept(*k)).map(|(_, at)| number(own.values.0, *at)).collect(),
-            color: i,
-        });
-    }
-    let count = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
-    let mut labels: Vec<String> = Vec::new();
-    let mut places: Vec<Option<f64>> = Vec::new();
-    if let Some(cells) = &chart.labels {
-        for (k, at) in list(doc, cells).into_iter().enumerate() {
-            if shown.get(k).copied().unwrap_or(false) {
-                labels.push(text_at(doc, cells.0, at));
-                places.push(number(cells.0, at));
-            }
+        if any {
+            runs.push((i, run));
         }
     }
-    while labels.len() < count {
-        labels.push(if chart.labels.is_some() { String::new() } else { (labels.len() + 1).to_string() });
-        places.push(if chart.labels.is_some() { None } else { Some(places.len() as f64 + 1.0) });
-    }
-    // Points that have only words to stand at are counted.
+    let kept: Vec<usize> = (0..shown.len()).filter(|k| shown[*k]).collect();
+    let numbers = |run: &Run| -> Vec<Option<f64>> {
+        let all = run.numbers(doc, shown.len());
+        kept.iter().filter_map(|k| all.get(*k).copied()).collect()
+    };
+    let mut lists: Vec<Vec<Option<f64>>> = runs.iter().map(|(_, run)| numbers(run)).collect();
+    let count = lists.iter().map(|l| l.len()).max().unwrap_or(0);
+    let names = chart.labels.as_ref().map(|cells| Run::new(doc, cells));
+    let mut places: Vec<Option<f64>> = names.as_ref().map_or(Vec::new(), |run| numbers(run));
+    // Points that have only words to stand at are counted, and so are those without any.
     if places.iter().all(|p| p.is_none()) {
-        places = (0..places.len()).map(|i| Some(i as f64 + 1.0)).collect();
+        places = (0..count).map(|i| Some(i as f64 + 1.0)).collect();
     }
-    Data { labels, places, series, format: format.unwrap_or(Rc::new(Format::read("General"))) }
+    places.resize(count, None);
+    // Many points are cut to those that can be told apart. A pie has a sum for all that it leaves out.
+    let mut points: Option<Vec<usize>> = None;
+    if count > MOST_POINTS && chart.shape == Shape::Pie {
+        let (own, rest) = few_parts(&lists[0]);
+        lists[0] = own.iter().map(|i| lists[0][*i]).collect();
+        lists.truncate(1);
+        if rest > 0.0 {
+            lists[0].push(Some(rest));
+        }
+        points = Some(own);
+    } else if count > MOST_POINTS {
+        let mut all: Vec<&[Option<f64>]> = lists.iter().map(|l| &l[..]).collect();
+        if chart.shape == Shape::Scatter {
+            all.push(&places);
+        }
+        let own = chosen(&all, count);
+        for list in &mut lists {
+            *list = own.iter().map(|i| list.get(*i).copied().flatten()).collect();
+        }
+        points = Some(own);
+    }
+    let points = points.unwrap_or_else(|| (0..count).collect());
+    let label = |i: usize| match &names {
+        Some(run) if kept[i] < run.count => text_at(doc, run.sheet, run.at(kept[i])),
+        Some(_) => String::new(),
+        None => (i + 1).to_string(),
+    };
+    let series: Vec<Line> = runs.iter().zip(lists).map(|((i, _), values)| {
+        let name = chart.series[*i].name.map_or(String::new(), |n| text_at(doc, n.0, n.1.first()));
+        Line { name: if name.is_empty() { format!("Series {}", i + 1) } else { name }, values, color: *i }
+    }).collect();
+    let format = runs.first().map(|(_, run)| {
+        let style = doc.book.by_id(run.sheet).map_or(0, |s| s.style(run.first));
+        doc.styles.format_of(doc.styles.get(style)).clone()
+    });
+    Data {
+        labels: points.iter().map(|i| label(*i)).collect(),
+        places: points.iter().map(|i| places[*i]).collect(),
+        series,
+        format: format.unwrap_or(Rc::new(Format::read("General"))),
+    }
 }
 
 /// Round numbers for an axis: from, to and the step between two lines.
 fn axis(low: f64, high: f64, lines: f64) -> (f64, f64, f64) {
-    let (low, high) = if high > low { (low, high) } else { (low.min(0.0), low.max(0.0).max(low + 1.0)) };
+    // Values that are all the same are shown from 0, and so are those that differ by less than a number can hold.
+    let least = low.abs().max(high.abs()) * 1.0e-12;
+    let (low, high) = if high - low > least { (low, high) } else { (low.min(0.0), high.max(0.0)) };
+    let high = if high - low > 1.0e-305 { high } else { low + 1.0 };
     let rough = (high - low) / lines.max(1.0);
     let size = 10f64.powf(rough.log10().floor());
     let part = rough / size;
@@ -140,27 +244,36 @@ fn short(value: f64, step: f64, format: &Format) -> String {
     if format.is_date() {
         return whole.to_string();
     }
+    // What is left of a sum of steps that should be 0.
+    let value = if value.abs() < step * 1.0e-6 { 0.0 } else { value };
     let size = value.abs();
     // As many digits as the steps need.
     let places = |by: f64| {
         let step = step / by;
-        (0..6).find(|n| {
+        (0..9).find(|n| {
             let whole = step * 10f64.powi(*n);
             (whole - whole.round()).abs() < 1.0e-6 * whole.abs().max(1.0)
-        }).unwrap_or(6) as usize
+        }).unwrap_or(9) as usize
     };
-    if format.is_percent() {
-        return format!("{:.*}%", places(0.01), value * 100.0);
-    }
     // What comes before the digits, such as the sign of a currency.
     let sign: String = whole.chars().take_while(|c| !c.is_ascii_digit()).filter(|c| !matches!(c, '-' | '(' | '.')).collect();
     let sign = sign.trim();
-    let minus = if value < 0.0 && size > 1.0e-12 { "-" } else { "" };
-    let (by, letter) = if step >= 1.0e9 || size >= 1.0e10 { (1.0e9, "B") } else if step >= 1.0e6 || size >= 1.0e7 { (1.0e6, "M") }
-        else if step >= 1000.0 && size >= 1000.0 || size >= 10_000.0 { (1000.0, "K") } else { (1.0, "") };
-    if size == 0.0 {
+    let minus = if value < 0.0 { "-" } else { "" };
+    if size == 0.0 && !format.is_percent() {
         return format!("{sign}0");
     }
+    // All the digits of a number of this size would leave no room for the chart.
+    if size >= 1.0e15 || size > 0.0 && size < 1.0e-3 && step < 1.0e-5 {
+        let power = (size.log10() + 1.0e-9).floor();
+        let by = 10f64.powf(power);
+        let mark = if power < 0.0 { '-' } else { '+' };
+        return format!("{minus}{sign}{:.*}E{mark}{:02}", places(by), size / by, power.abs());
+    }
+    if format.is_percent() {
+        return format!("{:.*}%", places(0.01), value * 100.0);
+    }
+    let (by, letter) = if step >= 1.0e9 || size >= 1.0e10 { (1.0e9, "B") } else if step >= 1.0e6 || size >= 1.0e7 { (1.0e6, "M") }
+        else if step >= 1000.0 && size >= 1000.0 || size >= 10_000.0 { (1000.0, "K") } else { (1.0, "") };
     format!("{minus}{sign}{:.*}{letter}", places(by), size / by)
 }
 
@@ -524,18 +637,18 @@ fn pie(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, point
     let Some(line) = data.series.first() else {
         return;
     };
-    // More parts than there are colors would look alike, so the rest is one part.
+    // The rest is one part.
     let mut parts: Vec<(String, f64)> = Vec::new();
     for (i, value) in line.values.iter().enumerate() {
         let value = value.unwrap_or(0.0).max(0.0);
         if value <= 0.0 {
             continue;
         }
-        if parts.len() < 8 {
+        if parts.len() < PARTS {
             parts.push((data.labels.get(i).cloned().unwrap_or_default(), value));
         } else {
-            parts[7].0 = "Other".to_string();
-            parts[7].1 += value;
+            parts[PARTS - 1].0 = "Other".to_string();
+            parts[PARTS - 1].1 += value;
         }
     }
     let sum: f64 = parts.iter().map(|part| part.1).sum();
@@ -758,6 +871,91 @@ mod tests {
                     });
                     assert!(!picture.bounds().is_empty(), "{shape:?}");
                 }
+            }
+        }
+    }
+
+    /// A sheet with these numbers in its first column, and a chart of that.
+    fn long(shape: Shape, values: &[f64]) -> (Doc, Chart) {
+        let (mut doc, mut chart) = sample();
+        doc.add_sheet();
+        let id = doc.id();
+        for (row, value) in values.iter().enumerate() {
+            doc.put(id, At::new(row as u32, 0), Value::Number(*value), None);
+        }
+        doc.finish();
+        let last = values.len() as u32 - 1;
+        chart.shape = shape;
+        chart.labels = None;
+        chart.series = vec![Series { name: None, values: (id, Area { top: 0, left: 0, bottom: last, right: 0 }) }];
+        (doc, chart)
+    }
+
+    #[test]
+    fn no_peak_of_a_long_series_is_lost() {
+        let mut values: Vec<f64> = (0..50_000).map(|i| (i % 101) as f64).collect();
+        (values[9001], values[31_234], values[49_999]) = (1000.0, -500.0, 77.0);
+        let (doc, chart) = long(Shape::Line, &values);
+        let shown = data(&doc, &chart);
+        let drawn: Vec<f64> = shown.series[0].values.iter().flatten().copied().collect();
+        assert_eq!(drawn.len(), DRAWN);
+        assert_eq!(reach(&shown, false, false), (-500.0, 1000.0));
+        assert_eq!((drawn[0], drawn[drawn.len() - 1]), (0.0, 77.0));
+        assert_eq!((shown.labels[0].as_str(), shown.labels[drawn.len() - 1].as_str()), ("1", "50000"));
+        // Each point is about as far along as it was, and has its own label.
+        for (i, label) in shown.labels.iter().enumerate() {
+            let row: usize = label.parse().unwrap();
+            assert_eq!(shown.series[0].values[i], Some(values[row - 1]));
+            let (new, old) = (i as f64 / drawn.len() as f64, row as f64 / 50_000.0);
+            assert!((new - old).abs() < 0.002, "{new} {old}");
+        }
+        // A few less are all there.
+        let (doc, chart) = long(Shape::Line, &values[..MOST_POINTS]);
+        assert_eq!(data(&doc, &chart).labels.len(), MOST_POINTS);
+        // A cloud keeps the points at its sides too.
+        let (mut doc, mut chart) = long(Shape::Scatter, &values);
+        let id = doc.id();
+        for row in 0..50_000u32 {
+            let place = if row == 20_001 { 9999.0 } else { (row % 7) as f64 };
+            doc.put(id, At::new(row, 1), Value::Number(place), None);
+        }
+        doc.finish();
+        chart.labels = Some((id, Area { top: 0, left: 1, bottom: 49_999, right: 1 }));
+        assert!(data(&doc, &chart).places.contains(&Some(9999.0)));
+    }
+
+    #[test]
+    fn a_long_pie_adds_up_all_that_it_leaves_out() {
+        let mut values = vec![1.0; 10_000];
+        (values[0], values[1], values[9999]) = (0.0, -5.0, 5002.0);
+        let (doc, chart) = long(Shape::Pie, &values);
+        let shown = data(&doc, &chart);
+        let sum: f64 = shown.series[0].values.iter().flatten().sum();
+        assert_eq!((shown.series[0].values.len(), shown.labels[0].as_str(), sum), (PARTS + 1, "3", 14_999.0));
+        assert_eq!(shown.series[0].values[PARTS], Some(14_991.0));
+    }
+
+    #[test]
+    fn numbers_of_any_size_can_be_drawn() {
+        let say = |value: f64, step: f64, pattern: &str| short(value, step, &Format::read(pattern));
+        assert_eq!([say(1.0e17, 2.0e16, "General"), say(-1.5e300, 5.0e299, "#,##0")], ["1.0E+17", "-1.5E+300"]);
+        assert_eq!([say(5.0e-7, 5.0e-7, "General"), say(1.5e-6, 5.0e-7, "0.00")], ["5E-07", "1.5E-06"]);
+        assert_eq!([say(1.0e-17, 0.2, "General"), say(0.000025, 0.000025, "General")], ["0", "0.000025"]);
+        let fonts = type_::load_once();
+        let t = brille::tok::theme(true);
+        let huge = f64::MAX;
+        for values in [vec![huge, huge], vec![-huge, huge, 5.0], vec![5.0e-324, 0.0], vec![1.0e-300, 2.0e-300], vec![1.0e20, 1.0e20 + 20_000.0], vec![-7.0, -7.0]] {
+            for (shape, _) in crate::chart::SHAPES {
+                let (doc, mut chart) = long(shape, &values);
+                chart.is_stacked = true;
+                chart.series.push(chart.series[0].clone());
+                let shown = data(&doc, &chart);
+                brille::canvas::picture(&fonts, 400.0, 260.0, 1.0, t.bg, |p| {
+                    paint(p, Rect::new(0.0, 0.0, 400.0, 260.0), &chart, &shown, &t, 1.0, Some((200.0, 130.0)));
+                });
+                let (low, high) = reach(&shown, true, false);
+                let (from, to, step) = axis(low, high, 5.0);
+                assert!(from <= low + step * 1.0e-6 && to >= high - step * 1.0e-6 && step > 0.0 && (to - from) / step < 20.0, "{values:?} {from} {to} {step}");
             }
         }
     }
