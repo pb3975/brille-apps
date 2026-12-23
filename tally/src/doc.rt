@@ -10,7 +10,7 @@ use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
 use crate::functions;
 use crate::input;
 use crate::recompute::Engine;
-use crate::sheet::{Book, Cell, LONGEST_NAME, Name, Sheet};
+use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, Name, Sheet};
 use crate::style::{BOTTOM, Edge, LEFT, RIGHT, Style, Styles, TOP};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,6 +25,7 @@ const OLD_CELLS: u64 = 4_000_000;
 
 /// Cells that a change with one by one may touch, so that nothing takes forever.
 pub const MOST_CELLS: u64 = 5_000_000;
+pub const TOO_MANY: &str = "These are too many cells to change one by one. Five million is the most.";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Selection {
@@ -255,6 +256,8 @@ impl Doc {
     }
 
     fn restore(&mut self, step: Step) {
+        // Before the sheets change places, since what is selected belongs to the one that shows now.
+        self.keep_selection();
         let old = std::mem::replace(&mut self.book, step.book);
         if step.is_deep || old.sheets.len() != self.book.sheets.len() {
             self.engine.read(&self.book);
@@ -269,7 +272,6 @@ impl Doc {
                 self.engine.learn(&self.book, place);
             }
         }
-        self.keep_selection();
         self.sheet = step.sheet.min(self.book.sheets.len() - 1);
         self.selection = step.selection;
         self.state = step.state;
@@ -325,6 +327,12 @@ impl Doc {
     pub fn select(&mut self, at: At) {
         let area = self.now().merge_at(at).unwrap_or(Area::one(at));
         self.selection = Selection { areas: vec![area], cursor: area.first(), tip: area.last() };
+    }
+
+    /// Selects an area, with all of the merged cells that it touches. Whole rows and columns may cut those.
+    pub fn select_area(&mut self, area: Area) {
+        let is_whole = area.is_whole_columns() || area.is_whole_rows();
+        self.selection = Selection::area(if is_whole { area } else { self.now().whole(area) });
     }
 
     /// The part of the selection that can have cells, for things that go through all of them.
@@ -461,16 +469,20 @@ impl Doc {
         if is_span || (is_times && dates > 0) { None } else { found }
     }
 
-    /// Types something into a cell of the sheet that shows, and into every other one that is given.
+    /// Types something into a cell of the sheet that shows, and into every other one that is given. Of merged cells
+    /// only the first gets it.
     pub fn enter(&mut self, at: At, text: &str, also: &[Area]) -> Result<(), Problem> {
         let id = self.id();
+        if also.iter().map(|a| a.count()).sum::<u64>() > MOST_CELLS {
+            return Err(Problem { at: text.len(), what: TOO_MANY.to_string() });
+        }
+        let at = self.now().merge_at(at).map_or(at, |m| m.first());
         let (value, formula, pattern) = self.meaning(id, at, text)?;
         self.begin("Typing");
         let mut places = vec![at];
         for area in also {
-            if area.count() <= MOST_CELLS {
-                places.extend(crate::recompute::cells(*area).filter(|other| *other != at));
-            }
+            let mut covered = self.now().covered(*area);
+            places.extend(crate::recompute::cells(*area).filter(|other| *other != at && !covered.has(*other)));
         }
         let format = pattern.map(|p| self.styles.format(&p));
         for to in places {
@@ -541,8 +553,17 @@ impl Doc {
 
     // ---- Looks
 
-    /// Changes the look of the selected cells.
+    /// Why the look of the selected cells can't be changed, if it can't.
+    pub fn can_restyle(&self) -> Result<(), String> {
+        let count: u64 = self.selection.areas.iter().map(|a| self.reach(*a).count()).sum();
+        if count > MOST_CELLS { Err(TOO_MANY.to_string()) } else { Ok(()) }
+    }
+
+    /// Changes the look of the selected cells. Ask `can_restyle` before, since nothing happens if it can't be done.
     pub fn restyle<F: Fn(&mut Style)>(&mut self, what: &'static str, change: F) {
+        if self.can_restyle().is_err() {
+            return;
+        }
         self.begin(what);
         for area in self.selection.areas.clone() {
             self.restyle_area(area, &change);
@@ -550,64 +571,77 @@ impl Doc {
         self.finish();
     }
 
-    /// Whole rows and columns keep their look for cells that aren't there yet.
+    /// What says best how an area looks: its cells one by one, or the looks of whole columns or rows if it goes on to
+    /// the end of the sheet.
+    fn reach(&self, area: Area) -> Reach {
+        let sheet = self.now();
+        let bands = |looks: &Bands, is_rows: bool| -> Vec<Area> {
+            let band = |from: u32, to: u32| if is_rows { Area { top: from, bottom: to - 1, ..Area::ALL } } else { Area { left: from, right: to - 1, ..Area::ALL } };
+            looks.all().iter().filter_map(|b| band(b.0, b.1).common(area)).collect()
+        };
+        let mut best = Reach { cols: false, rows: false, one_by_one: vec![area] };
+        if area.bottom == ROWS - 1 {
+            // Where a row has a look too, neither says what both together do, unless the whole row is meant.
+            let rows = area.is_whole_rows();
+            let mut one_by_one = if rows { Vec::new() } else { bands(&sheet.row_styles, true) };
+            if area.top > 0 {
+                one_by_one.push(Area { top: 0, bottom: area.top - 1, ..area });
+            }
+            best = best.or(Reach { cols: true, rows, one_by_one });
+        }
+        if area.right == COLUMNS - 1 {
+            let mut one_by_one = bands(&sheet.col_styles, false);
+            if area.left > 0 {
+                one_by_one.push(Area { left: 0, right: area.left - 1, ..area });
+            }
+            best = best.or(Reach { cols: false, rows: true, one_by_one });
+        }
+        best
+    }
+
+    /// Whole rows and columns, and what goes on to the end of the sheet, keep their look for cells that aren't there
+    /// yet.
     pub fn restyle_area<F: Fn(&mut Style)>(&mut self, area: Area, change: &F) {
+        let reach = self.reach(area);
+        if reach.count() > MOST_CELLS {
+            return;
+        }
         let i = self.sheet;
         let mut known: HashMap<u32, u32> = HashMap::new();
         let mut styles = std::mem::replace(&mut self.styles, Styles::new());
         let mut new_style = |id: u32| *known.entry(id).or_insert_with(|| styles.changed(id, change));
         let sheet = self.book.sheet(i);
-        if area.is_whole_columns() || area.is_whole_rows() {
-            let is_columns = area.is_whole_columns();
-            let mut there = Vec::new();
-            sheet.each(area, |at, cell| there.push((at, cell.style)));
-            if is_columns {
-                // Where rows have looks of their own, those come first, so these cells need theirs.
-                let mut crossing = Vec::new();
-                for (from, to, style) in sheet.row_styles.all() {
-                    if (to - from) as u64 * area.cols() as u64 <= 100_000 {
-                        crossing.extend((*from..*to).flat_map(|row| (area.left..area.right + 1).map(move |col| (At::new(row, col), *style))));
-                    }
-                }
-                for (at, style) in crossing {
-                    if sheet.cell(at).is_none() {
-                        there.push((at, style));
-                    }
+        let mut looks: Vec<(At, u32)> = Vec::new();
+        sheet.each(area, |at, cell| looks.push((at, new_style(cell.style))));
+        for part in &reach.one_by_one {
+            // Outside of the area these are cells that looked like their column or row, which changes now.
+            let is_in = area.covers(*part);
+            for at in crate::recompute::cells(*part) {
+                if sheet.cell(at).is_none() {
+                    let old = sheet.usual_style(at);
+                    looks.push((at, if is_in { new_style(old) } else { old }));
                 }
             }
-            let (from, to) = if is_columns { (area.left, area.right + 1) } else { (area.top, area.bottom + 1) };
-            let bands = if is_columns { &mut sheet.col_styles } else { &mut sheet.row_styles };
-            // Each run of rows or columns that look the same.
-            let mut at = from;
-            let old = bands.all().to_vec();
-            while at < to {
-                let own = old.iter().find(|b| b.0 <= at && at < b.1);
-                let next = match own {
-                    Some(band) => band.1,
-                    None => old.iter().map(|b| b.0).find(|start| *start > at).unwrap_or(to),
-                };
-                let style = new_style(own.map_or(0, |b| b.2));
-                bands.set(at, next.min(to), if style == 0 { None } else { Some(style) });
-                at = next.min(to);
-            }
-            if !is_columns {
-                // Cells that had their column's look.
-                for (at, style) in columns_in(sheet, area) {
-                    if sheet.cell(at).is_none() {
-                        there.push((at, style));
-                    }
-                }
-            }
-            for (at, style) in there {
-                let style = new_style(style);
+        }
+        if reach.cols {
+            restyle_bands(&mut sheet.col_styles, area.left, area.right + 1, |old| {
+                let new = new_style(old.unwrap_or(0));
+                if new == 0 { None } else { Some(new) }
+            });
+        }
+        if reach.rows {
+            let has_columns = !sheet.col_styles.all().is_empty();
+            restyle_bands(&mut sheet.row_styles, area.top, area.bottom + 1, |old| match old {
+                // The columns say it already.
+                None if reach.cols => None,
+                // A row that looks as usual now has to say so if its columns don't.
+                Some(old) if has_columns => Some(new_style(old)),
+                old => Some(new_style(old.unwrap_or(0))).filter(|new| *new != 0),
+            });
+        }
+        for (at, style) in looks {
+            if sheet.style(at) != style {
                 sheet.change(at, |cell| cell.style = style);
-            }
-        } else if area.count() <= MOST_CELLS {
-            for at in crate::recompute::cells(area) {
-                let style = new_style(sheet.style(at));
-                if sheet.style(at) != style {
-                    sheet.change(at, |cell| cell.style = style);
-                }
             }
         }
         self.styles = styles;
@@ -637,19 +671,26 @@ impl Doc {
         self.set_pattern(&pattern);
     }
 
-    /// Lines around the selected areas, between their cells, or both. `None` takes lines away.
+    /// What gets lines if the selection does. Of whole rows and columns, and of what is too large to go through, that
+    /// is only the part that is used.
+    pub fn edged(&self) -> Result<Vec<Area>, String> {
+        let is_large = |area: &Area| area.is_whole_columns() || area.is_whole_rows() || area.count() > MOST_CELLS;
+        let areas: Vec<Area> = self.selection.areas.iter().filter_map(|a| if is_large(a) { self.now().within_used(*a) } else { Some(*a) }).collect();
+        if areas.is_empty() {
+            return Err("There is nothing here yet to put lines around. Select only the cells that need them.".to_string());
+        }
+        if areas.iter().map(|a| a.count()).sum::<u64>() > MOST_CELLS { Err(TOO_MANY.to_string()) } else { Ok(areas) }
+    }
+
+    /// Lines around the selected areas, between their cells, or both. `None` takes lines away. Ask `edged` before,
+    /// since nothing happens if it can't be done.
     pub fn set_edges(&mut self, edge: Option<Edge>, sides: [bool; 4], inner: bool) {
+        let Ok(areas) = self.edged() else {
+            return;
+        };
         self.begin("Borders");
         let new = edge.unwrap_or_default();
-        for area in self.selection.areas.clone() {
-            let area = if area.is_whole_columns() || area.is_whole_rows() || area.count() > MOST_CELLS {
-                match self.now().within_used(area) {
-                    Some(area) => area,
-                    None => continue,
-                }
-            } else {
-                area
-            };
+        for area in areas {
             for at in crate::recompute::cells(area) {
                 let ends = [at.col == area.left, at.row == area.top, at.col == area.right, at.row == area.bottom];
                 let style = self.now().style(at);
@@ -720,7 +761,8 @@ impl Doc {
         merges.retain(|m| !areas.iter().any(|a| m.meets(*a)));
         if !is_merged {
             for area in &areas {
-                if area.is_one() || area.is_whole_columns() || area.is_whole_rows() {
+                // Those that overlap can't both be one cell.
+                if area.is_one() || area.is_whole_columns() || area.is_whole_rows() || merges.iter().any(|m| m.meets(*area)) {
                     continue;
                 }
                 self.keep_first(*area);
@@ -742,7 +784,7 @@ impl Doc {
     }
 
     /// Moves the first thing in an area to its first cell and empties the others.
-    fn keep_first(&mut self, area: Area) {
+    pub fn keep_first(&mut self, area: Area) {
         let id = self.id();
         let there = self.now().list(area);
         let mut filled = there.into_iter().filter(|c| !c.1.is_blank());
@@ -758,11 +800,13 @@ impl Doc {
         }
     }
 
+    /// A size of 0 hides rows or columns, and any other shows those that were hidden, as in Excel.
     pub fn set_sizes(&mut self, is_rows: bool, from: u32, to: u32, size: Option<f32>) {
         self.begin(if is_rows { "Row height" } else { "Column width" });
         let i = self.sheet;
         let sheet = self.book.sheet(i);
         let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+        axis.hide(from, to, crate::axis::HIDDEN, false);
         axis.set_size(from, to, size);
         self.finish();
     }
@@ -855,13 +899,19 @@ impl Doc {
         self.finish_all();
     }
 
+    /// A free name for a copy: `Costs 1` for `Costs`, and `Costs 2` for `Costs 1`. A year stays, as in `Costs 2027 1`.
+    fn copy_name(&self, name: &str) -> String {
+        let name = name.trim();
+        let is_count = |text: &str| (1..3).contains(&text.len()) && text.chars().all(|c| c.is_ascii_digit());
+        let stem = name.rsplit_once(' ').filter(|(stem, count)| !stem.trim().is_empty() && is_count(count)).map_or(name, |parts| parts.0);
+        self.book.free_name(&format!("{} ", stem.trim_end()))
+    }
+
     pub fn duplicate_sheet(&mut self, i: usize) {
         self.begin("Duplicating a sheet");
         let mut copy = (*self.book.sheets[i]).clone();
         let old = copy.id;
-        // `Costs 2` gives `Costs 3`, but of `2026` nothing would be left.
-        let stem = copy.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
-        copy.name = self.book.free_name(&format!("{} ", if stem.is_empty() { &copy.name } else { stem }));
+        copy.name = self.copy_name(&copy.name);
         copy.id = self.book.next_id;
         self.book.next_id += 1;
         let mut charts = copy.charts.to_vec();
@@ -922,17 +972,26 @@ impl Doc {
 
     // ---- Names
 
+    /// Shows a sheet if it isn't hidden.
+    fn go_to_sheet(&mut self, i: usize) -> Result<(), String> {
+        let sheet = &self.book.sheets[i];
+        if sheet.is_hidden {
+            return Err(format!("The sheet {} is hidden. Show it first.", sheet.name));
+        }
+        self.show_sheet(i);
+        Ok(())
+    }
+
     /// Names an area, or selects what has the name already. The text may also be a cell such as `B7`.
     pub fn go_or_name(&mut self, text: &str) -> Result<(), String> {
         let text = text.trim();
         if let Some(written) = Written::read(text) {
             if let Some(name) = &written.sheet {
                 let found = self.book.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name));
-                self.show_sheet(found.ok_or(format!("There is no sheet called {name}."))?);
+                self.go_to_sheet(found.ok_or(format!("There is no sheet called {name}."))?)?;
             }
             let to = written.to.map_or(written.from.0, |to| to.0);
-            let area = Area::between(written.from.0, to);
-            self.selection = Selection::area(area);
+            self.select_area(Area::between(written.from.0, to));
             return Ok(());
         }
         let known = self.book.name(text, self.id()).map(|n| n.formula.areas(At::default()));
@@ -941,9 +1000,9 @@ impl Doc {
                 return Err(format!("{text} isn't a name for cells."));
             };
             if let Some(i) = self.book.position(sheet) {
-                self.show_sheet(i);
+                self.go_to_sheet(i)?;
             }
-            self.selection = Selection::area(area);
+            self.select_area(area);
             return Ok(());
         }
         let area = self.selection.last();
@@ -997,17 +1056,38 @@ impl Doc {
     }
 }
 
-/// Cells of whole rows that would show the look of their column.
-fn columns_in(sheet: &Sheet, area: Area) -> Vec<(At, u32)> {
-    let mut found = Vec::new();
-    for (from, to, style) in sheet.col_styles.all() {
-        if (to - from) as u64 * area.rows() as u64 <= 100_000 {
-            for row in area.top..area.bottom + 1 {
-                found.extend((*from..*to).map(|col| (At::new(row, col), *style)));
-            }
-        }
+/// How the look of an area can be changed.
+struct Reach {
+    /// Whether the looks of whole columns or rows change.
+    cols: bool,
+    rows: bool,
+    /// Where cells that aren't there have to be made, to say themselves how they look.
+    one_by_one: Vec<Area>,
+}
+
+impl Reach {
+    fn count(&self) -> u64 {
+        self.one_by_one.iter().map(|a| a.count()).sum()
     }
-    found
+
+    fn or(self, other: Reach) -> Reach {
+        if other.count() < self.count() { other } else { self }
+    }
+}
+
+/// Changes each run of columns or rows that look the same. A run is `None` if it has no look.
+fn restyle_bands<F: FnMut(Option<u32>) -> Option<u32>>(bands: &mut Bands, from: u32, to: u32, mut change: F) {
+    let old = bands.all().to_vec();
+    let mut at = from;
+    while at < to {
+        let own = old.iter().find(|b| b.0 <= at && at < b.1);
+        let end = match own {
+            Some(band) => band.1,
+            None => old.iter().map(|b| b.0).find(|start| *start > at).unwrap_or(to),
+        };
+        bands.set(at, end.min(to), change(own.map(|b| b.2)));
+        at = end.min(to);
+    }
 }
 
 /// An area's name with dollar signs, as in `$A$1:$B$2`.

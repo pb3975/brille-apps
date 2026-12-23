@@ -519,6 +519,11 @@ impl Sheet {
         }
     }
 
+    /// What to ask for each cell of an area, row by row, whether merged cells hide it.
+    pub fn covered(&self, area: Area) -> Covered {
+        Covered { merges: self.merges.iter().filter(|m| m.meets(area)).copied().collect(), row: u32::MAX, here: Vec::new() }
+    }
+
     /// The merged cells that this one is in.
     pub fn merge_at(&self, at: At) -> Option<Area> {
         self.merges.iter().find(|m| m.has(at)).copied()
@@ -601,7 +606,7 @@ impl Sheet {
 
     // ---- Rows and columns that come and go
 
-    /// Moves everything from row `at` on down. What would leave the sheet is lost, so ask `has_room` before.
+    /// Moves everything from row `at` on down. What would leave the sheet is lost, so ask `is_blank` before.
     pub fn insert_rows(&mut self, at: u32, count: u32) {
         for col in 0..self.columns.len() {
             if self.columns[col].last().map_or(true, |last| last < at) {
@@ -698,9 +703,11 @@ impl Sheet {
         }
     }
 
-    /// Whether the last rows or columns are empty, so that so many can come in elsewhere.
-    pub fn has_room(&self, rows: u32, cols: u32) -> bool {
-        self.used().map_or(true, |used| used.bottom as u64 + (rows as u64) < ROWS as u64 && used.right as u64 + (cols as u64) < COLUMNS as u64)
+    /// Whether an area has nothing but looks, so that it may leave the sheet when cells come in elsewhere.
+    pub fn is_blank(&self, area: Area) -> bool {
+        let mut is_blank = true;
+        self.each(area, |_, cell| is_blank &= cell.is_blank());
+        is_blank
     }
 
     /// How many cells of an older sheet are in blocks that this one doesn't share with it.
@@ -754,6 +761,33 @@ impl Sheet {
                 }
             }
         }
+    }
+}
+
+/// Cells that don't show because they are merged with those before them. Nobody would see what is put in them, but
+/// formulas would still count it.
+pub struct Covered {
+    merges: Vec<Area>,
+    row: u32,
+    /// Those in this row.
+    here: Vec<Area>,
+}
+
+impl Covered {
+    /// Whether there can be any.
+    pub fn any(&self) -> bool {
+        !self.merges.is_empty()
+    }
+
+    pub fn has(&mut self, at: At) -> bool {
+        if self.merges.is_empty() {
+            return false;
+        }
+        if at.row != self.row {
+            self.row = at.row;
+            self.here = self.merges.iter().filter(|m| m.top <= at.row && at.row <= m.bottom).copied().collect();
+        }
+        self.here.iter().any(|m| m.has(at) && m.first() != at)
     }
 }
 

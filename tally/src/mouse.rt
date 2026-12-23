@@ -269,8 +269,8 @@ impl State {
             Hit::ColEdge(at) | Hit::RowEdge(at) => {
                 let is_rows = matches!(hit, Hit::RowEdge(_));
                 if p.clicks == 2 {
-                    let (from, to) = self.lines_with(is_rows, at);
-                    self.fit(is_rows, from, to);
+                    let runs = self.lines_with(is_rows, at);
+                    self.fit(is_rows, &runs);
                     self.drag = None;
                     return;
                 }
@@ -297,7 +297,8 @@ impl State {
             }
             Hit::Handle => {
                 if p.clicks == 2 {
-                    self.doc.fill_along();
+                    let result = self.doc.fill_along();
+                    self.check(result);
                     self.drag = None;
                     return;
                 }
@@ -605,13 +606,15 @@ impl State {
                 // All selected ones get the same size.
                 let sheet = self.doc.now();
                 let size = if is_rows { sheet.rows.size(at) } else { sheet.cols.size(at) };
-                let (from, to) = self.lines_with(is_rows, at);
-                self.set_size(is_rows, from, to, size);
+                for (from, to) in self.lines_with(is_rows, at) {
+                    self.set_size(is_rows, from, to, size);
+                }
                 self.doc.finish();
             }
             Drag::Fill { from, to } if from != to => {
                 let rows = self.rows_that_fit(&[to]);
-                self.doc.fill(from, to, false, p.mods.ctrl);
+                let result = self.doc.fill(from, to, false, p.mods.ctrl);
+                self.check(result);
                 self.fit_again(rows);
                 self.widen_chosen();
             }
@@ -666,14 +669,10 @@ impl State {
     }
 
     /// The rows or columns that change together with this one: all that are selected, or only itself.
-    fn lines_with(&self, is_rows: bool, at: u32) -> (u32, u32) {
-        for area in &self.doc.selection.areas {
-            let (is_whole, from, to) = if is_rows { (area.is_whole_rows(), area.top, area.bottom) } else { (area.is_whole_columns(), area.left, area.right) };
-            if is_whole && from <= at && at <= to {
-                return (from, to + 1);
-            }
-        }
-        (at, at + 1)
+    fn lines_with(&self, is_rows: bool, at: u32) -> Vec<(u32, u32)> {
+        let whole = self.doc.selection.areas.iter().filter(|a| if is_rows { a.is_whole_rows() } else { a.is_whole_columns() });
+        let runs: Vec<(u32, u32)> = whole.map(|a| if is_rows { (a.top, a.bottom + 1) } else { (a.left, a.right + 1) }).collect();
+        if runs.iter().any(|run| run.0 <= at && at < run.1) { runs } else { vec![(at, at + 1)] }
     }
 
     fn set_size(&mut self, is_rows: bool, from: u32, to: u32, size: f32) {

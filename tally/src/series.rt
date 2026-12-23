@@ -2,7 +2,7 @@
 
 use crate::cell::{Area, At, Error, ROWS, Value};
 use crate::dates::{self, DAYS, MONTHS};
-use crate::doc::{Doc, MOST_CELLS, Selection};
+use crate::doc::{Doc, MOST_CELLS, Selection, TOO_MANY};
 use crate::formula::Formula;
 use crate::recompute::cells;
 use crate::sheet::Cell;
@@ -195,10 +195,14 @@ fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>]) -> Value {
 impl Doc {
     /// Fills an area from the part of it that has something. `copies` repeats the cells and makes no series of them,
     /// and with `counts_up` even a single number is the start of one.
-    pub fn fill(&mut self, from: Area, to: Area, copies: bool, counts_up: bool) {
-        if from == to || !to.covers(from) || to.count() > MOST_CELLS {
-            return;
+    pub fn fill(&mut self, from: Area, to: Area, copies: bool, counts_up: bool) -> Result<(), String> {
+        if from == to || !to.covers(from) {
+            return Ok(());
         }
+        if to.count() > MOST_CELLS {
+            return Err(TOO_MANY.to_string());
+        }
+        let mut covered = self.now().covered(to);
         self.begin("Filling cells");
         let id = self.id();
         let is_down = from.left == to.left && from.right == to.right;
@@ -239,6 +243,9 @@ impl Doc {
                 let block = k.div_euclid(count as i64);
                 let (plan, own, size) = &plans[seed];
                 let at = place(line, i);
+                if covered.has(at) {
+                    continue;
+                }
                 let cell = &seeds[seed];
                 let formula = cell.formula.as_ref().map(|f| Formula::copied_to(f, at));
                 let value = if formula.is_some() || cell.is_spilled() { Value::Empty } else { next(plan, block * size + own, cell, &found.lists) };
@@ -251,25 +258,37 @@ impl Doc {
         if !to.has(self.selection.cursor) {
             self.selection.cursor = to.first();
         }
+        Ok(())
     }
 
-    /// Ctrl+D and Ctrl+R: the first row or column of the selection fills the others. If there is only one, the one
-    /// before it fills it.
-    pub fn fill_from_first(&mut self, is_down: bool) {
-        let area = self.selection.last();
+    /// Ctrl+D and Ctrl+R: the first row or column of each selected area fills the others. If there is only one, the
+    /// one before it fills it.
+    pub fn fill_from_first(&mut self, is_down: bool) -> Result<(), String> {
         let selection = self.selection.clone();
-        if is_down {
-            let to = if area.rows() == 1 && area.top > 0 { Area { top: area.top - 1, ..area } } else { area };
-            self.fill(Area { bottom: to.top, ..to }, to, true, false);
-        } else {
-            let to = if area.cols() == 1 && area.left > 0 { Area { left: area.left - 1, ..area } } else { area };
-            self.fill(Area { right: to.left, ..to }, to, true, false);
+        let steps = self.steps();
+        let all: Vec<Area> = selection.areas.iter().map(|area| {
+            if is_down && area.rows() == 1 && area.top > 0 {
+                Area { top: area.top - 1, ..*area }
+            } else if !is_down && area.cols() == 1 && area.left > 0 {
+                Area { left: area.left - 1, ..*area }
+            } else {
+                *area
+            }
+        }).collect();
+        // Before any of them is filled, so that no half of the work is left.
+        if all.iter().any(|to| to.count() > MOST_CELLS) {
+            return Err(TOO_MANY.to_string());
         }
+        for to in all {
+            self.fill(if is_down { Area { bottom: to.top, ..to } } else { Area { right: to.left, ..to } }, to, true, false)?;
+        }
+        self.join(steps);
         self.selection = selection;
+        Ok(())
     }
 
     /// Fills down as far as the column next to it goes, as a double click on the handle does.
-    pub fn fill_along(&mut self) {
+    pub fn fill_along(&mut self) -> Result<(), String> {
         let area = self.selection.last();
         let sheet = self.now();
         let is_there = |row: u32, col: u32| sheet.cell(At::new(row, col)).is_some_and(|c| !c.is_blank());
@@ -279,13 +298,13 @@ impl Doc {
         }
         beside.push(area.right + 1);
         let Some(col) = beside.into_iter().find(|c| area.bottom + 1 < ROWS && is_there(area.bottom + 1, *c)) else {
-            return;
+            return Ok(());
         };
         let mut bottom = area.bottom + 1;
         while bottom + 1 < ROWS && is_there(bottom + 1, col) && !cells(Area { top: bottom + 1, bottom: bottom + 1, ..area }).any(|at| is_there(at.row, at.col)) {
             bottom += 1;
         }
-        self.fill(area, Area { bottom, ..area }, false, false);
+        self.fill(area, Area { bottom, ..area }, false, false)
     }
 }
 
@@ -299,7 +318,7 @@ mod tests {
             doc.enter(At::new(i as u32 + 10, 1), text, &[]).unwrap();
         }
         let from = Area { top: 10, left: 1, bottom: 9 + seeds.len() as u32, right: 1 };
-        doc.fill(from, Area { bottom: from.bottom + count, ..from }, false, false);
+        doc.fill(from, Area { bottom: from.bottom + count, ..from }, false, false).unwrap();
         (0..count).map(|i| doc.source_of(1, At::new(from.bottom + 1 + i, 1))).collect::<Vec<String>>().join(" ")
     }
 
@@ -345,7 +364,7 @@ mod tests {
         doc.enter(At::new(0, 0), "x1", &[]).unwrap();
         doc.enter(At::new(1, 0), "x999999999999999", &[]).unwrap();
         let from = Area { top: 0, left: 0, bottom: 1, right: 0 };
-        doc.fill(from, Area { bottom: 9999, ..from }, false, false);
+        doc.fill(from, Area { bottom: 9999, ..from }, false, false).unwrap();
         assert_eq!(doc.source_of(1, At::new(2, 0)), "x1999999999999997");
         assert_eq!(doc.source_of(1, At::new(9999, 0)), format!("x{}", i64::MAX));
     }
@@ -356,16 +375,37 @@ mod tests {
         doc.enter(At::new(5, 5), "5", &[]).unwrap();
         doc.enter(At::new(6, 5), "6", &[]).unwrap();
         let from = Area { top: 5, left: 5, bottom: 6, right: 5 };
-        doc.fill(from, Area { top: 2, ..from }, false, false);
+        doc.fill(from, Area { top: 2, ..from }, false, false).unwrap();
         assert_eq!(doc.source_of(1, At::new(2, 5)), "2");
         let one = Area::one(At::new(5, 5));
-        doc.fill(one, Area { right: 7, ..one }, false, true);
+        doc.fill(one, Area { right: 7, ..one }, false, true).unwrap();
         assert_eq!(doc.source_of(1, At::new(5, 7)), "7");
         doc.selection = Selection::area(Area { top: 5, left: 7, bottom: 8, right: 7 });
-        doc.fill_from_first(true);
+        doc.fill_from_first(true).unwrap();
         assert_eq!(doc.source_of(1, At::new(8, 7)), "7");
         doc.selection = Selection::one(At::new(5, 8));
-        doc.fill_from_first(false);
+        doc.fill_from_first(false).unwrap();
         assert_eq!(doc.source_of(1, At::new(5, 8)), "7");
+    }
+
+    #[test]
+    fn no_number_is_too_large_to_go_on_with() {
+        let last = |seeds: &[&str], count: u32| fill(seeds, count).rsplit(' ').next().unwrap().to_string();
+        assert_eq!(last(&["a1", "a999999999999999"], 4), "a4999999999999991");
+        assert_eq!(last(&["Item 9223372036854775807"], 3), "9223372036854775807");
+        assert_eq!(fill(&["-1E+308", "1E+308"], 2), "#NUM! #NUM!");
+    }
+
+    #[test]
+    fn every_selected_area_is_filled() {
+        let mut doc = Doc::new();
+        doc.paste_text("1\t2\t3\n\t\t\n\t\t").unwrap();
+        let steps = doc.steps();
+        let area = |left| Area { top: 0, left, bottom: 2, right: left };
+        doc.selection = Selection { areas: vec![area(0), area(2)], cursor: At::new(0, 2), tip: At::new(2, 2) };
+        doc.fill_from_first(true).unwrap();
+        let get = |doc: &Doc, row, col| doc.source_of(1, At::new(row, col));
+        assert_eq!([get(&doc, 2, 0), get(&doc, 2, 1), get(&doc, 1, 2)], ["1", "", "3"]);
+        assert_eq!((doc.steps(), doc.selection.areas.len()), (steps + 1, 2));
     }
 }

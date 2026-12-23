@@ -271,7 +271,8 @@ impl State {
         self.path = path;
         self.canvas = old.canvas;
         self.is_dark = old.is_dark;
-        self.clip = old.clip;
+        // What was cut is gone with the old one, but it can still be copied.
+        self.clip = old.clip.and_then(|clip| clip.for_another(&old.doc.styles, &mut self.doc.styles)).map(Rc::new);
         (self.ink, self.paint) = (old.ink, old.paint);
         // A file says which cell was selected, and that one has to show.
         self.reveal_now();
@@ -426,6 +427,7 @@ impl State {
     /// Starts to type in the cell with the cursor.
     pub fn edit(&mut self, text: Option<&str>, in_bar: bool) {
         let at = self.doc.cursor();
+        let at = self.doc.now().merge_at(at).map_or(at, |m| m.first());
         let id = self.doc.id();
         let source = self.doc.source_of(id, at);
         let mut editor = Editor::new(id, at, text.unwrap_or(&source), text.is_none());
@@ -620,6 +622,10 @@ impl State {
 
     /// How numbers look, and columns that are wide enough for it.
     pub fn set_pattern(&mut self, pattern: &str) {
+        let can = self.doc.can_restyle();
+        if self.check(can).is_none() {
+            return;
+        }
         let areas = self.doc.selection.areas.clone();
         let cols = self.cols_that_fit(&areas);
         self.doc.set_pattern(pattern);
@@ -627,24 +633,30 @@ impl State {
     }
 
     fn change_places(&mut self, is_more: bool) {
+        let can = self.doc.can_restyle();
+        if self.check(can).is_none() {
+            return;
+        }
         let areas = self.doc.selection.areas.clone();
         let cols = self.cols_that_fit(&areas);
         self.doc.change_places(is_more);
         self.widen(cols, &areas);
     }
 
-    /// Makes columns or rows as large as what is in them.
-    pub fn fit(&mut self, is_rows: bool, from: u32, to: u32) {
+    /// Makes columns or rows as large as what is in them. Each run has its first, and the one after its last.
+    pub fn fit(&mut self, is_rows: bool, runs: &[(u32, u32)]) {
         let used = self.doc.now().used().unwrap_or(Area::one(At::default()));
-        let last = to.min(if is_rows { used.bottom } else { used.right } + 1).max(from + 1);
         self.doc.begin(if is_rows { "Row height" } else { "Column width" });
-        for i in from..last.min(from + 5000) {
-            let size = if is_rows { self.height_of(i) } else { self.width_of(i) };
-            let sheet = self.doc.sheet;
-            let sheet = self.doc.book.sheet(sheet);
-            let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
-            let usual = axis.usual;
-            axis.set_size(i, i + 1, if size == usual { None } else { Some(size) });
+        for (from, to) in runs.iter().copied() {
+            let last = to.min(if is_rows { used.bottom } else { used.right } + 1).max(from + 1).min(from + 5000);
+            for i in from..last {
+                let size = if is_rows { self.height_of(i) } else { self.width_of(i) };
+                let sheet = self.doc.sheet;
+                let sheet = self.doc.book.sheet(sheet);
+                let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+                let usual = axis.usual;
+                axis.set_size(i, i + 1, if size == usual { None } else { Some(size) });
+            }
         }
         self.doc.finish();
     }
@@ -657,6 +669,10 @@ impl State {
 
     /// Changes the look of the selection, and the height of its rows if they need more.
     pub fn restyle<F: Fn(&mut Style)>(&mut self, what: &'static str, change: F) {
+        let can = self.doc.can_restyle();
+        if self.check(can).is_none() {
+            return;
+        }
         let areas = self.doc.selection.areas.clone();
         let rows = self.rows_that_fit(&areas);
         self.doc.restyle(what, change);
@@ -687,6 +703,10 @@ impl State {
             sides
         };
         self.popup = None;
+        let can = self.doc.edged();
+        if self.check(can).is_none() {
+            return;
+        }
         match edges {
             Edges::All => self.doc.set_edges(Some(thin), [true; 4], true),
             Edges::Outer => self.doc.set_edges(Some(thin), [true; 4], false),
@@ -841,11 +861,12 @@ impl State {
         let from = self.doc.id();
         let areas = self.doc.selection.areas.clone();
         let rows = self.rows_that_fit(&areas);
+        let is_moved = clip.as_ref().is_some_and(|c| c.is_moved(&self.doc));
         let result = match &clip {
             Some(clip) => self.doc.paste(clip, what, turned),
             None => self.doc.paste_text(&text),
         };
-        if self.check(result).is_some() && clip.is_some_and(|c| c.is_cut) {
+        if self.check(result).is_some() && is_moved {
             // What was cut is gone from where it was.
             self.clip = None;
             self.shows_clip = false;
@@ -959,10 +980,36 @@ impl State {
 
     // ---- Everything else
 
-    /// The areas in lines of the sheet that the selection touches, for changing whole rows or columns.
-    fn chosen_lines(&self, is_rows: bool) -> (u32, u32) {
-        let area = self.doc.selection.last();
-        if is_rows { (area.top, area.rows()) } else { (area.left, area.cols()) }
+    /// The rows or columns that the selection touches, for changing whole ones: runs in order that don't touch, each
+    /// with its first and how many there are.
+    pub fn chosen_lines(&self, is_rows: bool) -> Vec<(u32, u32)> {
+        let mut ends: Vec<(u32, u32)> = self.doc.selection.areas.iter().map(|a| if is_rows { (a.top, a.bottom + 1) } else { (a.left, a.right + 1) }).collect();
+        ends.sort();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (from, to) in ends {
+            match runs.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => runs.push((from, to)),
+            }
+        }
+        runs.into_iter().map(|(from, to)| (from, to - from)).collect()
+    }
+
+    /// The selected cells to add up, if there are several and something is in them. What goes on to the end of the
+    /// sheet only counts up to the last thing in it, so that the sums come right after that.
+    fn summed(&self, area: Area) -> Option<Area> {
+        let sheet = self.doc.now();
+        let part = sheet.within_used(area).filter(|_| !area.is_one())?;
+        let (is_high, is_wide) = (area.bottom == ROWS - 1, area.right == COLUMNS - 1);
+        if !is_high && !is_wide {
+            return Some(area);
+        }
+        let mut last: Option<At> = None;
+        sheet.each(part, |at, cell| if !cell.is_blank() {
+            last = Some(last.map_or(at, |l| At::new(l.row.max(at.row), l.col.max(at.col))));
+        });
+        let last = last?;
+        Some(Area { bottom: if is_high { last.row } else { area.bottom }, right: if is_wide { last.col } else { area.right }, ..area })
     }
 
     /// Puts a function that adds up below or beside the numbers, as the sign for a sum does.
@@ -970,13 +1017,19 @@ impl State {
         let area = self.doc.selection.last();
         let sheet = self.doc.now();
         let is_number = |at: At| matches!(sheet.value(at), Value::Number(_));
-        if !area.is_one() && sheet.within_used(area).is_some() {
+        let is_line = area.rows() == 1;
+        if let Some(area) = self.summed(area) {
             // Below each selected column, or in its last row if that is empty.
-            let is_free = (area.left..area.right + 1).all(|c| sheet.value(At::new(area.bottom, c)).is_empty()) && area.rows() > 1;
-            let (row, last) = if is_free { (area.bottom, area.bottom - 1) } else { ((area.bottom + 1).min(ROWS - 1), area.bottom) };
-            if area.rows() == 1 {
+            let is_empty = |at: At| sheet.value(at).is_empty() && sheet.merge_at(at).is_none();
+            let is_free = (area.left..area.right + 1).all(|c| is_empty(At::new(area.bottom, c))) && area.rows() > 1;
+            if if is_line { area.right == COLUMNS - 1 } else { area.bottom == ROWS - 1 && !is_free } {
+                self.say(Tone::Warning, "There is no room after these cells.");
+                return;
+            }
+            let (row, last) = if is_free { (area.bottom, area.bottom - 1) } else { (area.bottom + 1, area.bottom) };
+            if is_line {
                 let text = format!("={name}({})", area.name());
-                let to = At::new(area.top, (area.right + 1).min(COLUMNS - 1));
+                let to = At::new(area.top, area.right + 1);
                 let result = self.doc.enter(to, &text, &[]).map_err(|p| p.what);
                 self.check(result);
                 self.go(to);
@@ -1076,7 +1129,8 @@ impl State {
                 tx.paste();
             }
             Do::Fill(is_down) => {
-                self.doc.fill_from_first(is_down);
+                let result = self.doc.fill_from_first(is_down);
+                self.check(result);
                 self.widen_chosen();
             }
             Do::Clear => match self.chart {
@@ -1089,10 +1143,13 @@ impl State {
                 }
             },
             Do::ClearLooks => {
-                let areas = self.doc.selection.areas.clone();
-                let rows = self.rows_that_fit(&areas);
-                self.doc.clear_looks();
-                self.fit_again(rows);
+                let can = self.doc.can_restyle();
+                if self.check(can).is_some() {
+                    let areas = self.doc.selection.areas.clone();
+                    let rows = self.rows_that_fit(&areas);
+                    self.doc.clear_looks();
+                    self.fit_again(rows);
+                }
             }
             Do::SelectAll => {
                 // The table around the cell first, and then everything.
@@ -1142,19 +1199,23 @@ impl State {
                 tx.set_dark(is_dark);
             }
             Do::Lines(is_rows, comes) => {
-                let (at, count) = self.chosen_lines(is_rows);
-                let result = self.doc.change_lines(is_rows, at, count, comes);
+                let runs = self.chosen_lines(is_rows);
+                let result = self.doc.change_runs(is_rows, &runs, comes);
                 self.check(result);
             }
             Do::Cells(true, is_down) => {
                 let result = self.doc.insert_cells(is_down);
                 self.check(result);
             }
-            Do::Cells(false, is_down) => self.doc.delete_cells(is_down),
+            Do::Cells(false, is_down) => {
+                let result = self.doc.delete_cells(is_down);
+                self.check(result);
+            }
             Do::AskCells(comes) => {
-                let area = self.doc.selection.last();
-                if area.is_whole_columns() || area.is_whole_rows() {
-                    self.run(Do::Lines(area.is_whole_rows(), comes), tx);
+                let areas = &self.doc.selection.areas;
+                let are_rows = areas.iter().all(|a| a.is_whole_rows());
+                if are_rows || areas.iter().all(|a| a.is_whole_columns()) {
+                    self.run(Do::Lines(are_rows, comes), tx);
                 } else {
                     self.dialog = Some(Dialog::Cells { comes });
                 }
@@ -1228,8 +1289,8 @@ impl State {
             Do::Edges(edges) => self.set_edges(edges),
             Do::Size(is_rows) => self.open_size(is_rows),
             Do::Fit(is_rows) => {
-                let (from, count) = self.chosen_lines(is_rows);
-                self.fit(is_rows, from, from + count);
+                let runs: Vec<(u32, u32)> = self.chosen_lines(is_rows).into_iter().map(|(from, count)| (from, from + count)).collect();
+                self.fit(is_rows, &runs);
             }
             Do::Hide(is_rows, hides) => self.doc.hide(is_rows, hides),
             Do::Rules => self.open_rules(),

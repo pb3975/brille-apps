@@ -203,11 +203,11 @@ fn cells_come_in_and_go() {
     assert_eq!((doc.all("A1 A2 A3 A4 B2"), doc.src("C1"), doc.get("C1")), ("1  2 3 b".into(), "=A4".into(), "3".into()));
     doc.undo();
     doc.select(at("A2"));
-    doc.delete_cells(true);
+    doc.delete_cells(true).unwrap();
     assert_eq!((doc.all("A1 A2 A3 B2"), doc.src("C1")), ("1 3  b".into(), "=A2".into()));
     doc.undo();
     doc.select(at("A2"));
-    doc.delete_cells(false);
+    doc.delete_cells(false).unwrap();
     assert_eq!((doc.all("A2 B2"), doc.src("C1")), ("b 4".into(), "=A3".into()));
 }
 
@@ -469,7 +469,7 @@ fn undoing_gives_back_what_was_there() {
                     drop(doc.paste(&clip, Paste::All, next(4) == 0));
                 }
                 19 => drop(doc.sort(part, &[(0, next(2) == 0)])),
-                20 => doc.fill(part, Area { bottom: part.bottom + 3, ..part }, false, false),
+                20 => drop(doc.fill(part, Area { bottom: part.bottom + 3, ..part }, false, false)),
                 21 => doc.add_sheet(),
                 22 => doc.remove_sheet(next(3) as usize),
                 23 => drop(doc.define(&format!("Name_{}", next(3)), &format!("Sheet1!{}", fixed(part)))),
@@ -540,8 +540,418 @@ fn copies_of_sheets_have_names_that_fit() {
     }
 }
 
+// ---- What people do that a sheet has to stand
+
 fn several(names: &str) -> Selection {
     let areas: Vec<Area> = names.split(' ').map(area).collect();
     let last = areas[areas.len() - 1];
     Selection { areas, cursor: last.first(), tip: last.last() }
+}
+
+fn merges(doc: &Doc) -> String {
+    doc.now().merges.iter().map(|m| m.name()).collect::<Vec<String>>().join(" ")
+}
+
+#[test]
+fn ranges_follow_cells_that_come_in_and_go() {
+    let cells = [("A1", "1"), ("A2", "2"), ("A3", "3"), ("A4", "4"), ("A5", "5"), ("C1", "=SUM(A1:A5)"), ("C2", "=SUM(A1:B5)")];
+    let mut own = doc(&cells);
+    own.define("Costs", "Sheet1!$A$1:$A$5").unwrap();
+    own.enter(at("C3"), "=SUM(Costs)", &[]).unwrap();
+    own.select(at("A3"));
+    own.insert_cells(true).unwrap();
+    // A range that is wider than what moves stays, as only a part of it does.
+    assert_eq!((own.src("C1"), own.src("C2"), own.all("C1 C3")), ("=SUM(A1:A6)".into(), "=SUM(A1:B5)".into(), "15 15".into()));
+    own.undo();
+    own.select(at("A2"));
+    own.delete_cells(true).unwrap();
+    assert_eq!((own.src("C1"), own.all("C1 C3")), ("=SUM(A1:A4)".into(), "13 13".into()));
+    own.undo();
+    own.selection = Selection::area(area("A4:A5"));
+    own.delete_cells(true).unwrap();
+    assert_eq!((own.src("C1"), own.get("C1")), ("=SUM(A1:A3)".into(), "6".into()));
+    let mut own = doc(&[("A1", "1"), ("B1", "2"), ("C1", "3"), ("A3", "=SUM(A1:C1)")]);
+    own.select(at("B1"));
+    own.insert_cells(false).unwrap();
+    assert_eq!((own.src("A3"), own.get("A3")), ("=SUM(A1:D1)".into(), "6".into()));
+}
+
+#[test]
+fn a_range_goes_as_far_as_its_last_cell() {
+    let mut own = doc(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("C1", "=SUM(A1:A3)"), ("C2", "=SUM(A$1:$A$3)")]);
+    own.move_cells(own.id(), area("A3"), at("A5")).unwrap();
+    assert_eq!((own.src("C1"), own.src("C2"), own.get("C1")), ("=SUM(A1:A5)".into(), "=SUM(A$1:$A$5)".into(), "6".into()));
+    own.move_cells(own.id(), area("A5"), at("A4")).unwrap();
+    assert_eq!(own.src("C1"), "=SUM(A1:A4)");
+    // One from the middle, or to the side, changes nothing, and nothing falls out that hasn't moved.
+    own.move_cells(own.id(), area("A2"), at("A9")).unwrap();
+    own.move_cells(own.id(), area("A4"), at("B4")).unwrap();
+    own.move_cells(own.id(), area("A4"), at("A2")).unwrap();
+    assert_eq!((own.src("C1"), own.get("C1")), ("=SUM(A1:A4)".into(), "1".into()));
+}
+
+#[test]
+fn several_areas_change_in_one_step() {
+    let numbers: Vec<(String, String)> = (1..9).map(|i| (format!("A{i}"), i.to_string())).collect();
+    let numbers: Vec<(&str, &str)> = numbers.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let mut own = doc(&numbers);
+    own.enter(at("C1"), "=SUM(A1:A8)", &[]).unwrap();
+    let steps = own.steps();
+    own.change_runs(true, &[(1, 1), (4, 1), (6, 1)], false).unwrap();
+    assert_eq!((own.all("A1 A2 A3 A4 A5 A6"), own.src("C1"), own.get("C1")), ("1 3 4 6 8 ".into(), "=SUM(A1:A5)".into(), "22".into()));
+    assert_eq!(own.steps(), steps + 1);
+    own.undo();
+    own.change_runs(true, &[(1, 1), (4, 2)], true).unwrap();
+    assert_eq!(own.all("A1 A2 A3 A4 A5 A6 A7 A8 A9"), "1  2 3 4   5 6");
+    own.undo();
+    own.selection = several("A2 A7 A4:A5");
+    own.delete_cells(true).unwrap();
+    assert_eq!((own.all("A1 A2 A3 A4 A5"), own.src("C1"), own.steps()), ("1 3 6 8 ".into(), "=SUM(A1:A4)".into(), steps + 1));
+    own.undo();
+    own.selection = several("A2 A4");
+    own.insert_cells(true).unwrap();
+    assert_eq!((own.all("A1 A2 A3 A4 A5 A6"), own.src("C1")), ("1  2 3  4".into(), "=SUM(A1:A10)".into()));
+    own.undo();
+    own.selection = several("A1:A3 A2:B2");
+    assert!(own.insert_cells(true).is_err() && own.delete_cells(true).is_err());
+    assert_eq!(own.steps(), steps);
+}
+
+fn with_rule(own: &mut Doc, name: &str, formula: &str) {
+    let first = area(name).first();
+    let test = crate::rules::Test::Formula(Rc::new(Formula::read(formula, first, &own.book).unwrap()));
+    let rule = crate::rules::Rule { areas: vec![area(name)], test, look: crate::rules::Look::default(), stops: false };
+    own.book.sheet(0).rules = Rc::new(vec![rule]);
+}
+
+fn rule(own: &Doc) -> String {
+    own.now().rules.iter().map(|r| {
+        let crate::rules::Test::Formula(formula) = &r.test else {
+            return "?".to_string();
+        };
+        let areas: Vec<String> = r.areas.iter().map(|a| a.name()).collect();
+        format!("{} {}", areas.join(" "), formula.write(r.areas[0].first(), &own.book, false))
+    }).collect::<Vec<String>>().join(" / ")
+}
+
+#[test]
+fn a_rule_goes_on_without_its_first_cells() {
+    let start = |formula: &str| {
+        let mut own = doc(&[("A1", "x"), ("A2", "500"), ("A3", "600"), ("A4", "7"), ("A5", "800")]);
+        with_rule(&mut own, "A2:B5", formula);
+        own
+    };
+    let mut own = start("$A2>100");
+    own.change_lines(true, 1, 1, false).unwrap();
+    assert_eq!(rule(&own), "A2:B4 $A2>100");
+    own.change_lines(true, 0, 2, false).unwrap();
+    assert_eq!(rule(&own), "A1:B2 $A1>100");
+    own.change_lines(true, 0, 9, false).unwrap();
+    assert_eq!(rule(&own), "");
+    let mut own = start("A$1<A2");
+    own.change_lines(false, 0, 1, false).unwrap();
+    assert_eq!(rule(&own), "A2:A5 A$1<A2");
+    // What it reads can really be gone.
+    let mut own = start("$C$1=A2");
+    own.change_lines(false, 2, 1, false).unwrap();
+    assert_eq!(rule(&own), "A2:B5 #REF!=A2");
+    let mut own = start("$A2>100");
+    own.select(at("A2"));
+    own.delete_cells(true).unwrap();
+    assert_eq!(rule(&own), "A2:B5 $A2>100");
+    // Whole columns stay where they are, but not what their rule reads.
+    with_rule(&mut own, "A:B", "$A1>$D$4");
+    own.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!(rule(&own), "A:B $A1>$D$5");
+    own.change_lines(true, 0, 1, false).unwrap();
+    assert_eq!(rule(&own), "A:B $A1>$D$4");
+}
+
+#[test]
+fn a_rule_stays_one_wherever_it_is_copied() {
+    let mut own = doc(&[("A2", "500"), ("A3", "600"), ("A4", "7"), ("A5", "800")]);
+    with_rule(&mut own, "A2:B5", "$A2>100");
+    let copied = |own: &mut Doc, from: &str, to: &str, turned: bool| {
+        own.selection = Selection::area(area(from));
+        let clip = own.copy(false).unwrap();
+        own.selection = several(to);
+        own.paste(&clip, Paste::All, turned).unwrap();
+        let rules = rule(own);
+        own.undo();
+        rules
+    };
+    assert_eq!(copied(&mut own, "B2", "D1:D9 F1", false), "A2:B5 D1:D9 F1 $A2>100");
+    assert_eq!(copied(&mut own, "A5:B6", "D1:E4", false), "A2:B5 D1:E1 D3:E3 $A2>100");
+    assert_eq!(copied(&mut own, "B1:C3", "F1", false), "A2:B5 F2:F3 $A2>100");
+    assert_eq!(copied(&mut own, "B1:C3", "F1", true), "A2:B5 G1:H1 $A2>100");
+    assert_eq!(copied(&mut own, "A:B", "D1", false), "A2:B5 D2:E5 $A2>100");
+    // It comes to another sheet once, and with a million cells too.
+    own.add_sheet();
+    let second = own.sheet;
+    own.go_to_sheet(0);
+    own.selection = Selection::area(area("B2"));
+    let clip = own.copy(false).unwrap();
+    own.go_to_sheet(second);
+    own.selection = Selection::area(area("C:C"));
+    own.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!(rule(&own), "C:C $A1>100");
+    own.go_to_sheet(0);
+    // Whole columns take all of their rule along, and not only down to the last cell that has something.
+    with_rule(&mut own, "A:B", "$A1>100");
+    assert_eq!(copied(&mut own, "B:B", "D1", false), "A:B D:D $A1>100");
+    // What a filter leaves out takes no room.
+    own.put(own.id(), at("A1"), Value::text("Name"), None);
+    with_rule(&mut own, "A5:A5", "$A5>100");
+    own.selection = Selection::area(area("A1:A5"));
+    own.toggle_filter().unwrap();
+    own.set_pick(0, Some(Pick::Values { keep: vec!["500".into(), "800".into()], blanks: false }));
+    assert_eq!(copied(&mut own, "A1:A5", "D11", false), "A5 D13 $A5>100");
+}
+
+#[test]
+fn only_the_first_of_merged_cells_gets_something() {
+    let start = || {
+        let mut own = doc(&[("A1", "=SUM(B2:C3)"), ("E1", "5"), ("E2", "6"), ("F1", "7")]);
+        own.selection = Selection::area(area("B2:C3"));
+        own.toggle_merge();
+        own
+    };
+    let mut own = start();
+    own.paste_text("5").unwrap();
+    assert_eq!((own.get("A1"), merges(&own)), ("5".into(), "B2:C3".into()));
+    let mut own = start();
+    own.selection = Selection::one(at("E1"));
+    let one = own.copy(false).unwrap();
+    for what in [Paste::Values, Paste::Formulas] {
+        own.select(at("B2"));
+        own.paste(&one, what, false).unwrap();
+        assert_eq!((own.get("A1"), merges(&own)), ("5".into(), "B2:C3".into()));
+    }
+    let also = own.selection.areas.clone();
+    own.enter(at("C3"), "8", &also).unwrap();
+    assert_eq!((own.get("A1"), own.get("B2")), ("8".into(), "8".into()));
+    own.fill(area("B1"), area("B1:B4"), true, false).unwrap();
+    assert_eq!(own.all("B2 B4"), " ");
+    // Several would get lost below it, so nothing happens.
+    own.selection = Selection::area(area("E1:F2"));
+    let some = own.copy(false).unwrap();
+    own.select(at("B2"));
+    let steps = own.steps();
+    assert!(own.paste(&some, Paste::Values, false).is_err() && own.paste_text("1\t2").is_err());
+    assert_eq!((own.steps(), own.get("A1")), (steps, "0".into()));
+    // Whole cells take the merged one apart.
+    own.paste(&some, Paste::All, false).unwrap();
+    assert_eq!((own.get("A1"), merges(&own)), ("18".into(), "".into()));
+}
+
+#[test]
+fn merged_cells_never_overlap() {
+    let mut own = doc(&[("A1", "1"), ("B2", "2"), ("C3", "3")]);
+    own.selection = several("A1:B2 B2:C3 D1:D2");
+    own.toggle_merge();
+    assert_eq!((merges(&own), own.all("A1 C3")), ("A1:B2 D1:D2".into(), "1 3".into()));
+    // Nor do those that come with copied looks.
+    let mut own = doc(&[("A1", "1"), ("E2", "4"), ("F3", "5")]);
+    own.selection = several("A1:B2 E2:F3");
+    own.toggle_merge();
+    own.select(at("A1"));
+    let clip = own.copy(false).unwrap();
+    own.selection = Selection::one(at("D1"));
+    own.paste(&clip, Paste::Looks, false).unwrap();
+    assert_eq!((merges(&own), own.all("D1 E2 F3")), ("A1:B2 D1:E2".into(), "4  ".into()));
+}
+
+#[test]
+fn copies_of_sheets_have_good_names() {
+    let copy = |name: &str| {
+        let mut own = doc(&[]);
+        own.rename_sheet(0, name);
+        own.duplicate_sheet(0);
+        assert_eq!(own.bad_name(own.id(), &own.now().name), None);
+        own.now().name.clone()
+    };
+    assert_eq!([copy("Costs"), copy("Costs 3"), copy("2024")], ["Costs 1", "Costs 1", "2024 1"]);
+    assert_eq!(copy("A name with thirty one letters!"), "A name with thirty one letter 1");
+}
+
+#[test]
+fn a_filter_that_loses_its_column_lets_rows_through() {
+    let start = || {
+        let mut own = doc(&[("A1", "k"), ("B1", "v"), ("A2", "x"), ("B2", "1"), ("A3", "y"), ("B3", "2"), ("A4", "x"), ("B4", "3")]);
+        own.selection = Selection::area(area("A1:B4"));
+        own.toggle_filter().unwrap();
+        own.set_pick(0, Some(Pick::Values { keep: vec!["x".into()], blanks: false }));
+        assert!(!own.now().rows.is_shown(2));
+        own
+    };
+    let mut own = start();
+    let steps = own.steps();
+    own.change_lines(false, 0, 1, false).unwrap();
+    assert_eq!((own.now().rows.is_shown(2), own.filtered(), own.steps()), (true, None, steps + 1));
+    own.undo();
+    assert_eq!((own.now().rows.is_shown(2), own.filtered()), (false, Some((2, 3))));
+    // Another column changes nothing.
+    own.change_lines(false, 1, 1, false).unwrap();
+    assert_eq!((own.now().rows.is_shown(2), own.filtered()), (false, Some((2, 3))));
+    // Without the row that has its buttons nobody could take it away.
+    let mut own = start();
+    own.change_lines(true, 0, 1, false).unwrap();
+    assert!(own.now().filter.is_none() && own.now().rows.is_shown(1));
+}
+
+#[test]
+fn looks_leave_room_for_more() {
+    let mut own = doc(&[("A1", "x")]);
+    own.selection = Selection::area(Area::ALL);
+    own.restyle("Size", |s| s.size = 24);
+    own.selection = Selection::area(area("1:1"));
+    own.restyle("Bold", |s| s.bold = true);
+    own.change_lines(false, 0, 1, true).unwrap();
+    own.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!((own.get("B2"), own.style_at(at("XFD2")).bold, own.style_at(at("XFD9")).size), ("x".into(), true, 24));
+    own.select(at("B2"));
+    own.insert_cells(true).unwrap();
+    own.insert_cells(false).unwrap();
+    assert_eq!(own.get("B3"), "x");
+    // But nothing that is written goes off the end.
+    own.enter(at("XFD5"), "end", &[]).unwrap();
+    assert!(own.change_lines(false, 0, 1, true).is_err());
+    own.select(at("C5"));
+    assert!(own.insert_cells(false).is_err());
+}
+
+#[test]
+fn looks_go_on_to_the_end_of_the_sheet() {
+    let mut own = doc(&[("A1", "x"), ("C5", "y")]);
+    let bold = |own: &Doc, names: &str| names.split(' ').map(|n| if own.style_at(at(n)).bold { 'b' } else { '-' }).collect::<String>();
+    own.selection = Selection::area(area("A2:F1048576"));
+    own.restyle("Bold", |s| s.bold = true);
+    assert_eq!(bold(&own, "A1 F1 A2 C5 F1048576 G2"), "--bbb-");
+    own.selection = Selection::area(area("B3:XFD9"));
+    own.restyle("Bold", |s| s.bold = !s.bold);
+    assert_eq!(bold(&own, "B2 A3 B3 C5 G3 XFD9 B10 G10"), "bb--bbb-");
+    own.selection = Selection::area(area("D4:XFD1048576"));
+    own.clear_looks();
+    assert_eq!(bold(&own, "D3 C4 D4 G5 XFD9 C1048576 D1048576"), "----" .to_string() + "-b-");
+    own.undo();
+    assert_eq!(bold(&own, "D3 C4 D4 G5 XFD9 C1048576 D1048576"), "---bbbb");
+}
+
+/// The looks of whole columns and rows and of ends of the sheet have to say the same as those of cells one by one.
+#[test]
+fn looks_of_lines_are_those_of_their_cells() {
+    let mut seed: u32 = 5;
+    let mut next = |below: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % below
+    };
+    // Seven rows and columns are looked at: the first few, and the very last.
+    let line = |i: u32, most: u32| if i == 6 { most - 1 } else { i };
+    for round in 0..80 {
+        let mut own = doc(&[]);
+        let mut wanted = [[(false, false); 7]; 7];
+        for i in 0..8 {
+            own.enter(At::new(line(next(7), ROWS), line(next(7), COLUMNS)), "1", &[]).unwrap();
+            let kind = next(5);
+            let mut ends = |is_whole: bool, goes_on: bool| {
+                let (a, b) = (next(6), next(6));
+                if is_whole { (0, 6) } else if goes_on { (a, 6) } else { (a.min(b), a.max(b)) }
+            };
+            let (rows, cols) = (ends(kind == 0, kind == 2), ends(kind == 1, kind == 3));
+            let part = Area { top: line(rows.0, ROWS), bottom: line(rows.1, ROWS), left: line(cols.0, COLUMNS), right: line(cols.1, COLUMNS) };
+            if own.reach(part).count() > 50_000 {
+                continue;
+            }
+            own.selection = Selection::area(part);
+            let is_bold = i % 2 == 0;
+            own.restyle("Look", |s| if is_bold { s.bold = !s.bold } else { s.italic = !s.italic });
+            for row in rows.0..rows.1 + 1 {
+                for col in cols.0..cols.1 + 1 {
+                    let cell = &mut wanted[row as usize][col as usize];
+                    if is_bold { cell.0 = !cell.0 } else { cell.1 = !cell.1 }
+                }
+            }
+            for (row, line_wanted) in wanted.iter().enumerate() {
+                for (col, cell) in line_wanted.iter().enumerate() {
+                    let place = At::new(line(row as u32, ROWS), line(col as u32, COLUMNS));
+                    let style = own.style_at(place);
+                    assert_eq!((style.bold, style.italic), *cell, "round {round}, change {i} of {}: {}", part.name(), place.name());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_too_large_says_so() {
+    let mut own = doc(&[("A1", "1"), ("B1", "2")]);
+    let steps = own.steps();
+    own.selection = Selection::area(area("B2:G1000000"));
+    assert!(own.can_restyle().is_err());
+    own.restyle("Bold", |s| s.bold = true);
+    assert!(own.fill_from_first(true).is_err());
+    assert!(own.edged().is_err());
+    own.set_edges(None, [true; 4], true);
+    let also = own.selection.areas.clone();
+    assert!(own.enter(at("B2"), "1", &also).is_err());
+    assert!(own.paste_text("1").is_err());
+    // Not even the areas before the one that is too large.
+    own.selection = several("A1:A3 B2:G1000000");
+    assert!(own.fill_from_first(true).is_err());
+    assert_eq!((own.steps(), own.get("A2")), (steps, "".into()));
+}
+
+#[test]
+fn each_sheet_keeps_what_is_selected_when_sheets_move() {
+    let mut own = doc(&[("A1", "k")]);
+    own.add_sheet();
+    own.add_sheet();
+    for (i, name) in ["C7", "D9", "B2"].iter().enumerate() {
+        own.show_sheet(i);
+        own.select(at(name));
+    }
+    own.move_sheet(2, 0);
+    own.undo();
+    let mut found = Vec::new();
+    for i in 0..3 {
+        own.show_sheet(i);
+        found.push(own.cursor().name());
+    }
+    assert_eq!(found, ["C7", "D9", "B2"]);
+}
+
+#[test]
+fn a_hidden_sheet_stays_hidden() {
+    let mut own = doc(&[("A1", "1")]);
+    own.add_sheet();
+    own.define("Rate", "Sheet2!$B$2").unwrap();
+    own.hide_sheet(1, true);
+    for text in ["Sheet2!B2", "Rate"] {
+        assert!(own.go_or_name(text).unwrap_err().contains("is hidden"));
+        assert_eq!((own.sheet, own.cursor()), (0, at("A1")));
+    }
+    own.hide_sheet(1, false);
+    own.go_or_name("Rate").unwrap();
+    assert_eq!((own.sheet, own.cursor()), (1, at("B2")));
+}
+
+#[test]
+fn frozen_lines_stay_within_the_sheet() {
+    let mut own = doc(&[]);
+    own.freeze(1, 1);
+    own.change_lines(true, 0, ROWS, true).unwrap();
+    own.change_lines(false, 0, COLUMNS, true).unwrap();
+    assert_eq!(own.now().frozen, (ROWS, COLUMNS));
+}
+
+#[test]
+fn what_was_cut_is_copied_once_anything_has_changed() {
+    let mut own = doc(&[("A1", "a"), ("A2", "b"), ("A3", "c")]);
+    own.select(at("A2"));
+    let clip = own.copy(true).unwrap();
+    own.change_lines(true, 0, 1, true).unwrap();
+    assert!(!clip.is_moved(&own));
+    own.select(at("C1"));
+    own.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!(own.all("C1 A2 A3 A4"), "b a b c");
 }

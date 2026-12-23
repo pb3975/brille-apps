@@ -238,9 +238,14 @@ impl Axis {
         self.put(runs);
     }
 
-    /// `None` gives them the usual size again.
+    /// `None` gives them the usual size again. What has next to no size is hidden, or else a million of them would all
+    /// be in view at once.
     pub fn set_size(&mut self, from: u32, to: u32, size: Option<f32>) {
         let size = size.map(|s| s.max(0.0).min(2000.0));
+        if size.is_some_and(|s| s < 0.5) {
+            self.hide(from, to, HIDDEN, true);
+            return;
+        }
         self.change(from, to, |_, hidden| (size, hidden));
     }
 
@@ -437,5 +442,14 @@ mod tests {
         assert_eq!(axis.at(0.0), 2);
         assert_eq!(axis.at(30.0), 8);
         assert_eq!(axis.at(1.0e12), 99);
+    }
+
+    #[test]
+    fn what_has_no_size_is_hidden() {
+        let mut axis = Axis::new(100, 10.0);
+        axis.set_size(3, 5, Some(0.01));
+        assert_eq!((axis.is_shown(3), axis.is_shown(5), axis.total(), axis.full_size(3)), (false, true, 980.0, 10.0));
+        axis.set_size(3, 4, Some(f32::NAN));
+        assert!(!axis.is_shown(3));
     }
 }
