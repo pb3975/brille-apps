@@ -1810,3 +1810,17 @@ fn the_list_of_keys_can_be_read_in_a_narrow_window() {
         }
     }
 }
+
+#[test]
+fn letters_get_larger_and_smaller_from_the_menu() {
+    let mut app = sheet(TABLE);
+    // Too narrow for the tool that does it.
+    app.resize(560.0, 400.0, 1.0);
+    app.frame(0.0);
+    assert!(app.rect("tool/size").is_none());
+    let before = app.state.look().size;
+    choose(&mut app, "Format", "Larger");
+    assert!(app.state.look().size > before);
+    choose(&mut app, "Format", "Smaller");
+    assert_eq!(app.state.look().size, before);
+}

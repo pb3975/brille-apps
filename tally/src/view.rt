@@ -206,6 +206,8 @@ fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
             ticked(entry("Italic", "Ctrl+I", Do::Italic), look.italic),
             ticked(entry("Underline", "Ctrl+U", Do::Underline), look.underline),
             ticked(entry("Strikethrough", "Ctrl+5", Do::Strike), look.strike),
+            entry("Larger", "", Do::Larger(true)),
+            entry("Smaller", "", Do::Larger(false)),
             line(),
             ticked(entry("Align to the top", "", Do::Down(Down::Top)), look.down == Down::Top),
             ticked(entry("Align in the middle", "", Do::Down(Down::Middle)), look.down == Down::Middle),
