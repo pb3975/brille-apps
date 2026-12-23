@@ -3,6 +3,7 @@
 //! What is read may be damaged, or made to do harm, so each read says how large a file it will take.
 
 use brille_paint::flate;
+use std::collections::{HashMap, HashSet};
 
 fn short(data: &[u8], at: usize) -> Option<usize> {
     let b = data.get(at..at.checked_add(2)?)?;
@@ -13,11 +14,23 @@ fn long(data: &[u8], at: usize) -> Option<usize> {
     Some(short(data, at)? | short(data, at.checked_add(2)?)? << 16)
 }
 
-/// More files than any document has.
-const MOST_FILES: usize = 20_000;
+fn huge(data: &[u8], at: usize) -> Option<usize> {
+    Some(long(data, at)? | long(data, at.checked_add(4)?)? << 32)
+}
+
+/// Where one of these is instead of a number, the number is in what ZIP64 adds. Some writers do that in small files too.
+const FULL_SHORT: usize = 0xffff;
+const FULL_LONG: usize = 0xffff_ffff;
+
+/// The most files that `Builder` can count. No fewer are read, so that what was saved can be opened again.
+const MOST_FILES: usize = 0xffff;
+/// Longer than the name of any part of a document.
+const LONGEST_NAME: usize = 1000;
 
 struct Entry {
     name: String,
+    /// Whether it has the same name in its own header. If not, one of the two is damaged.
+    is_same: bool,
     /// 0 if it is stored as it is, and 8 if it is compressed.
     method: usize,
     /// The checksum of what is in it.
@@ -31,6 +44,49 @@ struct Entry {
 pub struct Archive {
     data: Vec<u8>,
     entries: Vec<Entry>,
+    /// Where each name is in `entries`. The first file with a name has it.
+    places: HashMap<String, usize>,
+    /// The names in the headers of files for which the list has another.
+    others: HashSet<String>,
+}
+
+/// The name that a file has in its own header, which is at `at`.
+fn own_name(data: &[u8], at: usize) -> Option<&[u8]> {
+    if !data.get(at..)?.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let start = at + 30;
+    data.get(start..start + short(data, at + 26)?)
+}
+
+/// How many files there are and where their list is, from the end record of ZIP64. A pointer to that comes before the
+/// usual end, which is at `end`.
+fn wide_end(data: &[u8], end: usize) -> Option<(usize, usize)> {
+    let pointer = end.checked_sub(20)?;
+    if !data[pointer..].starts_with(b"PK\x06\x07") {
+        return None;
+    }
+    let at = huge(data, pointer + 8)?;
+    if !data.get(at..)?.starts_with(b"PK\x06\x06") {
+        return None;
+    }
+    Some((huge(data, at + 32)?, huge(data, at + 48)?))
+}
+
+/// A file's size, its packed size and its place, with those that are full taken from the extra field of ZIP64. That has
+/// only these, in this order.
+fn wide(extra: &[u8], mut values: [usize; 3]) -> Option<[usize; 3]> {
+    let mut at = 0;
+    while short(extra, at)? != 1 {
+        at += 4 + short(extra, at + 2)?;
+    }
+    let field = extra.get(at + 4..at + 4 + short(extra, at + 2)?)?;
+    let mut from = 0;
+    for value in values.iter_mut().filter(|v| **v == FULL_LONG) {
+        *value = huge(field, from)?;
+        from += 8;
+    }
+    Some(values)
 }
 
 impl Archive {
@@ -39,28 +95,47 @@ impl Archive {
         // The list of files is found from the end, before which there may be a comment.
         let last = data.len().checked_sub(22)?;
         let end = (last.saturating_sub(65_535)..last + 1).rev().find(|at| data[*at..].starts_with(b"PK\x05\x06"))?;
-        let (count, mut at) = (short(&data, end + 10)?, long(&data, end + 16)?);
+        let (mut count, mut at) = (short(&data, end + 10)?, long(&data, end + 16)?);
+        if count == FULL_SHORT || at == FULL_LONG {
+            (count, at) = wide_end(&data, end).unwrap_or((count, at));
+        }
         let mut entries = Vec::new();
+        let (mut places, mut others) = (HashMap::new(), HashSet::new());
         for _ in 0..count.min(MOST_FILES) {
             if !data.get(at..)?.starts_with(b"PK\x01\x02") {
                 return None;
             }
             let (name, extra, comment) = (short(&data, at + 28)?, short(&data, at + 30)?, short(&data, at + 32)?);
-            entries.push(Entry {
-                name: String::from_utf8_lossy(data.get(at + 46..at + 46 + name)?).into_owned(),
+            let after = at + 46 + name;
+            let (listed, extra) = (data.get(at + 46..after)?, data.get(after..after + extra)?);
+            let mut values = [long(&data, at + 24)?, long(&data, at + 20)?, long(&data, at + 42)?];
+            if values.contains(&FULL_LONG) {
+                values = wide(extra, values)?;
+            }
+            let [size, packed, place] = values;
+            // This is worked out only once, since a document can name any number of files that it doesn't have.
+            let own = own_name(&data, place);
+            if let Some(own) = own.filter(|own| *own != listed && own.len() <= LONGEST_NAME) {
+                others.insert(String::from_utf8_lossy(own).into_owned());
+            }
+            let entry = Entry {
+                name: String::from_utf8_lossy(listed).into_owned(),
+                is_same: own == Some(listed),
                 method: short(&data, at + 10)?,
                 crc: long(&data, at + 16)?,
-                packed: long(&data, at + 20)?,
-                size: long(&data, at + 24)?,
-                at: long(&data, at + 42)?,
-            });
-            at += 46 + name + extra + comment;
+                packed,
+                size,
+                at: place,
+            };
+            places.entry(entry.name.clone()).or_insert(entries.len());
+            entries.push(entry);
+            at = after + extra.len() + comment;
         }
         // The list goes on, so without this some files would count as missing.
         if data.get(at..)?.starts_with(b"PK\x01\x02") {
             return None;
         }
-        Some(Archive { data, entries })
+        Some(Archive { data, entries, places, others })
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -72,10 +147,9 @@ impl Archive {
     /// One that is there but can't be read is an error, which says why. Whoever goes on without it has to tell the
     /// person, since it is lost once the document is saved.
     pub fn find(&self, name: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
-        let Some(entry) = self.entries.iter().find(|e| e.name == name) else {
+        let Some(entry) = self.places.get(name).map(|i| &self.entries[*i]) else {
             // Or its name in the list is damaged.
-            let is_here = self.entries.iter().any(|e| self.own_name(e).map_or(false, |own| own == name));
-            return if is_here { Err(format!("{name} in it is damaged")) } else { Ok(None) };
+            return if self.others.contains(name) { Err(format!("{name} in it is damaged")) } else { Ok(None) };
         };
         if entry.size > most {
             return Err(format!("{name} in it is too large"));
@@ -95,19 +169,9 @@ impl Archive {
         Ok(Some(text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text)))
     }
 
-    /// The name that a file has in its own header. It is the same in the list, unless one of them is damaged.
-    fn own_name(&self, entry: &Entry) -> Option<String> {
-        if !self.data.get(entry.at..)?.starts_with(b"PK\x03\x04") {
-            return None;
-        }
-        let start = entry.at + 30;
-        let name = self.data.get(start..start + short(&self.data, entry.at + 26)?)?;
-        Some(String::from_utf8_lossy(name).into_owned())
-    }
-
     /// A file's contents, only if they are as long as the list says and have its checksum.
     fn unpack(&self, entry: &Entry) -> Option<Vec<u8>> {
-        if self.own_name(entry)? != entry.name {
+        if !entry.is_same {
             return None;
         }
         let start = entry.at + 30 + short(&self.data, entry.at + 26)? + short(&self.data, entry.at + 28)?;
@@ -183,7 +247,7 @@ impl Builder {
 
     /// The whole file. It is an error if there is more in it than such a file can count.
     pub fn finish(self) -> Result<Vec<u8>, String> {
-        if self.count > 0xffff || self.data.len() > 0xffff_ffff || self.list.len() > 0xffff_ffff {
+        if self.count > MOST_FILES || self.data.len() > 0xffff_ffff || self.list.len() > 0xffff_ffff {
             return Err("There is too much in it for one file".to_string());
         }
         let count = self.count as u16;
@@ -309,6 +373,100 @@ mod tests {
             builder.finish().is_ok()
         };
         assert!(with(65_535) && !with(65_536));
+    }
+
+    #[test]
+    fn as_many_files_as_can_be_saved_can_be_opened() {
+        let mut builder = Builder::new();
+        for i in 0..MOST_FILES {
+            builder.add(&format!("{i}"), b"");
+        }
+        let archive = Archive::read(builder.finish().unwrap()).unwrap();
+        assert_eq!((archive.names().len(), archive.get("65534", 1)), (MOST_FILES, Some(Vec::new())));
+    }
+
+    #[test]
+    fn many_files_with_one_long_name_take_no_time() {
+        // Every entry of the list is for the one file that is there, which has a long name of its own.
+        let name = "é".repeat(30_000);
+        let mut builder = Builder::new();
+        builder.add(&name, b"");
+        let mut entry = builder.list.clone();
+        entry[28..30].copy_from_slice(&[1, 0]);
+        entry.truncate(47);
+        builder.list = entry.repeat(MOST_FILES);
+        builder.count = MOST_FILES;
+        let start = std::time::Instant::now();
+        let archive = Archive::read(builder.finish().unwrap()).unwrap();
+        for i in 0..10_000 {
+            assert_eq!(archive.find(&format!("{i}"), 100), Ok(None));
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
+    /// The same files as `sample` has, with every number that can be in the fields of ZIP64 only there.
+    fn wide_sample(has_wide_end: bool) -> Vec<u8> {
+        let plain = sample();
+        let end = plain.len() - 22;
+        let start = long(&plain, end + 16).unwrap();
+        let mut out = plain[..start].to_vec();
+        let mut at = start;
+        while at < end {
+            let name = short(&plain, at + 28).unwrap();
+            let mut entry = plain[at..at + 46 + name].to_vec();
+            // Something else can come before it.
+            put(&mut entry, &[0x5455, 1]);
+            entry.push(7);
+            put(&mut entry, &[1, 24]);
+            for from in [24, 20, 42] {
+                entry.extend_from_slice(&(long(&plain, at + from).unwrap() as u64).to_le_bytes());
+                entry[from..from + 4].fill(0xff);
+            }
+            entry[30..32].copy_from_slice(&33u16.to_le_bytes());
+            out.extend_from_slice(&entry);
+            at += 46 + name;
+        }
+        let list = out.len();
+        if !has_wide_end {
+            out.extend_from_slice(&plain[end..]);
+            return out;
+        }
+        out.extend_from_slice(b"PK\x06\x06");
+        out.extend_from_slice(&44u64.to_le_bytes());
+        // Two versions, and the numbers of two disks.
+        put(&mut out, &[45, 45, 0, 0, 0, 0]);
+        for value in [3, 3, list - start, start] {
+            out.extend_from_slice(&(value as u64).to_le_bytes());
+        }
+        out.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+        out.extend_from_slice(&(list as u64).to_le_bytes());
+        put(&mut out, &[1, 0]);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&[0xff; 12]);
+        put(&mut out, &[0]);
+        out
+    }
+
+    #[test]
+    fn numbers_of_zip64_are_read() {
+        for has_wide_end in [false, true] {
+            let data = wide_sample(has_wide_end);
+            let archive = Archive::read(data.clone()).unwrap();
+            assert_eq!(archive.names(), vec!["[Content_Types].xml", "a/long.txt", "empty"]);
+            assert_eq!(archive.find_text("a/long.txt", 20_000), Ok(Some("All work and no play. ".repeat(500))));
+            assert_eq!(archive.find("empty", 10), Ok(Some(Vec::new())));
+            // Damage in them is an error too, whatever they say.
+            for at in 0..data.len() {
+                for value in [0, 0x7f, 0xff] {
+                    let mut bad = data.clone();
+                    bad[at] = value;
+                    if let Some(archive) = Archive::read(bad) {
+                        let found = archive.find("empty", 10);
+                        assert!(found.is_err() || found == Ok(Some(Vec::new())), "{at}: {found:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
