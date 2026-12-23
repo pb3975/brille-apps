@@ -1,0 +1,176 @@
+//! The large picture beside the sheet.
+
+use super::controls::segments;
+use super::hues;
+use super::icons::{Glyph, tool};
+use super::nodes::Kind;
+use super::pack::Frame;
+use super::sheet::short;
+use super::state::{Look, State};
+use brille::tok::{radius, type_};
+use brille::{Act, Align, Cursor, Cx, El, Painter, Pointer, Rect, Tx, Wheel, canvas, col, el, row, text};
+
+const MOST: f32 = 64.0;
+
+/// Where all of the picture would be in the preview, in pixels: its corner and its size.
+fn place(s: &State, look: Look) -> (f32, f32, f32, f32) {
+    let (w, h) = s.look_size.get();
+    let (sw, sh) = super::place::shape_of(&s.graph);
+    let scale = (w as f32 / sw).min(h as f32 / sh);
+    let (pw, ph) = ((sw * scale).round() * look.zoom, (sh * scale).round() * look.zoom);
+    ((w as f32 / 2.0 - look.x * pw).round(), (h as f32 / 2.0 - look.y * ph).round(), pw, ph)
+}
+
+/// A side of a picture that is larger than its room covers all of it, and a smaller one is in the middle.
+fn held(look: Look, s: &State) -> Look {
+    let zoom = look.zoom.max(1.0).min(MOST);
+    let (_, _, pw, ph) = place(s, Look { zoom, ..look });
+    let (w, h) = s.look_size.get();
+    let hold = |at: f32, room: f32, length: f32| {
+        let half = room / length.max(1.0) / 2.0;
+        if half >= 0.5 { 0.5 } else { at.max(half).min(1.0 - half) }
+    };
+    Look { zoom, x: hold(look.x, w as f32, pw), y: hold(look.y, h as f32, ph) }
+}
+
+/// Zooms around a place in the preview, in points.
+fn zoom_by(s: &mut State, factor: f32, x: f32, y: f32) {
+    let scale = s.scale.get();
+    let (left, top, w, h) = place(s, s.look);
+    let (u, v) = ((x * scale - left) / w.max(1.0), (y * scale - top) / h.max(1.0));
+    let zoom = (s.look.zoom * factor).max(1.0).min(MOST);
+    let times = zoom / s.look.zoom;
+    s.look = held(Look { zoom, x: u + (s.look.x - u) / times, y: v + (s.look.y - v) / times }, s);
+}
+
+pub fn preview(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let (w, h) = cx.size("look");
+    s.look_size.set(((w * cx.scale).round() as usize, (h * cx.scale).round() as usize));
+    let tap = s.tap();
+    let node = s.graph.get(tap.node);
+    let (name, is_output) = node.map_or(("Nothing", true), |n| (n.spec().name, n.kind == Kind::Output));
+    let mut head = row().h(38.0).pl(14.0).pr(6.0).gap(8.0).items_center()
+        .child(
+            row().gap(7.0).items_center().grow(1.0).shrink()
+                .child(el().size(9.0, 9.0).radius(3.0).fill(node.map_or(t.faint, |n| hues::of_group(&t, n.spec().group))))
+                .child(text(name).font(type_::LABEL).truncate()),
+        );
+    if let Some(node) = node {
+        let outputs = node.spec().outputs;
+        if outputs.len() > 1 {
+            let names: Vec<&str> = outputs.iter().map(|o| o.name).collect();
+            head = head.child(row().w(names.len() as f32 * 58.0).child(segments(cx, "look/out", &names, tap.out, |s: &mut State, i| s.out = i)));
+        }
+    }
+    if !is_output {
+        head = head.child(
+            row().key("look/output").role("button").label("Back to the output").help("Back to the output").h(24.0).px(8.0).center().radius(radius::SMALL)
+                .fill(t.control).hover_fill(t.control_hover).press_fill(t.control_press)
+                .on_press(|s: &mut State| {
+                    if let Some(id) = s.graph.output().map(|n| n.id) {
+                        s.show(id);
+                    }
+                })
+                .child(text("Output").font(type_::CAPTION)),
+        );
+    }
+    let zoom = if s.look.zoom > 1.001 { format!("{}\u{d7}", short((s.look.zoom * 10.0).round() / 10.0)) } else { "Fit".to_string() };
+    head = head.child(text(&zoom).font(type_::CAPTION).color(t.muted))
+        .child(tool(cx, "look/fit", Glyph::Frame, "Fit the picture in", "").disabled(s.look.zoom <= 1.001).on_press(|s: &mut State| s.look = Look::FIT));
+
+    let is_moving = s.look_from.is_some();
+    let picture = canvas(cx, "look", |p| draw(s, cx, p)).grow(1.0).role("img").label("Preview")
+        .cursor(if is_moving { Cursor::Move } else { Cursor::Cross })
+        .on_pointer(point)
+        .on_wheel(|s: &mut State, w: Wheel| {
+            zoom_by(s, (-w.dy * 0.004).exp(), w.x, w.y);
+            true
+        });
+    col().full().fill(t.surface).child(head).child(picture).child(readout(s, cx))
+}
+
+fn point(s: &mut State, e: Pointer, _: &mut Tx) {
+    let scale = s.scale.get();
+    let (left, top, w, h) = place(s, s.look);
+    let at = ((e.x * scale - left) / w.max(1.0), (e.y * scale - top) / h.max(1.0));
+    s.probe = if e.act != Act::Leave && (0.0..1.0).contains(&at.0) && (0.0..1.0).contains(&at.1) { Some(at) } else { None };
+    match e.act {
+        Act::Down => {
+            if e.clicks == 2 {
+                if s.look.zoom > 1.001 { s.look = Look::FIT } else { zoom_by(s, 4.0, e.x, e.y) }
+            }
+            s.look_from = Some(s.look);
+        }
+        Act::Move => {
+            if let Some(from) = s.look_from {
+                let (_, _, w, h) = place(s, from);
+                s.look = held(Look { x: from.x - e.dx * scale / w.max(1.0), y: from.y - e.dy * scale / h.max(1.0), ..from }, s);
+            }
+        }
+        Act::Up => s.look_from = None,
+        _ => {}
+    }
+}
+
+fn draw(s: &State, cx: &Cx, p: &mut Painter) {
+    let t = &cx.theme;
+    p.rect(Rect::new(0.0, 0.0, p.width, p.height), hues::ground(t));
+    let Some(shown) = &s.engine.shown else {
+        return;
+    };
+    let (w, h) = s.look_size.get();
+    let (left, top, pw, ph) = place(s, s.look);
+    let (from_x, from_y) = (left.max(0.0), top.max(0.0));
+    let (to_x, to_y) = ((left + pw).min(w as f32).round(), (top + ph).min(h as f32).round());
+    if to_x <= from_x || to_y <= from_y {
+        return;
+    }
+    let scale = shown.source.image.size.w as f32 / pw;
+    let frame = Frame {
+        w: (to_x - from_x) as usize,
+        h: (to_y - from_y) as usize,
+        left: (from_x - left) * scale,
+        top: (from_y - top) * scale,
+        scale,
+        // From this close on, each pixel is a square that can be told from the next.
+        is_smooth: shown.is_draft || scale > 0.3,
+    };
+    let picture = s.pictures.borrow_mut().large(shown, frame);
+    let one = 1.0 / cx.scale;
+    p.image(&picture, Rect::new(from_x * one, from_y * one, frame.w as f32 * one, frame.h as f32 * one));
+}
+
+fn readout(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mono = |content: &str, w: f32| text(content).font(type_::MONO_SMALL).color(t.muted).w(w);
+    let line = row().h(28.0).px(14.0).gap(10.0).items_center();
+    let level = s.probe.and_then(|(x, y)| s.engine.pixel(x, y).map(|c| (x, y, c)));
+    let Some((x, y, c)) = level else {
+        let size = s.engine.shown.as_ref().map(|shown| shown.source.image.size);
+        let about = size.map_or(String::new(), |size| format!("{} \u{d7} {}", size.w, size.h));
+        let state = if s.engine.shown.as_ref().is_some_and(|s| s.is_draft) { "Draft" } else { "" };
+        return line.child(text(&about).font(type_::MONO_SMALL).color(t.faint).grow(1.0)).child(text(state).font(type_::CAPTION).color(t.warning));
+    };
+    let is_gray = s.engine.shown.as_ref().is_some_and(|s| s.source.count == 1);
+    let byte = |v: f32| (v * 255.0).round().max(0.0).min(255.0) as u8;
+    let chip = el().size(14.0, 14.0).radius(3.0).fill(super::hues::solid(byte(c[0]), byte(c[1]), byte(c[2]))).border(1.0, t.text.fade(0.2));
+    // The same lengths as the settings have: from the middle, and 1 for the shorter side.
+    let (sw, sh) = super::place::shape_of(&s.graph);
+    let unit = sw.min(sh);
+    let (px, py) = ((x - 0.5) * sw / unit, (y - 0.5) * sh / unit);
+    let line = line.child(mono(&format!("{px:+.3}"), 48.0)).child(mono(&format!("{py:+.3}"), 48.0)).child(chip);
+    if is_gray {
+        return line.child(mono(&format!("{:.3}", c[0]), 60.0));
+    }
+    line.child(
+        text(&format!("{:.3}  {:.3}  {:.3}", c[0], c[1], c[2])).font(type_::MONO_SMALL).color(t.muted).grow(1.0).text_align(Align::Start),
+    )
+}
+
+impl State {
+    /// Keeps the look within the picture when its room or its shape changes.
+    pub fn hold_look(&mut self) {
+        self.look = held(self.look, self);
+    }
+}

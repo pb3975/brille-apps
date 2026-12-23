@@ -1,0 +1,615 @@
+//! The settings of the selected node.
+
+use super::adjust::{curve_table, ramp_color};
+use super::controls::{self, choose, line, number, segments};
+use super::file::{MOST_POINTS, MOST_STOPS};
+use super::graph::{End, Line, Node, Stop, Tap, Value};
+use super::hues;
+use super::icons::{Glyph, glyph, tool};
+use super::image::Source;
+use super::nodes::{Form, Kind, Param, SPECS, Type};
+use super::picker;
+use super::state::{Dialog, FileFor, Paint, State};
+use brille::tok::{radius, type_};
+use brille::{Act, Align, Button, Color, Cursor, Cx, El, Point, Pointer, Rect, Tx, canvas, col, el, row, spacer, text, text_input};
+use brille_kit::{FilePicker, button, switch};
+
+/// The name of the option that a node's setting has.
+pub fn choice_name(node: &Node, id: &str) -> Option<&'static str> {
+    let param = node.spec().params.get(node.spec().param(id)?)?;
+    match param.form {
+        Form::Choice { names, .. } => names.get(node.value(id).choice()).copied(),
+        _ => None,
+    }
+}
+
+pub fn inspector(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let inside = match (s.only(), s.selected.len()) {
+        (Some(node), _) => one(s, cx, node),
+        (None, 0) => nothing(s, cx),
+        _ => many(s, cx),
+    };
+    col().key("inspector").grow(1.0).fill(t.surface).scroll().child(inside)
+}
+
+fn title(cx: &Cx, chip: Color, name: &str, tools: Vec<El<State>>) -> El<State> {
+    let t = cx.theme;
+    row().h(40.0).pl(14.0).pr(8.0).gap(8.0).items_center()
+        .child(el().size(9.0, 9.0).radius(3.0).fill(chip))
+        .child(text(name).font(type_::LABEL).color(t.text).truncate().grow(1.0))
+        .children(tools)
+}
+
+fn section(cx: &Cx, name: &str) -> El<State> {
+    row().pt(8.0).pb(2.0).child(text(name).font(type_::CAPTION).color(cx.theme.faint))
+}
+
+// ---- One node
+
+fn one(s: &State, cx: &Cx, node: &Node) -> El<State> {
+    let t = cx.theme;
+    let (spec, id) = (node.spec(), node.id);
+    let is_output = node.kind == Kind::Output;
+    let mut tools = Vec::new();
+    if spec.is_picture() {
+        let is_shown = s.tap().node == id;
+        tools.push(
+            tool(cx, "node/show", Glyph::Eye, "Show in the preview", "E").color(if is_shown { t.accent } else { t.muted })
+                .on_press(move |s: &mut State| s.show(id)),
+        );
+    }
+    if !is_output {
+        tools.push(
+            tool(cx, "node/off", Glyph::Power, if node.is_off { "Turn on" } else { "Turn off" }, "O")
+                .color(if node.is_off { t.warning } else { t.muted }).on_press(|s: &mut State| s.turn_off()),
+        );
+        tools.push(tool(cx, "node/copy", Glyph::Copy, "Duplicate", "Ctrl+D").on_press(|s: &mut State| s.duplicate()));
+        tools.push(tool(cx, "node/delete", Glyph::Trash, "Delete", "Del").on_press(|s: &mut State| s.delete()));
+    }
+    let mut lines: Vec<El<State>> = vec![text(spec.about).font(type_::CAPTION).color(t.faint).wrap().pb(4.0)];
+    for (slot, input) in spec.inputs.iter().enumerate() {
+        lines.push(source(s, cx, node, slot, input.name));
+    }
+    if !spec.inputs.is_empty() && !spec.params.is_empty() {
+        lines.push(el().h(1.0).fill(t.border).key("node/rule"));
+    }
+    for (i, param) in spec.params.iter().enumerate() {
+        if is_used(node, param) {
+            lines.push(setting(s, cx, node, i, param));
+        }
+    }
+    if is_output {
+        lines.push(about_picture(s, cx));
+    }
+    col().child(title(cx, hues::of_group(&t, spec.group), spec.name, tools))
+        .child(col().px(14.0).pb(18.0).gap(7.0).children(lines))
+}
+
+/// Some settings only matter for some kinds of what a node makes.
+fn is_used(node: &Node, param: &Param) -> bool {
+    let kind = || node.value("kind").choice();
+    match (node.kind, param.id) {
+        (Kind::Shape, "sides") => matches!(kind(), 2 | 3),
+        (Kind::Shape, "depth") => matches!(kind(), 3 | 4),
+        (Kind::Shape, "round") => matches!(kind(), 1 | 2 | 3 | 5),
+        (Kind::Gradient, "angle") => kind() != 1,
+        (Kind::Gradient, "length") => kind() != 2 || node.value("repeat").choice() != 0,
+        (Kind::Waves, "angle") => kind() != 1,
+        (Kind::Warp, "angle") => kind() == 0,
+        (Kind::Polar, "repeat") => true,
+        _ => true,
+    }
+}
+
+/// Where an input comes from, as a list, so that the keyboard can wire nodes too.
+fn source(s: &State, cx: &Cx, node: &Node, slot: usize, name: &str) -> El<State> {
+    let t = cx.theme;
+    let end = End { node: node.id, slot };
+    let wire = node.wires[slot];
+    let key = format!("from/{slot}");
+    let mut taps: Vec<Option<Tap>> = vec![None];
+    // The list of all that fits takes a while to make, so it has only what it shows until it is open.
+    if s.popup.as_deref() == Some(&key) {
+        let below = s.graph.below(node.id);
+        for other in s.graph.nodes.iter().filter(|n| n.spec().is_picture() && !below.contains(&n.id)) {
+            taps.extend((0..other.spec().outputs.len()).map(|out| Some(Tap { node: other.id, out })));
+        }
+    } else if wire.is_some() {
+        taps.push(wire);
+    }
+    let called = |tap: &Option<Tap>| match tap {
+        None => "Nothing".to_string(),
+        Some(tap) => match s.graph.get(tap.node) {
+            Some(from) => {
+                let spec = from.spec();
+                let twins = s.graph.nodes.iter().filter(|n| n.kind == from.kind).count();
+                let number = if twins > 1 { format!(" {}", from.id) } else { String::new() };
+                let out = if spec.outputs.len() > 1 { format!(", {}", spec.outputs[tap.out].name.to_lowercase()) } else { String::new() };
+                format!("{}{number}{out}", spec.name)
+            }
+            None => "Nothing".to_string(),
+        },
+    };
+    let options: Vec<String> = taps.iter().map(called).collect();
+    let selected = taps.iter().position(|tap| *tap == wire).unwrap_or(0);
+    let list = choose(s, cx, &key, &options, selected, move |s: &mut State, i: usize| {
+        let Some(tap) = taps.get(i).copied() else {
+            return;
+        };
+        s.change("Connect", None, |s| match tap {
+            Some(tap) => {
+                let _ = s.graph.connect(tap, end);
+            }
+            None => {
+                s.graph.disconnect(end);
+            }
+        });
+    });
+    let kind = wire.map_or(t.border_strong, |tap| {
+        let types = s.graph.types();
+        hues::of_type(&t, types.get(&tap).copied().unwrap_or(Type::Gray))
+    });
+    row().h(controls::HIGH).gap(8.0).items_center()
+        .child(
+            row().w(controls::LABEL).gap(7.0).items_center()
+                .child(el().size(7.0, 7.0).radius(radius::FULL).fill(if wire.is_some() { kind } else { kind.fade(0.0) }).border(1.5, kind))
+                .child(text(name).font(type_::CAPTION).color(t.muted).truncate()),
+        )
+        .child(list)
+}
+
+fn setting(s: &State, cx: &Cx, node: &Node, i: usize, param: &'static Param) -> El<State> {
+    let id = node.id;
+    let is_changed = node.values[i] != Value::first(param);
+    let key = format!("set/{}", param.id);
+    match param.form {
+        Form::Number { .. } => number(s, cx, id, i, param),
+        Form::Choice { names, .. } => {
+            let set = move |s: &mut State, to: usize| {
+                s.set(id, i, Value::Choice(to));
+                s.history.part();
+            };
+            let letters: usize = names.iter().map(|n| n.len()).sum();
+            let selected = node.values[i].choice();
+            let control = if names.len() <= 4 && letters <= 26 {
+                segments(cx, &key, names, selected, set)
+            } else {
+                let options: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                choose(s, cx, &key, &options, selected, set)
+            };
+            line(cx, id, i, param, is_changed, control)
+        }
+        Form::Switch { .. } => {
+            switch(cx, &key, param.name, node.values[i].is_on(), move |s: &mut State, is_on: bool| {
+                s.set(id, i, Value::Switch(is_on));
+                s.history.part();
+            })
+            .font(type_::CAPTION).color(cx.theme.muted).min_h(controls::HIGH)
+        }
+        Form::Color { .. } => {
+            let paint = Paint::Setting { node: id, param: i };
+            line(cx, id, i, param, is_changed, picker::swatch(s, cx, &key, paint, node.values[i].color()))
+        }
+        Form::Text { .. } => {
+            let field = text_input(&s.words).key(&key).label(param.name).h(28.0).px(8.0).py(4.0).grow(1.0).radius(radius::SMALL + 1.0)
+                .fill(cx.theme.sunken).border(1.0, cx.theme.border_strong).font(type_::SMALL)
+                .on_edit(|s: &mut State| &mut s.words)
+                .on_change(move |s: &mut State| {
+                    let text: String = s.words.text().chars().take(super::file::MOST_LETTERS).collect();
+                    s.set(id, i, Value::Text(text));
+                });
+            line(cx, id, i, param, is_changed, field)
+        }
+        Form::Path => path(s, cx, node, i, param),
+        Form::Ramp => ramp(s, cx, node, i),
+        Form::Curve => curve(s, cx, node, i),
+    }
+}
+
+fn path(s: &State, cx: &Cx, node: &Node, i: usize, param: &'static Param) -> El<State> {
+    let t = cx.theme;
+    let id = node.id;
+    let own = node.values[i].text().to_string();
+    let shown = if own.is_empty() { "Choose a PNG\u{2026}".to_string() } else { own.rsplit('/').next().unwrap_or("").to_string() };
+    let (start, again) = (own.clone(), own.clone());
+    let face = row().key("set/path").role("button").label(&shown).help(&own).h(controls::HIGH).px(8.0).gap(6.0).items_center().grow(1.0)
+        .radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border)
+        .on_press(move |s: &mut State| {
+            s.dialog = Some(Dialog::Files(FilePicker::open(&start, &[".png"]), FileFor::Photo { node: id, param: i }));
+        })
+        .child(text(&shown).font(type_::CAPTION).truncate().grow(1.0))
+        .child(row().color(t.muted).child(glyph(Glyph::Open, 13.0)));
+    let mut control = row().grow(1.0).gap(6.0).items_center().child(face);
+    if !own.is_empty() {
+        control = control.child(tool(cx, "set/path/again", Glyph::Reset, "Read it again", "").on_press(move |s: &mut State| s.engine.reload(&again)));
+    }
+    let all = line(cx, id, i, param, false, control);
+    let known = s.engine.assets.photos.get(node.values[i].text());
+    let note = match known {
+        Some(Err(error)) => Some(text(&format!("Not shown: {error}")).font(type_::CAPTION).color(t.danger).wrap()),
+        Some(Ok(photo)) => Some(text(&format!("{} \u{d7} {} pixels", photo.size.w, photo.size.h)).font(type_::CAPTION).color(t.faint)),
+        None => None,
+    };
+    col().gap(4.0).child(all).maybe(note)
+}
+
+// ---- Color ramps
+
+/// Some to start from: a name, and the colors from dark to light.
+const RAMPS: &[(&str, &[(f32, u32)])] = &[
+    ("Gray", &[(0.0, 0x000000), (1.0, 0xffffff)]),
+    ("Ember", &[(0.0, 0x0a0405), (0.35, 0x7a1712), (0.65, 0xe8691b), (0.88, 0xffcf5c), (1.0, 0xfff8e0)]),
+    ("Dusk", &[(0.0, 0x14213d), (0.5, 0xe07a3f), (1.0, 0xfdf1d6)]),
+    ("Lagoon", &[(0.0, 0x04151f), (0.4, 0x0f5c6e), (0.7, 0x48b8a0), (1.0, 0xf0f7d4)]),
+    ("Orchid", &[(0.0, 0x120a24), (0.4, 0x5b2a86), (0.75, 0xe45c8c), (1.0, 0xffe3d8)]),
+    ("Meadow", &[(0.0, 0x10240f), (0.45, 0x3f7d3a), (0.75, 0xb5cf6a), (1.0, 0xfaf6d2)]),
+    ("Ice", &[(0.0, 0x06111f), (0.45, 0x2f6db0), (0.8, 0xa8d8ee), (1.0, 0xffffff)]),
+    ("Ink on paper", &[(0.0, 0x1d2430), (0.45, 0x1d2430), (0.55, 0xf2ead8), (1.0, 0xf7f1e3)]),
+];
+
+const BAR: f32 = 26.0;
+
+fn stops_of(s: &State, node: u32, param: usize) -> Vec<Stop> {
+    match s.graph.get(node).and_then(|n| n.values.get(param)) {
+        Some(Value::Ramp(stops)) => stops.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn ramp(s: &State, cx: &Cx, node: &Node, i: usize) -> El<State> {
+    let t = cx.theme;
+    let id = node.id;
+    let stops = stops_of(s, id, i);
+    let way = node.value("blend").choice();
+    let chosen = s.stop.min(stops.len().max(1) - 1);
+    let bar = canvas(cx, "set/colors", |p| {
+        let (w, scale) = (p.width - 12.0, p.scale());
+        let (pw, ph) = ((w * scale).round().max(1.0) as usize, (BAR * scale).round() as usize);
+        let picture = s.pictures.borrow_mut().ramp(&stops, way, pw, ph, |at| ramp_color(&stops, way, at));
+        p.image(&picture, Rect::new(6.0, 0.0, w, BAR));
+        p.border(Rect::new(6.0, 0.0, w, BAR), 0.0, 1.0, t.border_strong.fade(0.8));
+        p.snaps = false;
+        for (k, stop) in stops.iter().enumerate() {
+            let x = 6.0 + stop.at * w;
+            let is_on = k == chosen;
+            let ring = if is_on { t.accent } else { t.border_strong };
+            let top = BAR + 2.0;
+            p.polygon(vec![Point { x, y: top - 2.0 }, Point { x: x + 5.0, y: top + 4.0 }, Point { x: x - 5.0, y: top + 4.0 }], ring);
+            p.round(Rect::new(x - 6.0, top + 3.0, 12.0, 12.0), 3.0, ring);
+            p.round(Rect::new(x - 4.3, top + 4.7, 8.6, 8.6), 2.0, stop.color);
+        }
+    })
+    .h(BAR + 18.0).cursor(Cursor::Hand).label("Colors")
+    .on_pointer({
+        let width = cx.size("set/colors").0;
+        move |s: &mut State, e: Pointer, _: &mut Tx| lead_stop(s, e, width, id, i)
+    });
+
+    let stop = stops.get(chosen).copied().unwrap_or(Stop { at: 0.0, color: Color::BLACK });
+    let key = "stop/at".to_string();
+    let place = match &s.field {
+        Some(field) if field.key == key => controls::typing(cx, "stop/at/type", &field.edit, move |s: &mut State, text: &str| {
+            if let Some(value) = controls::read_number(text) {
+                move_stop(s, id, i, value / 100.0);
+                s.history.part();
+            }
+        })
+        .w(52.0),
+        _ => row().key("stop/at").role("button").label("Place of the color").help("Its place. Click to type.").w(52.0).h(22.0).px(6.0).items_center()
+            .radius(radius::SMALL).fill(t.sunken).hover_fill(t.control).border(1.0, t.border)
+            .on_press(move |s: &mut State| s.type_number(&key, (stop.at * 1000.0).round() / 10.0))
+            .child(text(&format!("{}%", super::sheet::short((stop.at * 1000.0).round() / 10.0))).font(type_::MONO_SMALL).grow(1.0).text_align(Align::End)),
+    };
+    let change = |name: &'static str, run: fn(&mut Vec<Stop>)| {
+        move |s: &mut State| {
+            let mut stops = stops_of(s, id, i);
+            run(&mut stops);
+            s.change(name, None, |s| s.set_now(id, i, Value::Ramp(stops)));
+        }
+    };
+    let names: Vec<String> = std::iter::once("Start from".to_string()).chain(RAMPS.iter().map(|r| r.0.to_string())).collect();
+    let presets = choose(s, cx, "stop/presets", &names, 0, move |s: &mut State, which: usize| {
+        if let Some((_, colors)) = which.checked_sub(1).and_then(|w| RAMPS.get(w)) {
+            let stops = colors.iter().map(|(at, c)| Stop { at: *at, color: brille::rgb(*c) }).collect();
+            s.stop = 0;
+            s.change("Change colors", None, |s| s.set_now(id, i, Value::Ramp(stops)));
+        }
+    });
+    let tools = row().gap(6.0).items_center()
+        .child(picker::swatch(s, cx, "stop/color", Paint::Stop { node: id, param: i, stop: chosen }, stop.color))
+        .child(place)
+        .child(tool(cx, "stop/delete", Glyph::Trash, "Delete this color", "").size(24.0, 24.0).disabled(stops.len() < 2).on_press(move |s: &mut State| {
+            let mut stops = stops_of(s, id, i);
+            if stops.len() > 1 && chosen < stops.len() {
+                stops.remove(chosen);
+                s.stop = chosen.saturating_sub(1);
+                s.change("Delete a color", None, |s| s.set_now(id, i, Value::Ramp(stops)));
+            }
+        }));
+    let more = row().gap(6.0).items_center().child(presets)
+        .child(tool(cx, "stop/flip", Glyph::Flip, "Turn around", "").size(24.0, 24.0).on_press(change("Turn colors around", |stops| {
+            stops.reverse();
+            for stop in stops.iter_mut() {
+                stop.at = 1.0 - stop.at;
+            }
+        })))
+        .child(tool(cx, "stop/spread", Glyph::Spread, "Spread evenly", "").size(24.0, 24.0).on_press(change("Spread colors", |stops| {
+            let last = stops.len().max(2) - 1;
+            for (k, stop) in stops.iter_mut().enumerate() {
+                stop.at = k as f32 / last as f32;
+            }
+        })));
+    col().gap(7.0).child(bar).child(tools).child(more)
+}
+
+fn move_stop(s: &mut State, node: u32, param: usize, at: f32) {
+    let mut stops = stops_of(s, node, param);
+    if s.stop >= stops.len() {
+        return;
+    }
+    let mut own = stops.remove(s.stop);
+    own.at = (at.max(0.0).min(1.0) * 1000.0).round() / 1000.0;
+    let place = stops.iter().position(|o| o.at > own.at).unwrap_or(stops.len());
+    stops.insert(place, own);
+    s.stop = place;
+    s.set(node, param, Value::Ramp(stops));
+}
+
+fn lead_stop(s: &mut State, e: Pointer, width: f32, node: u32, param: usize) {
+    let room = (width - 12.0).max(1.0);
+    let at = ((e.x - 6.0) / room).max(0.0).min(1.0);
+    match e.act {
+        Act::Down => {
+            let stops = stops_of(s, node, param);
+            let near = |k: &usize| ((stops[*k].at - at) * room).abs();
+            let nearest = (0..stops.len()).min_by(|a, b| near(a).total_cmp(&near(b)));
+            s.picker = None;
+            s.begin();
+            match nearest.filter(|k| near(k) < 9.0 && e.y > BAR - 6.0 || near(k) < 4.0) {
+                Some(k) => {
+                    s.stop = k;
+                    if e.button == Button::Right && stops.len() > 1 {
+                        let mut stops = stops;
+                        stops.remove(k);
+                        s.stop = 0;
+                        s.set(node, param, Value::Ramp(stops));
+                    }
+                }
+                None if e.button == Button::Left && stops.len() < MOST_STOPS => {
+                    let way = s.graph.get(node).map_or(0, |n| n.value("blend").choice());
+                    let [r, g, b] = ramp_color(&stops, way, at).map(|v| (v * 255.0).round().max(0.0).min(255.0) as u8);
+                    let place = stops.iter().position(|o| o.at > at).unwrap_or(stops.len());
+                    let mut stops = stops;
+                    stops.insert(place, Stop { at, color: super::hues::solid(r, g, b) });
+                    s.stop = place;
+                    s.set(node, param, Value::Ramp(stops));
+                }
+                None => {}
+            }
+        }
+        Act::Move if e.button == Button::Left => {
+            if e.dx.abs() > 2.0 || e.dy.abs() > 2.0 {
+                move_stop(s, node, param, at);
+            }
+        }
+        Act::Up => {
+            // Pulled well away from the bar, a color is gone.
+            let mut stops = stops_of(s, node, param);
+            if e.button == Button::Left && (e.y > BAR + 60.0 || e.y < -46.0) && stops.len() > 1 && s.stop < stops.len() {
+                stops.remove(s.stop);
+                s.stop = 0;
+                s.set(node, param, Value::Ramp(stops));
+            }
+            s.finish("Change colors");
+        }
+        _ => {}
+    }
+}
+
+// ---- Curves
+
+const TALL: f32 = 170.0;
+
+fn points_of(s: &State, node: u32, param: usize) -> Vec<(f32, f32)> {
+    match s.graph.get(node).and_then(|n| n.values.get(param)) {
+        Some(Value::Curve(points)) => points.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// How often each brightness comes, from 0 to 1.
+fn counts(source: &Source) -> Vec<f32> {
+    let view = source.view();
+    let mut counts = vec![0.0f32; 48];
+    for y in 0..view.size.h {
+        for channel in 0..view.count.min(3) {
+            for level in view.row(channel, y) {
+                counts[(level.max(0.0).min(0.999) * 48.0) as usize] += 1.0;
+            }
+        }
+    }
+    let most = counts.iter().copied().fold(1.0f32, f32::max);
+    counts.iter().map(|c| (c / most).sqrt()).collect()
+}
+
+fn curve(s: &State, cx: &Cx, node: &Node, i: usize) -> El<State> {
+    let t = cx.theme;
+    let id = node.id;
+    let points = points_of(s, id, i);
+    let input = node.wires[0].and_then(|tap| s.engine.pictures.get(&tap.node));
+    let chart = canvas(cx, "set/curve", |p| {
+        let (w, h) = (p.width, p.height);
+        p.round(Rect::new(0.0, 0.0, w, h), radius::SMALL, t.sunken);
+        if let Some(source) = input {
+            let counts = counts(source);
+            let wide = w / counts.len() as f32;
+            for (k, count) in counts.iter().enumerate() {
+                p.rect(Rect::new(k as f32 * wide, h - count * h * 0.8, wide, count * h * 0.8), t.text.fade(0.07));
+            }
+        }
+        for k in 1..4 {
+            let share = k as f32 / 4.0;
+            p.rect(Rect::new(w * share, 0.0, 0.5, h), t.border);
+            p.rect(Rect::new(0.0, h * share, w, 0.5), t.border);
+        }
+        p.line(Point { x: 0.0, y: h }, Point { x: w, y: 0.0 }, 1.0, t.border_strong.fade(0.7));
+        let table = curve_table(&points, 97);
+        let path = table.iter().enumerate().map(|(k, v)| Point { x: k as f32 / 96.0 * w, y: h - v * h }).collect();
+        p.clip(Rect::new(0.0, 0.0, w, h), |p| p.stroke(path, 2.0, t.accent));
+        for (k, (x, y)) in points.iter().enumerate() {
+            let is_on = k == s.stop;
+            p.circle(x * w, h - y * h, if is_on { 5.5 } else { 4.5 }, t.accent);
+            p.circle(x * w, h - y * h, if is_on { 2.5 } else { 3.0 }, if is_on { t.on_accent } else { t.sunken });
+        }
+        p.border(Rect::new(0.0, 0.0, w, h), radius::SMALL, 1.0, t.border);
+    })
+    .h(TALL).cursor(Cursor::Cross).label("Curve")
+    .on_pointer({
+        let size = cx.size("set/curve");
+        move |s: &mut State, e: Pointer, _: &mut Tx| lead_point(s, e, size, id, i)
+    });
+    let shapes: [(&str, &[(f32, f32)]); 6] = [
+        ("Straight", &[(0.0, 0.0), (1.0, 1.0)]),
+        ("More contrast", &[(0.0, 0.0), (0.25, 0.14), (0.75, 0.86), (1.0, 1.0)]),
+        ("Less contrast", &[(0.0, 0.14), (0.5, 0.5), (1.0, 0.86)]),
+        ("Lighter", &[(0.0, 0.0), (0.4, 0.6), (1.0, 1.0)]),
+        ("Darker", &[(0.0, 0.0), (0.6, 0.4), (1.0, 1.0)]),
+        ("There and back", &[(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)]),
+    ];
+    let names: Vec<String> = std::iter::once("Start from".to_string()).chain(shapes.iter().map(|r| r.0.to_string())).collect();
+    let presets = choose(s, cx, "curve/presets", &names, 0, move |s: &mut State, which: usize| {
+        if let Some((_, points)) = which.checked_sub(1).and_then(|w| shapes.get(w)) {
+            let points = points.to_vec();
+            s.stop = 0;
+            s.change("Change the curve", None, |s| s.set_now(id, i, Value::Curve(points)));
+        }
+    });
+    let hint = text("Click to add a point, right click to delete one").font(type_::CAPTION).color(t.faint).wrap();
+    col().gap(7.0).child(chart).child(row().h(controls::HIGH).child(presets)).child(hint)
+}
+
+fn lead_point(s: &mut State, e: Pointer, size: (f32, f32), node: u32, param: usize) {
+    let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+    let snap = |v: f32| (v.max(0.0).min(1.0) * 500.0).round() / 500.0;
+    let (x, y) = (snap(e.x / w), snap(1.0 - e.y / h));
+    let mut points = points_of(s, node, param);
+    match e.act {
+        Act::Down => {
+            let near = |k: &usize| ((points[*k].0 * w - e.x).powi(2) + (h - points[*k].1 * h - e.y).powi(2)).sqrt();
+            let nearest = (0..points.len()).min_by(|a, b| near(a).total_cmp(&near(b))).filter(|k| near(k) < 12.0);
+            s.begin();
+            match nearest {
+                Some(k) if e.button == Button::Right => {
+                    if points.len() > 2 {
+                        points.remove(k);
+                        s.stop = 0;
+                        s.set(node, param, Value::Curve(points));
+                    }
+                }
+                Some(k) => s.stop = k,
+                None if e.button == Button::Left && points.len() < MOST_POINTS => {
+                    let place = points.iter().position(|p| p.0 > x).unwrap_or(points.len());
+                    points.insert(place, (x, y));
+                    s.stop = place;
+                    s.set(node, param, Value::Curve(points));
+                }
+                None => s.stop = usize::MAX,
+            }
+        }
+        Act::Move if e.button == Button::Left && s.stop < points.len() && (e.dx.abs() > 1.5 || e.dy.abs() > 1.5) => {
+            // A point stays between its neighbors.
+            let k = s.stop;
+            let least = if k == 0 { 0.0 } else { points[k - 1].0 + 0.01 };
+            let most = if k + 1 == points.len() { 1.0 } else { points[k + 1].0 - 0.01 };
+            points[k] = (x.min(most).max(least), y);
+            s.set(node, param, Value::Curve(points));
+        }
+        Act::Up => s.finish("Change the curve"),
+        _ => {}
+    }
+}
+
+impl State {
+    /// Puts a value in, within a change that is under way.
+    pub fn set_now(&mut self, node: u32, param: usize, value: Value) {
+        if let Some(slot) = self.graph.edit(node).and_then(|n| n.values.get_mut(param)) {
+            *slot = value;
+        }
+    }
+}
+
+// ---- None, or many
+
+fn fact(cx: &Cx, name: &str, value: &str) -> El<State> {
+    let t = cx.theme;
+    row().h(22.0).items_center().child(text(name).font(type_::CAPTION).color(t.muted).w(controls::LABEL + 8.0))
+        .child(text(value).font(type_::CAPTION).color(t.text).truncate().grow(1.0))
+}
+
+fn about_picture(s: &State, cx: &Cx) -> El<State> {
+    let size = s.picture_size();
+    let time = if s.has_time() { "moves with time" } else { "stands still" };
+    let count = s.graph.nodes.len();
+    let wires: usize = s.graph.nodes.iter().map(|n| n.wires.iter().flatten().count()).sum();
+    col().pt(4.0)
+        .child(fact(cx, "Preview", &format!("{} \u{d7} {}", size.w, size.h)))
+        .child(fact(cx, "Graph", &format!("{count} nodes, {wires} wires")))
+        .child(fact(cx, "Picture", time))
+        .child(row().pt(10.0).child(button(cx, "Export a PNG\u{2026}").key("output/export").h(28.0).on_press(|s: &mut State| s.dialog = Some(Dialog::Export))))
+}
+
+fn nothing(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mut lines: Vec<El<State>> = Vec::new();
+    if let Some(output) = s.graph.output() {
+        for (i, param) in output.spec().params.iter().enumerate() {
+            lines.push(setting(s, cx, output, i, param));
+        }
+    }
+    lines.push(about_picture(s, cx));
+    lines.push(section(cx, "Good to know"));
+    for (keys, what) in [
+        ("Space", "adds a node at the pointer"),
+        ("Drag a socket", "wires it to another, or to a new node"),
+        ("Shift + drag", "selects all in a box"),
+        ("Double click", "shows a node in the preview"),
+        ("F", "brings all nodes into view"),
+        ("F1", "lists all keys"),
+    ] {
+        lines.push(
+            row().gap(8.0).items_center().min_h(20.0)
+                .child(text(keys).font(type_::CAPTION).color(t.text).w(controls::LABEL + 8.0))
+                .child(text(what).font(type_::CAPTION).color(t.muted).wrap().grow(1.0)),
+        );
+    }
+    col().child(title(cx, t.accent, "Picture", Vec::new())).child(col().px(14.0).pb(18.0).gap(6.0).children(lines))
+}
+
+fn many(s: &State, cx: &Cx) -> El<State> {
+    let count = s.selected.len();
+    let lines = [
+        [(Glyph::Left, "Align left sides", Line::Left), (Glyph::Center, "Align centers", Line::Center), (Glyph::Right, "Align right sides", Line::Right), (Glyph::Across, "Even gaps across", Line::Across)],
+        [(Glyph::Top, "Align tops", Line::Top), (Glyph::Middle, "Align middles", Line::Middle), (Glyph::Bottom, "Align bottoms", Line::Bottom), (Glyph::Down, "Even gaps down", Line::Down)],
+    ];
+    let t = cx.theme;
+    let rows = lines.into_iter().map(|line| {
+        row().gap(4.0).children(line.into_iter().map(|(picture, label, line)| {
+            tool(cx, &format!("align/{label}"), picture, label, "").size(38.0, 30.0).fill(t.control.fade(0.6))
+                .on_press(move |s: &mut State| s.align(line))
+        }))
+    });
+    let act = |key: &str, label: &str, run: fn(&mut State)| button(cx, label).key(key).h(28.0).on_press(run);
+    let kinds: Vec<&str> = SPECS.iter().filter(|k| s.graph.nodes.iter().any(|n| n.kind == k.kind && s.selected.contains(&n.id))).map(|k| k.name).collect();
+    col().child(title(cx, t.accent, &format!("{count} nodes"), Vec::new()))
+        .child(
+            col().px(14.0).pb(18.0).gap(8.0)
+                .child(text(&kinds.join(", ")).font(type_::CAPTION).color(t.faint).wrap())
+                .child(section(cx, "Arrange"))
+                .children(rows)
+                .child(section(cx, "All of them"))
+                .child(row().gap(6.0).child(act("many/copy", "Duplicate", |s| s.duplicate())).child(act("many/off", "Turn off or on", |s| s.turn_off()))
+                    .child(act("many/frame", "Bring into view", |s| s.frame_all(true, true))))
+                .child(row().child(brille_kit::danger(cx, "Delete").key("many/delete").h(28.0).on_press(|s: &mut State| s.delete())).child(spacer())),
+        )
+}

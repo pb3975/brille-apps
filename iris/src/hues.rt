@@ -1,0 +1,46 @@
+//! The colors of nodes and wires.
+
+use super::nodes::{Group, Type};
+use brille::tok::Theme;
+use brille::{Color, rgb};
+
+pub fn solid(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn of_type(t: &Theme, kind: Type) -> Color {
+    match (kind, t.is_dark) {
+        (Type::Color, true) => rgb(0xe9b04a),
+        (Type::Color, false) => rgb(0xc9820c),
+        (Type::Gray, true) => rgb(0xaab5b0),
+        (Type::Gray, false) => rgb(0x76827c),
+        (Type::Number, true) => rgb(0x8f93f6),
+        (Type::Number, false) => rgb(0x5f62d8),
+    }
+}
+
+pub fn of_group(t: &Theme, group: Group) -> Color {
+    match (group, t.is_dark) {
+        (Group::Source, true) => rgb(0x5ba4dc),
+        (Group::Source, false) => rgb(0x2b7cba),
+        (Group::Adjust, true) => rgb(0xdd8263),
+        (Group::Adjust, false) => rgb(0xbf5a38),
+        (Group::Space, true) => rgb(0xa88be0),
+        (Group::Space, false) => rgb(0x7a58bf),
+        (Group::Filter, true) => rgb(0x4fb8ac),
+        (Group::Filter, false) => rgb(0x1f8a7e),
+        (Group::Combine, true) => rgb(0xd678a6),
+        (Group::Combine, false) => rgb(0xb44a7e),
+        (Group::Output, _) => t.accent,
+    }
+}
+
+/// The sheet lies a little deeper than the panels.
+pub fn sheet(t: &Theme) -> Color {
+    if t.is_dark { rgb(0x0e100f) } else { rgb(0xeef1ef) }
+}
+
+/// What a picture lies on.
+pub fn ground(t: &Theme) -> Color {
+    if t.is_dark { rgb(0x0a0b0b) } else { rgb(0xdde2df) }
+}

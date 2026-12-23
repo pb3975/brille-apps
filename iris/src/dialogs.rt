@@ -1,0 +1,188 @@
+//! Questions that have to be answered, and short notes.
+
+use super::controls::segments;
+use super::evaluate::Loaded;
+use super::export::Export;
+use super::graph::Value;
+use super::icons::{Glyph, tool};
+use super::state::{Dialog, FileFor, Next, State};
+use brille::tok::{motion, radius, type_};
+use brille::{Cx, El, Tx, col, el, row, text, text_input};
+use brille_kit::{FilePicker, Tone, button, danger, dialog, file_picker, keys, primary, progress, toast};
+
+pub fn show(s: &State, cx: &Cx) -> Option<El<State>> {
+    match s.dialog.as_ref()? {
+        Dialog::Unsaved(next) => Some(unsaved(s, cx, next.clone())),
+        Dialog::Files(picker, _) => Some(file_picker(cx, "files", picker, find_picker, picked, |s: &mut State| s.dialog = None)),
+        Dialog::Export => Some(export(s, cx)),
+        Dialog::Keys => Some(all_keys(cx)),
+    }
+}
+
+fn find_picker(s: &mut State) -> Option<&mut FilePicker> {
+    match &mut s.dialog {
+        Some(Dialog::Files(picker, _)) => Some(picker),
+        _ => None,
+    }
+}
+
+fn picked(s: &mut State, path: &str, tx: &mut Tx) {
+    let Some(Dialog::Files(_, purpose)) = s.dialog.take() else {
+        return;
+    };
+    match purpose {
+        FileFor::Open => s.go_on(Next::OpenPath(path.to_string()), tx),
+        FileFor::Save(next) => s.save_to(path, tx, next),
+        FileFor::Export => {
+            if let Some(tap) = s.graph.output().map(|n| super::graph::Tap { node: n.id, out: 0 }) {
+                s.export = Some(Export::start(&s.graph, &s.engine.assets, tap, s.export_size(), s.time, path));
+            }
+        }
+        FileFor::Photo { node, param } => {
+            // A file that was tried before is read again.
+            let is_known: Option<&Loaded> = s.engine.assets.photos.get(path);
+            if is_known.is_some() {
+                s.engine.reload(path);
+            }
+            s.set(node, param, Value::Text(path.to_string()));
+            s.history.part();
+        }
+    }
+    tx.focus("sheet");
+}
+
+fn unsaved(s: &State, cx: &Cx, next: Next) -> El<State> {
+    let t = cx.theme;
+    let body = text(&format!("{} has changes that no file has yet.", s.name)).color(t.muted).wrap();
+    let (saved, lost) = (next.clone(), next);
+    let actions = vec![
+        button(cx, "Cancel").key("unsaved/cancel").on_press(|s: &mut State| s.dialog = None),
+        danger(cx, "Don't save").key("unsaved/lose").on_press_tx(move |s: &mut State, tx: &mut Tx| s.go_on(lost.clone(), tx)),
+        primary(cx, "Save").key("unsaved/save").autofocus().on_press_tx(move |s: &mut State, tx: &mut Tx| s.save(tx, Some(saved.clone()))),
+    ];
+    dialog(cx, "unsaved", "Save your changes?", body, actions, |s: &mut State| s.dialog = None)
+}
+
+const SIDES: [usize; 4] = [512, 1024, 2048, 4096];
+
+fn export(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let size = s.export_size();
+    let selected = SIDES.iter().position(|side| *side == s.export_side).unwrap_or(9);
+    let names: Vec<String> = SIDES.iter().map(|s| s.to_string()).collect();
+    let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    let typed = read_side(s.export_field.text());
+    let sides = row().gap(8.0).items_center()
+        .child(segments(cx, "export/side", &names, selected.min(SIDES.len()), |s: &mut State, i| {
+            s.export_side = SIDES[i.min(3)];
+            s.export_field.set(&s.export_side.to_string());
+        }))
+        .child(
+            text_input(&s.export_field).key("export/other").label("Longer side in pixels").w(70.0).h(26.0).px(8.0).py(4.0).radius(radius::SMALL)
+                .fill(t.sunken).border(1.0, if typed.is_none() { t.danger } else { t.border_strong }).font(type_::MONO_SMALL)
+                .on_edit(|s: &mut State| &mut s.export_field)
+                .on_change(|s: &mut State| {
+                    if let Some(side) = read_side(s.export_field.text()) {
+                        s.export_side = side;
+                    }
+                }),
+        );
+    let about = match typed {
+        Some(_) => text(&format!("{} \u{d7} {} pixels, with 8 bits for each color", size.w, size.h)).color(t.muted),
+        None => text("A side has from 16 to 4096 pixels").color(t.danger),
+    };
+    let when = s.has_time().then(|| text(&format!("Taken at {:.2} seconds", s.time)).font(type_::SMALL).color(t.muted));
+    let body = col().gap(12.0).child(col().gap(6.0).child(text("Longer side").font(type_::LABEL)).child(sides)).child(about.font(type_::SMALL)).maybe(when);
+    let actions = vec![
+        button(cx, "Cancel").key("export/cancel").on_press(|s: &mut State| s.dialog = None),
+        primary(cx, "Choose a file\u{2026}").key("export/go").autofocus().disabled(typed.is_none() || s.export.is_some()).on_press(|s: &mut State| {
+            let beside = s.path.as_ref().map(|p| p.trim_end_matches(".iris").to_string()).unwrap_or(s.name.to_lowercase().replace(' ', "-"));
+            s.dialog = Some(Dialog::Files(FilePicker::save(&format!("{beside}.png"), &[".png"]), FileFor::Export));
+        }),
+    ];
+    dialog(cx, "export", "Export a PNG", body, actions, |s: &mut State| s.dialog = None)
+}
+
+fn read_side(text: &str) -> Option<usize> {
+    text.trim().parse::<usize>().ok().filter(|side| (16..=4096).contains(side))
+}
+
+const KEYS: &[(&str, &[(&[&str], &str)])] = &[
+    ("Nodes", &[
+        (&["Space"], "Add a node"),
+        (&["E"], "Show in the preview"),
+        (&["O"], "Turn off or on"),
+        (&["Delete"], "Delete, and join what is around"),
+        (&["Ctrl", "D"], "Duplicate"),
+        (&["Ctrl", "C"], "Copy"),
+        (&["Ctrl", "V"], "Paste at the pointer"),
+        (&["Ctrl", "A"], "Select all"),
+        (&["Arrows"], "Move, with Shift by more"),
+    ]),
+    ("Picture", &[
+        (&["Ctrl", "Z"], "Undo"),
+        (&["Ctrl", "Y"], "Redo"),
+        (&["F"], "All nodes in view"),
+        (&["Shift", "F"], "The selected ones in view"),
+        (&["P"], "Play or pause"),
+        (&["Home"], "Back to the start"),
+        (&["Ctrl", "S"], "Save"),
+        (&["Ctrl", "O"], "Open"),
+        (&["Ctrl", "E"], "Export a PNG"),
+    ]),
+];
+
+fn all_keys(cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let columns = KEYS.iter().map(|(title, lines)| {
+        col().grow(1.0).gap(3.0).child(text(title).font(type_::LABEL).pb(4.0)).children(lines.iter().map(|(names, what)| {
+            row().h(26.0).gap(10.0).items_center().child(text(what).font(type_::SMALL).color(t.muted).grow(1.0)).child(keys(cx, names))
+        }))
+    });
+    let mouse = [
+        ("Drag the sheet, or the middle button", "Move about"),
+        ("Wheel", "Zoom at the pointer"),
+        ("Shift and drag", "Select in a box"),
+        ("Drag a node onto a wire", "Put it in between"),
+        ("Alt while moving", "Don't line up with others"),
+    ];
+    let mouse = mouse.into_iter().map(|(what, does)| {
+        row().h(22.0).gap(10.0).items_center().child(text(what).font(type_::SMALL).grow(1.0)).child(text(does).font(type_::SMALL).color(t.muted))
+    });
+    let panel = col().key("keys").role("dialog").label("Keys").w((cx.width - 32.0).min(620.0)).max_h(cx.height - 32.0).p(22.0).gap(14.0).scroll()
+        .radius(radius::DIALOG).fill(t.raised).border(1.0, t.border).shadow(16.0, 48.0, t.shadow).enter(0.0, 12.0, motion::SNAPPY).modal()
+        .on_dismiss(|s: &mut State| s.dialog = None)
+        .child(row().items_center().child(text("Keys").font(type_::TITLE).grow(1.0)).child(
+            tool(cx, "keys/close", Glyph::Close, "Close", "Esc").autofocus().on_press(|s: &mut State| s.dialog = None),
+        ))
+        .child(row().gap(28.0).children(columns))
+        .child(el().h(1.0).fill(t.border))
+        .child(col().gap(2.0).child(text("Pointer").font(type_::LABEL).pb(4.0)).children(mouse));
+    row().key("keys/scrim").cover().center().fill(t.scrim).enter(0.0, 0.0, motion::QUICK).child(panel)
+}
+
+/// What is said at the bottom of the window.
+pub fn notes(s: &State, cx: &Cx) -> Option<El<State>> {
+    let t = cx.theme;
+    if let Some(export) = &s.export {
+        let stop = button(cx, "Stop").key("export/stop").h(28.0).on_press(|s: &mut State| {
+            if let Some(export) = &s.export {
+                export.stop();
+            }
+        });
+        let bar = col().w(240.0).gap(7.0)
+            .child(text(&format!("Exporting {} \u{d7} {}", export.size.w, export.size.h)).font(type_::LABEL))
+            .child(progress(cx, "export/progress", "Export", export.progress()));
+        let panel = row().key("exporting").role("status").label("Exporting").items_center().gap(16.0).px(16.0).py(11.0).radius(radius::CARD)
+            .fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow).enter(0.0, 16.0, motion::SNAPPY).child(bar).child(stop);
+        return Some(row().inset(Some(0.0), None, Some(0.0), Some(20.0)).justify(brille::Justify::Center).child(panel));
+    }
+    let note = s.note.as_ref()?;
+    let tone = match note.tone {
+        Tone::Neutral => Tone::Neutral,
+        Tone::Success => Tone::Success,
+        Tone::Warning => Tone::Warning,
+        _ => Tone::Danger,
+    };
+    Some(toast(cx, "note", tone, &note.text, None))
+}

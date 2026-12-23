@@ -1,0 +1,345 @@
+//! Where everything on a node is, and the camera that looks at the sheet.
+//!
+//! Lengths on the sheet are points at a zoom of 1.
+
+use super::graph::{End, Graph, Node, Tap};
+use super::nodes::RATIOS;
+use brille::motion::{Spring, Track};
+use brille::{Point, Rect};
+
+pub const WIDE: f32 = 148.0;
+pub const HEAD: f32 = 26.0;
+pub const ROW: f32 = 20.0;
+/// Above the first row of sockets and below the last.
+const PAD: f32 = 5.0;
+/// The room for what a node of numbers gives.
+pub const DIAL: f32 = 46.0;
+pub const SOCKET: f32 = 5.0;
+
+/// The size of the pictures on nodes, for a picture of this shape.
+pub fn thumb(shape: (f32, f32)) -> (f32, f32) {
+    let (w, h) = shape;
+    let height = (WIDE * h / w).min(WIDE);
+    (height * w / h, height)
+}
+
+/// The shape that the output asks for.
+pub fn shape_of(graph: &Graph) -> (f32, f32) {
+    let choice = graph.output().map_or(0, |n| n.value("format").choice());
+    RATIOS.get(choice).copied().unwrap_or((1.0, 1.0))
+}
+
+/// How far down the rows of a node start.
+fn rows_top(node: &Node, shape: (f32, f32)) -> f32 {
+    HEAD + if node.spec().is_picture() { thumb(shape).1 } else { DIAL } + PAD
+}
+
+pub fn height(node: &Node, shape: (f32, f32)) -> f32 {
+    let rows = node.sockets().len().max(node.spec().outputs.len());
+    rows_top(node, shape) + rows as f32 * ROW + PAD
+}
+
+pub fn body(node: &Node, shape: (f32, f32)) -> Rect {
+    Rect::new(node.x, node.y, WIDE, height(node, shape))
+}
+
+/// The box of the picture on a node.
+pub fn window(node: &Node, shape: (f32, f32)) -> Rect {
+    Rect::new(node.x, node.y + HEAD, WIDE, if node.spec().is_picture() { thumb(shape).1 } else { DIAL })
+}
+
+/// The middle of a socket. A slot that has none gives the place of the first.
+pub fn input(node: &Node, slot: usize, shape: (f32, f32)) -> Point {
+    let row = node.sockets().iter().position(|s| *s == slot).unwrap_or(0);
+    Point { x: node.x, y: node.y + rows_top(node, shape) + (row as f32 + 0.5) * ROW }
+}
+
+pub fn output(node: &Node, out: usize, shape: (f32, f32)) -> Point {
+    Point { x: node.x + WIDE, y: node.y + rows_top(node, shape) + (out as f32 + 0.5) * ROW }
+}
+
+/// The four points of the curve of a wire.
+pub fn curve(from: Point, to: Point) -> [Point; 4] {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    // One that goes back needs room to turn, and a short one none.
+    let reach = if dx >= 0.0 { (dx * 0.5).max((dy.abs() * 0.35).min(60.0)) } else { (-dx * 0.6 + 40.0).min(170.0) + (dy.abs() * 0.1).min(40.0) };
+    let reach = reach.max(12.0).min((dx.abs() + dy.abs()).max(12.0));
+    [from, Point { x: from.x + reach, y: from.y }, Point { x: to.x - reach, y: to.y }, to]
+}
+
+pub fn along(curve: &[Point; 4], t: f32) -> Point {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    let [p, q, r, s] = curve;
+    Point { x: a * p.x + b * q.x + c * r.x + d * s.x, y: a * p.y + b * q.y + c * r.y + d * s.y }
+}
+
+/// How far a point is from a wire.
+pub fn distance(curve: &[Point; 4], x: f32, y: f32) -> f32 {
+    let mut least = f32::MAX;
+    let mut before = curve[0];
+    for i in 1..25 {
+        let next = along(curve, i as f32 / 24.0);
+        let (dx, dy) = (next.x - before.x, next.y - before.y);
+        let t = (((x - before.x) * dx + (y - before.y) * dy) / (dx * dx + dy * dy).max(1e-6)).max(0.0).min(1.0);
+        let (px, py) = (before.x + dx * t - x, before.y + dy * t - y);
+        least = least.min((px * px + py * py).sqrt());
+        before = next;
+    }
+    least
+}
+
+/// What is under the pointer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Spot {
+    Input(End),
+    Output(Tap),
+    /// The eye in the header.
+    Eye(u32),
+    Node(u32),
+    /// The wire that ends here.
+    Wire(End),
+    Empty,
+}
+
+/// What is at a place of the sheet. `reach` is how near is near enough.
+pub fn find(graph: &Graph, x: f32, y: f32, reach: f32) -> Spot {
+    let shape = shape_of(graph);
+    let near = |p: Point, reach: f32| (p.x - x).abs() <= reach && (p.y - y).abs() <= reach.min(ROW / 2.0);
+    for node in graph.nodes.iter().rev() {
+        let all = body(node, shape);
+        if !all.grow(reach).contains(x, y) {
+            continue;
+        }
+        for out in 0..node.spec().outputs.len() {
+            if near(output(node, out, shape), reach) {
+                return Spot::Output(Tap { node: node.id, out });
+            }
+        }
+        for slot in node.sockets() {
+            if near(input(node, slot, shape), reach) {
+                return Spot::Input(End { node: node.id, slot });
+            }
+        }
+        if all.contains(x, y) {
+            let is_eye = node.spec().is_picture() && y < node.y + HEAD && x > node.x + WIDE - HEAD;
+            return if is_eye { Spot::Eye(node.id) } else { Spot::Node(node.id) };
+        }
+    }
+    match wire_at(graph, x, y, reach) {
+        Some(end) => Spot::Wire(end),
+        None => Spot::Empty,
+    }
+}
+
+/// The nearest wire that is close enough.
+pub fn wire_at(graph: &Graph, x: f32, y: f32, reach: f32) -> Option<End> {
+    let mut best = None;
+    let mut least = reach;
+    for (end, curve) in wires(graph) {
+        let left = curve[0].x.min(curve[2].x).min(curve[3].x) - reach;
+        let right = curve[0].x.max(curve[1].x).max(curve[3].x) + reach;
+        if x < left || x > right {
+            continue;
+        }
+        let far = distance(&curve, x, y);
+        if far < least {
+            least = far;
+            best = Some(end);
+        }
+    }
+    best
+}
+
+/// Every wire with the place where it ends.
+pub fn wires(graph: &Graph) -> Vec<(End, [Point; 4])> {
+    let shape = shape_of(graph);
+    let mut wires = Vec::new();
+    for node in &graph.nodes {
+        for (slot, tap) in node.wires.iter().enumerate() {
+            if let Some((tap, from)) = tap.and_then(|t| graph.get(t.node).map(|n| (t, n))) {
+                wires.push((End { node: node.id, slot }, curve(output(from, tap.out, shape), input(node, slot, shape))));
+            }
+        }
+    }
+    wires
+}
+
+/// The box around some nodes, or all if there are none.
+pub fn around(graph: &Graph, ids: &[u32]) -> Option<Rect> {
+    let shape = shape_of(graph);
+    let mut all: Option<(f32, f32, f32, f32)> = None;
+    for node in graph.nodes.iter().filter(|n| ids.is_empty() || ids.contains(&n.id)) {
+        let b = body(node, shape);
+        all = Some(match all {
+            Some((l, t, r, d)) => (l.min(b.x), t.min(b.y), r.max(b.right()), d.max(b.bottom())),
+            None => (b.x, b.y, b.right(), b.bottom()),
+        });
+    }
+    all.map(|(l, t, r, b)| Rect::new(l, t, r - l, b - t))
+}
+
+// ---- The camera
+
+const LEAST_ZOOM: f32 = 0.1;
+const MOST_ZOOM: f32 = 4.0;
+const GLIDE: Spring = Spring::new(0.22, 0.0);
+const FLIGHT: Spring = Spring::new(0.5, 0.0);
+
+/// What part of the sheet the window shows.
+#[derive(Clone, Debug)]
+pub struct Camera {
+    /// The place of the sheet in the window's corner.
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+    way: Way,
+}
+
+#[derive(Clone, Debug)]
+enum Way {
+    None,
+    /// Zooming, while a place of the sheet stays at a place of the window. The track is the zoom's logarithm.
+    Zoom { zoom: Track, on: Point, at: Point },
+    /// From one view to another.
+    Fly { share: Track, from: (f32, f32, f32), to: (f32, f32, f32) },
+}
+
+impl Camera {
+    pub fn new() -> Camera {
+        Camera { x: -40.0, y: -40.0, zoom: 1.0, way: Way::None }
+    }
+
+    pub fn to_sheet(&self, x: f32, y: f32) -> Point {
+        Point { x: self.x + x / self.zoom, y: self.y + y / self.zoom }
+    }
+
+    pub fn to_window(&self, p: Point) -> Point {
+        Point { x: (p.x - self.x) * self.zoom, y: (p.y - self.y) * self.zoom }
+    }
+
+    /// Moves what is shown by a distance in the window.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.x -= dx / self.zoom;
+        self.y -= dy / self.zoom;
+        match &mut self.way {
+            Way::Zoom { at, .. } => {
+                at.x += dx;
+                at.y += dy;
+            }
+            _ => self.way = Way::None,
+        }
+    }
+
+    /// Zooms by a factor around a place in the window.
+    pub fn zoom_by(&mut self, factor: f32, x: f32, y: f32) {
+        let mut zoom = match &self.way {
+            Way::Zoom { zoom, .. } => *zoom,
+            _ => Track::at(self.zoom.ln()),
+        };
+        zoom.target = (zoom.target + factor.ln()).max(LEAST_ZOOM.ln()).min(MOST_ZOOM.ln());
+        self.way = Way::Zoom { zoom, on: self.to_sheet(x, y), at: Point { x, y } };
+    }
+
+    /// The view that has a box in its middle, for a window of this size.
+    fn fit(area: Rect, size: (f32, f32), most: f32) -> (f32, f32, f32) {
+        let margin = 48.0;
+        let zoom = ((size.0 - margin * 2.0).max(50.0) / area.w.max(1.0)).min((size.1 - margin * 2.0).max(50.0) / area.h.max(1.0));
+        let zoom = zoom.max(LEAST_ZOOM).min(most);
+        let middle = area.center();
+        (middle.x - size.0 / zoom / 2.0, middle.y - size.1 / zoom / 2.0, zoom)
+    }
+
+    pub fn show(&mut self, area: Rect, size: (f32, f32), is_smooth: bool) {
+        let to = Camera::fit(area, size, 1.25);
+        if is_smooth {
+            let mut share = Track::at(0.0);
+            share.target = 1.0;
+            self.way = Way::Fly { share, from: (self.x, self.y, self.zoom), to };
+        } else {
+            (self.x, self.y, self.zoom) = to;
+            self.way = Way::None;
+        }
+    }
+
+    pub fn is_still(&self) -> bool {
+        matches!(self.way, Way::None)
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        let is_there = match &mut self.way {
+            Way::None => return,
+            Way::Zoom { zoom, on, at } => {
+                zoom.step(GLIDE, dt, 0.0005);
+                self.zoom = zoom.value.exp();
+                self.x = on.x - at.x / self.zoom;
+                self.y = on.y - at.y / self.zoom;
+                zoom.is_still()
+            }
+            Way::Fly { share, from, to } => {
+                share.step(FLIGHT, dt, 0.0005);
+                let t = share.value;
+                self.zoom = (from.2.ln() + (to.2.ln() - from.2.ln()) * t).exp();
+                // The corner goes as the width of the view does, so that both arrive together.
+                let (a, b, now) = (1.0 / from.2, 1.0 / to.2, 1.0 / self.zoom);
+                let t = if (b - a).abs() < 1e-3 * a { t } else { (now - a) / (b - a) };
+                self.x = from.0 + (to.0 - from.0) * t;
+                self.y = from.1 + (to.1 - from.1) * t;
+                share.is_still()
+            }
+        };
+        if is_there {
+            if let Way::Fly { to, .. } = &self.way {
+                (self.x, self.y, self.zoom) = *to;
+            }
+            self.way = Way::None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nodes::Kind;
+    use super::*;
+
+    #[test]
+    fn the_place_under_the_pointer_stays_there() {
+        let mut camera = Camera::new();
+        let before = camera.to_sheet(300.0, 200.0);
+        camera.zoom_by(1.7, 300.0, 200.0);
+        while !camera.is_still() {
+            camera.step(1.0 / 60.0);
+            let now = camera.to_sheet(300.0, 200.0);
+            assert!((now.x - before.x).abs() < 0.01 && (now.y - before.y).abs() < 0.01);
+        }
+        assert!((camera.zoom - 1.7).abs() < 0.01);
+    }
+
+    #[test]
+    fn it_arrives_at_what_it_shows() {
+        let mut camera = Camera::new();
+        camera.show(Rect::new(100.0, 50.0, 800.0, 200.0), (500.0, 400.0), true);
+        while !camera.is_still() {
+            camera.step(0.01);
+        }
+        let middle = camera.to_sheet(250.0, 200.0);
+        assert!((middle.x - 500.0).abs() < 0.1 && (middle.y - 150.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn it_finds_what_is_under_the_pointer() {
+        let mut graph = Graph::new();
+        let (noise, blur) = (graph.add(Kind::Noise, 200.0, 0.0), graph.add(Kind::Blur, 500.0, 0.0));
+        let tap = Tap { node: noise, out: 0 };
+        let end = End { node: blur, slot: 0 };
+        assert!(graph.connect(tap, end).is_ok());
+        let shape = shape_of(&graph);
+        let from = output(graph.get(noise).unwrap(), 0, shape);
+        assert_eq!(find(&graph, from.x + 3.0, from.y, 8.0), Spot::Output(tap));
+        assert_eq!(find(&graph, 500.0, from.y, 8.0), Spot::Input(end));
+        assert_eq!(find(&graph, 260.0, 60.0, 8.0), Spot::Node(noise));
+        assert_eq!(find(&graph, 200.0 + WIDE - 8.0, 8.0, 8.0), Spot::Eye(noise));
+        assert_eq!(find(&graph, (from.x + 500.0) / 2.0, from.y + 2.0, 6.0), Spot::Wire(end));
+        assert_eq!(find(&graph, 400.0, -300.0, 6.0), Spot::Empty);
+    }
+}

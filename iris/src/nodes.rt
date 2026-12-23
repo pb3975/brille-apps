@@ -307,7 +307,7 @@ pub static SPECS: &[Spec] = &[
         outputs: GRAY,
         params: &[
             choice("kind", "Kind", &["Soft", "Ridged", "Puffy"], 0),
-            num("scale", "Scale", 0.5, 64.0, 4.0),
+            num("scale", "Scale", 0.5, 128.0, 4.0),
             whole("detail", "Detail", 1.0, 10.0, 5.0),
             num("rough", "Roughness", 0.0, 1.0, 0.5),
             num("stretch", "Stretch", -4.0, 4.0, 0.0),

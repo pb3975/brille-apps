@@ -1,0 +1,127 @@
+//! Pictures of nodes and of the preview, just as large as the window shows them.
+//!
+//! To stretch a picture while the window is drawn takes long, and to copy one doesn't. So each is made in its size
+//! once, and kept until it changes.
+
+use super::evaluate::Shown;
+use super::image::{Image, Size, Source};
+use super::pack::{self, Frame};
+use super::graph::Stop;
+use super::picker::from_hsv;
+use brille::{Picture, Pixmap};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+struct Kept {
+    image: Arc<Image>,
+    first: usize,
+    w: usize,
+    h: usize,
+    picture: Picture,
+    /// When it was last used.
+    turn: u64,
+}
+
+#[derive(Default)]
+pub struct Pictures {
+    small: HashMap<u32, Kept>,
+    large: Option<(u64, Frame, Picture)>,
+    ramp: Option<(Vec<Stop>, usize, usize, usize, Picture)>,
+    square: Option<(f32, usize, usize, Picture)>,
+    rainbow: Option<(usize, usize, Picture)>,
+    turn: u64,
+}
+
+/// A picture of colors that each place gives, from 0 to 1 along both sides.
+fn filled<F: Fn(f32, f32) -> brille::Color>(w: usize, h: usize, color: F) -> Picture {
+    let (w, h) = (w.max(1), h.max(1));
+    let share = |i: usize, n: usize| i as f32 / (n.max(2) - 1) as f32;
+    let data = (0..w * h).map(|i| color(share(i % w, w), share(i / w, h)).pack()).collect();
+    Picture::new(Pixmap::from_pixels(w, h, data).unwrap_or_else(|| Pixmap::new(1, 1, brille::Color::BLACK)))
+}
+
+impl Pictures {
+    /// Marks the start of a frame. What the one before didn't use is let go.
+    pub fn next(&mut self) {
+        let last = self.turn;
+        self.small.retain(|_, k| k.turn >= last);
+        self.turn += 1;
+    }
+
+    /// The picture on a node, in this many pixels.
+    pub fn small(&mut self, id: u32, source: &Source, w: usize, h: usize) -> Picture {
+        if let Some(kept) = self.small.get_mut(&id) {
+            if kept.w == w && kept.h == h && kept.first == source.first && Arc::ptr_eq(&kept.image, &source.image) {
+                kept.turn = self.turn;
+                return kept.picture.clone();
+            }
+        }
+        let picture = Picture::new(resized(source, w, h));
+        let kept = Kept { image: source.image.clone(), first: source.first, w, h, picture: picture.clone(), turn: self.turn };
+        self.small.insert(id, kept);
+        picture
+    }
+
+    /// The part of the picture that the preview shows.
+    pub fn large(&mut self, shown: &Shown, frame: Frame) -> Picture {
+        if let Some((serial, own, picture)) = &self.large {
+            if *serial == shown.serial && *own == frame {
+                return picture.clone();
+            }
+        }
+        let picture = Picture::new(pack::draw(&shown.source.view(), &frame));
+        self.large = Some((shown.serial, frame, picture.clone()));
+        picture
+    }
+}
+
+impl Pictures {
+    /// The bar of a ramp's colors.
+    pub fn ramp<F: Fn(f32) -> [f32; 3]>(&mut self, stops: &[Stop], way: usize, w: usize, h: usize, color: F) -> Picture {
+        if let Some((own, own_way, ow, oh, picture)) = &self.ramp {
+            if own == stops && (*own_way, *ow, *oh) == (way, w, h) {
+                return picture.clone();
+            }
+        }
+        let line: Vec<brille::Color> = (0..w.max(1))
+            .map(|x| {
+                let [r, g, b] = color(x as f32 / (w.max(2) - 1) as f32).map(|v| (v * 255.0).round().max(0.0).min(255.0) as u8);
+                super::hues::solid(r, g, b)
+            })
+            .collect();
+        let last = line.len() - 1;
+        let picture = filled(w, h, |x, _| line[((x * last as f32).round() as usize).min(last)]);
+        self.ramp = Some((stops.to_vec(), way, w, h, picture.clone()));
+        picture
+    }
+
+    /// Every strength and lightness of a hue.
+    pub fn square(&mut self, hue: f32, w: usize, h: usize) -> Picture {
+        if let Some((own, ow, oh, picture)) = &self.square {
+            if (*own, *ow, *oh) == (hue, w, h) {
+                return picture.clone();
+            }
+        }
+        let picture = filled(w, h, |x, y| from_hsv(hue, x, 1.0 - y));
+        self.square = Some((hue, w, h, picture.clone()));
+        picture
+    }
+
+    pub fn rainbow(&mut self, w: usize, h: usize) -> Picture {
+        if let Some((ow, oh, picture)) = &self.rainbow {
+            if (*ow, *oh) == (w, h) {
+                return picture.clone();
+            }
+        }
+        let picture = filled(w, h, |x, _| from_hsv(x, 1.0, 1.0));
+        self.rainbow = Some((w, h, picture.clone()));
+        picture
+    }
+}
+
+/// All of a picture in another size.
+pub fn resized(source: &Source, w: usize, h: usize) -> brille::Pixmap {
+    let size: Size = source.image.size;
+    let scale = (size.w as f32 / w.max(1) as f32).max(size.h as f32 / h.max(1) as f32);
+    pack::draw(&source.view(), &Frame { w: w.max(1), h: h.max(1), left: 0.0, top: 0.0, scale, is_smooth: true })
+}

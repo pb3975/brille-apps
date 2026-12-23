@@ -1,0 +1,483 @@
+//! Controls for the inspector. They are smaller than the kit's, and a drag of theirs is one step of undo.
+
+use super::graph::Value;
+use super::hues;
+use super::icons::{Glyph, glyph};
+use super::nodes::{Form, Param, Type};
+use super::sheet::short;
+use super::state::{Field, State};
+use brille::tok::{motion, radius, type_};
+use brille::{Align, Cursor, Cx, Drag, El, Key, KeyPress, Phase, Side, TextEdit, Tx, col, el, row, text, text_input};
+use std::rc::Rc;
+
+pub const HIGH: f32 = 24.0;
+pub const LABEL: f32 = 86.0;
+
+/// Sliders that cover many sizes give the small ones more room.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Range {
+    from: f32,
+    to: f32,
+    way: Way,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    Even,
+    Square,
+    Doubling,
+}
+
+impl Range {
+    pub fn of(param: &Param) -> Range {
+        let Form::Number { from, to, start, .. } = param.form else {
+            return Range { from: 0.0, to: 1.0, way: Way::Even };
+        };
+        let way = if from > 0.0 && to / from >= 20.0 {
+            Way::Doubling
+        } else if from == 0.0 && start > 0.0 && start < to * 0.15 {
+            Way::Square
+        } else {
+            Way::Even
+        };
+        Range { from, to, way }
+    }
+
+    /// Where a value is along the slider, from 0 to 1.
+    pub fn share(&self, value: f32) -> f32 {
+        let value = value.max(self.from).min(self.to);
+        let even = (value - self.from) / (self.to - self.from);
+        match self.way {
+            Way::Even => even,
+            Way::Square => even.sqrt(),
+            Way::Doubling => (value / self.from).ln() / (self.to / self.from).ln(),
+        }
+    }
+
+    pub fn value(&self, share: f32) -> f32 {
+        let even = |t: f32| self.from + (self.to - self.from) * t;
+        match self.way {
+            Way::Even => even(share),
+            Way::Square => even(share * share),
+            Way::Doubling => self.from * (self.to / self.from).powf(share),
+        }
+    }
+}
+
+/// Rounds to what a slider can show, so that a file has no long tails of digits.
+fn tidy(value: f32, span: f32) -> f32 {
+    let step = 10.0f32.powf((span / 1000.0).log10().floor()).max(1e-4);
+    let digits = (1.0 / step).round().max(1.0);
+    (value * digits).round() / digits
+}
+
+/// The value after a number of small steps, for keys and for dragging the number itself.
+fn stepped(param: &Param, range: Range, value: f32, steps: f32) -> f32 {
+    let Form::Number { step, .. } = param.form else {
+        return value;
+    };
+    if step >= 1.0 {
+        return param.hold(value + steps);
+    }
+    let span = range.to - range.from;
+    if range.way == Way::Even || value < range.from || value > range.to {
+        return param.hold(tidy(value + steps * span / 200.0, span));
+    }
+    param.hold(tidy(range.value((range.share(value) + steps / 200.0).max(0.0).min(1.0)), span))
+}
+
+/// The name of a setting. If its value isn't the usual one, a click brings that back.
+fn name(cx: &Cx, node: u32, index: usize, param: &Param, is_changed: bool) -> El<State> {
+    let t = cx.theme;
+    let start = Value::first(param);
+    let label = text(param.name).font(type_::CAPTION).truncate();
+    let line = row().w(LABEL).h(HIGH).items_center().color(if is_changed { t.text } else { t.muted }).child(label);
+    if !is_changed {
+        return line;
+    }
+    line.key(&format!("name/{}", param.id)).help("Click to reset").on_press(move |s: &mut State| {
+        s.set(node, index, start.clone());
+        s.history.part();
+    })
+}
+
+/// A line of the inspector: the name of a setting, and what changes it.
+pub fn line(cx: &Cx, node: u32, index: usize, param: &Param, is_changed: bool, control: El<State>) -> El<State> {
+    row().items_center().min_h(HIGH).gap(8.0).child(name(cx, node, index, param, is_changed)).child(control)
+}
+
+pub fn number(s: &State, cx: &Cx, node: u32, index: usize, param: &'static Param) -> El<State> {
+    let t = cx.theme;
+    let Some(own) = s.graph.get(node) else {
+        return el();
+    };
+    let Form::Number { step, unit, start, .. } = param.form else {
+        return el();
+    };
+    let slot = own.spec().inputs.len() + index;
+    let wire = own.wires[slot];
+    let value = s.graph.setting_at(own, index, &s.engine.numbers);
+    let range = Range::of(param);
+    let share = range.share(value);
+    let is_whole = step >= 1.0;
+    let key = format!("set/{}", param.id);
+    let ink = hues::of_type(&t, Type::Number);
+    let bar = if wire.is_some() { ink } else { t.accent };
+
+    let filled = row().inset(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
+        .child(el().h(3.0).w_share(share).radius(1.5).fill(bar.fade(0.9)));
+    let mut carrier = row().inset(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center();
+    if share > 0.0 {
+        carrier = carrier.child(el().grow(share));
+    }
+    if wire.is_none() {
+        carrier = carrier.child(el().size(11.0, 11.0).radius(radius::FULL).fill(t.knob).border(1.0, t.border_strong).shadow(1.0, 2.0, t.shadow));
+    }
+    if share < 1.0 {
+        carrier = carrier.child(el().grow(1.0 - share));
+    }
+    let mut track = row().key(&key).role("slider").label(param.name).value(share).h(HIGH).grow(1.0).items_center().radius(radius::SMALL)
+        .child(el().grow(1.0).h(3.0).radius(1.5).fill(t.border_strong))
+        .child(filled)
+        .child(carrier);
+    if wire.is_none() {
+        track = track.focusable(true).cursor(Cursor::Hand)
+            .on_drag(move |s: &mut State, d: Drag| {
+                if d.phase == Phase::Start {
+                    s.begin();
+                }
+                // The knob has a width, so its middle goes only so far.
+                let raw = range.value(d.x);
+                let value = if is_whole { raw } else { tidy(raw, range.to - range.from) };
+                s.set(node, index, Value::Number(param.hold(value)));
+                if d.phase == Phase::End {
+                    s.finish(&format!("Change {}", param.name.to_lowercase()));
+                }
+            })
+            .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+                let by = match press.key {
+                    Key::Left | Key::Down => -1.0,
+                    Key::Right | Key::Up => 1.0,
+                    Key::PageDown => -10.0,
+                    Key::PageUp => 10.0,
+                    Key::Home => -400.0,
+                    Key::End => 400.0,
+                    _ => return false,
+                };
+                let value = stepped(param, range, value, if press.mods.shift { by * 10.0 } else { by });
+                s.set(node, index, Value::Number(value));
+                true
+            });
+    }
+
+    let field = match &s.field {
+        Some(field) if field.key == key => typing(cx, &format!("{key}/type"), &field.edit, move |s: &mut State, text: &str| {
+            if let Some(value) = read_number(text) {
+                s.set(node, index, Value::Number(param.hold(value)));
+                s.history.part();
+            }
+        }),
+        _ => {
+            let shown = format!("{}{unit}", short(value));
+            let again = key.clone();
+            let mut face = row().key(&format!("{key}/value")).role("spinbutton").label(&format!("{} value", param.name)).w(60.0).h(HIGH - 2.0)
+                .px(6.0).items_center().radius(radius::SMALL)
+                .child(text(&shown).font(type_::MONO_SMALL).color(if wire.is_some() { ink } else { t.text }).grow(1.0).text_align(Align::End));
+            if wire.is_none() {
+                let by_key = key.clone();
+                face = face.fill(t.sunken).hover_fill(t.control).border(1.0, t.border).focusable(true).cursor(Cursor::ResizeX)
+                    .on_drag(move |s: &mut State, d: Drag| match d.phase {
+                        Phase::Start => {
+                            s.drag_from = value;
+                            s.begin();
+                        }
+                        Phase::Move => {
+                            let steps = if is_whole { (d.dx / 8.0).round() } else { d.dx * 0.7 };
+                            let value = stepped(param, range, s.drag_from, steps);
+                            s.set(node, index, Value::Number(value));
+                        }
+                        Phase::End => {
+                            s.finish(&format!("Change {}", param.name.to_lowercase()));
+                            if d.dx.abs() + d.dy.abs() < 3.0 {
+                                s.type_number(&again, value);
+                            }
+                        }
+                    })
+                    .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+                        let by = match press.key {
+                            Key::Down | Key::Left => -1.0,
+                            Key::Up | Key::Right => 1.0,
+                            Key::Enter => {
+                                s.type_number(&by_key, value);
+                                return true;
+                            }
+                            _ => return false,
+                        };
+                        let value = stepped(param, range, value, if press.mods.shift { by * 10.0 } else { by });
+                        s.set(node, index, Value::Number(value));
+                        true
+                    });
+            }
+            face
+        }
+    };
+
+    // The dot gives the setting a socket, or takes it away.
+    let is_open = own.open[index] || wire.is_some();
+    let help = match wire {
+        Some(tap) => format!("Comes from {}. Click to disconnect.", s.graph.get(tap.node).map_or("a wire", |n| n.spec().name)),
+        None if is_open => "Has a socket on the node. Click to hide it.".to_string(),
+        None => "Show as a socket on the node".to_string(),
+    };
+    let dot = row().key(&format!("{key}/socket")).role("button").label(&format!("Socket for {}", param.name)).help(&help)
+        .size(16.0, HIGH).center().radius(radius::SMALL).hover_fill(t.control).fill(t.control.fade(0.0))
+        .on_press(move |s: &mut State| s.toggle_socket(node, index))
+        .child(
+            el().size(8.0, 8.0).radius(radius::FULL)
+                .fill(if wire.is_some() { ink } else { ink.fade(0.0) })
+                .border(1.5, if is_open { ink } else { t.border_strong }),
+        );
+    let is_changed = own.values[index] != Value::Number(start) && wire.is_none();
+    let control = row().grow(1.0).gap(8.0).items_center().child(track).child(field).child(dot);
+    line(cx, node, index, param, is_changed, control)
+}
+
+/// A small field that is open while something is typed. Enter and a click outside take what it has, and Escape
+/// leaves all as it was.
+pub fn typing<F: Fn(&mut State, &str) + Clone + 'static>(cx: &Cx, key: &str, edit: &TextEdit, take: F) -> El<State> {
+    let t = cx.theme;
+    let on_enter = take.clone();
+    let accept = move |s: &mut State, take: &F| {
+        if let Some(field) = s.field.take() {
+            take(s, field.edit.text());
+        }
+    };
+    let (by_enter, by_click) = (accept.clone(), accept);
+    text_input(edit).key(key).w(60.0).h(HIGH - 2.0).px(6.0).py(3.0).radius(radius::SMALL).fill(t.sunken).border(1.5, t.accent)
+        .font(type_::MONO_SMALL).autofocus()
+        .on_edit(|s: &mut State| match &mut s.field {
+            Some(field) => &mut field.edit,
+            None => &mut s.spare,
+        })
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
+            if press.key == Key::Escape {
+                s.field = None;
+                tx.focus("sheet");
+                return true;
+            }
+            false
+        })
+        .on_submit(move |s: &mut State, tx: &mut Tx| {
+            by_enter(s, &on_enter);
+            tx.focus("sheet");
+        })
+        .on_dismiss(move |s: &mut State| by_click(s, &take))
+}
+
+impl State {
+    pub fn type_number(&mut self, key: &str, value: f32) {
+        let mut edit = TextEdit::new(&short(value));
+        edit.select_all();
+        self.field = Some(Field { key: key.to_string(), edit });
+    }
+
+    /// Gives a setting a socket, or takes away its wire or its socket.
+    pub fn toggle_socket(&mut self, node: u32, param: usize) {
+        self.change("Change a socket", None, |s| {
+            if let Some(node) = s.graph.edit(node) {
+                let slot = node.spec().inputs.len() + param;
+                if node.wires[slot].is_some() {
+                    node.wires[slot] = None;
+                } else {
+                    node.open[param] = !node.open[param];
+                }
+            }
+        });
+    }
+}
+
+/// Reads a number, or a small sum such as `1/3` or `2 * (0.5 + 1)`.
+pub fn read_number(text: &str) -> Option<f32> {
+    let text: Vec<char> = text.chars().filter(|c| !c.is_whitespace() && *c != '\u{b0}').take(200).map(|c| if c == ',' { '.' } else { c }).collect();
+    let mut at = 0;
+    let value = sum(&text, &mut at, 0)?;
+    if at == text.len() && value.is_finite() { Some(value) } else { None }
+}
+
+fn sum(text: &[char], at: &mut usize, depth: u32) -> Option<f32> {
+    let mut value = product(text, at, depth)?;
+    while let Some(sign @ ('+' | '-')) = text.get(*at).copied() {
+        *at += 1;
+        let next = product(text, at, depth)?;
+        value = if sign == '+' { value + next } else { value - next };
+    }
+    Some(value)
+}
+
+fn product(text: &[char], at: &mut usize, depth: u32) -> Option<f32> {
+    let mut value = factor(text, at, depth)?;
+    while let Some(sign @ ('*' | '/')) = text.get(*at).copied() {
+        *at += 1;
+        let next = factor(text, at, depth)?;
+        value = if sign == '*' { value * next } else { value / next };
+    }
+    Some(value)
+}
+
+fn factor(text: &[char], at: &mut usize, depth: u32) -> Option<f32> {
+    if depth > 30 {
+        return None;
+    }
+    match text.get(*at)? {
+        '-' => {
+            *at += 1;
+            factor(text, at, depth + 1).map(|v| -v)
+        }
+        '(' => {
+            *at += 1;
+            let value = sum(text, at, depth + 1)?;
+            if text.get(*at) != Some(&')') {
+                return None;
+            }
+            *at += 1;
+            Some(value)
+        }
+        _ => {
+            let start = *at;
+            while text.get(*at).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
+                *at += 1;
+            }
+            text[start..*at].iter().collect::<String>().parse().ok()
+        }
+    }
+}
+
+/// One of a few names, side by side.
+pub fn segments<F: Fn(&mut State, usize) + 'static>(cx: &Cx, key: &str, options: &[&str], selected: usize, set: F) -> El<State> {
+    let t = cx.theme;
+    let set: Rc<dyn Fn(&mut State, usize)> = Rc::new(set);
+    let count = options.len();
+    let mut layer = row().inset(Some(2.0), Some(2.0), Some(2.0), Some(2.0));
+    if selected > 0 {
+        layer = layer.child(el().grow(selected as f32));
+    }
+    layer = layer.child(
+        el().key(&format!("{key}/thumb")).radius(radius::SMALL - 1.0).fill(if t.is_dark { t.control_hover } else { t.surface })
+            .shadow(1.0, 2.0, t.shadow.fade(0.5)).grow(1.0).motion(motion::SNAPPY),
+    );
+    if selected + 1 < count {
+        layer = layer.child(el().grow((count - 1 - selected) as f32));
+    }
+    let by_key = set.clone();
+    let mut group = row().key(key).role("radiogroup").h(HIGH).p(2.0).grow(1.0).radius(radius::SMALL + 1.0).fill(t.control.fade(0.8))
+        .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+            let to = match press.key {
+                Key::Left | Key::Up => (selected + count - 1) % count,
+                Key::Right | Key::Down => (selected + 1) % count,
+                _ => return false,
+            };
+            by_key(s, to);
+            true
+        })
+        .child(layer);
+    for (i, label) in options.iter().enumerate() {
+        let set = set.clone();
+        group = group.child(
+            row().key(&format!("{key}/{i}")).role("radio").label(label).checked(i == selected).center().grow(1.0).radius(radius::SMALL - 1.0)
+                .on_press(move |s: &mut State| set(s, i))
+                .child(text(label).font(type_::CAPTION).color(if i == selected { t.text } else { t.muted })),
+        );
+    }
+    group
+}
+
+/// One of many names, in a list that opens.
+pub fn choose<F: Fn(&mut State, usize) + 'static>(s: &State, cx: &Cx, key: &str, options: &[String], selected: usize, set: F) -> El<State> {
+    let t = cx.theme;
+    let is_open = s.popup.as_deref() == Some(key);
+    let shown = options.get(selected).map_or("", |o| o.as_str());
+    let own = key.to_string();
+    let count = options.len();
+    let set: Rc<dyn Fn(&mut State, usize)> = Rc::new(set);
+    let by_key = set.clone();
+    let face = row().key(key).role("combobox").label(shown).expanded(is_open).h(HIGH).pl(8.0).pr(6.0).gap(6.0).items_center().grow(1.0)
+        .radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border)
+        .on_press(move |s: &mut State| s.popup = if s.popup.as_deref() == Some(&own) { None } else { Some(own.clone()) })
+        .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+            let to = match press.key {
+                Key::Up if selected > 0 => selected - 1,
+                Key::Down if selected + 1 < count => selected + 1,
+                Key::Up | Key::Down => return true,
+                _ => return false,
+            };
+            by_key(s, to);
+            true
+        })
+        .child(text(shown).font(type_::CAPTION).color(t.text).grow(1.0).truncate())
+        .child(row().color(t.muted).child(glyph(Glyph::Chevron, 11.0)));
+    if !is_open {
+        return face;
+    }
+    let mut list = col().key(&format!("{key}/list")).role("listbox").p(4.0).min_w(150.0).max_h(330.0).scroll()
+        .radius(radius::CONTROL + 1.0).fill(t.raised).border(1.0, t.border_strong).shadow(8.0, 24.0, t.shadow)
+        .anchored(key, Side::Below, Align::Stretch, 4.0).enter(0.0, -4.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| s.popup = None);
+    for (i, option) in options.iter().enumerate() {
+        let (set, name) = (set.clone(), key.to_string());
+        let is_on = i == selected;
+        let back = key.to_string();
+        let mut item = row().key(&format!("{key}/{i}")).role("option").label(option).checked(is_on).h(25.0).px(7.0).gap(6.0).items_center()
+            .radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control).press_fill(t.control_press)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.popup = None;
+                set(s, i);
+                tx.focus(&back);
+            })
+            .on_key(move |_: &mut State, press: KeyPress, tx: &mut Tx| {
+                let to = match press.key {
+                    Key::Down => (i + 1) % count,
+                    Key::Up => (i + count - 1) % count,
+                    Key::Home => 0,
+                    Key::End => count - 1,
+                    _ => return false,
+                };
+                tx.focus(&format!("{name}/{to}"));
+                tx.reveal(&format!("{name}/{to}"));
+                true
+            })
+            .child(text(option).font(type_::CAPTION).grow(1.0))
+            .child(row().size(12.0, 12.0).color(t.accent).maybe(is_on.then(|| glyph(Glyph::Check, 12.0))));
+        if is_on {
+            item = item.autofocus();
+        }
+        list = list.child(item);
+    }
+    row().grow(1.0).child(face).child(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nodes::SPECS;
+    use super::*;
+
+    #[test]
+    fn a_slider_gives_back_what_it_shows() {
+        for param in SPECS.iter().flat_map(|s| s.params).filter(|p| p.is_number()) {
+            let range = Range::of(param);
+            for i in 0..11 {
+                let share = i as f32 / 10.0;
+                assert!((range.share(range.value(share)) - share).abs() < 1e-3, "{}", param.id);
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_and_sums_are_read() {
+        let near = |text: &str, value: f32| (read_number(text).expect(text) - value).abs() < 1e-5;
+        assert!(near("0.5", 0.5) && near(" 1/4 ", 0.25) && near("-3+2*(1+1)", 1.0) && near("45\u{b0}", 45.0) && near("0,25", 0.25));
+        for bad in ["", "x", "1/0", "1+", "(1", "1)", "..", "--"] {
+            assert!(read_number(bad).is_none(), "{bad}");
+        }
+        assert!(read_number(&"(".repeat(500)).is_none());
+    }
+}

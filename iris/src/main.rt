@@ -3,20 +3,52 @@
 #![dialect(Rust)]
 
 mod adjust;
+mod bar;
 mod combine;
+mod controls;
+mod dialogs;
 mod evaluate;
+mod export;
 mod file;
 mod filter;
 mod graph;
 mod history;
+mod hues;
+mod icons;
 mod image;
+mod inspector;
 mod make;
 mod nodes;
 mod noise;
 mod pack;
+mod palette;
+mod picker;
+mod pictures;
+mod place;
+mod preview;
+mod samples;
+mod sheet;
 mod space;
+mod start;
+mod state;
 #[cfg(test)]
 mod tests_picture;
+mod view;
 mod work;
 
-fn main() {}
+use brille::{App, Tx};
+use state::{Dialog, Next, State};
+
+fn main() -> u8 {
+    let app = App::new("Iris", (1440.0, 900.0), State::new(), view::view)
+        .min_size(780.0, 540.0)
+        .on_frame(|s: &mut State, dt: f32| s.tick(dt))
+        .on_close(|s: &mut State, _: &mut Tx| {
+            let is_free = !s.is_unsaved();
+            if !is_free {
+                s.dialog = Some(Dialog::Unsaved(Next::Close));
+            }
+            is_free
+        });
+    app.run()
+}

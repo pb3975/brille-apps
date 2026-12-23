@@ -1,0 +1,257 @@
+//! Choosing a color: its hue, how strong and how light it is, or its six digits.
+
+use super::file::{hex, read_hex};
+use super::graph::Value;
+use super::icons::{Glyph, glyph};
+use super::state::{Paint, Picker, State};
+use brille::tok::{motion, radius, type_};
+use brille::{Act, Align, Color, Cursor, Cx, Drag, El, Key, KeyPress, Phase, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, row, text, text_input};
+
+const WIDE: f32 = 226.0;
+const TALL: f32 = 140.0;
+
+pub fn to_hsv(c: Color) -> (f32, f32, f32) {
+    let (r, g, b) = (c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let span = most - least;
+    let h = if span <= 0.0 {
+        0.0
+    } else if most == r {
+        ((g - b) / span).rem_euclid(6.0) / 6.0
+    } else if most == g {
+        ((b - r) / span + 2.0) / 6.0
+    } else {
+        ((r - g) / span + 4.0) / 6.0
+    };
+    (h, if most > 0.0 { span / most } else { 0.0 }, most)
+}
+
+pub fn from_hsv(h: f32, s: f32, v: f32) -> Color {
+    let part = |n: f32| {
+        let k = (n + h * 6.0).rem_euclid(6.0);
+        let level = v - v * s * k.min(4.0 - k).max(0.0).min(1.0);
+        (level * 255.0).round().max(0.0).min(255.0) as u8
+    };
+    super::hues::solid(part(5.0), part(3.0), part(1.0))
+}
+
+impl State {
+    /// The color that is there now.
+    fn painted(&self, paint: Paint) -> Option<Color> {
+        match paint {
+            Paint::Setting { node, param } => self.graph.get(node)?.values.get(param).map(|v| v.color()),
+            Paint::Stop { node, param, stop } => match self.graph.get(node)?.values.get(param)? {
+                Value::Ramp(stops) => stops.get(stop).map(|s| s.color),
+                _ => None,
+            },
+        }
+    }
+
+    fn paint(&mut self, paint: Paint, color: Color) {
+        match paint {
+            Paint::Setting { node, param } => self.set(node, param, Value::Color(color)),
+            Paint::Stop { node, param, stop } => {
+                let value = self.graph.get(node).and_then(|n| n.values.get(param)).cloned();
+                if let Some(Value::Ramp(mut stops)) = value {
+                    if let Some(own) = stops.get_mut(stop) {
+                        own.color = color;
+                    }
+                    self.set(node, param, Value::Ramp(stops));
+                }
+            }
+        }
+    }
+
+    fn open_picker(&mut self, key: &str, paint: Paint) {
+        let color = self.painted(paint).unwrap_or(Color::BLACK);
+        let (h, s, v) = to_hsv(color);
+        self.picker = Some(Picker { paint, h, s, v, hex: TextEdit::new(&hex(color)) });
+        self.popup = Some(key.to_string());
+    }
+
+    /// Changes the picker's color, and with it the setting's.
+    fn pick(&mut self, h: f32, s: f32, v: f32) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        (picker.h, picker.s, picker.v) = (h, s, v);
+        let (color, paint) = (from_hsv(h, s, v), picker.paint);
+        picker.hex = TextEdit::new(&hex(color));
+        self.paint(paint, color);
+    }
+
+    fn pick_color(&mut self, color: Color) {
+        let (h, s, v) = to_hsv(color);
+        let hue = self.picker.as_ref().map_or(h, |p| if s == 0.0 { p.h } else { h });
+        self.pick(hue, s, v);
+        self.history.part();
+    }
+}
+
+/// The colors that the picture already has, each once.
+fn known(s: &State) -> Vec<Color> {
+    let mut all: Vec<Color> = Vec::new();
+    for value in s.graph.nodes.iter().flat_map(|n| &n.values) {
+        let colors: Vec<Color> = match value {
+            Value::Color(color) => vec![*color],
+            Value::Ramp(stops) => stops.iter().map(|s| s.color).collect(),
+            _ => continue,
+        };
+        for color in colors {
+            if !all.contains(&color) && all.len() < 16 {
+                all.push(color);
+            }
+        }
+    }
+    all
+}
+
+/// A color that opens a picker when it is pressed.
+pub fn swatch(s: &State, cx: &Cx, key: &str, paint: Paint, color: Color) -> El<State> {
+    let t = cx.theme;
+    let is_open = s.popup.as_deref() == Some(key) && s.picker.is_some();
+    let own = key.to_string();
+    let face = row().key(key).role("button").label("Color").expanded(is_open).h(24.0).pl(3.0).pr(8.0).gap(8.0).items_center().grow(1.0)
+        .radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border)
+        .on_press(move |s: &mut State| {
+            if s.picker.is_some() {
+                s.picker = None;
+                s.popup = None;
+            } else {
+                s.open_picker(&own, paint);
+            }
+        })
+        .child(el().size(30.0, 18.0).radius(4.0).fill(color).border(1.0, t.text.fade(0.14)))
+        .child(text(&hex(color)).font(type_::MONO_SMALL).color(t.muted).grow(1.0))
+        .child(row().color(t.faint).child(glyph(Glyph::Chevron, 11.0)));
+    match &s.picker {
+        Some(picker) if is_open => row().grow(1.0).child(face).child(panel(s, cx, key, picker)),
+        _ => face,
+    }
+}
+
+fn panel(s: &State, cx: &Cx, key: &str, picker: &Picker) -> El<State> {
+    let t = cx.theme;
+    let (h, sat, v) = (picker.h, picker.s, picker.v);
+    let square = canvas(cx, "pick/square", |p| {
+        let (w, tall, scale) = (p.width, p.height, p.scale());
+        let picture = s.pictures.borrow_mut().square(h, (w * scale).round() as usize, (tall * scale).round() as usize);
+        p.image(&picture, Rect::new(0.0, 0.0, w, tall));
+        p.border(Rect::new(0.0, 0.0, w, tall), 0.0, 1.0, t.text.fade(0.12));
+        let (x, y) = ((sat * w).max(6.0).min(w - 6.0), ((1.0 - v) * tall).max(6.0).min(tall - 6.0));
+        p.circle(x, y, 7.0, Color::BLACK.fade(0.35));
+        p.circle(x, y, 6.0, Color::WHITE);
+        p.circle(x, y, 4.2, from_hsv(h, sat, v));
+    })
+    .size(WIDE - 24.0, TALL).cursor(Cursor::Cross).label("Saturation and value").focusable(true)
+    .on_pointer(move |s: &mut State, e: Pointer, _: &mut Tx| {
+        let (x, y) = ((e.x / (WIDE - 24.0)).max(0.0).min(1.0), (1.0 - e.y / TALL).max(0.0).min(1.0));
+        match e.act {
+            Act::Down => {
+                s.begin();
+                s.pick(h, x, y);
+            }
+            Act::Move => s.pick(h, x, y),
+            Act::Up => s.finish("Change a color"),
+            _ => {}
+        }
+    })
+    .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+        let (dx, dy) = match press.key {
+            Key::Left => (-0.02, 0.0),
+            Key::Right => (0.02, 0.0),
+            Key::Up => (0.0, 0.02),
+            Key::Down => (0.0, -0.02),
+            _ => return false,
+        };
+        s.pick(h, (sat + dx).max(0.0).min(1.0), (v + dy).max(0.0).min(1.0));
+        true
+    });
+    let strip = canvas(cx, "pick/hue", |p| {
+        let (w, tall, scale) = (p.width, p.height, p.scale());
+        let picture = s.pictures.borrow_mut().rainbow((w * scale).round() as usize, (tall * scale).round() as usize);
+        p.image(&picture, Rect::new(0.0, 0.0, w, tall));
+        let x = (h * w).max(5.0).min(w - 5.0);
+        p.snaps = false;
+        p.round(Rect::new(x - 4.0, -1.0, 8.0, tall + 2.0), 3.0, Color::WHITE);
+        p.round(Rect::new(x - 2.5, 0.5, 5.0, tall - 1.0), 2.0, from_hsv(h, 1.0, 1.0));
+    })
+    .size(WIDE - 24.0, 14.0).cursor(Cursor::ResizeX).label("Hue").focusable(true)
+    .on_drag(move |s: &mut State, d: Drag| {
+        if d.phase == Phase::Start {
+            s.begin();
+        }
+        s.pick(d.x.min(0.9999), sat, v);
+        if d.phase == Phase::End {
+            s.finish("Change a color");
+        }
+    })
+    .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
+        let by = match press.key {
+            Key::Left | Key::Down => -1.0 / 72.0,
+            Key::Right | Key::Up => 1.0 / 72.0,
+            _ => return false,
+        };
+        s.pick((h + by).rem_euclid(1.0), sat, v);
+        true
+    });
+    let is_bad = read_hex(picker.hex.text()).is_none();
+    let digits = text_input(&picker.hex).key("pick/hex").label("Hex").w(78.0).h(24.0).px(7.0).py(4.0).radius(radius::SMALL).fill(t.sunken)
+        .border(1.0, if is_bad { t.danger } else { t.border_strong }).font(type_::MONO_SMALL)
+        .on_edit(|s: &mut State| match &mut s.picker {
+            Some(picker) => &mut picker.hex,
+            None => &mut s.spare,
+        })
+        .on_change(|s: &mut State| {
+            let color = s.picker.as_ref().and_then(|p| read_hex(p.hex.text()).map(|c| (p.paint, c)));
+            if let Some((paint, color)) = color {
+                let (h, sat, v) = to_hsv(color);
+                if let Some(picker) = &mut s.picker {
+                    (picker.h, picker.s, picker.v) = (if sat == 0.0 { picker.h } else { h }, sat, v);
+                }
+                s.paint(paint, color);
+            }
+        });
+    let part = |name: &str, value: f32| {
+        col().grow(1.0).items_center().child(text(&format!("{value:.0}")).font(type_::MONO_SMALL).color(t.text)).child(text(name).font(type_::CAPTION).color(t.faint))
+    };
+    let numbers = row().gap(4.0).items_center().child(digits).child(part("H", h * 360.0)).child(part("S", sat * 100.0)).child(part("V", v * 100.0));
+    let colors = known(s).into_iter().enumerate().map(|(i, color)| {
+        row().key(&format!("pick/known/{i}")).role("button").label(&hex(color)).size(19.0, 19.0).radius(4.0).fill(color).border(1.0, t.text.fade(0.16))
+            .on_press(move |s: &mut State| s.pick_color(color))
+    });
+    let mut rows: Vec<El<State>> = Vec::new();
+    let mut line = row().gap(5.0);
+    for (i, color) in colors.enumerate() {
+        if i == 8 {
+            rows.push(std::mem::replace(&mut line, row().gap(5.0)));
+        }
+        line = line.child(color);
+    }
+    rows.push(line);
+    col().key("pick").role("dialog").label("Color").w(WIDE).p(12.0).gap(10.0).radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border_strong)
+        .shadow(10.0, 30.0, t.shadow).anchored(key, Side::Below, Align::End, 6.0).enter(0.0, -4.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| {
+            s.picker = None;
+            s.popup = None;
+        })
+        .child(square).child(strip).child(numbers).children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_come_back_from_hue_and_value() {
+        for r in (0..256).step_by(17) {
+            for g in (0..256).step_by(15) {
+                for b in (0..256).step_by(51) {
+                    let color = super::super::hues::solid(r as u8, g as u8, b as u8);
+                    let (h, s, v) = to_hsv(color);
+                    assert_eq!(from_hsv(h, s, v), color);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,181 @@
+//! The first page: pictures to start from, as cards.
+
+use super::bar::{mark, theme_button};
+use super::evaluate::{Assets, Engine, Wish};
+use super::file;
+use super::graph::{Graph, Tap};
+use super::image::Size;
+use super::pictures::resized;
+use super::place;
+use super::samples;
+use super::state::{Next, State};
+use brille::tok::{motion, radius, type_};
+use brille::{Cx, El, Picture, Rect, Tx, canvas, col, el, row, spacer, text};
+use brille_kit::{button, primary};
+use std::cell::Cell;
+use std::time::Duration;
+
+struct Card {
+    graph: Graph,
+    engine: Engine,
+    picture: Option<(u64, Picture)>,
+    time: f32,
+    is_done: bool,
+}
+
+/// The pictures of the cards, which are computed one after the other.
+pub struct Cards {
+    cards: Vec<Card>,
+    /// The size of a card's picture, in points.
+    size: Cell<(f32, f32)>,
+    made_for: (f32, f32, f32),
+    /// The one under the pointer, which moves.
+    over: Option<usize>,
+}
+
+/// The shape of a card's picture.
+const SHAPE: (f32, f32) = (3.0, 2.0);
+
+impl Cards {
+    pub fn new() -> Cards {
+        Cards { cards: Vec::new(), size: Cell::new((0.0, 0.0)), made_for: (0.0, 0.0, 0.0), over: None }
+    }
+
+    /// Goes on with the pictures, and gives whether more is to come.
+    pub fn tick(&mut self, dt: f32, scale: f32) -> bool {
+        let (w, h) = self.size.get();
+        if w <= 0.0 {
+            return true;
+        }
+        if self.cards.is_empty() {
+            let assets = Assets::new();
+            self.cards = samples::ALL.iter().map(|sample| Card {
+                graph: file::read(sample.text).map(|r| r.0).unwrap_or(Graph::new()),
+                engine: Engine::with(assets.clone()),
+                picture: None,
+                time: 0.0,
+                is_done: false,
+            }).collect();
+        }
+        if self.made_for != (w, h, scale) {
+            self.made_for = (w, h, scale);
+            for card in &mut self.cards {
+                card.is_done = false;
+            }
+        }
+        let start = std::time::Instant::now();
+        let mut goes_on = false;
+        for (i, card) in self.cards.iter_mut().enumerate() {
+            let is_live = self.over == Some(i) && samples::ALL[i].moves;
+            if is_live {
+                card.time += dt;
+            } else if card.is_done {
+                continue;
+            }
+            goes_on = true;
+            if !is_live && start.elapsed() > Duration::from_millis(8) {
+                continue;
+            }
+            let Some(output) = card.graph.output().map(|n| n.id) else {
+                card.is_done = true;
+                continue;
+            };
+            // As large as fills the card, whatever shape it has.
+            let (sw, sh) = place::shape_of(&card.graph);
+            let fill = (w * scale / sw).max(h * scale / sh);
+            let size = Size::new((sw * fill).round().max(1.0) as usize, (sh * fill).round().max(1.0) as usize);
+            let wish = Wish {
+                graph: &card.graph,
+                tap: Tap { node: output, out: 0 },
+                size,
+                small: Size::new(0, 0),
+                time: card.time,
+                limit: Duration::from_millis(7),
+            };
+            let is_late = card.engine.update(&wish);
+            card.is_done = !is_late;
+            if let Some(shown) = card.engine.shown.as_ref() {
+                if card.picture.as_ref().is_none_or(|p| p.0 != shown.serial) {
+                    card.picture = Some((shown.serial, Picture::new(resized(&shown.source, size.w, size.h))));
+                }
+            }
+        }
+        goes_on
+    }
+}
+
+pub fn start(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let gap = 18.0;
+    let room = (cx.width - 64.0).min(1240.0);
+    let columns = ((room + gap) / (250.0 + gap)).floor().max(2.0).min(4.0);
+    let wide = ((room - gap * (columns - 1.0)) / columns).floor();
+    let high = (wide * SHAPE.1 / SHAPE.0).round();
+    s.cards.size.set((wide, high));
+    s.scale.set(cx.scale);
+    let mut rows: Vec<El<State>> = Vec::new();
+    let mut line = row().gap(gap);
+    for (i, sample) in samples::ALL.iter().enumerate() {
+        if i > 0 && i % columns as usize == 0 {
+            rows.push(std::mem::replace(&mut line, row().gap(gap)));
+        }
+        line = line.child(card(s, cx, i, sample, wide, high));
+    }
+    rows.push(line);
+    let head = row().h(56.0).items_center().gap(12.0)
+        .child(mark(34.0))
+        .child(col().child(text("Iris").font(type_::TITLE)).child(text("Pictures made by wiring nodes together").font(type_::SMALL).color(t.muted)))
+        .child(spacer())
+        .child(theme_button(cx))
+        .child(button(cx, "Open\u{2026}").key("start/open").on_press_tx(|s: &mut State, tx: &mut Tx| s.go(Next::Open, tx)))
+        .child(primary(cx, "New picture").key("start/new").on_press_tx(|s: &mut State, tx: &mut Tx| s.go(Next::New, tx)));
+    col().key("start").full().fill(t.bg).scroll().items_center()
+        .child(
+            col().w(room).pt(28.0).pb(40.0).gap(22.0).child(head)
+                .child(text("Start from a picture, and take it apart").font(type_::HEADING).color(t.text))
+                .child(col().gap(gap).children(rows)),
+        )
+}
+
+fn card(s: &State, cx: &Cx, i: usize, sample: &samples::Sample, wide: f32, high: f32) -> El<State> {
+    let t = cx.theme;
+    let card = s.cards.cards.get(i);
+    let is_over = s.cards.over == Some(i);
+    let picture = canvas(cx, &format!("card/{i}/picture"), |p| {
+        let Some((_, picture)) = card.and_then(|c| c.picture.as_ref()) else {
+            p.rect(Rect::new(0.0, 0.0, p.width, p.height), t.sunken);
+            return;
+        };
+        let (w, h) = (picture.size().0 as f32 / cx.scale, picture.size().1 as f32 / cx.scale);
+        let one = |v: f32| (v * cx.scale).round() / cx.scale;
+        p.image(picture, Rect::new(one((p.width - w) / 2.0), one((p.height - h) / 2.0), w, h));
+    })
+    .size(wide - 2.0, high);
+    let plays = sample.moves.then(|| {
+        row().absolute(10.0, 10.0).h(20.0).px(7.0).gap(5.0).items_center().radius(radius::SMALL).fill(brille::Color::BLACK.fade(0.5))
+            .color(brille::Color::WHITE)
+            .child(super::icons::glyph(super::icons::Glyph::Play, 9.0))
+            .child(text("Moves").font(type_::CAPTION))
+    });
+    col().key(&format!("card/{i}")).role("button").label(sample.name).w(wide).radius(radius::CARD).clip().fill(t.surface)
+        .border(1.0, if is_over { t.border_strong } else { t.border })
+        .shadow(if is_over { 10.0 } else { 2.0 }, if is_over { 28.0 } else { 8.0 }, t.shadow.fade(if is_over { 0.9 } else { 0.4 }))
+        .motion(motion::QUICK)
+        .on_hover(move |s: &mut State, is_in: bool| {
+            if is_in {
+                s.cards.over = Some(i);
+            } else if s.cards.over == Some(i) {
+                s.cards.over = None;
+            }
+        })
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.go(Next::Sample(i), tx);
+            tx.focus("sheet");
+        })
+        .child(el().p(1.0).child(picture).maybe(plays))
+        .child(
+            col().px(14.0).py(11.0).gap(1.0)
+                .child(text(sample.name).font(type_::LABEL))
+                .child(text(sample.about).font(type_::CAPTION).color(t.muted).truncate()),
+        )
+}

@@ -1,0 +1,93 @@
+//! The bar at the top.
+
+use super::icons::{Glyph, tool};
+use super::state::{Dialog, Next, State};
+use brille::tok::{radius, type_};
+use brille::{Color, Cx, El, Fill, Tx, el, row, spacer, text};
+
+pub const HIGH: f32 = 44.0;
+
+/// The mark of the app: an iris.
+pub fn mark(size: f32) -> El<State> {
+    let ring = |share: f32, a: u32, b: u32| {
+        let own = size * share;
+        el().size(own, own).radius(own).gradient(Fill::Down(brille::rgb(a), brille::rgb(b)))
+            .absolute((size - own) / 2.0, (size - own) / 2.0)
+    };
+    el().size(size, size)
+        .child(ring(1.0, 0x5ba4dc, 0x7d5fd3))
+        .child(ring(0.72, 0xe9b04a, 0xdd6f63))
+        .child(ring(0.4, 0x15181b, 0x15181b))
+        .child(el().size(size * 0.13, size * 0.13).radius(size).fill(Color::WHITE.fade(0.9)).absolute(size * 0.52, size * 0.34))
+}
+
+fn act(button: El<State>, run: fn(&mut State, &mut Tx)) -> El<State> {
+    button.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        run(s, tx);
+        // So that Space opens the palette, and doesn't press the button again.
+        tx.focus("sheet");
+    })
+}
+
+fn rule(cx: &Cx) -> El<State> {
+    row().px(5.0).items_center().child(el().size(1.0, 18.0).fill(cx.theme.border_strong.fade(0.7)))
+}
+
+pub fn bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let undo = s.history.undoes().map_or("Undo".to_string(), |name| format!("Undo: {}", name.to_lowercase()));
+    let redo = s.history.redoes().map_or("Redo".to_string(), |name| format!("Redo: {}", name.to_lowercase()));
+    let has_time = s.has_time();
+    let left = row().gap(2.0).items_center()
+        .child(
+            row().key("bar/home").role("button").label("All pictures").help("All pictures").size(34.0, 32.0).center().radius(radius::CONTROL)
+                .fill(t.control.fade(0.0)).hover_fill(t.control).on_press_tx(|s: &mut State, tx: &mut Tx| s.go(Next::Start, tx)).child(mark(20.0)),
+        )
+        .child(rule(cx))
+        .child(tool(cx, "bar/new", Glyph::New, "New picture", "Ctrl+N").on_press_tx(|s: &mut State, tx: &mut Tx| s.go(Next::New, tx)))
+        .child(tool(cx, "bar/open", Glyph::Open, "Open", "Ctrl+O").on_press_tx(|s: &mut State, tx: &mut Tx| s.go(Next::Open, tx)))
+        .child(tool(cx, "bar/save", Glyph::Save, "Save", "Ctrl+S").on_press_tx(|s: &mut State, tx: &mut Tx| s.save(tx, None)))
+        .child(rule(cx))
+        .child(act(tool(cx, "bar/undo", Glyph::Undo, &undo, "Ctrl+Z").disabled(s.history.undoes().is_none()), |s, _| s.undo()))
+        .child(act(tool(cx, "bar/redo", Glyph::Redo, &redo, "Ctrl+Y").disabled(s.history.redoes().is_none()), |s, _| s.redo()))
+        .child(rule(cx))
+        .child(tool(cx, "bar/add", Glyph::Plus, "Add a node", "Space").on_press(|s: &mut State| {
+            s.pointer = None;
+            s.open_palette_here();
+        }))
+        .child(act(tool(cx, "bar/frame", Glyph::Frame, "Bring all nodes into view", "F"), |s, _| s.frame_all(false, true)));
+    let name = row().gap(7.0).items_center()
+        .child(text(&s.name).font(type_::LABEL).truncate())
+        .maybe(s.is_unsaved().then(|| el().key("bar/unsaved").label("Not saved").help("There are changes that aren't saved").size(7.0, 7.0).radius(radius::FULL).fill(t.warning)));
+    let clock = text(&format!("{:5.2} s", s.time)).font(type_::MONO_SMALL).color(if s.is_playing { t.text } else { t.faint }).w(58.0);
+    let time = row().gap(2.0).items_center().when(!has_time, |e| e.opacity(0.4))
+        .child(clock)
+        .child(act(tool(cx, "bar/rewind", Glyph::Rewind, "Back to the start", "Home"), |s, _| s.time = 0.0))
+        .child(act(
+            tool(cx, "bar/play", if s.is_playing { Glyph::Pause } else { Glyph::Play }, if s.is_playing { "Pause" } else { "Play" }, "P")
+                .color(if s.is_playing { t.accent } else { t.muted }),
+            |s, _| s.play(),
+        ));
+    let export = row().key("bar/export").role("button").label("Export").help("Export a PNG  Ctrl+E").h(28.0).px(11.0).gap(7.0).center().radius(radius::SMALL + 1.0)
+        .fill(t.accent).hover_fill(t.accent_hover).press_fill(t.accent_press).color(t.on_accent)
+        .on_press(|s: &mut State| s.dialog = Some(Dialog::Export))
+        .child(super::icons::glyph(Glyph::Export, 14.0))
+        .child(text("Export").font(type_::LABEL));
+    let right = row().gap(4.0).items_center()
+        .child(time)
+        .child(rule(cx))
+        .child(tool(cx, "bar/keys", Glyph::Keys, "All keys", "F1").on_press(|s: &mut State| s.dialog = Some(Dialog::Keys)))
+        .child(theme_button(cx))
+        .child(export);
+    let is_wide = cx.width >= 860.0;
+    row().h(HIGH).pl(6.0).pr(8.0).items_center().fill(t.surface)
+        .child(row().when(is_wide, |e| e.grow(1.0)).child(left).child(spacer()))
+        .child(row().when(!is_wide, |e| e.grow(1.0)).center().px(10.0).shrink().child(name))
+        .child(row().when(is_wide, |e| e.grow(1.0)).child(spacer()).child(right))
+}
+
+pub fn theme_button(cx: &Cx) -> El<State> {
+    let is_dark = cx.theme.is_dark;
+    tool(cx, "bar/theme", if is_dark { Glyph::Sun } else { Glyph::Moon }, if is_dark { "Light colors" } else { "Dark colors" }, "")
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.set_dark(!is_dark))
+}

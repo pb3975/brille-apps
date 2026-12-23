@@ -1,0 +1,272 @@
+//! Finding a node by name, right where it is wanted. And the menu for nodes.
+
+use super::evaluate::{Assets, whole};
+use super::graph::{End, Graph, Stop, Tap, Value};
+use super::hues;
+use super::icons::{Glyph, glyph};
+use super::image::Size;
+use super::nodes::{Form, GROUPS, Gives, Kind, SPECS, Spec};
+use super::pack;
+use super::state::{Palette, Purpose, State, search};
+use brille::tok::{motion, radius, type_};
+use brille::{Align, Cx, El, Key, KeyPress, Picture, Rect, Tx, canvas, col, el, row, text, text_input};
+use std::collections::HashMap;
+
+const WIDE: f32 = 310.0;
+const LINE: f32 = 32.0;
+const GLIMPSE: f32 = 24.0;
+
+/// A tiny picture of what each node makes, or makes of a sample.
+pub fn glimpses(assets: &Assets, scale: f32) -> HashMap<Kind, Picture> {
+    let side = (GLIMPSE * scale).round().max(1.0) as usize;
+    let mut all = HashMap::new();
+    for spec in SPECS.iter().filter(|s| s.is_picture() && s.kind != Kind::Output) {
+        let mut graph = Graph::new();
+        let set = |graph: &mut Graph, node: u32, id: &str, value: Value| {
+            if let Some(node) = graph.edit(node) {
+                if let Some(param) = node.spec().param(id) {
+                    node.values[param] = value;
+                }
+            }
+        };
+        let node = graph.add(spec.kind, 0.0, 0.0);
+        if !spec.inputs.is_empty() {
+            // A ball of light on a dark ground, or in color for what changes colors.
+            let shape = graph.add(Kind::Shape, 0.0, 0.0);
+            set(&mut graph, shape, "kind", Value::Choice(3));
+            set(&mut graph, shape, "size", Value::Number(0.86));
+            let ramp = graph.add(Kind::Ramp, 0.0, 0.0);
+            let stop = |at: f32, color: u32| Stop { at, color: brille::rgb(color) };
+            set(&mut graph, ramp, "colors", Value::Ramp(vec![stop(0.0, 0x1b2c4a), stop(0.42, 0x3c6f9c), stop(0.56, 0xf0b45c), stop(1.0, 0xfff2d0)]));
+            let _ = graph.connect(Tap { node: shape, out: 1 }, End { node: ramp, slot: 0 });
+            let is_gray = spec.outputs.iter().any(|o| o.gives == Gives::Gray) && spec.kind != Kind::Split;
+            let source = if is_gray || spec.kind == Kind::Ramp { shape } else { ramp };
+            let _ = graph.connect(Tap { node: source, out: 0 }, End { node, slot: 0 });
+            if spec.inputs.len() > 1 {
+                let waves = graph.add(Kind::Waves, 0.0, 0.0);
+                set(&mut graph, waves, "count", Value::Number(3.0));
+                set(&mut graph, waves, "angle", Value::Number(45.0));
+                let _ = graph.connect(Tap { node: waves, out: 0 }, End { node, slot: 1 });
+                if spec.kind == Kind::Join {
+                    let _ = graph.connect(Tap { node: shape, out: 1 }, End { node, slot: 2 });
+                }
+            }
+        }
+        // What is fine at the size of a window can't be seen in a few pixels.
+        for (id, value) in [("scale", 3.0), ("radius", 0.2), ("amount", 0.8), ("count", 5.0), ("strength", 1.4), ("depth", 0.6), ("angle", 35.0), ("turns", 0.6)] {
+            let has = spec.param(id).is_some_and(|p| matches!(spec.params[p].form, Form::Number { .. }));
+            let fits = match spec.kind {
+                Kind::Transform => id == "angle",
+                Kind::Warp => id == "amount",
+                Kind::Relief | Kind::Hue | Kind::Shape | Kind::Invert | Kind::Blend | Kind::Mask | Kind::Twirl | Kind::Sphere => false,
+                Kind::Pixelate => id == "count",
+                _ => true,
+            };
+            if has && fits {
+                let value = if spec.kind == Kind::Warp { 0.25 } else { value };
+                set(&mut graph, node, id, Value::Number(value));
+            }
+        }
+        match spec.kind {
+            Kind::Text => {
+                set(&mut graph, node, "text", Value::Text("Aa".to_string()));
+                set(&mut graph, node, "size", Value::Number(0.5));
+            }
+            Kind::Hue => set(&mut graph, node, "hue", Value::Number(150.0)),
+            Kind::Pixelate => set(&mut graph, node, "count", Value::Number(7.0)),
+            Kind::Twirl => set(&mut graph, node, "turns", Value::Number(0.4)),
+            Kind::Blend => set(&mut graph, node, "mode", Value::Choice(4)),
+            Kind::Posterize => set(&mut graph, node, "steps", Value::Number(3.0)),
+            Kind::Shape => set(&mut graph, node, "kind", Value::Choice(3)),
+            Kind::Relief => set(&mut graph, node, "depth", Value::Number(0.3)),
+            _ => {}
+        }
+        // Finer than it is shown, so that thin lines are soft.
+        let size = Size::new(side * 2, side * 2);
+        let source = whole(&graph, assets, Tap { node, out: 0 }, size, 0.0, |_| true);
+        if let Some(source) = source {
+            let frame = pack::Frame { w: side, h: side, left: 0.0, top: 0.0, scale: 2.0, is_smooth: true };
+            all.insert(spec.kind, Picture::new(pack::draw(&source.view(), &frame)));
+        }
+    }
+    all
+}
+
+pub fn palette(s: &State, cx: &Cx, palette: &Palette) -> El<State> {
+    let t = cx.theme;
+    let found = search(&s.graph, palette.purpose, palette.search.text());
+    let count = found.len();
+    let picked = palette.picked.min(count.max(1) - 1);
+    let chosen = found.get(picked).map(|s| s.kind);
+    let high = (cx.height - 40.0).min(430.0);
+    let x = palette.x.min(cx.width - WIDE - 12.0).max(8.0);
+    let y = palette.y.min(cx.height - high - 12.0).max(8.0);
+
+    let mut rows: Vec<El<State>> = Vec::new();
+    let is_all = palette.search.text().trim().is_empty();
+    let line = |i: usize, spec: &'static Spec| {
+        let kind = spec.kind;
+        let is_on = i == picked;
+        let picture = s.glimpses.get(&kind).cloned();
+        let hue = hues::of_group(&t, spec.group);
+        let sample = canvas(cx, &format!("glimpse/{}", spec.id), |p| {
+            let area = Rect::new(0.0, 0.0, GLIMPSE, GLIMPSE);
+            match &picture {
+                Some(picture) => p.image(picture, area),
+                None => {
+                    p.rect(area, t.sunken);
+                    p.text_in(type_::MONO_SMALL, if kind == Kind::Time { "t" } else { "+" }, area, Align::Center, hue);
+                }
+            }
+        })
+        .size(GLIMPSE, GLIMPSE);
+        row().key(&format!("add/{}", spec.id)).role("option").label(spec.name).checked(is_on).h(LINE).px(6.0).gap(10.0).items_center()
+            .radius(radius::SMALL + 1.0).fill(if is_on { t.control } else { t.control.fade(0.0) }).press_fill(t.control_press)
+            .on_hover(move |s: &mut State, is_in: bool| {
+                if let (true, Some(palette)) = (is_in, &mut s.palette) {
+                    palette.picked = i;
+                }
+            })
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.add(kind);
+                tx.focus("sheet");
+            })
+            .child(sample)
+            .child(text(spec.name).font(type_::LABEL).color(t.text))
+            .child(text(if is_all { "" } else { spec.about }).font(type_::CAPTION).color(t.faint).truncate().grow(1.0))
+            .child(el().size(7.0, 7.0).radius(2.5).fill(hue))
+    };
+    if is_all {
+        // In groups, in the order that the keys go through them.
+        let mut i = 0;
+        for group in GROUPS {
+            let own: Vec<&'static Spec> = found.iter().copied().filter(|s| s.group == group).collect();
+            if own.is_empty() {
+                continue;
+            }
+            rows.push(row().h(24.0).px(6.0).items_center().child(text(group.name()).font(type_::CAPTION).color(t.faint)));
+            for spec in own {
+                rows.push(line(i, spec));
+                i += 1;
+            }
+        }
+    } else {
+        rows.extend(found.iter().enumerate().map(|(i, spec)| line(i, spec)));
+    }
+    if count == 0 {
+        rows.push(row().h(48.0).center().child(text("No node is called that").font(type_::SMALL).color(t.muted)));
+    }
+    let hint = match palette.purpose {
+        Purpose::Add => "Add a node",
+        Purpose::After(_) => "Add a node after the selected one",
+        Purpose::From(_) => "Add a node that takes this",
+        Purpose::To(_) => "Add a node that gives this",
+        Purpose::Into(_) => "Put a node into this wire",
+    };
+    let keys: Vec<Kind> = found.iter().map(|s| s.kind).collect();
+    let field = row().h(42.0).px(12.0).gap(9.0).items_center().border(0.0, t.border)
+        .child(row().color(t.muted).child(glyph(Glyph::Search, 15.0)))
+        .child(
+            text_input(&palette.search).key("palette/search").label("Search nodes").placeholder(hint).grow(1.0).h(24.0).py(2.0).autofocus()
+                .on_edit(|s: &mut State| match &mut s.palette {
+                    Some(palette) => &mut palette.search,
+                    None => &mut s.spare,
+                })
+                .on_change(|s: &mut State| {
+                    if let Some(palette) = &mut s.palette {
+                        palette.picked = 0;
+                    }
+                })
+                .on_submit(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(kind) = chosen {
+                        s.add(kind);
+                        tx.focus("sheet");
+                    }
+                }),
+        );
+    col().key("palette").role("dialog").label("Add a node").absolute(x, y).w(WIDE).max_h(high).radius(radius::CARD - 2.0).fill(t.raised)
+        .border(1.0, t.border_strong).shadow(14.0, 40.0, t.shadow).enter(0.0, -6.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| s.palette = None)
+        .on_key(move |s: &mut State, press: KeyPress, tx: &mut Tx| {
+            let to = match press.key {
+                Key::Down => (picked + 1) % count.max(1),
+                Key::Up => (picked + count.max(1) - 1) % count.max(1),
+                Key::PageDown => (picked + 8).min(count.max(1) - 1),
+                Key::PageUp => picked.saturating_sub(8),
+                _ => return false,
+            };
+            if let Some(palette) = &mut s.palette {
+                palette.picked = to;
+            }
+            if let Some(kind) = keys.get(to) {
+                tx.reveal(&format!("add/{}", super::nodes::spec(*kind).id));
+            }
+            true
+        })
+        .child(field)
+        .child(el().h(1.0).fill(t.border))
+        .child(col().key("palette/list").p(6.0).shrink().scroll().children(rows))
+}
+
+/// The menu of the selected nodes.
+pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
+    let t = cx.theme;
+    let only = s.only();
+    let is_output = only.is_some_and(|n| n.kind == Kind::Output);
+    let can_show = only.is_some_and(|n| n.spec().is_picture());
+    let is_off = !s.selected.is_empty() && s.selected.iter().all(|id| s.graph.get(*id).is_none_or(|n| n.is_off));
+    type Run = fn(&mut State, &mut Tx);
+    let mut items: Vec<(&str, &str, bool, Run)> = Vec::new();
+    items.push(("Show in the preview", "E", can_show, |s, _| {
+        if let Some(id) = s.only().map(|n| n.id) {
+            s.show(id);
+        }
+    }));
+    items.push((if is_off { "Turn on" } else { "Turn off" }, "O", !is_output, |s, _| s.turn_off()));
+    items.push(("Bring into view", "Shift+F", true, |s, _| s.frame_all(true, true)));
+    items.push(("", "", true, |_, _| {}));
+    items.push(("Copy", "Ctrl+C", !is_output, |s, tx| s.copy(tx)));
+    items.push(("Duplicate", "Ctrl+D", !is_output, |s, _| s.duplicate()));
+    items.push(("Reset all settings", "", only.is_some(), |s, _| s.reset()));
+    items.push(("", "", true, |_, _| {}));
+    items.push(("Delete", "Del", !is_output, |s, _| s.delete()));
+    let high = items.iter().map(|i| if i.0.is_empty() { 9.0 } else { 28.0 }).sum::<f32>() + 10.0;
+    let wide = 220.0;
+    let (x, y) = (at.x.min(cx.width - wide - 8.0).max(4.0), at.y.min(cx.height - high - 8.0).max(4.0));
+    let names: Vec<String> = items.iter().filter(|i| !i.0.is_empty() && i.2).map(|i| format!("menu/{}", i.0)).collect();
+    let first = names.first().cloned();
+    let rows = items.into_iter().map(|(name, keys, is_on, run)| {
+        if name.is_empty() {
+            return col().h(9.0).justify(brille::Justify::Center).child(el().h(1.0).fill(t.border));
+        }
+        let key = format!("menu/{name}");
+        let line = row().key(&key).role("menuitem").label(name).h(28.0).px(9.0).gap(10.0).items_center().radius(radius::SMALL)
+            .fill(t.control.fade(0.0)).hover_fill(t.control).press_fill(t.control_press).disabled(!is_on)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.menu = None;
+                run(s, tx);
+                tx.focus("sheet");
+            })
+            .on_key({
+                let (names, own) = (names.clone(), key.clone());
+                move |_: &mut State, press: KeyPress, tx: &mut Tx| {
+                    let at = names.iter().position(|n| *n == own).unwrap_or(0);
+                    let to = match press.key {
+                        Key::Down => at + 1,
+                        Key::Up => at + names.len() - 1,
+                        _ => return false,
+                    };
+                    tx.focus(&names[to % names.len()]);
+                    true
+                }
+            })
+            .child(text(name).font(type_::SMALL).grow(1.0))
+            .child(text(keys).font(type_::CAPTION).color(t.faint));
+        if first.as_deref() == Some(&key) { line.autofocus() } else { line }
+    });
+    let rows: Vec<El<State>> = rows.collect();
+    col().key("menu").role("menu").absolute(x, y).w(wide).p(5.0).radius(radius::CONTROL + 1.0).fill(t.raised).border(1.0, t.border_strong)
+        .shadow(10.0, 30.0, t.shadow).enter(0.0, -4.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| s.menu = None)
+        .children(rows)
+}

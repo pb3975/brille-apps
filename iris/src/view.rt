@@ -1,0 +1,135 @@
+//! How the parts lie in the window, and the keys that work everywhere.
+
+use super::bar;
+use super::dialogs;
+use super::inspector::inspector;
+use super::palette;
+use super::preview::preview;
+use super::sheet::sheet;
+use super::start::start;
+use super::state::{Dialog, Next, State};
+use brille::{Cursor, Cx, Drag, El, Key, KeyPress, Phase, Tx, col, el, row};
+
+/// The least that each part can be.
+const LEAST_SIDE: f32 = 280.0;
+const LEAST_SHEET: f32 = 360.0;
+
+pub fn view(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    s.pictures.borrow_mut().next();
+    let root = col().key("root").full().fill(t.bg).on_key(key).on_paste(|s: &mut State, text: &str, _: &mut Tx| {
+        if s.is_started && s.dialog.is_none() && s.palette.is_none() {
+            s.paste(text);
+        }
+    });
+    let page = if s.is_started { studio(s, cx) } else { start(s, cx) };
+    root.child(page)
+        .maybe(s.palette.as_ref().map(|p| palette::palette(s, cx, p)))
+        .maybe(s.menu.map(|m| palette::menu(s, cx, m)))
+        .maybe(dialogs::notes(s, cx))
+        .maybe(dialogs::show(s, cx))
+}
+
+fn studio(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let side = s.side.min(cx.width - LEAST_SHEET).max(LEAST_SIDE);
+    let high = cx.height - bar::HIGH - 1.0;
+    let top = (high * s.share).max(150.0).min(high - 150.0).round();
+    s.sheet_corner.set((0.0, bar::HIGH + 1.0));
+    let across = el().key("split/side").w(5.0).cursor(Cursor::ResizeX).label("Width of the side")
+        .on_drag(move |s: &mut State, d: Drag| {
+            if d.phase == Phase::Start {
+                s.drag_side = side;
+            }
+            s.side = s.drag_side - d.dx;
+            s.hold_look();
+        })
+        .child(el().w(1.0).h_full().fill(t.border));
+    let down = el().key("split/preview").h(5.0).cursor(Cursor::ResizeY).label("Height of the preview")
+        .on_drag(move |s: &mut State, d: Drag| {
+            if d.phase == Phase::Start {
+                s.drag_side = top;
+            }
+            s.share = ((s.drag_side + d.dy) / high).max(0.1).min(0.9);
+            s.hold_look();
+        })
+        .child(el().h(1.0).w_full().fill(t.border));
+    col().full()
+        .child(bar::bar(s, cx))
+        .child(el().h(1.0).fill(t.border))
+        .child(
+            row().grow(1.0)
+                .child(col().grow(1.0).child(sheet(s, cx)))
+                .child(
+                    row().w(side).fill(t.surface).child(across.fill(t.surface))
+                        .child(col().grow(1.0).child(col().h(top).child(preview(s, cx))).child(down).child(inspector(s, cx))),
+                ),
+        )
+}
+
+fn key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
+    if s.dialog.is_some() || s.palette.is_some() || s.menu.is_some() {
+        return false;
+    }
+    let (ctrl, shift, alt) = (press.mods.ctrl, press.mods.shift, press.mods.alt);
+    if ctrl && !alt {
+        let Key::Char(c) = press.key else {
+            return false;
+        };
+        match (c.to_ascii_lowercase(), s.is_started) {
+            ('n', _) => s.go(Next::New, tx),
+            ('o', _) => s.go(Next::Open, tx),
+            (_, false) => return false,
+            ('s', _) if shift => s.save_as(),
+            ('s', _) => s.save(tx, None),
+            ('e', _) => s.dialog = Some(Dialog::Export),
+            ('z', _) if shift => s.redo(),
+            ('z', _) => s.undo(),
+            ('y', _) => s.redo(),
+            ('d', _) => s.duplicate(),
+            ('c', _) => s.copy(tx),
+            ('x', _) => {
+                s.copy(tx);
+                s.delete();
+            }
+            ('a', _) => s.select_all(),
+            _ => return false,
+        }
+        return true;
+    }
+    if press.key == Key::F(1) {
+        s.dialog = Some(Dialog::Keys);
+        return true;
+    }
+    if !s.is_started || alt {
+        return false;
+    }
+    let far = if shift { 28.0 } else { 4.0 };
+    match press.key {
+        Key::Char(' ') => s.open_palette_here(),
+        Key::Char('f' | 'F') => s.frame_all(shift, true),
+        Key::Char('e' | 'E') => {
+            if let Some(id) = s.only().map(|n| n.id) {
+                s.show(id);
+            }
+        }
+        Key::Char('o' | 'O') => s.turn_off(),
+        Key::Char('p' | 'P') => s.play(),
+        Key::Home => s.time = 0.0,
+        Key::Delete | Key::Backspace => s.delete(),
+        Key::Left => s.nudge(-far, 0.0),
+        Key::Right => s.nudge(far, 0.0),
+        Key::Up => s.nudge(0.0, -far),
+        Key::Down => s.nudge(0.0, far),
+        Key::Escape => {
+            if s.action.is_some() {
+                s.action = None;
+                s.give_up();
+            } else {
+                s.select(Vec::new());
+            }
+        }
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,799 @@
+//! The sheet that nodes lie on: how it looks, and what the pointer does on it.
+
+use super::graph::{End, Graph, Node, Tap};
+use super::hues;
+use super::nodes::{Gives, Kind, Type, Wants};
+use super::place::{self, Camera, Spot, WIDE};
+use super::state::{Action, Guide, Held, Lead, Menu, Purpose, State};
+use brille::tok::Theme;
+use brille::{Act, Align, Button, Color, Cursor, Cx, El, Font, Painter, Point, Pointer, Rect, Tx, Wheel, canvas};
+use std::collections::{HashMap, HashSet};
+
+/// How near to a socket is near enough, in the window.
+const REACH: f32 = 10.0;
+/// While a wire is led, sockets draw it from further away.
+const PULL: f32 = 22.0;
+
+pub fn sheet(s: &State, cx: &Cx) -> El<State> {
+    s.sheet_size.set(cx.size("sheet"));
+    s.scale.set(cx.scale);
+    let cursor = match (&s.action, s.spot) {
+        (Some(Action::Pan), _) => Cursor::Move,
+        (Some(Action::Move { .. }), _) => Cursor::Move,
+        (Some(Action::Wire(_)), _) | (None, Spot::Input(_) | Spot::Output(_)) => Cursor::Cross,
+        (Some(Action::Box { .. }), _) => Cursor::Cross,
+        (None, Spot::Eye(_)) => Cursor::Hand,
+        _ => Cursor::Arrow,
+    };
+    canvas(cx, "sheet", |p| draw(s, &cx.theme, p)).full().role("canvas").label("Nodes").cursor(cursor)
+        .focusable(true).autofocus()
+        .on_pointer(point)
+        .on_wheel(|s: &mut State, w: Wheel| {
+            if w.mods.shift || w.dx != 0.0 {
+                s.camera.pan(-w.dx - if w.mods.shift { w.dy } else { 0.0 }, 0.0);
+            } else {
+                s.camera.zoom_by((-w.dy * 0.0035).exp(), w.x, w.y);
+            }
+            true
+        })
+}
+
+// ---- The pointer
+
+fn point(s: &mut State, e: Pointer, tx: &mut Tx) {
+    let at = Point { x: e.x, y: e.y };
+    s.pointer = if e.act == Act::Leave { None } else { Some(at) };
+    match e.act {
+        Act::Down => press(s, e, tx),
+        Act::Move => drag(s, e.mods.alt),
+        Act::Up => release(s, e),
+        Act::Hover => {
+            let on = s.camera.to_sheet(e.x, e.y);
+            s.spot = place::find(&s.graph, on.x, on.y, REACH / s.camera.zoom);
+        }
+        Act::Leave => s.spot = Spot::Empty,
+    }
+}
+
+fn press(s: &mut State, e: Pointer, tx: &mut Tx) {
+    tx.focus("sheet");
+    s.finish("Change");
+    s.menu = None;
+    s.palette = None;
+    s.popup = None;
+    s.picker = None;
+    let at = Point { x: e.x, y: e.y };
+    let on = s.camera.to_sheet(e.x, e.y);
+    let spot = place::find(&s.graph, on.x, on.y, REACH / s.camera.zoom);
+    s.spot = spot;
+    s.pan_from = Some(at);
+    s.was_wired = false;
+    if e.button == Button::Middle {
+        s.action = Some(Action::Pan);
+        return;
+    }
+    if e.button == Button::Right {
+        s.action = None;
+        match spot {
+            Spot::Node(id) | Spot::Eye(id) => {
+                if !s.selected.contains(&id) {
+                    s.select(vec![id]);
+                }
+                let corner = s.sheet_corner.get();
+                s.menu = Some(Menu { x: corner.0 + e.x, y: corner.1 + e.y });
+            }
+            Spot::Wire(end) => s.open_palette(at, Purpose::Into(end)),
+            Spot::Output(tap) => s.open_palette(at, Purpose::From(tap)),
+            Spot::Input(end) => s.open_palette(at, Purpose::To(end)),
+            Spot::Empty => s.open_palette(at, Purpose::Add),
+        }
+        return;
+    }
+    match spot {
+        Spot::Eye(id) => s.show(id),
+        Spot::Output(tap) => {
+            s.begin();
+            lead(s, Held::From(tap), on);
+        }
+        Spot::Input(end) => {
+            s.begin();
+            // A wire that is there comes off, and the pointer has its end.
+            match s.graph.disconnect(end) {
+                Some(tap) => {
+                    s.was_wired = true;
+                    lead(s, Held::From(tap), on);
+                }
+                None => lead(s, Held::To(end), on),
+            }
+        }
+        Spot::Node(id) => {
+            if e.clicks == 2 {
+                s.show(id);
+            }
+            if e.mods.shift {
+                let mut ids = s.selected.clone();
+                match ids.iter().position(|i| *i == id) {
+                    Some(i) => {
+                        ids.remove(i);
+                    }
+                    None => ids.push(id),
+                }
+                s.select(ids);
+            } else if !s.selected.contains(&id) {
+                s.select(vec![id]);
+            }
+            s.begin();
+            let starts = s.graph.nodes.iter().filter(|n| s.selected.contains(&n.id)).map(|n| (n.id, n.x, n.y)).collect();
+            s.action = Some(Action::Move { starts, by: on, has_moved: false, guides: Vec::new(), wire: None });
+        }
+        Spot::Empty | Spot::Wire(_) => {
+            if e.mods.shift || e.mods.ctrl {
+                s.action = Some(Action::Box { from: on, to: on, kept: s.selected.clone() });
+            } else if e.clicks == 2 {
+                s.action = None;
+                s.open_palette(at, if let Spot::Wire(end) = spot { Purpose::Into(end) } else { Purpose::Add });
+            } else {
+                s.action = Some(Action::Pan);
+            }
+        }
+    }
+}
+
+fn lead(s: &mut State, held: Held, at: Point) {
+    s.action = Some(Action::Wire(Lead { held, at, target: None, refusal: None }));
+}
+
+/// Goes on with what the button began, for the pointer where it is now.
+fn drag(s: &mut State, is_free: bool) {
+    let Some(at) = s.pointer else {
+        return;
+    };
+    let on = s.camera.to_sheet(at.x, at.y);
+    let mut action = s.action.take();
+    match &mut action {
+        None | Some(Action::Pan) => {}
+        Some(Action::Box { from, to, kept }) => {
+            *to = on;
+            let area = Rect::new(from.x.min(to.x), from.y.min(to.y), (from.x - to.x).abs(), (from.y - to.y).abs());
+            let shape = place::shape_of(&s.graph);
+            let mut ids = kept.clone();
+            for node in &s.graph.nodes {
+                let b = place::body(node, shape);
+                let is_in = b.x < area.right() && area.x < b.right() && b.y < area.bottom() && area.y < b.bottom();
+                if is_in && !ids.contains(&node.id) {
+                    ids.push(node.id);
+                }
+            }
+            s.selected = ids;
+        }
+        Some(Action::Move { starts, by, has_moved, guides, wire }) => {
+            let (mut dx, mut dy) = (on.x - by.x, on.y - by.y);
+            if !*has_moved && (dx.abs() + dy.abs()) * s.camera.zoom < 4.0 {
+                s.action = action;
+                return;
+            }
+            if !*has_moved {
+                *has_moved = true;
+                let ids: Vec<u32> = starts.iter().map(|n| n.0).collect();
+                s.graph.raise(&ids);
+            }
+            put(&mut s.graph, starts, dx, dy);
+            guides.clear();
+            if !is_free {
+                let (sx, sy) = level(&s.graph, starts, 6.0 / s.camera.zoom, guides);
+                dx += sx;
+                dy += sy;
+            }
+            put(&mut s.graph, starts, dx.round(), dy.round());
+            *wire = if let [(id, _, _)] = starts.as_slice() { wire_under(&s.graph, *id) } else { None };
+        }
+        Some(Action::Wire(lead)) => {
+            lead.at = on;
+            aim(&s.graph, lead, s.camera.zoom);
+        }
+    }
+    if let (Some(Action::Pan), Some(from)) = (&action, s.pan_from) {
+        s.camera.pan(at.x - from.x, at.y - from.y);
+        s.pan_from = Some(at);
+    }
+    s.action = action;
+}
+
+fn put(graph: &mut Graph, starts: &[(u32, f32, f32)], dx: f32, dy: f32) {
+    for (id, x, y) in starts {
+        if let Some(node) = graph.edit(*id) {
+            node.x = x + dx;
+            node.y = y + dy;
+        }
+    }
+}
+
+/// How far to move nodes on so that they lie level with others, if that is near.
+fn level(graph: &Graph, moving: &[(u32, f32, f32)], reach: f32, guides: &mut Vec<Guide>) -> (f32, f32) {
+    let ids: Vec<u32> = moving.iter().map(|m| m.0).collect();
+    let shape = place::shape_of(graph);
+    let Some(own) = place::around(graph, &ids) else {
+        return (0.0, 0.0);
+    };
+    let (mut across, mut down): (Option<(f32, Rect, f32)>, Option<(f32, Rect, f32)>) = (None, None);
+    let nearer = |best: &Option<(f32, Rect, f32)>, by: f32| by.abs() < best.map_or(reach, |b| b.0.abs());
+    for node in graph.nodes.iter().filter(|n| !ids.contains(&n.id)) {
+        let b = place::body(node, shape);
+        if (b.x - own.x).abs() > 1400.0 || (b.y - own.y).abs() > 1000.0 {
+            continue;
+        }
+        for (a, to) in [(own.x, b.x), (own.right(), b.right()), (own.x, b.right() + 40.0), (own.right() + 40.0, b.x)] {
+            if nearer(&across, to - a) {
+                across = Some((to - a, b, to));
+            }
+        }
+        for (a, to) in [(own.y, b.y), (own.bottom(), b.bottom())] {
+            if nearer(&down, to - a) {
+                down = Some((to - a, b, to));
+            }
+        }
+    }
+    let (dx, dy) = (across.map_or(0.0, |a| a.0), down.map_or(0.0, |d| d.0));
+    if let Some((_, b, at)) = across {
+        // Only a line where two sides meet. Nodes with an even gap between them need none.
+        if at == b.x && (own.x + dx - at).abs() < 0.5 || at == b.right() && (own.right() + dx - at).abs() < 0.5 {
+            guides.push(Guide { is_upright: true, at, from: own.y.min(b.y), to: own.bottom().max(b.bottom()) });
+        }
+    }
+    if let Some((_, b, at)) = down {
+        guides.push(Guide { is_upright: false, at, from: own.x.min(b.x), to: own.right().max(b.right()) });
+    }
+    (dx, dy)
+}
+
+/// The wire that a node lies on, if it could go into it.
+fn wire_under(graph: &Graph, id: u32) -> Option<End> {
+    let node = graph.get(id)?;
+    let body = place::body(node, place::shape_of(graph));
+    let middle = body.center();
+    let mut best = None;
+    let mut least = f32::MAX;
+    for (end, curve) in place::wires(graph) {
+        let is_under = (1..24).any(|i| {
+            let p = place::along(&curve, i as f32 / 24.0);
+            body.contains(p.x, p.y)
+        });
+        let far = place::distance(&curve, middle.x, middle.y);
+        if is_under && far < least && graph.can_insert(id, end) {
+            least = far;
+            best = Some(end);
+        }
+    }
+    best
+}
+
+/// Finds the socket that a wire in hand would go to.
+fn aim(graph: &Graph, lead: &mut Lead, zoom: f32) {
+    let shape = place::shape_of(graph);
+    lead.target = None;
+    lead.refusal = None;
+    let mut least = PULL / zoom;
+    let mut refused = REACH * 1.2 / zoom;
+    for node in graph.nodes.iter().rev() {
+        let mut consider = |spot: Spot, at: Point, fits: Result<(), &'static str>| {
+            let far = ((at.x - lead.at.x) * (at.x - lead.at.x) + (at.y - lead.at.y) * (at.y - lead.at.y)).sqrt();
+            match fits {
+                Ok(()) if far < least => {
+                    least = far;
+                    lead.target = Some(spot);
+                }
+                Err(why) if far < refused => {
+                    refused = far;
+                    lead.refusal = Some(why);
+                }
+                _ => {}
+            }
+        };
+        match lead.held {
+            Held::From(tap) => {
+                for slot in node.sockets() {
+                    let end = End { node: node.id, slot };
+                    let fits = graph.fits(tap, end).map_err(|e| e.message());
+                    consider(Spot::Input(end), place::input(node, slot, shape), fits);
+                }
+            }
+            Held::To(end) => {
+                for out in 0..node.spec().outputs.len() {
+                    let tap = Tap { node: node.id, out };
+                    let fits = graph.fits(tap, end).map_err(|e| e.message());
+                    consider(Spot::Output(tap), place::output(node, out, shape), fits);
+                }
+            }
+        }
+    }
+    if lead.target.is_some() {
+        lead.refusal = None;
+        return;
+    }
+    // On the rest of a node, it goes to the first socket that fits.
+    let under = graph.nodes.iter().rev().find(|n| place::body(n, shape).contains(lead.at.x, lead.at.y));
+    if let (Some(node), None) = (under, lead.refusal) {
+        lead.target = match lead.held {
+            Held::From(tap) => graph.input_for(node.id, tap).map(Spot::Input),
+            Held::To(end) => graph.output_for(node.id, end).map(Spot::Output),
+        };
+    }
+}
+
+fn release(s: &mut State, e: Pointer) {
+    let at = Point { x: e.x, y: e.y };
+    let is_click = e.dx.abs() + e.dy.abs() < 4.0;
+    match s.action.take() {
+        Some(Action::Pan) if is_click && e.button == Button::Left => s.select(Vec::new()),
+        Some(Action::Box { .. }) => {
+            let ids = s.selected.clone();
+            s.select(ids);
+        }
+        Some(Action::Move { starts, has_moved, wire, .. }) => {
+            match (has_moved, wire, starts.as_slice()) {
+                (true, Some(end), [(id, _, _)]) => {
+                    s.graph.insert(*id, end);
+                    s.finish("Insert");
+                }
+                (true, _, _) => s.finish("Move"),
+                (false, _, _) => {
+                    s.finish("Select");
+                    if let (Spot::Node(id), false) = (s.spot, e.mods.shift) {
+                        s.select(vec![id]);
+                    }
+                }
+            }
+        }
+        Some(Action::Wire(lead)) => {
+            let done = match (lead.held, lead.target) {
+                (Held::From(tap), Some(Spot::Input(end))) | (Held::To(end), Some(Spot::Output(tap))) => {
+                    let _ = s.graph.connect(tap, end);
+                    s.spot = Spot::Input(end);
+                    "Connect"
+                }
+                _ => "Disconnect",
+            };
+            s.finish(done);
+            let on = s.camera.to_sheet(e.x, e.y);
+            let is_free = place::find(&s.graph, on.x, on.y, 1.0) == Spot::Empty;
+            if done == "Disconnect" && is_free && !is_click && lead.refusal.is_none() && !s.was_wired {
+                let purpose = match lead.held {
+                    Held::From(tap) => Purpose::From(tap),
+                    Held::To(end) => Purpose::To(end),
+                };
+                s.open_palette(at, purpose);
+            }
+        }
+        _ => {}
+    }
+    s.pan_from = None;
+}
+
+impl State {
+    /// While something is dragged to the edge of the window, the sheet moves on under it.
+    pub fn pan_at_the_edge(&mut self, dt: f32) -> bool {
+        let ((w, h), Some(at)) = (self.sheet_size.get(), self.pointer) else {
+            return false;
+        };
+        if !matches!(self.action, Some(Action::Box { .. } | Action::Move { has_moved: true, .. } | Action::Wire(_))) {
+            return false;
+        }
+        let edge = 26.0;
+        let push = |at: f32, length: f32| {
+            let into = (edge - at).max(0.0) - (at - (length - edge)).max(0.0);
+            into.max(-edge).min(edge) / edge * 620.0 * dt
+        };
+        let (dx, dy) = (push(at.x, w), push(at.y, h));
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        self.camera.pan(dx, dy);
+        drag(self, false);
+        true
+    }
+}
+
+// ---- How it looks
+
+/// Draws in a node's own lengths.
+struct Pen<'a> {
+    p: &'a mut Painter,
+    x: f32,
+    y: f32,
+    zoom: f32,
+}
+
+impl<'a> Pen<'a> {
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::new(self.x + x * self.zoom, self.y + y * self.zoom, w * self.zoom, h * self.zoom)
+    }
+
+    fn point(&self, x: f32, y: f32) -> Point {
+        Point { x: self.x + x * self.zoom, y: self.y + y * self.zoom }
+    }
+
+    /// Letters in steps of half a point, so that zooming doesn't draw every one of them anew each time.
+    fn font(&self, face: u8, size: f32) -> Font {
+        let size = (size * self.zoom * 2.0).round().max(2.0) / 2.0;
+        Font::new(face, size, size * 1.35)
+    }
+
+    fn text(&mut self, face: u8, size: f32, text: &str, area: (f32, f32, f32, f32), align: Align, color: Color) {
+        let (font, rect) = (self.font(face, size), self.rect(area.0, area.1, area.2, area.3));
+        self.p.text_in(font, text, rect, align, color);
+    }
+}
+
+fn draw(s: &State, t: &Theme, p: &mut Painter) {
+    let (w, h) = (p.width, p.height);
+    p.rect(Rect::new(0.0, 0.0, w, h), hues::sheet(t));
+    draw_grid(&s.camera, t, p);
+    let shape = place::shape_of(&s.graph);
+    let types = s.graph.types();
+    let camera = &s.camera;
+    let window = Rect::new(0.0, 0.0, w, h);
+    let is_seen = |r: Rect| r.x < window.right() && r.right() > 0.0 && r.y < window.bottom() && r.bottom() > 0.0;
+
+    // Wires, and first those that aren't in the light.
+    let lit = |end: End, tap: Tap| s.selected.contains(&end.node) || s.selected.contains(&tap.node);
+    let drop_on = match &s.action {
+        Some(Action::Move { wire, .. }) => *wire,
+        _ => None,
+    };
+    let hovered = match (s.spot, &s.action) {
+        (Spot::Wire(end), None) => Some(end),
+        (Spot::Input(end), None) => Some(end),
+        _ => drop_on,
+    };
+    let mut wires: Vec<(bool, End, [Point; 4], Type)> = Vec::new();
+    for (end, curve) in place::wires(&s.graph) {
+        let curve = curve.map(|c| camera.to_window(c));
+        let (left, right) = (curve[2].x.min(curve[0].x), curve[1].x.max(curve[3].x));
+        let (top, bottom) = (curve[0].y.min(curve[3].y), curve[0].y.max(curve[3].y));
+        if !is_seen(Rect::new(left - 4.0, top - 4.0, right - left + 8.0, bottom - top + 8.0)) {
+            continue;
+        }
+        let Some(tap) = s.graph.wire(end) else {
+            continue;
+        };
+        wires.push((lit(end, tap) || hovered == Some(end), end, curve, types.get(&tap).copied().unwrap_or(Type::Gray)));
+    }
+    wires.sort_by_key(|w| w.0);
+    let thick = (2.0 * camera.zoom.sqrt()).max(1.0).min(3.0);
+    for (is_lit, end, c, kind) in &wires {
+        let color = hues::of_type(t, *kind);
+        let color = if *is_lit { color } else { color.fade(if t.is_dark { 0.62 } else { 0.72 }) };
+        let width = if hovered == Some(*end) { thick + 1.2 } else { thick };
+        p.curve(c[0], c[1], c[2], c[3], width, color);
+    }
+
+    let scope = Scope { s, t, shape, types: &types, fits: fitting(s) };
+    for node in &s.graph.nodes {
+        let body = place::body(node, shape);
+        let corner = camera.to_window(Point { x: body.x, y: body.y });
+        let area = Rect::new(corner.x, corner.y, body.w * camera.zoom, body.h * camera.zoom);
+        if is_seen(area.grow(20.0)) {
+            draw_node(&scope, node, area, p);
+        }
+    }
+    draw_lead(s, t, &types, shape, p);
+    draw_help(s, t, p);
+}
+
+fn draw_grid(camera: &Camera, t: &Theme, p: &mut Painter) {
+    let mut step = 28.0;
+    while step * camera.zoom < 18.0 {
+        step *= 4.0;
+    }
+    // Lines fade in as they come apart.
+    let near = ((step * camera.zoom - 18.0) / 30.0).max(0.0).min(1.0);
+    let ink = if t.is_dark { Color::WHITE } else { Color::BLACK };
+    let (thin, strong) = (ink.fade(0.016 + 0.018 * near), ink.fade(0.05));
+    let mut lines = |start: f32, length: f32, is_upright: bool, p: &mut Painter| {
+        let first = (start / step).ceil() as i64;
+        let count = (length / camera.zoom / step) as i64 + 1;
+        for i in first..first + count {
+            let at = (i as f32 * step - start) * camera.zoom;
+            if at > length {
+                break;
+            }
+            let color = if i % 4 == 0 { strong } else { thin };
+            let line = if is_upright { Rect::new(at, 0.0, 0.5, p.height) } else { Rect::new(0.0, at, p.width, 0.5) };
+            p.rect(line, color);
+        }
+    };
+    let (w, h) = (p.width, p.height);
+    lines(camera.x, w, true, p);
+    lines(camera.y, h, false, p);
+}
+
+struct Scope<'a> {
+    s: &'a State,
+    t: &'a Theme,
+    shape: (f32, f32),
+    types: &'a HashMap<Tap, Type>,
+    fits: Option<Fits>,
+}
+
+/// While a wire is led: which sockets it could go to.
+struct Fits {
+    is_number: bool,
+    from_output: bool,
+    /// Nodes where it would close a circle.
+    barred: HashSet<u32>,
+}
+
+fn fitting(s: &State) -> Option<Fits> {
+    let Some(Action::Wire(lead)) = &s.action else {
+        return None;
+    };
+    Some(match lead.held {
+        Held::From(tap) => Fits {
+            is_number: s.graph.get(tap.node).is_some_and(|n| !n.spec().is_picture()),
+            from_output: true,
+            barred: s.graph.above(tap.node),
+        },
+        Held::To(end) => Fits {
+            is_number: s.graph.get(end.node).is_some_and(|n| n.param_of(end.slot).is_some()),
+            from_output: false,
+            barred: s.graph.below(end.node),
+        },
+    })
+}
+
+fn draw_node(scope: &Scope, node: &Node, area: Rect, p: &mut Painter) {
+    let (s, t) = (scope.s, scope.t);
+    let spec = node.spec();
+    let mut zoom = s.camera.zoom;
+    let mut area = area;
+    if let Some(birth) = s.births.get(&node.id) {
+        let k = 0.8 + 0.2 * birth.value;
+        let middle = area.center();
+        area = Rect::new(middle.x - area.w * k / 2.0, middle.y - area.h * k / 2.0, area.w * k, area.h * k);
+        zoom *= k;
+    }
+    let is_selected = s.selected.contains(&node.id);
+    let is_hovered = s.action.is_none() && matches!(s.spot, Spot::Node(id) | Spot::Eye(id) if id == node.id);
+    let is_moving = is_selected && matches!(s.action, Some(Action::Move { has_moved: true, .. }));
+    let is_near = zoom >= 0.5;
+    let radius = 8.0 * zoom.min(1.5);
+    let hue = hues::of_group(t, spec.group);
+    let face = if t.is_dark { t.raised } else { t.surface };
+    p.snaps = false;
+
+    if is_near {
+        let (down, blur) = if is_moving { (10.0, 30.0) } else { (3.0, 12.0) };
+        p.glow(area.offset(0.0, down * zoom), radius, blur * zoom, t.shadow.fade(if t.is_dark { 0.9 } else { 0.7 }));
+    }
+    p.round(area, radius, face);
+    // The header is a box with round corners whose lower half is covered again.
+    let head = place::HEAD * zoom;
+    let tint = hue.fade(if t.is_dark { 0.26 } else { 0.2 }).over(face);
+    p.clip(Rect::new(area.x - 1.0, area.y - 1.0, area.w + 2.0, head + 1.0), |p| p.round(area, radius, tint));
+
+    let is_shown = s.tap().node == node.id;
+    let mut pen = Pen { p, x: area.x, y: area.y, zoom };
+    let ink = if node.is_off { t.faint } else { t.text };
+    if zoom >= 0.28 {
+        let is_picture = spec.is_picture();
+        let room = WIDE - 20.0 - if is_picture && (is_shown || is_hovered) { 16.0 } else { 0.0 };
+        pen.text(Font::MEDIUM, 11.5, spec.name, (10.0, 0.0, room, place::HEAD), Align::Start, ink);
+        if is_picture && (is_shown || is_hovered) {
+            let color = if is_shown { t.accent } else { t.muted };
+            draw_eye(&mut pen, WIDE - 16.0, place::HEAD / 2.0, color, is_shown);
+        }
+    }
+
+    // The picture, or the number.
+    let window = place::window(node, scope.shape);
+    let (top, high) = (window.y - node.y, window.h);
+    if spec.is_picture() {
+        draw_picture(scope, node, &mut pen, top, high, is_near);
+    } else {
+        let value = s.engine.numbers.get(&node.id).copied().unwrap_or(0.0);
+        pen.p.rect(pen.rect(0.0, top, WIDE, high), if t.is_dark { t.sunken } else { t.sunken });
+        if zoom >= 0.28 {
+            let color = hues::of_type(t, Type::Number);
+            pen.text(Font::MONO, 17.0, &short(value), (8.0, top + 3.0, WIDE - 16.0, 24.0), Align::Center, color);
+            let about = super::inspector::choice_name(node, "kind").unwrap_or("");
+            pen.text(Font::REGULAR, 10.0, about, (8.0, top + 26.0, WIDE - 16.0, 14.0), Align::Center, t.faint);
+        }
+    }
+    if node.is_off {
+        let veil = pen.rect(0.0, place::HEAD, WIDE, area.h / zoom - place::HEAD - 8.0);
+        pen.p.rect(veil, face.fade(0.6));
+    }
+
+    // The sockets.
+    let (sx, sy) = (node.x, node.y);
+    for slot in node.sockets() {
+        let at = place::input(node, slot, scope.shape);
+        let end = End { node: node.id, slot };
+        let (name, kind) = match node.param_of(slot) {
+            Some(param) => (spec.params[param].name, Type::Number),
+            None => {
+                let input = &spec.inputs[slot];
+                let own = node.wires[slot].and_then(|tap| scope.types.get(&tap)).copied();
+                (input.name, own.unwrap_or(if input.wants == Wants::Color { Type::Color } else { Type::Gray }))
+            }
+        };
+        let is_wired = node.wires[slot].is_some();
+        let fits = scope.fits.as_ref().map(|f| f.from_output && f.is_number == (kind == Type::Number) && !f.barred.contains(&node.id));
+        let is_target = matches!(&s.action, Some(Action::Wire(Lead { target: Some(Spot::Input(e)), .. })) if *e == end);
+        let is_hot = is_target || s.action.is_none() && s.spot == Spot::Input(end);
+        socket(t, &mut pen, at.x - sx, at.y - sy, hues::of_type(t, kind), is_wired, fits, is_hot, face);
+        if is_near {
+            let color = if fits == Some(false) { t.faint.fade(0.5) } else if is_wired || is_hot { t.muted } else { t.faint };
+            pen.text(Font::REGULAR, 10.5, name, (12.0, at.y - sy - 8.0, WIDE - 24.0, 16.0), Align::Start, color);
+        }
+    }
+    for (out, output) in spec.outputs.iter().enumerate() {
+        let at = place::output(node, out, scope.shape);
+        let tap = Tap { node: node.id, out };
+        let kind = scope.types.get(&tap).copied().unwrap_or(Type::Gray);
+        let is_number = output.gives == Gives::Number;
+        let fits = scope.fits.as_ref().map(|f| !f.from_output && f.is_number == is_number && !f.barred.contains(&node.id));
+        let is_held = matches!(&s.action, Some(Action::Wire(Lead { held: Held::From(from), .. })) if *from == tap);
+        let is_target = matches!(&s.action, Some(Action::Wire(Lead { target: Some(Spot::Output(e)), .. })) if *e == tap);
+        let is_hot = is_target || is_held || s.action.is_none() && s.spot == Spot::Output(tap);
+        let is_wired = is_held || scope.s.is_used(tap);
+        socket(t, &mut pen, at.x - sx, at.y - sy, hues::of_type(t, kind), is_wired, if is_held { None } else { fits }, is_hot, face);
+        if is_near {
+            let color = if fits == Some(false) && !is_held { t.faint.fade(0.5) } else { t.faint };
+            pen.text(Font::REGULAR, 10.5, output.name, (WIDE * 0.4, at.y - sy - 8.0, WIDE * 0.6 - 12.0, 16.0), Align::End, color);
+        }
+    }
+
+    let line = if is_selected { t.accent } else if is_hovered { t.border_strong } else { t.border };
+    if is_selected {
+        p.border(area.grow(1.0), radius + 1.0, 2.0, line);
+    } else {
+        p.border(area, radius, 1.0, line);
+    }
+    p.snaps = true;
+}
+
+fn draw_picture(scope: &Scope, node: &Node, pen: &mut Pen, top: f32, high: f32, is_near: bool) {
+    let (s, t) = (scope.s, scope.t);
+    let frame = pen.rect(0.0, top, WIDE, high);
+    let scale = pen.p.scale();
+    let (tw, _) = place::thumb(scope.shape);
+    let inner = pen.rect((WIDE - tw) / 2.0, top, tw, high);
+    if tw < WIDE - 0.5 {
+        pen.p.rect(frame, hues::ground(t));
+    }
+    let Some(source) = s.engine.pictures.get(&node.id) else {
+        pen.p.rect(frame, hues::ground(t));
+        return;
+    };
+    // Whole pixels, so that the picture is only copied.
+    let (left, upper) = ((inner.x * scale).round(), (inner.y * scale).round());
+    let (right, lower) = ((inner.right() * scale).round(), (inner.bottom() * scale).round());
+    let (w, h) = ((right - left).max(1.0), (lower - upper).max(1.0));
+    let picture = s.pictures.borrow_mut().small(node.id, source, w as usize, h as usize);
+    pen.p.image(&picture, Rect::new(left / scale, upper / scale, w / scale, h / scale));
+    if node.kind == Kind::File && is_near {
+        let path = node.value("path").text();
+        let note = match s.engine.assets.photos.get(path) {
+            _ if path.is_empty() => Some("No file yet"),
+            Some(Err(_)) => Some("Can't read the file"),
+            None => Some("Reading\u{2026}"),
+            _ => None,
+        };
+        if let Some(note) = note {
+            pen.p.rect(frame, hues::ground(t));
+            pen.text(Font::REGULAR, 10.5, note, (8.0, top, WIDE - 16.0, high), Align::Center, t.muted);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn socket(t: &Theme, pen: &mut Pen, x: f32, y: f32, color: Color, is_wired: bool, fits: Option<bool>, is_hot: bool, face: Color) {
+    let at = pen.point(x, y);
+    let grown = if is_hot { 1.6 } else if fits == Some(true) { 1.0 } else { 0.0 };
+    let radius = (place::SOCKET + grown) * pen.zoom.min(2.0);
+    let color = if fits == Some(false) { color.fade(0.25).over(face) } else { color };
+    if is_hot {
+        pen.p.circle(at.x, at.y, radius + 5.0 * pen.zoom, color.fade(0.22));
+    }
+    pen.p.circle(at.x, at.y, radius + 1.6 * pen.zoom, hues::sheet(t));
+    pen.p.circle(at.x, at.y, radius, color);
+    if !is_wired && !is_hot {
+        pen.p.circle(at.x, at.y, radius - 1.7 * pen.zoom, face);
+    }
+}
+
+/// An eye, for the node that the preview shows.
+fn draw_eye(pen: &mut Pen, x: f32, y: f32, color: Color, is_open: bool) {
+    let z = pen.zoom;
+    let at = |dx: f32, dy: f32| Point { x: pen.x + (x + dx) * z, y: pen.y + (y + dy) * z };
+    let width = 1.25 * z;
+    pen.p.curve(at(-5.5, 0.0), at(-2.5, -4.6), at(2.5, -4.6), at(5.5, 0.0), width, color);
+    pen.p.curve(at(-5.5, 0.0), at(-2.5, 4.6), at(2.5, 4.6), at(5.5, 0.0), width, color);
+    let middle = at(0.0, 0.0);
+    pen.p.circle(middle.x, middle.y, if is_open { 1.9 } else { 1.4 } * z, color);
+}
+
+/// The wire in the pointer's hand, the box and the guides.
+fn draw_lead(s: &State, t: &Theme, types: &HashMap<Tap, Type>, shape: (f32, f32), p: &mut Painter) {
+    let camera = &s.camera;
+    match &s.action {
+        Some(Action::Box { from, to, .. }) => {
+            let (a, b) = (camera.to_window(*from), camera.to_window(*to));
+            let area = Rect::new(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs());
+            p.round(area, 3.0, t.accent.fade(0.1));
+            p.border(area, 3.0, 1.0, t.accent.fade(0.8));
+        }
+        Some(Action::Move { guides, .. }) => {
+            for guide in guides {
+                let (a, b) = if guide.is_upright {
+                    (Point { x: guide.at, y: guide.from - 12.0 }, Point { x: guide.at, y: guide.to + 12.0 })
+                } else {
+                    (Point { x: guide.from - 12.0, y: guide.at }, Point { x: guide.to + 12.0, y: guide.at })
+                };
+                let (a, b) = (camera.to_window(a), camera.to_window(b));
+                p.rect(Rect::new(a.x, a.y, (b.x - a.x).max(1.0), (b.y - a.y).max(1.0)), t.accent.fade(0.75));
+            }
+        }
+        Some(Action::Wire(lead)) => {
+            let own = match lead.held {
+                Held::From(tap) => s.graph.get(tap.node).map(|n| place::output(n, tap.out, shape)),
+                Held::To(end) => s.graph.get(end.node).map(|n| place::input(n, end.slot, shape)),
+            };
+            let Some(own) = own else {
+                return;
+            };
+            let there = match lead.target {
+                Some(Spot::Input(end)) => s.graph.get(end.node).map(|n| place::input(n, end.slot, shape)),
+                Some(Spot::Output(tap)) => s.graph.get(tap.node).map(|n| place::output(n, tap.out, shape)),
+                _ => None,
+            };
+            let kind = match (lead.held, lead.target) {
+                (Held::From(tap), _) | (_, Some(Spot::Output(tap))) => types.get(&tap).copied(),
+                (Held::To(end), _) => s.graph.get(end.node).and_then(|n| n.param_of(end.slot)).map(|_| Type::Number),
+            };
+            let color = if lead.refusal.is_some() { t.danger } else { hues::of_type(t, kind.unwrap_or(Type::Gray)) };
+            let end = there.unwrap_or(lead.at);
+            let c = match lead.held {
+                Held::From(_) => place::curve(own, end),
+                Held::To(_) => place::curve(end, own),
+            };
+            let c = c.map(|c| camera.to_window(c));
+            let thick = (2.0 * camera.zoom.sqrt()).max(1.0).min(3.0) + 0.6;
+            p.curve(c[0], c[1], c[2], c[3], thick + 6.0, color.fade(0.16));
+            p.curve(c[0], c[1], c[2], c[3], thick, color);
+            let tip = camera.to_window(end);
+            if there.is_none() {
+                p.circle(tip.x, tip.y, 4.5, color);
+            }
+            if let Some(why) = lead.refusal {
+                let font = brille::tok::type_::CAPTION;
+                let w = p.width_of(font, why) + 20.0;
+                let x = (tip.x + 14.0).min(p.width - w - 6.0);
+                let area = Rect::new(x, tip.y - 32.0, w, 24.0);
+                p.round(area, 6.0, t.raised);
+                p.border(area, 6.0, 1.0, t.danger.fade(0.6));
+                p.text_in(font, why, area, Align::Center, t.danger);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A picture with nothing in it says how to begin.
+fn draw_help(s: &State, t: &Theme, p: &mut Painter) {
+    if s.graph.nodes.len() > 1 || s.palette.is_some() {
+        return;
+    }
+    let font = brille::tok::type_::BODY;
+    let (w, h) = (p.width, p.height);
+    p.text_in(font, "Press Space, or click with the right button, to add a node", Rect::new(20.0, h - 74.0, w - 40.0, 20.0), Align::Center, t.muted);
+}
+
+/// A number in few letters.
+pub fn short(value: f32) -> String {
+    let digits = if value.abs() >= 1000.0 { 0 } else if value.abs() >= 100.0 { 1 } else if value.abs() >= 10.0 { 2 } else { 3 };
+    let text = format!("{value:.digits$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text };
+    if text == "-0" { "0".to_string() } else { text }
+}

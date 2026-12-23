@@ -1,0 +1,623 @@
+//! Pictures to start from. They are in the format that files have.
+
+pub struct Sample {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// It plays from the start.
+    pub moves: bool,
+    pub text: &'static str,
+}
+
+pub const ALL: &[Sample] = &[
+    Sample { name: "Marble", about: "Veins from two noises that bend each other", moves: false, text: MARBLE },
+    Sample { name: "Planet", about: "Noise around a ball, with a glow of air", moves: true, text: PLANET },
+    Sample { name: "Neon", about: "Letters that shine on a brick wall", moves: true, text: NEON },
+    Sample { name: "Topography", about: "Contour lines of a land that isn't there", moves: false, text: TOPOGRAPHY },
+    Sample { name: "Woven cloth", about: "Threads over and under each other", moves: false, text: CLOTH },
+    Sample { name: "Stained glass", about: "Cells with their light behind them", moves: false, text: GLASS },
+    Sample { name: "Dunes", about: "A low sun over sand, layer behind layer", moves: false, text: DUNES },
+    Sample { name: "Mandala", about: "One slice of noise, in a turning kaleidoscope", moves: true, text: MANDALA },
+];
+
+const MARBLE: &str = "\
+iris 1
+node 2 noise 0 0
+  scale 1.6
+  detail 7
+  seed 11
+node 3 noise 0 240
+  scale 2.6
+  detail 8
+  rough 0.55
+  seed 4
+node 4 warp 200 90
+  amount 0.35
+  angle 38
+  image < 2.value
+  by < 3.value
+node 5 waves 400 0
+  count 2.2
+  bend 6
+  angle 58
+  by < 4.image
+node 6 waves 400 250
+  count 0.8
+  bend 5.5
+  angle -24
+  phase 0.12
+  by < 4.image
+node 7 curve 600 0
+  curve 0 0, 0.05 0.4, 0.22 0.8, 1 1
+  image < 5.value
+node 8 curve 600 250
+  curve 0 0, 0.004 0.4, 0.03 0.9, 1 1
+  image < 6.value
+node 9 ramp 800 0
+  colors 0 #20242c, 0.3 #6d717a, 0.6 #b9b9b8, 0.85 #e9e6e1, 1 #f8f6f2
+  value < 7.image
+node 10 ramp 800 250
+  colors 0 #9a6420, 0.4 #d3a354, 0.8 #f3e6c8, 1 #ffffff
+  value < 8.image
+node 11 blend 1000 120
+  mode multiply
+  below < 9.color
+  above < 10.color
+node 1 output 1200 120
+  image < 11.image
+show 1
+";
+
+const PLANET: &str = "\
+iris 1
+node 2 time 0 0
+  to 1
+  seconds 40
+node 3 noise 0 120
+  scale 3.2
+  detail 9
+  rough 0.58
+  contrast 1.5
+  seed 21
+node 5 noise 0 310
+  scale 4.5
+  detail 8
+  rough 0.62
+  stretch 1.2
+  contrast 1.7
+  seed 8
+  evolve < 2.number
+node 10 noise 0 520
+  scale 110
+  detail 1
+  contrast 3
+  seed 3
+node 4 ramp 200 120
+  colors 0 #061a38, 0.44 #0d3a66, 0.5 #2f8fa6, 0.52 #d9c58a, 0.56 #6d8f3c, 0.68 #3d5a2a, 0.78 #7b6a52, 0.9 #f3f1ec, 1 #ffffff
+  value < 3.value
+node 6 levels 200 310
+  black 0.5
+  limit yes
+  image < 5.value
+node 11 levels 200 520
+  black 1.5
+  white 1.95
+  limit yes
+  image < 10.value
+node 7 color 400 0
+  color #ffffff
+node 8 blend 400 180
+  below < 4.color
+  above < 7.color
+  mask < 6.image
+node 12 shape 400 390
+  size 0.74
+  soft 0.2
+node 13 gradient 400 590
+  angle 35
+  length 0.8
+  smooth yes
+node 9 sphere 600 180
+  size 0.74
+  tilt 18
+  angle -145
+  height 22
+  image < 8.image
+  turn < 2.number
+node 14 ramp 600 410
+  colors 0 #000000, 0.5 #2b6fc4, 1 #9fd2ff
+  value < 12.shape
+node 15 blend 800 480
+  mode multiply
+  below < 14.color
+  above < 16.image
+node 16 invert 600 610
+  image < 13.value
+node 17 blend 1000 420
+  mode add
+  below < 11.image
+  above < 15.image
+node 18 blend 1200 240
+  below < 17.image
+  above < 9.color
+  mask < 9.mask
+node 19 glow 1400 240
+  strength 0.45
+  radius 0.08
+  level 0.6
+  image < 18.image
+node 1 output 1600 240
+  format 3:2
+  image < 19.image
+show 1
+";
+
+const NEON: &str = "\
+iris 1
+node 3 shape 0 0
+  kind box
+  size 0.9
+  stretch 0.9
+  round 0.08
+  soft 0.06
+node 5 noise 0 190
+  scale 7
+  detail 6
+  rough 0.6
+  seed 12
+node 4 tile 200 0
+  across 7
+  down 10
+  shift 0.5
+  image < 3.shape
+node 6 blend 400 60
+  mode multiply
+  below < 4.image
+  above < 5.value
+node 7 relief 600 60
+  depth 0.35
+  angle -110
+  height < 6.image
+node 8 ramp 800 0
+  colors 0 #06050a, 0.45 #181320, 0.6 #2a2130, 1 #6a5a70
+  value < 7.value
+node 10 text 0 400
+  text \"open late\"
+  font bold
+  size 0.185
+  y -0.02
+node 14 shape 0 580
+  kind box
+  size 0.72
+  stretch 1.62
+  round 0.6
+  line 0.012
+node 11 blur 200 400
+  radius 0.013
+  image < 10.value
+node 12 curve 400 400
+  curve 0 0, 0.38 0, 0.52 1, 0.68 0.45, 1 0.18
+  image < 11.image
+node 13 ramp 600 400
+  colors 0 #000000, 0.35 #d4143f, 0.75 #ff5a76, 1 #fff2f0
+  value < 12.image
+node 2 time 200 620
+  kind loop
+  from 0
+  to 1
+  seconds 5
+node 20 math 400 640
+  kind sine
+  b 0.35
+  a < 2.number
+node 21 math 600 640
+  b 1.15
+  a < 20.number
+node 15 ramp 200 740
+  colors 0 #000000, 0.5 #1580c8, 1 #e2f9ff
+  value < 14.shape
+node 22 levels 800 700
+  high < 21.number
+  image < 15.color
+node 16 blend 1000 460
+  mode add
+  below < 13.color
+  above < 22.image
+node 17 glow 1200 460
+  strength 2.2
+  radius 0.12
+  level 0.2
+  image < 16.image
+node 18 blend 1200 190
+  mode multiply
+  amount 0.72
+  below < 17.image
+  above < 7.value
+node 19 blend 1400 100
+  mode add
+  below < 8.color
+  above < 18.image
+node 23 blend 1600 200
+  mode add
+  amount 0.5
+  below < 19.image
+  above < 16.image
+node 1 output 1800 200
+  format 3:2
+  image < 23.image
+show 1
+";
+
+const TOPOGRAPHY: &str = "\
+iris 1
+node 2 noise 0 120
+  scale 1.6
+  detail 6
+  rough 0.4
+  contrast 1.55
+  x 0.6
+  seed 37
+node 3 posterize 200 0
+  steps 16
+  image < 2.value
+node 11 posterize 200 200
+  steps 4
+  image < 2.value
+node 6 relief 200 400
+  depth 0.9
+  height < 2.value
+node 4 ramp 400 0
+  colors 0 #28495c, 0.26 #3f7380, 0.27 #86a882, 0.5 #c9c992, 0.7 #e0bd84, 0.88 #cd9468, 1 #f6eede
+  value < 3.image
+node 5 edges 400 200
+  strength 5
+  value < 3.image
+node 12 edges 400 400
+  strength 4
+  value < 11.image
+node 7 blend 600 60
+  mode soft-light
+  amount 0.9
+  below < 4.color
+  above < 6.value
+node 13 blend 600 300
+  mode lighten
+  below < 14.image
+  above < 12.value
+node 14 levels 600 500
+  white 0.3
+  high 0.5
+  limit yes
+  image < 5.value
+node 9 color 800 320
+  color #35281f
+node 10 blend 800 120
+  below < 7.image
+  above < 9.color
+  mask < 15.image
+node 15 levels 800 500
+  high 0.8
+  limit yes
+  image < 13.image
+node 16 grain 1000 120
+  amount 0.045
+  size 2.5
+  image < 10.image
+node 1 output 1200 120
+  format 3:2
+  image < 16.image
+show 1
+";
+
+const CLOTH: &str = "\
+iris 1
+node 2 waves 0 0
+  count 48
+node 3 waves 0 220
+  count 48
+  angle 90
+node 4 checker 0 440
+  count 48
+node 7 noise 0 660
+  scale 26
+  detail 4
+  stretch -4
+  contrast 1.3
+  seed 5
+node 8 noise 0 880
+  scale 26
+  detail 4
+  stretch 4
+  contrast 1.3
+  seed 9
+node 9 waves 200 660
+  kind square
+  count 3
+  phase 0.16
+node 10 waves 200 880
+  kind square
+  count 3
+  phase 0.16
+  angle 90
+node 11 ramp 400 660
+  colors 0 #7c1f2b, 0.49 #7c1f2b, 0.51 #e8dcc2, 1 #e8dcc2
+  value < 9.value
+node 12 ramp 400 880
+  colors 0 #7c1f2b, 0.49 #7c1f2b, 0.51 #21364f, 1 #21364f
+  value < 10.value
+node 13 blend 600 660
+  mode overlay
+  amount 0.6
+  below < 11.color
+  above < 7.value
+node 14 blend 600 880
+  mode overlay
+  amount 0.6
+  below < 12.color
+  above < 8.value
+node 15 blend 800 760
+  below < 13.image
+  above < 14.image
+  mask < 4.value
+node 5 blend 200 120
+  below < 2.value
+  above < 3.value
+  mask < 4.value
+node 6 levels 400 120
+  gamma 1.9
+  low 0.12
+  high 1.15
+  image < 5.image
+node 16 blend 1000 420
+  mode multiply
+  below < 15.image
+  above < 6.image
+node 17 noise 800 140
+  scale 1.3
+  detail 3
+  contrast 0.8
+  seed 31
+node 18 relief 1000 140
+  depth 2.6
+  height < 17.value
+node 19 blend 1200 300
+  mode soft-light
+  amount 0.9
+  below < 16.image
+  above < 18.value
+node 1 output 1400 300
+  image < 19.image
+show 1
+";
+
+const GLASS: &str = "\
+iris 1
+node 2 cells 0 60
+  scale 6.5
+  jitter 0.9
+  seed 14
+node 5 noise 0 330
+  scale 5
+  detail 5
+  stretch 1
+  seed 2
+node 3 ramp 200 0
+  colors 0 #1c3f94, 0.13 #1d7fb8, 0.27 #16a3a0, 0.41 #f2b134, 0.55 #e4572e, 0.69 #b3203f, 0.83 #6b2d83, 1 #f4e3b2
+  blend steps
+  value < 2.cells
+node 4 threshold 200 240
+  level 0.9
+  soft 0.03
+  value < 2.edges
+node 6 relief 200 440
+  depth 0.5
+  angle -120
+  height < 5.value
+node 7 blend 400 60
+  mode overlay
+  amount 0.85
+  below < 3.color
+  above < 6.value
+node 8 gradient 400 280
+  kind radial
+  length 1.5
+  smooth yes
+  y -0.12
+node 9 levels 600 280
+  low 0.35
+  high 1.35
+  image < 8.value
+node 10 blend 600 60
+  mode multiply
+  below < 7.image
+  above < 9.image
+node 13 levels 0 640
+  black 0.8
+  limit yes
+  image < 2.edges
+node 12 relief 200 640
+  depth 0.2
+  height < 13.image
+node 11 ramp 400 500
+  colors 0 #08080a, 0.5 #1c1c21, 1 #6b6a70
+  value < 12.value
+node 14 blend 800 160
+  below < 10.image
+  above < 11.color
+  mask < 4.value
+node 15 glow 1000 160
+  strength 0.75
+  radius 0.05
+  level 0.55
+  image < 14.image
+node 1 output 1200 160
+  image < 15.image
+show 1
+";
+
+const DUNES: &str = "\
+iris 1
+node 2 gradient 0 0
+  angle 90
+node 3 ramp 200 0
+  colors 0 #2b2350, 0.3 #7a3a6b, 0.5 #dd6b56, 0.62 #f7a85c, 0.75 #fbd58f, 1 #fde9bd
+  value < 2.value
+node 4 shape 200 190
+  size 0.3
+  y -0.02
+  x 0.24
+  soft 0.01
+node 5 color 400 190
+  color #fff3cf
+node 6 blend 400 0
+  below < 3.color
+  above < 5.color
+  mask < 4.shape
+node 7 glow 600 0
+  strength 0.6
+  radius 0.12
+  level 0.75
+  image < 6.image
+node 10 noise 0 400
+  scale 1.7
+  detail 2
+  stretch 2.4
+  seed 6
+node 11 warp 200 400
+  amount 0.3
+  angle 90
+  edges stretch
+  image < 2.value
+  by < 10.value
+node 12 threshold 400 400
+  level 0.6
+  soft 0.006
+  value < 11.image
+node 13 ramp 400 590
+  colors 0 #ffc98a, 0.6 #ffc98a, 0.67 #ee9a62, 0.8 #b65a4e, 1 #7c3a4a
+  value < 11.image
+node 14 blend 800 160
+  below < 7.image
+  above < 13.color
+  mask < 12.value
+node 20 noise 0 780
+  scale 2.4
+  detail 2
+  stretch 2.2
+  seed 15
+node 21 warp 200 780
+  amount 0.55
+  angle 90
+  edges stretch
+  image < 2.value
+  by < 20.value
+node 22 threshold 400 780
+  level 0.66
+  soft 0.006
+  value < 21.image
+node 23 ramp 400 970
+  colors 0 #f0a060, 0.66 #f0a060, 0.74 #cf7049, 0.9 #7d3a44, 1 #4a2440
+  value < 21.image
+node 24 blend 1000 300
+  below < 14.image
+  above < 23.color
+  mask < 22.value
+node 30 noise 0 1160
+  scale 1.8
+  detail 2
+  stretch 1.8
+  seed 44
+node 31 warp 200 1160
+  amount 0.75
+  angle 90
+  edges stretch
+  image < 2.value
+  by < 30.value
+node 32 threshold 400 1160
+  level 0.8
+  soft 0.006
+  value < 31.image
+node 33 ramp 400 1350
+  colors 0 #b5574a, 0.8 #b5574a, 0.86 #7a3645, 0.97 #3b1d3a, 1 #281430
+  value < 31.image
+node 34 blend 1200 440
+  below < 24.image
+  above < 33.color
+  mask < 32.value
+node 35 grain 1400 440
+  amount 0.045
+  size 2
+  image < 34.image
+node 1 output 1600 440
+  format 3:2
+  image < 35.image
+show 1
+";
+
+const MANDALA: &str = "\
+iris 1
+node 2 time 0 0
+  kind swing
+  from 0
+  to 1.6
+  seconds 24
+node 3 cells 0 130
+  scale 9
+  evolve < 2.number
+node 4 noise 0 400
+  kind ridged
+  scale 4
+  detail 5
+  seed 12
+  evolve < 2.number
+node 5 blend 200 200
+  mode difference
+  below < 3.edges
+  above < 4.value
+node 6 kaleidoscope 400 200
+  slices 16
+  zoom 0.9
+  x 0.2
+  y 0.1
+  image < 5.image
+node 7 twirl 600 200
+  turns 0.15
+  radius 0.9
+  image < 6.image
+node 8 ramp 800 200
+  colors 0 #0a0d26, 0.1 #1c3f7a, 0.2 #2a9d9a, 0.3 #15224d, 0.42 #8c2f7d, 0.58 #ef6a4c, 0.76 #fbcf74, 1 #fffbe8
+  value < 7.image
+node 9 gradient 800 420
+  kind radial
+  length 1.1
+  smooth yes
+node 11 levels 1000 480
+  white 0.25
+  limit yes
+  image < 9.value
+node 10 blend 1000 260
+  mode multiply
+  below < 8.color
+  above < 11.image
+node 12 glow 1200 260
+  strength 0.6
+  radius 0.03
+  level 0.65
+  image < 10.image
+node 1 output 1400 260
+  image < 12.image
+show 1
+";
+
+#[cfg(test)]
+mod tests {
+    use super::super::file;
+    use super::*;
+
+    #[test]
+    fn every_sample_can_be_read() {
+        for sample in ALL {
+            let read = file::read(sample.text);
+            assert!(read.is_ok(), "{}: {:?}", sample.name, read.err());
+        }
+    }
+}

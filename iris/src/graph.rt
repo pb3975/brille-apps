@@ -415,6 +415,8 @@ impl Graph {
             for (out, output) in node.spec().outputs.iter().enumerate() {
                 let of = |slot: usize| node.wires.get(slot).copied().flatten().and_then(|w| types.get(&w)).copied();
                 let own = match output.gives {
+                    // One that is off hands on what comes in.
+                    Gives::Color | Gives::Gray | Gives::Same(_) if node.is_off => of(0).unwrap_or(Type::Gray),
                     Gives::Color => Type::Color,
                     Gives::Gray => Type::Gray,
                     Gives::Number => Type::Number,
@@ -438,6 +440,18 @@ impl Graph {
             };
             if seen.insert(id) {
                 left.extend(node.wires.iter().flatten().map(|w| w.node));
+            }
+        }
+        seen
+    }
+
+    /// The nodes that are made of this one, and itself.
+    pub fn below(&self, id: u32) -> HashSet<u32> {
+        let mut seen = HashSet::from([id]);
+        for i in self.order() {
+            let node = &self.nodes[i];
+            if node.wires.iter().flatten().any(|w| seen.contains(&w.node)) {
+                seen.insert(node.id);
             }
         }
         seen

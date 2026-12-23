@@ -373,8 +373,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Engine {
+        Engine::with(Assets::new())
+    }
+
+    /// The same with fonts and files that are there already.
+    pub fn with(assets: Assets) -> Engine {
         Engine {
-            assets: Assets::new(),
+            assets,
             loads: Vec::new(),
             large: Store::default(),
             drafts: Store::default(),
@@ -393,7 +398,7 @@ impl Engine {
     /// Forgets everything about the graph from before.
     pub fn clear(&mut self) {
         let (assets, speeds, serial) = (self.assets.clone(), std::mem::take(&mut self.speeds), self.serial);
-        *self = Engine { assets, speeds, serial, ..Engine::new() };
+        *self = Engine { speeds, serial, ..Engine::with(assets) };
     }
 
     /// Reads a file again, for when it changed.
@@ -441,6 +446,9 @@ impl Engine {
         let order = wish.graph.order();
         let marks = marks(wish.graph, &self.numbers, &self.assets, &order);
         let is_late = self.update_large(wish, &order, &marks);
+        if wish.small.w == 0 {
+            return is_loading || is_late;
+        }
         let left = wish.limit.saturating_sub(start.elapsed()).max(Duration::from_micros(1200));
         let are_late = self.update_small(wish, &order, &marks, left);
         is_loading || is_late || are_late

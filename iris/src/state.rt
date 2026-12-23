@@ -1,0 +1,946 @@
+//! All that the app knows, and what can be done with it.
+
+use super::evaluate::{Engine, Wish};
+use super::export::Export;
+use super::file;
+use super::graph::{End, Graph, Line, Node, Tap, Value};
+use super::history::{History, Moment};
+use super::image::Size;
+use super::nodes::{Kind, SPECS, Spec};
+use super::place::{self, Camera, Spot};
+use super::samples;
+use super::start::Cards;
+use brille::motion::{Spring, Track};
+use brille::{Picture, Point, TextEdit, Tx};
+use brille_kit::{FilePicker, Tone};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// What to do once unsaved work is saved or given up.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Next {
+    New,
+    Open,
+    OpenPath(String),
+    Sample(usize),
+    Start,
+    Close,
+}
+
+pub enum FileFor {
+    Open,
+    Save(Option<Next>),
+    Export,
+    Photo { node: u32, param: usize },
+}
+
+pub enum Dialog {
+    Unsaved(Next),
+    Files(FilePicker, FileFor),
+    Export,
+    Keys,
+}
+
+/// What the pointer does on the sheet while its button is down.
+pub enum Action {
+    Pan,
+    Box { from: Point, to: Point, kept: Vec<u32> },
+    Move { starts: Vec<(u32, f32, f32)>, by: Point, has_moved: bool, guides: Vec<Guide>, wire: Option<End> },
+    Wire(Lead),
+}
+
+/// A line that shows what a moving node lies level with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Guide {
+    pub is_upright: bool,
+    pub at: f32,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// The end of a wire that the pointer holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Held {
+    From(Tap),
+    To(End),
+}
+
+/// A wire that is being led somewhere.
+pub struct Lead {
+    pub held: Held,
+    pub at: Point,
+    /// The socket that it would go to.
+    pub target: Option<Spot>,
+    /// Why it can't go to the socket under the pointer.
+    pub refusal: Option<&'static str>,
+}
+
+/// What a node from the palette is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Purpose {
+    Add,
+    /// To the right of the selected one, and wired to it.
+    After(u32),
+    From(Tap),
+    To(End),
+    Into(End),
+}
+
+pub struct Palette {
+    /// In the window.
+    pub x: f32,
+    pub y: f32,
+    /// On the sheet.
+    pub at: Point,
+    pub search: TextEdit,
+    pub picked: usize,
+    pub purpose: Purpose,
+}
+
+/// A menu for the selected nodes, at this place of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Menu {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub struct Note {
+    pub text: String,
+    pub tone: Tone,
+    pub left: f32,
+}
+
+/// The color that the picker changes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Paint {
+    Setting { node: u32, param: usize },
+    Stop { node: u32, param: usize, stop: usize },
+}
+
+/// Hue, saturation and value are kept, since a gray would forget its hue.
+pub struct Picker {
+    pub paint: Paint,
+    pub h: f32,
+    pub s: f32,
+    pub v: f32,
+    pub hex: TextEdit,
+}
+
+/// A number that is being typed.
+pub struct Field {
+    pub key: String,
+    pub edit: TextEdit,
+}
+
+/// What part of the picture the preview shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// 1 fits all of it in.
+    pub zoom: f32,
+    /// What is in the middle, from 0 to 1.
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Look {
+    pub const FIT: Look = Look { zoom: 1.0, x: 0.5, y: 0.5 };
+}
+
+pub struct State {
+    pub graph: Graph,
+    pub selected: Vec<u32>,
+    /// The node that the preview shows, and which of its outputs.
+    pub shown: u32,
+    pub out: usize,
+    pub history: History,
+    /// How all was before the change that goes on now.
+    before: Option<Moment>,
+    pub engine: Engine,
+
+    pub is_started: bool,
+    pub cards: Cards,
+    pub path: Option<String>,
+    pub name: String,
+    pub dialog: Option<Dialog>,
+    pub note: Option<Note>,
+    pub export: Option<Export>,
+    /// The longer side of an exported picture.
+    pub export_side: usize,
+    pub export_field: TextEdit,
+
+    pub camera: Camera,
+    pub action: Option<Action>,
+    /// Where the pointer is on the sheet's window, and what is there.
+    pub pointer: Option<Point>,
+    pub spot: Spot,
+    /// Where the pointer was when the sheet last moved with it.
+    pub pan_from: Option<Point>,
+    /// The wire in hand came from a socket, so letting go of it only takes it off.
+    pub was_wired: bool,
+    /// A tiny picture for each kind of node.
+    pub glimpses: HashMap<Kind, Picture>,
+    pub palette: Option<Palette>,
+    pub menu: Option<Menu>,
+    /// How far each new node has come, from 0 to 1.
+    pub births: HashMap<u32, Track>,
+
+    pub look: Look,
+    pub look_from: Option<Look>,
+    /// Where the pointer is on the picture, from 0 to 1.
+    pub probe: Option<(f32, f32)>,
+
+    /// Which list or picker is open, by its key.
+    pub popup: Option<String>,
+    pub picker: Option<Picker>,
+    pub field: Option<Field>,
+    /// The text of a setting that holds one, while it is selected.
+    pub words: TextEdit,
+    /// The stop or the point that is selected in the inspector.
+    pub stop: usize,
+    /// Where a field without a text of its own would write.
+    pub spare: TextEdit,
+    /// The setting's value where a drag began.
+    pub drag_from: f32,
+
+    pub time: f32,
+    pub is_playing: bool,
+
+    /// How wide the right column is, and what share of it the preview has.
+    pub side: f32,
+    pub share: f32,
+    pub drag_side: f32,
+
+    // What only the view knows.
+    pub sheet_size: Cell<(f32, f32)>,
+    pub sheet_corner: Cell<(f32, f32)>,
+    /// The preview's room, in pixels.
+    pub look_size: Cell<(usize, usize)>,
+    pub scale: Cell<f32>,
+    pub pictures: RefCell<super::pictures::Pictures>,
+
+    /// For the scenes that measure: moves something on every frame.
+    pub rehearsal: Option<fn(&mut State)>,
+    pub frame: u32,
+}
+
+const POP: Spring = Spring::new(0.34, 0.2);
+
+/// How long the pictures may take in a frame.
+const LIMIT: Duration = Duration::from_micros(6500);
+
+impl State {
+    pub fn new() -> State {
+        State {
+            graph: Graph::new(),
+            selected: Vec::new(),
+            shown: 1,
+            out: 0,
+            history: History::default(),
+            before: None,
+            engine: Engine::new(),
+            is_started: false,
+            cards: Cards::new(),
+            path: None,
+            name: "Untitled".to_string(),
+            dialog: None,
+            note: None,
+            export: None,
+            export_side: 2048,
+            export_field: TextEdit::new("2048"),
+            camera: Camera::new(),
+            action: None,
+            pointer: None,
+            spot: Spot::Empty,
+            pan_from: None,
+            was_wired: false,
+            glimpses: HashMap::new(),
+            palette: None,
+            menu: None,
+            births: HashMap::new(),
+            look: Look::FIT,
+            look_from: None,
+            probe: None,
+            popup: None,
+            picker: None,
+            field: None,
+            words: TextEdit::new(""),
+            stop: 0,
+            spare: TextEdit::new(""),
+            drag_from: 0.0,
+            time: 0.0,
+            is_playing: false,
+            side: 400.0,
+            share: 0.5,
+            drag_side: 0.0,
+            sheet_size: Cell::new((0.0, 0.0)),
+            sheet_corner: Cell::new((0.0, 0.0)),
+            look_size: Cell::new((0, 0)),
+            scale: Cell::new(1.0),
+            pictures: RefCell::new(super::pictures::Pictures::default()),
+            rehearsal: None,
+            frame: 0,
+        }
+    }
+
+    // ---- Changes, and what undo knows of them
+
+    pub fn moment(&self) -> Moment {
+        Moment { graph: self.graph.clone(), selected: self.selected.clone(), shown: self.shown }
+    }
+
+    /// Does something that is one step of undo. Changes in a row that join are one step together.
+    pub fn change<F: FnOnce(&mut State)>(&mut self, name: &str, joins: Option<String>, run: F) {
+        self.finish("Change");
+        let before = self.moment();
+        run(self);
+        self.note_change(before, name, joins);
+    }
+
+    /// From here on, all changes are one step, until `finish`.
+    pub fn begin(&mut self) {
+        if self.before.is_none() {
+            self.before = Some(self.moment());
+        }
+    }
+
+    pub fn finish(&mut self, name: &str) {
+        if let Some(before) = self.before.take() {
+            self.note_change(before, name, None);
+        }
+    }
+
+    /// Goes back to how all was at `begin`.
+    pub fn give_up(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.restore(before);
+        }
+    }
+
+    fn note_change(&mut self, before: Moment, name: &str, joins: Option<String>) {
+        if before.graph != self.graph {
+            self.history.note(before, name, joins);
+        }
+    }
+
+    fn restore(&mut self, moment: Moment) {
+        self.graph = moment.graph;
+        self.select(moment.selected);
+        if self.shown != moment.shown {
+            self.show(moment.shown);
+        }
+        self.picker = None;
+        self.field = None;
+    }
+
+    pub fn undo(&mut self) {
+        self.finish("Change");
+        let now = self.moment();
+        if let Some((moment, _)) = self.history.undo(&now) {
+            self.restore(moment);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.finish("Change");
+        let now = self.moment();
+        if let Some((moment, _)) = self.history.redo(&now) {
+            self.restore(moment);
+        }
+    }
+
+    // ---- The selection
+
+    pub fn select(&mut self, ids: Vec<u32>) {
+        if ids != self.selected {
+            self.history.part();
+            self.popup = None;
+            self.picker = None;
+            self.field = None;
+            self.stop = 0;
+        }
+        self.selected = ids;
+        self.read_words();
+    }
+
+    /// The selected node, if there is only one.
+    pub fn only(&self) -> Option<&Node> {
+        match self.selected.as_slice() {
+            [id] => self.graph.get(*id),
+            _ => None,
+        }
+    }
+
+    /// Takes the text of the selected node into the field that changes it.
+    fn read_words(&mut self) {
+        let text = self.only().and_then(|n| n.values.iter().find_map(|v| match v {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        }));
+        if let Some(text) = text {
+            if self.words.text() != text {
+                self.words = TextEdit::new(&text);
+            }
+        }
+    }
+
+    pub fn show(&mut self, id: u32) {
+        if self.graph.get(id).is_some_and(|n| n.spec().is_picture()) {
+            self.shown = id;
+            self.out = 0;
+        }
+    }
+
+    /// What the preview shows. If its node is gone, it is the output.
+    pub fn tap(&self) -> Tap {
+        let node = self.graph.get(self.shown).filter(|n| n.spec().is_picture()).or(self.graph.output());
+        match node {
+            Some(node) => Tap { node: node.id, out: if node.id == self.shown { self.out } else { 0 } },
+            None => Tap { node: 0, out: 0 },
+        }
+    }
+
+    // ---- What a menu, a key or a button does with nodes
+
+    pub fn delete(&mut self) {
+        let ids = self.selected.clone();
+        let has_output = ids.iter().any(|id| self.graph.get(*id).is_some_and(|n| n.kind == Kind::Output));
+        self.change("Delete", None, |s| {
+            if ids.len() == 1 { s.graph.dissolve(&ids) } else { s.graph.remove(&ids) }
+            s.select(Vec::new());
+        });
+        if has_output && ids.len() == 1 {
+            self.say("The output stays, since there is no picture without it", Tone::Neutral);
+        }
+    }
+
+    pub fn duplicate(&mut self) {
+        // With the wires that come from others.
+        let part: Vec<Node> =
+            self.graph.nodes.iter().filter(|n| self.selected.contains(&n.id)).map(|n| n.as_ref().clone()).collect();
+        self.change("Duplicate", None, |s| {
+            let added = s.graph.paste(&part, 28.0, 28.0);
+            if !added.is_empty() {
+                s.born(&added);
+                s.select(added);
+            }
+        });
+    }
+
+    pub fn copy(&mut self, tx: &mut Tx) {
+        let part = self.graph.part(&self.selected);
+        if !part.is_empty() {
+            tx.copy(&file::write_nodes(part.iter(), None));
+        }
+    }
+
+    /// Adds the nodes that a text describes, around the pointer if that is on the sheet.
+    pub fn paste(&mut self, text: &str) {
+        let Ok(read) = file::read_nodes(text) else {
+            self.say("There are no nodes on the clipboard", Tone::Warning);
+            return;
+        };
+        if read.nodes.is_empty() {
+            self.say("There are no nodes on the clipboard", Tone::Warning);
+            return;
+        }
+        let room = place::around(&Graph::of(read.nodes.clone()), &[]);
+        let at = self.pointer.unwrap_or(Point { x: self.sheet_size.get().0 / 2.0, y: self.sheet_size.get().1 / 2.0 });
+        let (at, middle) = (self.camera.to_sheet(at.x, at.y), room.map_or(Point::default(), |r| r.center()));
+        let (dx, dy) = ((at.x - middle.x).round(), (at.y - middle.y).round());
+        self.change("Paste", None, |s| {
+            // Wires go only to what comes with them.
+            let ids: Vec<u32> = read.nodes.iter().map(|n| n.id).collect();
+            let part = Graph::of(read.nodes).part(&ids);
+            let added = s.graph.paste(&part, dx, dy);
+            s.born(&added);
+            s.select(added);
+        });
+    }
+
+    pub fn select_all(&mut self) {
+        self.select(self.graph.nodes.iter().map(|n| n.id).collect());
+    }
+
+    pub fn nudge(&mut self, dx: f32, dy: f32) {
+        let ids = self.selected.clone();
+        self.change("Move", Some("nudge".to_string()), |s| {
+            for id in ids {
+                if let Some(node) = s.graph.edit(id) {
+                    node.x += dx;
+                    node.y += dy;
+                }
+            }
+        });
+    }
+
+    pub fn align(&mut self, line: Line) {
+        let (ids, shape) = (self.selected.clone(), place::shape_of(&self.graph));
+        self.change("Align", None, |s| s.graph.align(&ids, line, |n| (place::WIDE, place::height(n, shape))));
+    }
+
+    /// Turns nodes off, or on if all of them are off.
+    pub fn turn_off(&mut self) {
+        let ids = self.selected.clone();
+        let is_off = ids.iter().all(|id| self.graph.get(*id).is_none_or(|n| n.is_off));
+        self.change(if is_off { "Turn on" } else { "Turn off" }, None, |s| {
+            for id in ids {
+                if let Some(node) = s.graph.edit(id).filter(|n| n.kind != Kind::Output) {
+                    node.is_off = !is_off;
+                }
+            }
+        });
+    }
+
+    /// Gives the selected nodes their first settings again.
+    pub fn reset(&mut self) {
+        let ids = self.selected.clone();
+        self.change("Reset", None, |s| {
+            for id in &ids {
+                if let Some(node) = s.graph.edit(*id) {
+                    node.values = node.spec().params.iter().map(Value::first).collect();
+                }
+            }
+        });
+        self.select(ids);
+    }
+
+    /// Whether a wire starts here.
+    pub fn is_used(&self, tap: Tap) -> bool {
+        self.graph.nodes.iter().any(|n| n.wires.iter().any(|w| *w == Some(tap)))
+    }
+
+    /// Shows all nodes, or those that are selected.
+    pub fn frame_all(&mut self, only_selected: bool, is_smooth: bool) {
+        let ids = if only_selected { self.selected.clone() } else { Vec::new() };
+        let (w, h) = self.sheet_size.get();
+        if let (Some(area), true) = (place::around(&self.graph, &ids), w > 0.0) {
+            self.camera.show(area, (w, h), is_smooth);
+        }
+    }
+
+    // ---- The palette
+
+    /// Opens it at a place of the sheet's window.
+    pub fn open_palette(&mut self, at: Point, purpose: Purpose) {
+        let corner = self.sheet_corner.get();
+        if self.glimpses.is_empty() {
+            self.glimpses = super::palette::glimpses(&self.engine.assets, self.scale.get());
+        }
+        self.menu = None;
+        self.palette = Some(Palette {
+            x: corner.0 + at.x,
+            y: corner.1 + at.y,
+            at: self.camera.to_sheet(at.x, at.y),
+            search: TextEdit::new(""),
+            picked: 0,
+            purpose,
+        });
+    }
+
+    /// The same for the keyboard: at the pointer, or in the middle.
+    pub fn open_palette_here(&mut self) {
+        let (w, h) = self.sheet_size.get();
+        let at = self.pointer.unwrap_or(Point { x: w / 2.0 - 150.0, y: h / 2.0 - 160.0 });
+        let after = self.only().filter(|n| !n.spec().outputs.is_empty()).map(|n| n.id);
+        self.open_palette(at, after.map_or(Purpose::Add, Purpose::After));
+    }
+
+    pub fn add(&mut self, kind: Kind) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        if self.graph.is_full() {
+            self.say("This picture has as many nodes as it can hold", Tone::Warning);
+            return;
+        }
+        let shape = place::shape_of(&self.graph);
+        self.change(&format!("Add {}", super::nodes::spec(kind).name), None, |s| {
+            let id = s.graph.add(kind, palette.at.x.round(), palette.at.y.round());
+            let height = s.graph.get(id).map_or(0.0, |n| place::height(n, shape));
+            let mut to = palette.at;
+            match palette.purpose {
+                Purpose::Add => {}
+                Purpose::After(before) => {
+                    if let Some(end) = s.graph.input_for(id, Tap { node: before, out: 0 }) {
+                        let _ = s.graph.connect(Tap { node: before, out: 0 }, end);
+                        if let Some(before) = s.graph.get(before) {
+                            to = Point { x: before.x + place::WIDE + 56.0, y: before.y };
+                        }
+                    }
+                }
+                Purpose::From(tap) => {
+                    if let Some(end) = s.graph.input_for(id, tap) {
+                        let _ = s.graph.connect(tap, end);
+                        to.y -= s.graph.get(id).map_or(0.0, |n| place::input(n, end.slot, shape).y - n.y);
+                    }
+                }
+                Purpose::To(end) => {
+                    if let Some(tap) = s.graph.output_for(id, end) {
+                        let _ = s.graph.connect(tap, end);
+                        to.x -= place::WIDE;
+                        to.y -= s.graph.get(id).map_or(0.0, |n| place::output(n, tap.out, shape).y - n.y);
+                    }
+                }
+                Purpose::Into(end) => {
+                    s.graph.insert(id, end);
+                    to.x -= place::WIDE / 2.0;
+                    to.y -= height / 2.0;
+                }
+            }
+            if let Some(node) = s.graph.edit(id) {
+                node.x = to.x.round();
+                node.y = to.y.round();
+            }
+            s.make_room(id);
+            s.born(&[id]);
+            s.select(vec![id]);
+        });
+    }
+
+    /// Moves a new node down until it covers no other.
+    fn make_room(&mut self, id: u32) {
+        let shape = place::shape_of(&self.graph);
+        for _ in 0..40 {
+            let Some(own) = self.graph.get(id).map(|n| place::body(n, shape).grow(6.0)) else {
+                return;
+            };
+            let below = self.graph.nodes.iter().filter(|n| n.id != id).map(|n| place::body(n, shape)).find(|b| {
+                b.x < own.right() && own.x < b.right() && b.y < own.bottom() && own.y < b.bottom()
+            });
+            let Some(other) = below else {
+                return;
+            };
+            if let Some(node) = self.graph.edit(id) {
+                node.y = (other.bottom() + 16.0).round();
+            }
+        }
+    }
+
+    pub fn born(&mut self, ids: &[u32]) {
+        for id in ids {
+            self.births.insert(*id, Track { value: 0.0, speed: 0.0, target: 1.0 });
+        }
+    }
+
+    // ---- Settings
+
+    /// Changes one setting of a node, as a part of a change that `begin` started or as a step of its own.
+    pub fn set(&mut self, node: u32, param: usize, value: Value) {
+        let put = |s: &mut State| {
+            if let Some(slot) = s.graph.edit(node).and_then(|n| n.values.get_mut(param)) {
+                *slot = value;
+            }
+        };
+        if self.before.is_some() {
+            put(self);
+            return;
+        }
+        let name = self.graph.get(node).and_then(|n| n.spec().params.get(param)).map_or("Change", |p| p.name);
+        self.change(&format!("Change {}", name.to_lowercase()), Some(format!("{node}/{param}")), put);
+    }
+
+    // ---- Files
+
+    /// Whether there is work that no file has.
+    pub fn is_unsaved(&self) -> bool {
+        self.is_started && !self.history.is_saved()
+    }
+
+    /// Does this now, or after asking about unsaved work.
+    pub fn go(&mut self, next: Next, tx: &mut Tx) {
+        if self.is_unsaved() {
+            self.dialog = Some(Dialog::Unsaved(next));
+        } else {
+            self.go_on(next, tx);
+        }
+    }
+
+    pub fn go_on(&mut self, next: Next, tx: &mut Tx) {
+        self.dialog = None;
+        match next {
+            Next::New => {
+                self.begin_with(Graph::new(), 1, "Untitled", None);
+                self.arrange_first();
+            }
+            Next::Open => {
+                let here = self.path.clone().unwrap_or_default();
+                self.dialog = Some(Dialog::Files(FilePicker::open(&here, &[".iris"]), FileFor::Open));
+            }
+            Next::OpenPath(path) => self.open(&path),
+            Next::Sample(i) => {
+                if let Some(sample) = samples::ALL.get(i) {
+                    match file::read(sample.text) {
+                        Ok((graph, shown)) => {
+                            self.begin_with(graph, shown, sample.name, None);
+                            self.is_playing = sample.moves;
+                        }
+                        Err(error) => self.say(&error, Tone::Danger),
+                    }
+                }
+            }
+            Next::Start => {
+                self.is_started = false;
+                self.is_playing = false;
+            }
+            Next::Close => tx.quit(),
+        }
+        self.title(tx);
+    }
+
+    /// A new picture has its output where it can be seen.
+    fn arrange_first(&mut self) {
+        let (w, h) = self.sheet_size.get();
+        let (w, h) = if w > 0.0 { (w, h) } else { (900.0, 700.0) };
+        self.camera = Camera::new();
+        self.camera.x = -(w * 0.6).round();
+        self.camera.y = -(h * 0.38).round();
+    }
+
+    /// Starts to work on a graph.
+    pub fn begin_with(&mut self, graph: Graph, shown: u32, name: &str, path: Option<String>) {
+        let id = graph.output().map_or(0, |n| n.id);
+        self.graph = graph;
+        self.shown = if shown == 0 { id } else { shown };
+        self.out = 0;
+        self.select(Vec::new());
+        self.history = History::default();
+        self.before = None;
+        self.engine.clear();
+        self.births.clear();
+        self.action = None;
+        self.palette = None;
+        self.menu = None;
+        self.name = name.to_string();
+        self.path = path;
+        self.look = Look::FIT;
+        self.time = 0.0;
+        self.is_playing = false;
+        self.is_started = true;
+        self.wants_frame();
+    }
+
+    /// Shows all of the graph as soon as it is known how large the sheet is.
+    fn wants_frame(&mut self) {
+        if self.sheet_size.get().0 > 0.0 {
+            self.frame_all(false, false);
+        } else {
+            self.frame = 0;
+        }
+    }
+
+    pub fn open(&mut self, path: &str) {
+        let known = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if known > file::MOST_BYTES as u64 {
+            self.say("That file is too large to be a picture of Iris", Tone::Danger);
+            return;
+        }
+        let text = std::fs::read(path).map_err(|e| format!("Can't open it: {e}")).map(|b| String::from_utf8_lossy(&b).into_owned());
+        match text.and_then(|text| file::read(&text)) {
+            Ok((graph, shown)) => {
+                let name = file_name(path);
+                self.begin_with(graph, shown, &name, Some(path.to_string()));
+            }
+            Err(error) => self.say(&error, Tone::Danger),
+        }
+    }
+
+    pub fn save(&mut self, tx: &mut Tx, next: Option<Next>) {
+        match self.path.clone() {
+            Some(path) => self.save_to(&path, tx, next),
+            None => {
+                let name = format!("{}.iris", self.name.to_lowercase().replace(' ', "-"));
+                self.dialog = Some(Dialog::Files(FilePicker::save(&name, &[".iris"]), FileFor::Save(next)));
+            }
+        }
+    }
+
+    pub fn save_as(&mut self) {
+        let name = self.path.clone().unwrap_or(format!("{}.iris", self.name.to_lowercase().replace(' ', "-")));
+        self.dialog = Some(Dialog::Files(FilePicker::save(&name, &[".iris"]), FileFor::Save(None)));
+    }
+
+    pub fn save_to(&mut self, path: &str, tx: &mut Tx, next: Option<Next>) {
+        self.finish("Change");
+        let text = file::write(&self.graph, self.shown);
+        // The old file stays whole until the new one is.
+        let beside = format!("{path}.new");
+        let result = std::fs::write(&beside, text).and_then(|_| std::fs::rename(&beside, path));
+        match result {
+            Ok(()) => {
+                self.path = Some(path.to_string());
+                self.name = file_name(path);
+                self.history.save();
+                self.dialog = None;
+                self.say(&format!("Saved {}", self.name), Tone::Success);
+                self.title(tx);
+                if let Some(next) = next {
+                    self.go_on(next, tx);
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&beside);
+                self.dialog = None;
+                self.say(&format!("Can't save it: {e}"), Tone::Danger);
+            }
+        }
+    }
+
+    pub fn title(&self, tx: &mut Tx) {
+        tx.title(&if self.is_started { format!("{} - Iris", self.name) } else { "Iris".to_string() });
+    }
+
+    pub fn say(&mut self, text: &str, tone: Tone) {
+        self.note = Some(Note { text: text.to_string(), tone, left: 4.0 });
+    }
+
+    // ---- Time
+
+    pub fn play(&mut self) {
+        self.is_playing = !self.is_playing;
+    }
+
+    pub fn has_time(&self) -> bool {
+        self.graph.nodes.iter().any(|n| n.kind == Kind::Time)
+    }
+
+    /// The size that the picture is computed at: just as many pixels as the preview shows of it.
+    pub fn picture_size(&self) -> Size {
+        let (w, h) = self.look_size.get();
+        let (sw, sh) = place::shape_of(&self.graph);
+        let scale = (w as f32 / sw).min(h as f32 / sh);
+        let mut times = 1;
+        while (times as f32) < self.look.zoom * 0.99 && times < 8 && sw.max(sh) * scale * times as f32 * 2.0 <= 2048.0 {
+            times *= 2;
+        }
+        let side = |length: f32| ((length * scale).round().max(1.0) as usize) * times;
+        Size::new(side(sw), side(sh))
+    }
+
+    /// The size of the pictures on nodes. Close up they get finer.
+    fn thumb_size(&self) -> Size {
+        let (w, h) = place::thumb(place::shape_of(&self.graph));
+        let scale = self.scale.get() * if self.camera.zoom > 1.3 { 2.0 } else { 1.0 };
+        Size::new((w * scale).round() as usize, (h * scale).round() as usize)
+    }
+
+    /// Runs before each frame.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        self.frame = self.frame.wrapping_add(1);
+        if let Some(run) = self.rehearsal {
+            run(self);
+        }
+        let mut goes_on = self.rehearsal.is_some();
+        if let Some(note) = &mut self.note {
+            note.left -= dt;
+            if note.left <= 0.0 {
+                self.note = None;
+            }
+            goes_on = true;
+        }
+        goes_on |= self.watch_export();
+        if !self.is_started {
+            return self.cards.tick(dt, self.scale.get()) || goes_on;
+        }
+        if self.sheet_size.get().0 <= 0.0 {
+            // Nothing is known of the window yet.
+            return true;
+        }
+        if self.is_playing {
+            self.time += dt;
+            goes_on = true;
+        }
+        self.camera.step(dt);
+        goes_on |= !self.camera.is_still();
+        goes_on |= self.pan_at_the_edge(dt);
+        for track in self.births.values_mut() {
+            track.step(POP, dt, 0.002);
+        }
+        self.births.retain(|_, t| !t.is_still());
+        goes_on |= !self.births.is_empty();
+        let (size, small) = (self.picture_size(), self.thumb_size());
+        let wish = Wish { graph: &self.graph, tap: self.tap(), size, small, time: self.time, limit: LIMIT };
+        goes_on |= self.engine.update(&wish);
+        goes_on
+    }
+
+    /// The size of an exported picture.
+    pub fn export_size(&self) -> Size {
+        Size::within(self.export_side, place::shape_of(&self.graph))
+    }
+
+    fn watch_export(&mut self) -> bool {
+        let Some(export) = &self.export else {
+            return false;
+        };
+        let Some(result) = export.result() else {
+            return true;
+        };
+        let (name, seconds) = (file_name(&export.path), export.seconds());
+        let is_stopped = export.is_stopped();
+        self.export = None;
+        match result {
+            _ if is_stopped => self.say("The export was stopped", Tone::Neutral),
+            Ok(()) => self.say(&format!("Exported {name}.png in {seconds:.1} s"), Tone::Success),
+            Err(error) => self.say(&error, Tone::Danger),
+        }
+        true
+    }
+}
+
+/// The name of a file without its folder and its ending.
+pub fn file_name(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(at) if at > 0 => name[..at].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// The kinds of nodes that a search finds, best first.
+pub fn search(graph: &Graph, purpose: Purpose, text: &str) -> Vec<&'static Spec> {
+    let fits = |spec: &Spec| {
+        if spec.kind == Kind::Output {
+            return false;
+        }
+        let takes_number = spec.params.iter().any(|p| p.is_number()) && !spec.is_picture();
+        match purpose {
+            Purpose::Add | Purpose::After(_) => true,
+            Purpose::From(tap) => {
+                let is_number = graph.get(tap.node).is_some_and(|n| !n.spec().is_picture());
+                if is_number { takes_number } else { !spec.inputs.is_empty() }
+            }
+            Purpose::To(end) => {
+                let is_number = graph.get(end.node).is_some_and(|n| n.param_of(end.slot).is_some());
+                is_number != spec.is_picture()
+            }
+            Purpose::Into(end) => {
+                let is_number = graph.get(end.node).is_some_and(|n| n.param_of(end.slot).is_some());
+                if is_number { takes_number } else { spec.is_picture() && !spec.inputs.is_empty() }
+            }
+        }
+    };
+    let wanted = text.trim().to_lowercase();
+    let mut found: Vec<(u32, &'static Spec)> = Vec::new();
+    for spec in SPECS.iter().filter(|s| fits(s)) {
+        let name = spec.name.to_lowercase();
+        let rank = if wanted.is_empty() {
+            0
+        } else if name.starts_with(&wanted) {
+            0
+        } else if name.split(' ').any(|w| w.starts_with(&wanted)) {
+            1
+        } else if spec.words.split(' ').any(|w| w.starts_with(&wanted)) {
+            2
+        } else if name.contains(&wanted) || spec.words.contains(&wanted) {
+            3
+        } else if spec.about.to_lowercase().contains(&wanted) {
+            4
+        } else {
+            continue;
+        };
+        found.push((rank, spec));
+    }
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
+}
