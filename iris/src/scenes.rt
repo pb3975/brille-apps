@@ -1,0 +1,123 @@
+//! States to start in: to take pictures of, and to measure.
+
+use super::graph::{End, Graph, Tap, Value};
+use super::nodes::{Kind, SPECS};
+use super::state::{Dialog, Next, Purpose, State};
+use brille::{App, Point, Tx};
+
+fn sample(s: &mut State, i: usize) {
+    s.go_on(Next::Sample(i), &mut Tx::new());
+    s.is_playing = false;
+}
+
+/// The first node of a kind.
+fn first(s: &State, kind: Kind) -> u32 {
+    s.graph.nodes.iter().find(|n| n.kind == kind).map_or(0, |n| n.id)
+}
+
+fn set(s: &mut State, node: u32, id: &str, value: f32) {
+    if let Some(param) = s.graph.get(node).and_then(|n| n.spec().param(id)) {
+        s.set_now(node, param, Value::Number(value));
+    }
+}
+
+/// Ten nodes, and a slider at their start that is on the move.
+fn ten(s: &mut State) {
+    let mut graph = Graph::new();
+    let mut last: Option<u32> = None;
+    let kinds = [Kind::Noise, Kind::Levels, Kind::Warp, Kind::Curve, Kind::Blur, Kind::Ramp, Kind::Hue, Kind::Glow, Kind::Grain];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let id = graph.add(kind, (i % 5) as f32 * 200.0, (i / 5) as f32 * 260.0);
+        if let Some(before) = last {
+            for slot in 0..graph.get(id).map_or(0, |n| n.spec().inputs.len()) {
+                let _ = graph.connect(Tap { node: before, out: 0 }, End { node: id, slot });
+            }
+        }
+        last = Some(id);
+    }
+    if let (Some(before), Some(output)) = (last, graph.output().map(|n| n.id)) {
+        let _ = graph.connect(Tap { node: before, out: 0 }, End { node: output, slot: 0 });
+        if let Some(node) = graph.edit(output) {
+            (node.x, node.y) = (800.0, 260.0);
+        }
+    }
+    s.begin_with(graph, 1, "Ten nodes", None);
+    // Just wide enough for a picture of 512 by 512.
+    s.side = 517.0;
+    s.share = 0.7;
+    s.select(vec![2]);
+}
+
+/// Many nodes that all are seen.
+fn sixty(s: &mut State) {
+    let mut graph = Graph::new();
+    for i in 0..59usize {
+        let kind = SPECS[(i * 7 + 3) % (SPECS.len() - 1)].kind;
+        let id = graph.add(kind, (i % 10) as f32 * 190.0, (i / 10) as f32 * 250.0);
+        for slot in 0..graph.get(id).map_or(0, |n| n.spec().inputs.len()) {
+            let back = 1 + (i * 5 + slot * 3) % 11;
+            if i >= back {
+                let _ = graph.connect(Tap { node: (i - back) as u32 + 2, out: 0 }, End { node: id, slot });
+            }
+        }
+    }
+    if let Some(node) = graph.edit(1) {
+        (node.x, node.y) = (1710.0, 1250.0);
+    }
+    s.begin_with(graph, 1, "Sixty nodes", None);
+}
+
+pub fn all(app: App<State>) -> App<State> {
+    app.scene("marble", |s| sample(s, 0))
+        .scene("planet", |s| sample(s, 1))
+        .scene("neon", |s| sample(s, 2))
+        .scene("topography", |s| sample(s, 3))
+        .scene("cloth", |s| sample(s, 4))
+        .scene("glass", |s| sample(s, 5))
+        .scene("dunes", |s| sample(s, 6))
+        .scene("mandala", |s| sample(s, 7))
+        .scene("new", |s| s.go_on(Next::New, &mut Tx::new()))
+        .scene("ramp", |s| {
+            sample(s, 6);
+            s.select(vec![first(s, Kind::Ramp)]);
+        })
+        .scene("palette", |s| {
+            sample(s, 0);
+            s.sheet_size.set((1000.0, 850.0));
+            s.sheet_corner.set((0.0, 45.0));
+            s.open_palette(Point { x: 420.0, y: 180.0 }, Purpose::Add);
+        })
+        .scene("export", |s| {
+            sample(s, 6);
+            s.dialog = Some(Dialog::Export);
+        })
+        .scene("keys", |s| {
+            sample(s, 6);
+            s.dialog = Some(Dialog::Keys);
+        })
+        .scene("ten", ten)
+        .scene("sixty", sixty)
+        .scene("drag-first", |s| {
+            ten(s);
+            s.rehearsal = Some(|s| set(s, 2, "rough", 0.4 + (s.frame % 100) as f32 * 0.002));
+        })
+        .scene("drag-middle", |s| {
+            ten(s);
+            s.rehearsal = Some(|s| set(s, 6, "radius", 0.01 + (s.frame % 100) as f32 * 0.0004));
+        })
+        .scene("pan-sixty", |s| {
+            sixty(s);
+            s.rehearsal = Some(|s| {
+                let by = if s.frame % 120 < 60 { 1.5 } else { -1.5 };
+                s.camera.pan(by, by * 0.5);
+            });
+        })
+        .scene("zoom-sixty", |s| {
+            sixty(s);
+            s.rehearsal = Some(|s| s.camera.zoom_by(if s.frame % 120 < 60 { 1.01 } else { 1.0 / 1.01 }, 500.0, 400.0));
+        })
+        .scene("play-planet", |s| {
+            sample(s, 1);
+            s.is_playing = true;
+        })
+}

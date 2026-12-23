@@ -48,18 +48,45 @@ impl Pictures {
         self.turn += 1;
     }
 
+    /// Makes the pictures of many nodes at once, on a few threads: zooming changes the size of all of them.
+    pub fn prepare(&mut self, wanted: Vec<(u32, &Source)>, w: usize, h: usize) {
+        let missing: Vec<(u32, &Source)> = wanted.into_iter().filter(|(id, source)| !self.has(*id, source, w, h)).collect();
+        if missing.len() < 6 {
+            return;
+        }
+        let share = missing.len().div_ceil(6);
+        let made: Vec<Vec<Pixmap>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = missing.chunks(share)
+                .map(|part| scope.spawn(move || part.iter().map(|(_, source)| resized(source, w, h)).collect::<Vec<Pixmap>>()))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+        });
+        for ((id, source), pixels) in missing.into_iter().zip(made.into_iter().flatten()) {
+            self.keep(id, source, w, h, pixels);
+        }
+    }
+
+    fn has(&self, id: u32, source: &Source, w: usize, h: usize) -> bool {
+        let same = |k: &Kept| k.w == w && k.h == h && k.first == source.first && Arc::ptr_eq(&k.image, &source.image);
+        self.small.get(&id).is_some_and(same)
+    }
+
+    fn keep(&mut self, id: u32, source: &Source, w: usize, h: usize, pixels: Pixmap) -> Picture {
+        let picture = Picture::new(pixels);
+        let kept = Kept { image: source.image.clone(), first: source.first, w, h, picture: picture.clone(), turn: self.turn };
+        self.small.insert(id, kept);
+        picture
+    }
+
     /// The picture on a node, in this many pixels.
     pub fn small(&mut self, id: u32, source: &Source, w: usize, h: usize) -> Picture {
-        if let Some(kept) = self.small.get_mut(&id) {
-            if kept.w == w && kept.h == h && kept.first == source.first && Arc::ptr_eq(&kept.image, &source.image) {
+        if self.has(id, source, w, h) {
+            if let Some(kept) = self.small.get_mut(&id) {
                 kept.turn = self.turn;
                 return kept.picture.clone();
             }
         }
-        let picture = Picture::new(resized(source, w, h));
-        let kept = Kept { image: source.image.clone(), first: source.first, w, h, picture: picture.clone(), turn: self.turn };
-        self.small.insert(id, kept);
-        picture
+        self.keep(id, source, w, h, resized(source, w, h))
     }
 
     /// The part of the picture that the preview shows.

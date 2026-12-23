@@ -27,6 +27,7 @@ mod pictures;
 mod place;
 mod preview;
 mod samples;
+mod scenes;
 mod sheet;
 mod space;
 mod start;
@@ -50,5 +51,5 @@ fn main() -> u8 {
             }
             is_free
         });
-    app.run()
+    scenes::all(app).run()
 }

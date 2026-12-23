@@ -221,6 +221,8 @@ pub struct State {
 
     /// For the scenes that measure: moves something on every frame.
     pub rehearsal: Option<fn(&mut State)>,
+    /// All of the graph is to be shown as soon as it is known how large the sheet is.
+    wants_frame: bool,
     pub frame: u32,
 }
 
@@ -279,6 +281,7 @@ impl State {
             scale: Cell::new(1.0),
             pictures: RefCell::new(super::pictures::Pictures::default()),
             rehearsal: None,
+            wants_frame: false,
             frame: 0,
         }
     }
@@ -690,6 +693,7 @@ impl State {
 
     /// A new picture has its output where it can be seen.
     fn arrange_first(&mut self) {
+        self.wants_frame = false;
         let (w, h) = self.sheet_size.get();
         let (w, h) = if w > 0.0 { (w, h) } else { (900.0, 700.0) };
         self.camera = Camera::new();
@@ -717,17 +721,9 @@ impl State {
         self.time = 0.0;
         self.is_playing = false;
         self.is_started = true;
-        self.wants_frame();
+        self.wants_frame = true;
     }
 
-    /// Shows all of the graph as soon as it is known how large the sheet is.
-    fn wants_frame(&mut self) {
-        if self.sheet_size.get().0 > 0.0 {
-            self.frame_all(false, false);
-        } else {
-            self.frame = 0;
-        }
-    }
 
     pub fn open(&mut self, path: &str) {
         let known = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -845,6 +841,10 @@ impl State {
         if self.sheet_size.get().0 <= 0.0 {
             // Nothing is known of the window yet.
             return true;
+        }
+        if self.wants_frame {
+            self.wants_frame = false;
+            self.frame_all(false, false);
         }
         if self.is_playing {
             self.time += dt;

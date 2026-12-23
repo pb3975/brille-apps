@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(wrong("iris 1\n"), "This picture has no output.");
         assert_eq!(wrong("iris 1\nnode 1 nose 0 0\n"), "Line 2: there is no kind of node called nose.");
         assert_eq!(wrong("iris 1\n\nnode 1 noise 0 x\n"), "Line 3: x isn't a number.");
-        assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n  scale 900\n"), "Line 3: Scale goes from 0.5 to 64, and this is 900.");
+        assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n  scale 900\n"), "Line 3: Scale goes from 0.5 to 128, and this is 900.");
         assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n  kind hard\n"), "Line 3: Kind can't be hard.");
         assert_eq!(wrong("iris 1\nscale 3\n"), "Line 2: this belongs to no node.");
         assert_eq!(wrong("iris 1\nnode 1 blur 0 0\n image < 7.value\n"), "Line 3: there is no node 7.");

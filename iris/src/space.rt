@@ -155,7 +155,10 @@ pub fn twirl(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     })
 }
 
-/// A ball with the picture around it twice, the second time as in a mirror, so that it has no seam.
+/// How much of a picture fades into its other end, so that it has no seam around a ball.
+const SEAM: f32 = 0.18;
+
+/// A ball with the picture around it twice, so that the side that is seen has all of it.
 pub fn sphere(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let radius = set.number("size").max(0.001) / 2.0;
     let (turn, tilt) = (set.number("turn"), set.number("tilt").to_radians());
@@ -182,10 +185,20 @@ pub fn sphere(set: &Settings, plan: &mut Plan, image: Source) -> Source {
                 let (nx, ny) = (u * inside, v * inside);
                 let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
                 let (py, pz) = (ny * tilt_cos + nz * tilt_sin, nz * tilt_cos - ny * tilt_sin);
-                let along = nx.atan2(pz) / PI + turn * 2.0;
-                let up = py.max(-1.0).min(1.0).asin() / PI;
+                let along = nx.atan2(pz) / PI + 0.5 + turn * 2.0;
+                let along = (along - along.floor()) * (1.0 - SEAM);
+                let up = (py.max(-1.0).min(1.0).asin() / PI + 0.5) * high - 0.5;
                 let mut color = [0.0; 3];
-                from[0].sample((along + 0.5) * wide - 0.5, (up + 0.5) * high - 0.5, Beyond::Mirror, &mut color);
+                from[0].sample(along * wide - 0.5, up, Beyond::Mirror, &mut color);
+                if along < SEAM {
+                    let mut other = [0.0; 3];
+                    from[0].sample((along + 1.0 - SEAM) * wide - 0.5, up, Beyond::Mirror, &mut other);
+                    let t = along / SEAM;
+                    let t = t * t * (3.0 - 2.0 * t);
+                    for (own, other) in color.iter_mut().zip(other) {
+                        *own = other + (*own - other) * t;
+                    }
+                }
                 let facing = nx * light[0] + ny * light[1] + nz * light[2];
                 let lit = ((facing + 0.06) / 1.06).max(0.0);
                 // The rim is turned away, and so a little darker.

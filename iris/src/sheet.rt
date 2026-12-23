@@ -432,6 +432,8 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
     let types = s.graph.types();
     let camera = &s.camera;
     let window = Rect::new(0.0, 0.0, w, h);
+    let scale = p.scale();
+    let whole = |at: f32| (at * scale).round() / scale;
     let is_seen = |r: Rect| r.x < window.right() && r.right() > 0.0 && r.y < window.bottom() && r.bottom() > 0.0;
 
     // Wires, and first those that aren't in the light.
@@ -468,13 +470,21 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
     }
 
     let scope = Scope { s, t, shape, types: &types, fits: fitting(s) };
+    let mut seen: Vec<(&Node, Rect)> = Vec::new();
     for node in &s.graph.nodes {
         let body = place::body(node, shape);
+        // A node begins on a whole pixel, so that its picture is only copied to its place.
         let corner = camera.to_window(Point { x: body.x, y: body.y });
-        let area = Rect::new(corner.x, corner.y, body.w * camera.zoom, body.h * camera.zoom);
+        let area = Rect::new(whole(corner.x), whole(corner.y), body.w * camera.zoom, body.h * camera.zoom);
         if is_seen(area.grow(20.0)) {
-            draw_node(&scope, node, area, p);
+            seen.push((node, area));
         }
+    }
+    let (across, down) = pixels_of(shape, camera.zoom * scale);
+    let wanted = seen.iter().filter_map(|(n, _)| Some((n.id, s.engine.pictures.get(&n.id)?))).collect();
+    s.pictures.borrow_mut().prepare(wanted, across, down);
+    for (node, area) in seen {
+        draw_node(&scope, node, area, p);
     }
     draw_lead(s, t, &types, shape, p);
     draw_help(s, t, p);
@@ -562,7 +572,7 @@ fn draw_node(scope: &Scope, node: &Node, area: Rect, p: &mut Painter) {
     p.snaps = false;
 
     if is_near {
-        let (down, blur) = if is_moving { (10.0, 30.0) } else { (3.0, 12.0) };
+        let (down, blur) = if is_moving { (9.0, 26.0) } else { (2.5, 9.0) };
         p.glow(area.offset(0.0, down * zoom), radius, blur * zoom, t.shadow.fade(if t.is_dark { 0.9 } else { 0.7 }));
     }
     p.round(area, radius, face);
@@ -653,6 +663,12 @@ fn draw_node(scope: &Scope, node: &Node, area: Rect, p: &mut Painter) {
     p.snaps = true;
 }
 
+/// How many pixels the picture on a node has.
+fn pixels_of(shape: (f32, f32), zoom: f32) -> (usize, usize) {
+    let (w, h) = place::thumb(shape);
+    ((w * zoom).round().max(1.0) as usize, (h * zoom).round().max(1.0) as usize)
+}
+
 fn draw_picture(scope: &Scope, node: &Node, pen: &mut Pen, top: f32, high: f32, is_near: bool) {
     let (s, t) = (scope.s, scope.t);
     let frame = pen.rect(0.0, top, WIDE, high);
@@ -668,10 +684,9 @@ fn draw_picture(scope: &Scope, node: &Node, pen: &mut Pen, top: f32, high: f32, 
     };
     // Whole pixels, so that the picture is only copied.
     let (left, upper) = ((inner.x * scale).round(), (inner.y * scale).round());
-    let (right, lower) = ((inner.right() * scale).round(), (inner.bottom() * scale).round());
-    let (w, h) = ((right - left).max(1.0), (lower - upper).max(1.0));
-    let picture = s.pictures.borrow_mut().small(node.id, source, w as usize, h as usize);
-    pen.p.image(&picture, Rect::new(left / scale, upper / scale, w / scale, h / scale));
+    let (w, h) = pixels_of(scope.shape, pen.zoom * scale);
+    let picture = s.pictures.borrow_mut().small(node.id, source, w, h);
+    pen.p.image(&picture, Rect::new(left / scale, upper / scale, w as f32 / scale, h as f32 / scale));
     if node.kind == Kind::File && is_near {
         let path = node.value("path").text();
         let note = match s.engine.assets.photos.get(path) {
