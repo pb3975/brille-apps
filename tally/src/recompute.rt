@@ -745,6 +745,22 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_circles_takes_no_longer_than_others() {
+        // Each reads itself and the next one, or only its neighbors.
+        for text in ["SUM(A1:A3)", "A1+A3"] {
+            let mut test = Test::new(&[]);
+            let formula = Rc::new(Formula::read(text, At::new(1, 0), &test.book).unwrap());
+            for row in 1..300_000 {
+                test.book.sheet(0).put(At::new(row, 0), Cell { formula: Some(formula.clone()), ..Cell::new(0) });
+            }
+            test.engine.read(&test.book);
+            test.engine.run_all(&mut test.book, 0.0);
+            assert_eq!(test.all("A2 A3 A150000 A300000"), "#CIRC! #CIRC! #CIRC! #CIRC!");
+            assert!(test.engine.circle.is_some());
+        }
+    }
+
+    #[test]
     fn long_chains_need_no_stack() {
         let mut test = Test::new(&[("A1", "1")]);
         let formula = Rc::new(Formula::read("A1+1", At::new(1, 0), &test.book).unwrap());
