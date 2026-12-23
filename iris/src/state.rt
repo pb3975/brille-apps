@@ -41,6 +41,8 @@ pub enum Dialog {
     Unsaved(Next),
     Files(FilePicker, FileFor),
     Export,
+    /// Whether to close while an export is under way.
+    Exporting,
     Keys,
 }
 
@@ -740,6 +742,11 @@ impl State {
         self.is_started && (is_changing || !self.history.is_saved())
     }
 
+    /// Whether a file is being made that somebody still wants.
+    pub fn is_exporting(&self) -> bool {
+        self.export.as_ref().is_some_and(|e| !e.is_stopped())
+    }
+
     /// Does this now, or after asking about unsaved work.
     pub fn go(&mut self, next: Next, tx: &mut Tx) {
         if self.is_unsaved() {
@@ -777,6 +784,8 @@ impl State {
                 self.is_started = false;
                 self.is_playing = false;
             }
+            // Its thread ends with the window, and there would be no file.
+            Next::Close if self.is_exporting() => self.dialog = Some(Dialog::Exporting),
             Next::Close => tx.quit(),
         }
         self.title(tx);
@@ -986,6 +995,9 @@ impl State {
         let (name, seconds) = (file_name(&export.path), export.seconds());
         let is_stopped = export.is_stopped();
         self.export = None;
+        if matches!(self.dialog, Some(Dialog::Exporting)) {
+            self.dialog = None;
+        }
         match result {
             _ if is_stopped => self.say("The export was stopped", Tone::Neutral),
             Ok(()) => self.say(&format!("Exported {name}.png in {seconds:.1} s"), Tone::Success),

@@ -639,3 +639,63 @@ fn a_drag_whose_place_goes_away_is_a_step_too() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Begins to export a large picture, which takes a while.
+fn begin_export(r: &mut Runtime<State>, path: &str) {
+    key(r, Key::Char('e'), Mods::CTRL);
+    run(r, 0.3);
+    r.click("export/side/3");
+    r.click("export/go");
+    run(r, 0.3);
+    key(r, Key::Char('a'), Mods::CTRL);
+    r.type_text(path);
+    r.key(KeyPress { key: Key::Enter, mods: Mods::NONE });
+    assert!(r.state.export.is_some());
+}
+
+#[test]
+fn it_asks_before_an_export_is_lost() {
+    let ask: fn(&mut State, &mut brille::Tx) -> bool = super::may_close;
+    let (mut r, path) = saved("export");
+    let picture = path.replace(".iris", ".png");
+    begin_export(&mut r, &picture);
+    assert!(!r.may_close(ask));
+    // When it is done, there is nothing left to ask.
+    r.touch();
+    r.frame(1.0 / 60.0);
+    assert!(matches!(r.state.dialog, Some(Dialog::Exporting)));
+    for _ in 0..3000 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        r.frame(1.0 / 60.0);
+        if r.state.export.is_none() {
+            break;
+        }
+    }
+    assert!(r.state.export.is_none() && r.state.dialog.is_none() && !r.quits());
+    assert!(std::fs::metadata(&picture).unwrap().len() > 1000);
+    std::fs::remove_file(&picture).unwrap();
+    assert!(r.may_close(ask));
+
+    // With work that isn't saved, that is asked first.
+    key(&mut r, Key::Char('l'), Mods::NONE);
+    begin_export(&mut r, &picture);
+    assert!(!r.may_close(ask) && matches!(r.state.dialog, Some(Dialog::Unsaved(_))));
+    r.touch();
+    r.frame(1.0 / 60.0);
+    r.click("unsaved/save");
+    assert!(matches!(r.state.dialog, Some(Dialog::Exporting)) && !r.state.is_unsaved() && !r.quits());
+    r.frame(1.0 / 60.0);
+    // Enter doesn't stop it.
+    r.key(KeyPress { key: Key::Enter, mods: Mods::NONE });
+    assert!(r.state.dialog.is_none() && r.state.is_exporting() && !r.quits());
+    assert!(!r.may_close(ask));
+    r.touch();
+    r.frame(1.0 / 60.0);
+    r.click("exporting/stop");
+    assert!(r.quits() && !r.state.is_exporting());
+    while r.state.export.as_ref().is_some_and(|e| e.result().is_none()) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(std::fs::metadata(&picture).is_err());
+    std::fs::remove_file(&path).unwrap();
+}

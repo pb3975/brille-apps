@@ -15,6 +15,7 @@ pub fn show(s: &State, cx: &Cx) -> Option<El<State>> {
         Dialog::Unsaved(next) => Some(unsaved(s, cx, next.clone())),
         Dialog::Files(picker, _) => Some(file_picker(cx, "files", picker, find_picker, picked, |s: &mut State| s.dialog = None)),
         Dialog::Export => Some(export(s, cx)),
+        Dialog::Exporting => Some(exporting(s, cx)),
         Dialog::Keys => Some(all_keys(cx)),
     }
 }
@@ -61,6 +62,21 @@ fn unsaved(s: &State, cx: &Cx, next: Next) -> El<State> {
         primary(cx, "Save").key("unsaved/save").autofocus().on_press_tx(move |s: &mut State, tx: &mut Tx| s.save(tx, Some(saved.clone()))),
     ];
     dialog(cx, "unsaved", "Save your changes?", body, actions, |s: &mut State| s.dialog = None)
+}
+
+fn exporting(s: &State, cx: &Cx) -> El<State> {
+    let name = s.export.as_ref().map_or("", |e| e.path.rsplit('/').next().unwrap_or(""));
+    let body = text(&format!("\u{201c}{name}\u{201d} isn't written yet.")).color(cx.theme.muted).wrap();
+    let actions = vec![
+        danger(cx, "Stop and close").key("exporting/stop").on_press_tx(|s: &mut State, tx: &mut Tx| {
+            if let Some(export) = &s.export {
+                export.stop();
+            }
+            s.go_on(Next::Close, tx);
+        }),
+        primary(cx, "Keep exporting").key("exporting/keep").autofocus().on_press(|s: &mut State| s.dialog = None),
+    ];
+    dialog(cx, "closing", "Stop the export?", body, actions, |s: &mut State| s.dialog = None)
 }
 
 const SIDES: [usize; 4] = [512, 1024, 2048, 4096];

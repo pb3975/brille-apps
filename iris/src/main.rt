@@ -52,11 +52,15 @@ fn main() -> u8 {
     scenes::all(app).run()
 }
 
-/// Whether the window may close now, without asking about unsaved work.
+/// Whether the window may close now, without a question about what would be lost.
 fn may_close(s: &mut State, _: &mut Tx) -> bool {
-    let is_free = !s.is_unsaved();
-    if !is_free {
-        s.dialog = Some(Dialog::Unsaved(Next::Close));
-    }
-    is_free
+    let question = if s.is_unsaved() {
+        Dialog::Unsaved(Next::Close)
+    } else if s.is_exporting() {
+        Dialog::Exporting
+    } else {
+        return true;
+    };
+    s.dialog = Some(question);
+    false
 }
