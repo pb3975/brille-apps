@@ -113,7 +113,8 @@ pub enum Do {
     HideSheet,
     ShowSheet(usize),
     MoveSheet(i64),
-    SheetColor(Option<u32>),
+    /// Lists the colors for its tab.
+    SheetColor,
 }
 
 /// What waits until the unsaved work is saved or thrown away.
@@ -1409,10 +1410,7 @@ impl State {
                     self.doc.move_sheet(self.doc.sheet, to as usize);
                 }
             }
-            Do::SheetColor(color) => {
-                self.popup = None;
-                self.doc.change_sheet("Color of a tab", |s| s.color = color);
-            }
+            Do::SheetColor => self.popup = Some(Popup::TabColor),
         }
         // A dialog's first field takes the focus by itself, but not if it is asked for the sheet.
         let has_field = self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() || self.in_name_box || self.tab_name.is_some();

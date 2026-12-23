@@ -278,6 +278,7 @@ fn sheet_entries(s: &State) -> Vec<Entry> {
     let mut all = vec![
         entry("Rename\u{2026}", "", Do::RenameSheet),
         entry("Duplicate", "", Do::DuplicateSheet),
+        entry("Color\u{2026}", "", Do::SheetColor),
         entry("Move left", "", Do::MoveSheet(-1)),
         entry("Move right", "", Do::MoveSheet(1)),
         line(),
@@ -1004,7 +1005,7 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
             })
             .child(text(&sheet.name).font(ui::LABEL).color(if is_now { t.text } else { t.muted }).truncate());
         if is_now {
-            tab = tab.border(1.0, t.border_strong).child(el().key("tab/now").inset(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0));
+            tab = tab.border(1.0, t.border_strong).child(el().key("tab/now").inset(Some(0.0), Some(0.0), Some(0.0), None).h(1.0));
         }
         if let Some(color) = sheet.color {
             tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(rgb(color)));

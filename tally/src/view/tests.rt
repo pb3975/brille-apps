@@ -1858,3 +1858,28 @@ fn letters_get_larger_and_smaller_from_the_menu() {
     choose(&mut app, "Format", "Smaller");
     assert_eq!(app.state.look().size, before);
 }
+
+#[test]
+fn the_tab_of_a_sheet_gets_a_color() {
+    let mut app = sheet("1");
+    let menu = app.find("tab/0").unwrap();
+    app.button_down(Button::Right, menu.0, menu.1);
+    app.button_up(Button::Right, menu.0, menu.1);
+    app.render();
+    let line = app.find_text("Color\u{2026}").unwrap();
+    app.pointer_down(line.0, line.1);
+    app.pointer_up(line.0, line.1);
+    app.render();
+    let (list, tab) = (app.rect("tab-colors").unwrap(), app.rect("tab/0").unwrap());
+    assert!(list.bottom() <= tab.y && list.x >= 0.0, "{list:?}");
+    assert!(app.click("tab-colors/color/27"));
+    app.render();
+    assert_eq!((app.state.doc.now().color, app.state.popup), (Some(COLORS[27].1), None));
+    // The keys go to the sheet again.
+    write(&mut app, "5");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(source(&app, "A1"), "5");
+    app.state.doc.undo();
+    app.state.doc.undo();
+    assert_eq!(app.state.doc.now().color, None);
+}
