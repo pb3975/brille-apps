@@ -48,6 +48,22 @@ fn ten(s: &mut State) {
     s.select(vec![2]);
 }
 
+/// A few nodes at places that a script and a test can count on: the sheet's lengths are the window's.
+pub fn few(s: &mut State) {
+    let mut graph = Graph::new();
+    let noise = graph.add(Kind::Noise, 40.0, 40.0);
+    let ramp = graph.add(Kind::Ramp, 240.0, 40.0);
+    graph.add(Kind::Blend, 440.0, 280.0);
+    graph.add(Kind::Time, 40.0, 300.0);
+    if let Some(output) = graph.edit(1) {
+        (output.x, output.y) = (620.0, 40.0);
+    }
+    let _ = graph.connect(Tap { node: noise, out: 0 }, End { node: ramp, slot: 0 });
+    let _ = graph.connect(Tap { node: ramp, out: 0 }, End { node: 1, slot: 0 });
+    s.begin_with(graph, 1, "A few", None);
+    s.rest_camera();
+}
+
 /// Many nodes that all are seen.
 fn sixty(s: &mut State) {
     let mut graph = Graph::new();
@@ -95,6 +111,7 @@ pub fn all(app: App<State>) -> App<State> {
             sample(s, 6);
             s.dialog = Some(Dialog::Keys);
         })
+        .scene("few", few)
         .scene("ten", ten)
         .scene("sixty", sixty)
         .scene("drag-first", |s| {

@@ -1,0 +1,263 @@
+//! Puts nodes in columns, so that wires go from left to right and cross as little as they can.
+//!
+//! A node's column is given by its longest way to the end. A wire that passes a column gets a narrow lane there, as
+//! if it were a node, so that it doesn't run behind one. Then each column is sorted, and moved so that its wires
+//! are level, from left to right and back a few times. The best of what was seen is kept.
+
+use super::graph::{Graph, Tap};
+use super::place;
+use std::collections::HashMap;
+
+/// From one column to the next, and between the nodes of one.
+const STEP: f32 = place::WIDE + 52.0;
+const GAP: f32 = 26.0;
+/// How high the lane of a wire is.
+const LANE: f32 = 12.0;
+/// In the last ones, the order stays, and each node goes just where the next one wants it.
+const ROUNDS: usize = 30;
+
+/// A node, or the lane of a wire.
+struct Item {
+    node: Option<u32>,
+    high: f32,
+    y: f32,
+    /// What it is wired to in the columns to its left and to its right: which item, how far down the wire ends on
+    /// that, and how far down on this one.
+    left: Vec<(usize, f32, f32)>,
+    right: Vec<(usize, f32, f32)>,
+}
+
+/// New places for these nodes, or for all if there are none. Together they stay about where they were.
+pub fn tidy(graph: &Graph, ids: &[u32]) -> Vec<(u32, f32, f32)> {
+    let shape = place::shape_of(graph);
+    let is_in = |id: u32| ids.is_empty() || ids.contains(&id);
+    let order: Vec<u32> = graph.order().into_iter().map(|i| graph.nodes[i].id).filter(|id| is_in(*id)).collect();
+    let Some(before) = place::around(graph, &order).filter(|_| !order.is_empty()) else {
+        return Vec::new();
+    };
+
+    let mut column: HashMap<u32, usize> = order.iter().map(|id| (*id, 0)).collect();
+    for id in order.iter().rev() {
+        let own = column.get(id).copied().unwrap_or(0);
+        for tap in graph.get(*id).into_iter().flat_map(|n| n.wires.iter().flatten()) {
+            if let Some(c) = column.get_mut(&tap.node) {
+                *c = (*c).max(own + 1);
+            }
+        }
+    }
+    let count = column.values().max().map_or(0, |c| c + 1);
+    // Nodes without any wire go to the start, where nothing passes them.
+    for id in &order {
+        let is_used = graph.nodes.iter().any(|n| n.wires.iter().flatten().any(|t| t.node == *id && is_in(n.id)));
+        let has_input = graph.get(*id).is_some_and(|n| n.wires.iter().flatten().any(|t| is_in(t.node)));
+        if !is_used && !has_input {
+            column.insert(*id, count.max(1) - 1);
+        }
+    }
+
+    let mut items: Vec<Item> = Vec::new();
+    let mut columns: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut place_of: HashMap<u32, usize> = HashMap::new();
+    // From the end to the start, so that what goes into one node comes in the order of its sockets.
+    for id in order.iter().rev() {
+        let (Some(node), Some(c)) = (graph.get(*id), column.get(id)) else {
+            continue;
+        };
+        place_of.insert(*id, items.len());
+        columns[*c].push(items.len());
+        items.push(Item { node: Some(*id), high: place::height(node, shape), y: 0.0, left: Vec::new(), right: Vec::new() });
+    }
+    let mut lanes: HashMap<(Tap, usize), usize> = HashMap::new();
+    for id in order.iter().rev() {
+        let (Some(node), Some(c)) = (graph.get(*id), column.get(id).copied()) else {
+            continue;
+        };
+        for slot in node.sockets() {
+            let Some((tap, from)) = node.wires[slot].and_then(|t| graph.get(t.node).map(|n| (t, n))).filter(|(t, _)| is_in(t.node)) else {
+                continue;
+            };
+            let (start, end) = (column.get(&tap.node).copied().unwrap_or(0), place_of[id]);
+            let mut to = (end, place::input(node, slot, shape).y - node.y);
+            let mut is_new = true;
+            for lane in c + 1..start {
+                is_new = !lanes.contains_key(&(tap, lane));
+                let at = *lanes.entry((tap, lane)).or_insert_with(|| {
+                    columns[lane].push(items.len());
+                    items.push(Item { node: None, high: LANE, y: 0.0, left: Vec::new(), right: Vec::new() });
+                    items.len() - 1
+                });
+                join(&mut items, (at, LANE / 2.0), to);
+                to = (at, LANE / 2.0);
+                if !is_new {
+                    break;
+                }
+            }
+            if is_new {
+                join(&mut items, (place_of[&tap.node], place::output(from, tap.out, shape).y - from.y), to);
+            }
+        }
+    }
+
+    let mut best: Option<(f32, Vec<f32>)> = None;
+    for round in 0..ROUNDS {
+        let to_left = round % 2 == 0;
+        for i in 0..count {
+            let c = if to_left { i } else { count - 1 - i };
+            settle(&mut items, &mut columns[c], to_left, ROUNDS - round > 6);
+        }
+        let cost = cost(&items, &columns);
+        if best.as_ref().is_none_or(|b| cost < b.0) {
+            best = Some((cost, items.iter().map(|i| i.y).collect()));
+        }
+    }
+    if let Some((_, places)) = best {
+        for (item, y) in items.iter_mut().zip(places) {
+            item.y = y;
+        }
+    }
+
+    let top = items.iter().filter(|i| i.node.is_some()).map(|i| i.y).fold(f32::MAX, f32::min);
+    let mut places = Vec::new();
+    for (c, column) in columns.iter().enumerate() {
+        for item in column.iter().map(|i| &items[*i]) {
+            if let Some(id) = item.node {
+                places.push((id, before.x.round() + (count - 1 - c) as f32 * STEP, (before.y + item.y - top).round()));
+            }
+        }
+    }
+    places
+}
+
+/// The same, done to the graph.
+pub fn apply(graph: &mut Graph, ids: &[u32]) {
+    for (id, x, y) in tidy(graph, ids) {
+        if let Some(node) = graph.edit(id) {
+            (node.x, node.y) = (x, y);
+        }
+    }
+}
+
+fn join(items: &mut [Item], from: (usize, f32), to: (usize, f32)) {
+    items[from.0].right.push((to.0, to.1, from.1));
+    items[to.0].left.push((from.0, from.1, to.1));
+}
+
+/// Moves the items of a column to where their wires on one side are level, but not onto each other.
+fn settle(items: &mut [Item], column: &mut [usize], by_right: bool, sorts: bool) {
+    let wish = |item: &Item| {
+        let side = |ends: &Vec<(usize, f32, f32)>| -> (f32, f32) {
+            (ends.iter().map(|(other, there, here)| items[*other].y + there - here).sum(), ends.len() as f32)
+        };
+        // The side that was just settled counts, and the other a little, so that they come to an agreement.
+        let ((a, m), (b, n)) = if by_right { (side(&item.right), side(&item.left)) } else { (side(&item.left), side(&item.right)) };
+        let slight = if m == 0.0 { 1.0 } else if sorts { 0.25 } else { 0.0 };
+        if m + n == 0.0 { (item.y, 0.1) } else { ((a + b * slight) / (m + n * slight), m + n * slight) }
+    };
+    let mut wishes: Vec<(usize, f32, f32)> = column.iter().map(|i| {
+        let (y, weight) = wish(&items[*i]);
+        (*i, y, weight)
+    }).collect();
+    if sorts {
+        wishes.sort_by(|a, b| (a.1 + items[a.0].high / 2.0).total_cmp(&(b.1 + items[b.0].high / 2.0)));
+    }
+
+    // Those that would lie on each other become one block, that lies where they want to be on average.
+    let mut blocks: Vec<(f32, f32, usize)> = Vec::new();
+    let mut offsets: Vec<f32> = Vec::new();
+    let mut sum = 0.0;
+    for (i, y, weight) in &wishes {
+        offsets.push(sum);
+        blocks.push((y - sum, *weight, 1));
+        sum += items[*i].high + GAP * if items[*i].node.is_some() { 1.0 } else { 0.5 };
+        while blocks.len() > 1 && blocks[blocks.len() - 2].0 > blocks[blocks.len() - 1].0 {
+            let last = blocks.pop().unwrap_or((0.0, 1.0, 0));
+            if let Some(own) = blocks.last_mut() {
+                own.0 = (own.0 * own.1 + last.0 * last.1) / (own.1 + last.1);
+                own.1 += last.1;
+                own.2 += last.2;
+            }
+        }
+    }
+    let starts = blocks.iter().flat_map(|b| std::iter::repeat_n(b.0, b.2));
+    for (((i, _, _), offset), start) in wishes.iter().zip(&offsets).zip(starts) {
+        items[*i].y = start + offset;
+    }
+    for (slot, (i, _, _)) in column.iter_mut().zip(&wishes) {
+        *slot = *i;
+    }
+}
+
+/// How bad it looks: wires that cross, and then those that aren't level.
+fn cost(items: &[Item], columns: &[Vec<usize>]) -> f32 {
+    let mut cost = 0.0;
+    for column in columns {
+        let mut wires: Vec<(f32, f32)> = Vec::new();
+        for item in column.iter().map(|i| &items[*i]) {
+            wires.extend(item.left.iter().map(|(other, there, here)| (items[*other].y + there, item.y + here)));
+        }
+        for (i, a) in wires.iter().enumerate() {
+            cost += (a.0 - a.1).abs() * 0.02;
+            cost += wires[..i].iter().filter(|b| (a.0 - b.0) * (a.1 - b.1) < 0.0).count() as f32 * 12.0;
+        }
+    }
+    cost
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::End;
+    use super::super::nodes::Kind;
+    use super::*;
+
+    fn wired() -> Graph {
+        let mut g = Graph::new();
+        let noise = g.add(Kind::Noise, 700.0, 10.0);
+        let ramp = g.add(Kind::Ramp, 20.0, 300.0);
+        let blur = g.add(Kind::Blur, 10.0, 0.0);
+        let blend = g.add(Kind::Blend, 0.0, 0.0);
+        g.add(Kind::Checker, 5.0, 5.0);
+        let output = g.output().map_or(0, |n| n.id);
+        for (from, to, slot) in [(noise, ramp, 0), (noise, blur, 0), (ramp, blend, 0), (blur, blend, 1), (noise, blend, 2), (blend, output, 0)] {
+            g.connect(Tap { node: from, out: 0 }, End { node: to, slot }).unwrap();
+        }
+        g
+    }
+
+    #[test]
+    fn wires_go_to_the_right_and_nodes_lie_apart() {
+        for ids in [Vec::new(), vec![2, 3, 4]] {
+            let mut g = wired();
+            let places = tidy(&g, &ids);
+            assert_eq!(places.len(), if ids.is_empty() { g.nodes.len() } else { 3 });
+            for (id, x, y) in &places {
+                if let Some(node) = g.edit(*id) {
+                    (node.x, node.y) = (*x, *y);
+                }
+            }
+            let shape = place::shape_of(&g);
+            let moved = |id: u32| places.iter().any(|p| p.0 == id);
+            for a in g.nodes.iter().filter(|n| moved(n.id)) {
+                for tap in a.wires.iter().flatten().filter(|t| moved(t.node)) {
+                    assert!(g.get(tap.node).unwrap().x + place::WIDE < a.x);
+                }
+                for b in g.nodes.iter().filter(|n| moved(n.id) && n.id != a.id) {
+                    let (p, q) = (place::body(a, shape), place::body(b, shape));
+                    assert!(p.x >= q.right() || q.x >= p.right() || p.y >= q.bottom() || q.y >= p.bottom(), "{} and {}", a.id, b.id);
+                }
+            }
+            // Once more changes little.
+            assert!(tidy(&g, &ids).iter().zip(&places).all(|(a, b)| a.0 == b.0 && a.1 == b.1));
+        }
+    }
+
+    #[test]
+    fn a_line_of_nodes_is_level() {
+        let mut g = Graph::new();
+        let noise = g.add(Kind::Noise, 0.0, 0.0);
+        let blur = g.add(Kind::Blur, 0.0, 0.0);
+        g.connect(Tap { node: noise, out: 0 }, End { node: blur, slot: 0 }).unwrap();
+        g.connect(Tap { node: blur, out: 0 }, End { node: 1, slot: 0 }).unwrap();
+        let places = tidy(&g, &[]);
+        assert!(places.iter().all(|p| (p.2 - places[0].2).abs() < 1.5), "{places:?}");
+    }
+}

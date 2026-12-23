@@ -164,7 +164,7 @@ pub fn palette(s: &State, cx: &Cx, palette: &Palette) -> El<State> {
         Purpose::Into(_) => "Put a node into this wire",
     };
     let keys: Vec<Kind> = found.iter().map(|s| s.kind).collect();
-    let field = row().h(42.0).px(12.0).gap(9.0).items_center().border(0.0, t.border)
+    let field = row().h(42.0).px(12.0).gap(9.0).items_center()
         .child(row().color(t.muted).child(glyph(Glyph::Search, 15.0)))
         .child(
             text_input(&palette.search).key("palette/search").label("Search nodes").placeholder(hint).grow(1.0).h(24.0).py(2.0).autofocus()

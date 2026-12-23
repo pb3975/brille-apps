@@ -554,9 +554,14 @@ fn about_picture(s: &State, cx: &Cx) -> El<State> {
     let wires: usize = s.graph.nodes.iter().map(|n| n.wires.iter().flatten().count()).sum();
     col().pt(4.0)
         .child(fact(cx, "Preview", &format!("{} \u{d7} {}", size.w, size.h)))
-        .child(fact(cx, "Graph", &format!("{count} nodes, {wires} wires")))
+        .child(fact(cx, "Graph", &format!("{}, {}", counted(count, "node"), counted(wires, "wire"))))
         .child(fact(cx, "Picture", time))
         .child(row().pt(10.0).child(button(cx, "Export a PNG\u{2026}").key("output/export").h(28.0).on_press(|s: &mut State| s.dialog = Some(Dialog::Export))))
+}
+
+/// "1 node", "2 nodes".
+fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 fn nothing(s: &State, cx: &Cx) -> El<State> {
@@ -607,6 +612,7 @@ fn many(s: &State, cx: &Cx) -> El<State> {
                 .child(text(&kinds.join(", ")).font(type_::CAPTION).color(t.faint).wrap())
                 .child(section(cx, "Arrange"))
                 .children(rows)
+                .child(row().child(act("many/tidy", "Tidy up", |s| s.tidy())).child(spacer()))
                 .child(section(cx, "All of them"))
                 .child(row().gap(6.0).child(act("many/copy", "Duplicate", |s| s.duplicate())).child(act("many/off", "Turn off or on", |s| s.turn_off()))
                     .child(act("many/frame", "Bring into view", |s| s.frame_all(true, true))))

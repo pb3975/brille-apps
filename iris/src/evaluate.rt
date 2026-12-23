@@ -169,6 +169,10 @@ where
         Kind::Grain => filter::grain(set, plan, next()),
         Kind::Blend => {
             let (below, above) = (next(), next());
+            if node.wires[1].is_none() {
+                // Half wired, it doesn't turn black.
+                return below;
+            }
             combine::blend(set, plan, below, above, next())
         }
         Kind::Mask => {

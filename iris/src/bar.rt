@@ -55,7 +55,8 @@ pub fn bar(s: &State, cx: &Cx) -> El<State> {
             s.pointer = None;
             s.open_palette_here();
         }))
-        .child(act(tool(cx, "bar/frame", Glyph::Frame, "Bring all nodes into view", "F"), |s, _| s.frame_all(false, true)));
+        .child(act(tool(cx, "bar/frame", Glyph::Frame, "Bring all nodes into view", "F"), |s, _| s.frame_all(false, true)))
+        .child(act(tool(cx, "bar/tidy", Glyph::Tidy, "Tidy up", "L"), |s, _| s.tidy()));
     let name = row().gap(7.0).items_center()
         .child(text(&s.name).font(type_::LABEL).truncate())
         .maybe(s.is_unsaved().then(|| el().key("bar/unsaved").label("Not saved").help("There are changes that aren't saved").size(7.0, 7.0).radius(radius::FULL).fill(t.warning)));

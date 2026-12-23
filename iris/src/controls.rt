@@ -119,13 +119,16 @@ pub fn number(s: &State, cx: &Cx, node: u32, index: usize, param: &'static Param
     let value = s.graph.setting_at(own, index, &s.engine.numbers);
     let range = Range::of(param);
     let share = range.share(value);
+    // What can be below zero is filled from there.
+    let origin = if range.from < 0.0 { range.share(0.0) } else { 0.0 };
     let is_whole = step >= 1.0;
     let key = format!("set/{}", param.id);
     let ink = hues::of_type(&t, Type::Number);
     let bar = if wire.is_some() { ink } else { t.accent };
 
     let filled = row().inset(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center()
-        .child(el().h(3.0).w_share(share).radius(1.5).fill(bar.fade(0.9)));
+        .child(el().h(3.0).w_share(share.min(origin)))
+        .child(el().h(3.0).w_share((share - origin).abs()).radius(1.5).fill(bar.fade(0.9)));
     let mut carrier = row().inset(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center();
     if share > 0.0 {
         carrier = carrier.child(el().grow(share));
@@ -271,7 +274,7 @@ pub fn typing<F: Fn(&mut State, &str) + Clone + 'static>(cx: &Cx, key: &str, edi
             by_enter(s, &on_enter);
             tx.focus("sheet");
         })
-        .on_dismiss(move |s: &mut State| by_click(s, &take))
+        .on_blur(move |s: &mut State| by_click(s, &take))
 }
 
 impl State {

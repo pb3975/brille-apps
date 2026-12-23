@@ -25,8 +25,8 @@ pub fn sheet(s: &State, cx: &Cx) -> El<State> {
         (None, Spot::Eye(_)) => Cursor::Hand,
         _ => Cursor::Arrow,
     };
+    // It takes no focus: when nothing has it, keys go to the root, and no line is drawn around the sheet.
     canvas(cx, "sheet", |p| draw(s, &cx.theme, p)).full().role("canvas").label("Nodes").cursor(cursor)
-        .focusable(true).autofocus()
         .on_pointer(point)
         .on_wheel(|s: &mut State, w: Wheel| {
             if w.mods.shift || w.dx != 0.0 {
@@ -44,7 +44,13 @@ fn point(s: &mut State, e: Pointer, tx: &mut Tx) {
     let at = Point { x: e.x, y: e.y };
     s.pointer = if e.act == Act::Leave { None } else { Some(at) };
     match e.act {
-        Act::Down => press(s, e, tx),
+        Act::Down => {
+            press(s, e);
+            if s.palette.is_none() && s.menu.is_none() {
+                // Nothing in the inspector shall get the next keys.
+                tx.focus("sheet");
+            }
+        }
         Act::Move => drag(s, e.mods.alt),
         Act::Up => release(s, e),
         Act::Hover => {
@@ -55,8 +61,7 @@ fn point(s: &mut State, e: Pointer, tx: &mut Tx) {
     }
 }
 
-fn press(s: &mut State, e: Pointer, tx: &mut Tx) {
-    tx.focus("sheet");
+fn press(s: &mut State, e: Pointer) {
     s.finish("Change");
     s.menu = None;
     s.palette = None;
@@ -332,7 +337,9 @@ fn release(s: &mut State, e: Pointer) {
         Some(Action::Move { starts, has_moved, wire, .. }) => {
             match (has_moved, wire, starts.as_slice()) {
                 (true, Some(end), [(id, _, _)]) => {
-                    s.graph.insert(*id, end);
+                    if s.graph.insert(*id, end) {
+                        s.part(*id);
+                    }
                     s.finish("Insert");
                 }
                 (true, _, _) => s.finish("Move"),
@@ -367,6 +374,8 @@ fn release(s: &mut State, e: Pointer) {
         _ => {}
     }
     s.pan_from = None;
+    let on = s.camera.to_sheet(e.x, e.y);
+    s.spot = place::find(&s.graph, on.x, on.y, REACH / s.camera.zoom);
 }
 
 impl State {
@@ -428,8 +437,10 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
     let (w, h) = (p.width, p.height);
     p.rect(Rect::new(0.0, 0.0, w, h), hues::sheet(t));
     draw_grid(&s.camera, t, p);
-    let shape = place::shape_of(&s.graph);
-    let types = s.graph.types();
+    let gliding = s.gliding();
+    let graph = gliding.as_ref().unwrap_or(&s.graph);
+    let shape = place::shape_of(graph);
+    let types = graph.types();
     let camera = &s.camera;
     let window = Rect::new(0.0, 0.0, w, h);
     let scale = p.scale();
@@ -448,7 +459,7 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
         _ => drop_on,
     };
     let mut wires: Vec<(bool, End, [Point; 4], Type)> = Vec::new();
-    for (end, curve) in place::wires(&s.graph) {
+    for (end, curve) in place::wires(graph) {
         let curve = curve.map(|c| camera.to_window(c));
         let (left, right) = (curve[2].x.min(curve[0].x), curve[1].x.max(curve[3].x));
         let (top, bottom) = (curve[0].y.min(curve[3].y), curve[0].y.max(curve[3].y));
@@ -471,7 +482,7 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
 
     let scope = Scope { s, t, shape, types: &types, fits: fitting(s) };
     let mut seen: Vec<(&Node, Rect)> = Vec::new();
-    for node in &s.graph.nodes {
+    for node in &graph.nodes {
         let body = place::body(node, shape);
         // A node begins on a whole pixel, so that its picture is only copied to its place.
         let corner = camera.to_window(Point { x: body.x, y: body.y });
@@ -614,6 +625,13 @@ fn draw_node(scope: &Scope, node: &Node, area: Rect, p: &mut Painter) {
         pen.p.rect(veil, face.fade(0.6));
     }
 
+    let line = if is_selected { t.accent } else if is_hovered { t.border_strong } else { t.border };
+    if is_selected {
+        pen.p.border(area.grow(1.0), radius + 1.0, 2.0, line);
+    } else {
+        pen.p.border(area, radius, 1.0, line);
+    }
+
     // The sockets.
     let (sx, sy) = (node.x, node.y);
     for slot in node.sockets() {
@@ -654,12 +672,6 @@ fn draw_node(scope: &Scope, node: &Node, area: Rect, p: &mut Painter) {
         }
     }
 
-    let line = if is_selected { t.accent } else if is_hovered { t.border_strong } else { t.border };
-    if is_selected {
-        p.border(area.grow(1.0), radius + 1.0, 2.0, line);
-    } else {
-        p.border(area, radius, 1.0, line);
-    }
     p.snaps = true;
 }
 

@@ -86,11 +86,13 @@ node 5 noise 0 310
   contrast 1.7
   seed 8
   evolve < 2.number
-node 10 noise 0 520
-  scale 110
-  detail 1
-  contrast 3
+node 10 cells 0 520
+  scale 58
   seed 3
+node 20 blend 100 520
+  mode subtract
+  below < 10.cells
+  above < 10.distance
 node 4 ramp 200 120
   colors 0 #061a38, 0.44 #0d3a66, 0.5 #2f8fa6, 0.52 #d9c58a, 0.56 #6d8f3c, 0.68 #3d5a2a, 0.78 #7b6a52, 0.9 #f3f1ec, 1 #ffffff
   value < 3.value
@@ -99,10 +101,10 @@ node 6 levels 200 310
   limit yes
   image < 5.value
 node 11 levels 200 520
-  black 1.5
-  white 1.95
+  black 0.72
+  white 0.95
   limit yes
-  image < 10.value
+  image < 20.image
 node 7 color 400 0
   color #ffffff
 node 8 blend 400 180

@@ -101,7 +101,8 @@ fn key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
         s.dialog = Some(Dialog::Keys);
         return true;
     }
-    if !s.is_started || alt {
+    // The root hears keys before what is open does, so Escape has to pass.
+    if !s.is_started || alt || s.popup.is_some() || s.picker.is_some() {
         return false;
     }
     let far = if shift { 28.0 } else { 4.0 };
@@ -113,6 +114,7 @@ fn key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                 s.show(id);
             }
         }
+        Key::Char('l' | 'L') => s.tidy(),
         Key::Char('o' | 'O') => s.turn_off(),
         Key::Char('p' | 'P') => s.play(),
         Key::Home => s.time = 0.0,

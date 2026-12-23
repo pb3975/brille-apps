@@ -8,6 +8,7 @@ use super::history::{History, Moment};
 use super::image::Size;
 use super::nodes::{Kind, SPECS, Spec};
 use super::place::{self, Camera, Spot};
+use super::tidy;
 use super::samples;
 use super::start::Cards;
 use brille::motion::{Spring, Track};
@@ -184,6 +185,8 @@ pub struct State {
     pub menu: Option<Menu>,
     /// How far each new node has come, from 0 to 1.
     pub births: HashMap<u32, Track>,
+    /// Where nodes come from that were moved at once, and how far they are.
+    glide: Option<(HashMap<u32, (f32, f32)>, Track)>,
 
     pub look: Look,
     pub look_from: Option<Look>,
@@ -227,6 +230,7 @@ pub struct State {
 }
 
 const POP: Spring = Spring::new(0.34, 0.2);
+const GLIDE: Spring = Spring::new(0.32, 0.0);
 
 /// How long the pictures may take in a frame.
 const LIMIT: Duration = Duration::from_micros(6500);
@@ -260,6 +264,7 @@ impl State {
             palette: None,
             menu: None,
             births: HashMap::new(),
+            glide: None,
             look: Look::FIT,
             look_from: None,
             probe: None,
@@ -340,7 +345,9 @@ impl State {
         self.finish("Change");
         let now = self.moment();
         if let Some((moment, _)) = self.history.undo(&now) {
+            let before = self.places();
             self.restore(moment);
+            self.glide_from(before);
         }
     }
 
@@ -348,7 +355,9 @@ impl State {
         self.finish("Change");
         let now = self.moment();
         if let Some((moment, _)) = self.history.redo(&now) {
+            let before = self.places();
             self.restore(moment);
+            self.glide_from(before);
         }
     }
 
@@ -479,7 +488,46 @@ impl State {
 
     pub fn align(&mut self, line: Line) {
         let (ids, shape) = (self.selected.clone(), place::shape_of(&self.graph));
+        let before = self.places();
         self.change("Align", None, |s| s.graph.align(&ids, line, |n| (place::WIDE, place::height(n, shape))));
+        self.glide_from(before);
+    }
+
+    /// Puts the selected nodes in order, or all if there are fewer than two.
+    pub fn tidy(&mut self) {
+        let ids = if self.selected.len() > 1 { self.selected.clone() } else { Vec::new() };
+        let before = self.places();
+        self.change("Tidy up", None, |s| tidy::apply(&mut s.graph, &ids));
+        self.glide_from(before);
+        if ids.is_empty() {
+            self.frame_all(false, true);
+        }
+    }
+
+    fn places(&self) -> HashMap<u32, (f32, f32)> {
+        self.graph.nodes.iter().map(|n| (n.id, (n.x, n.y))).collect()
+    }
+
+    /// Lets nodes glide to where they are now.
+    fn glide_from(&mut self, before: HashMap<u32, (f32, f32)>) {
+        let is_moved = |n: &std::sync::Arc<Node>| before.get(&n.id).is_some_and(|b| *b != (n.x, n.y));
+        if self.graph.nodes.iter().any(is_moved) {
+            self.glide = Some((before, Track { value: 0.0, speed: 0.0, target: 1.0 }));
+        }
+    }
+
+    /// The graph with its nodes where they are drawn, if that isn't where they are.
+    pub fn gliding(&self) -> Option<Graph> {
+        let (before, track) = self.glide.as_ref()?;
+        let mut graph = self.graph.clone();
+        for node in &mut graph.nodes {
+            if let Some((x, y)) = before.get(&node.id) {
+                let node = std::sync::Arc::make_mut(node);
+                node.x = x + (node.x - x) * track.value;
+                node.y = y + (node.y - y) * track.value;
+            }
+        }
+        Some(graph)
     }
 
     /// Turns nodes off, or on if all of them are off.
@@ -595,10 +643,45 @@ impl State {
                 node.x = to.x.round();
                 node.y = to.y.round();
             }
-            s.make_room(id);
+            if let Purpose::Into(_) = palette.purpose {
+                s.part(id);
+            } else {
+                s.make_room(id);
+            }
             s.born(&[id]);
             s.select(vec![id]);
         });
+    }
+
+    /// After a node went into a wire: moves what comes after it to the right, until there is room for it.
+    pub fn part(&mut self, id: u32) {
+        const APART: f32 = 44.0;
+        let places = self.places();
+        let Some(node) = self.graph.get(id) else {
+            return;
+        };
+        let ends = node.wires.iter().flatten().filter_map(|t| self.graph.get(t.node)).map(|n| n.x + place::WIDE + APART);
+        let x = ends.fold(node.x, f32::max);
+        let next = self.graph.nodes.iter().filter(|n| n.wires.iter().flatten().any(|t| t.node == id)).map(|n| n.x);
+        let by = x + place::WIDE + APART - next.fold(f32::MAX, f32::min);
+        let after = self.graph.below(id);
+        // Near the height at which the wire comes in, it goes there.
+        let shape = place::shape_of(&self.graph);
+        let first = node.sockets().into_iter().find_map(|slot| {
+            let tap = node.wires[slot]?;
+            Some(place::output(self.graph.get(tap.node)?, tap.out, shape).y - place::input(node, slot, shape).y)
+        });
+        let down = first.filter(|down| down.abs() < 90.0).unwrap_or(0.0);
+        if let Some(node) = self.graph.edit(id) {
+            node.x = x;
+            node.y = (node.y + down).round();
+        }
+        for other in after.into_iter().filter(|other| *other != id && by > 0.0) {
+            if let Some(node) = self.graph.edit(other) {
+                node.x += by;
+            }
+        }
+        self.glide_from(places);
     }
 
     /// Moves a new node down until it covers no other.
@@ -674,7 +757,8 @@ impl State {
             Next::Sample(i) => {
                 if let Some(sample) = samples::ALL.get(i) {
                     match file::read(sample.text) {
-                        Ok((graph, shown)) => {
+                        Ok((mut graph, shown)) => {
+                            tidy::apply(&mut graph, &[]);
                             self.begin_with(graph, shown, sample.name, None);
                             self.is_playing = sample.moves;
                         }
@@ -689,6 +773,13 @@ impl State {
             Next::Close => tx.quit(),
         }
         self.title(tx);
+    }
+
+    /// Looks at the sheet's start, with its lengths as they are.
+    pub fn rest_camera(&mut self) {
+        self.wants_frame = false;
+        self.camera = Camera::new();
+        (self.camera.x, self.camera.y) = (0.0, 0.0);
     }
 
     /// A new picture has its output where it can be seen.
@@ -712,6 +803,7 @@ impl State {
         self.before = None;
         self.engine.clear();
         self.births.clear();
+        self.glide = None;
         self.action = None;
         self.palette = None;
         self.menu = None;
@@ -858,6 +950,13 @@ impl State {
         }
         self.births.retain(|_, t| !t.is_still());
         goes_on |= !self.births.is_empty();
+        if let Some((_, track)) = &mut self.glide {
+            track.step(GLIDE, dt, 0.001);
+            if track.is_still() {
+                self.glide = None;
+            }
+            goes_on = true;
+        }
         let (size, small) = (self.picture_size(), self.thumb_size());
         let wish = Wish { graph: &self.graph, tap: self.tap(), size, small, time: self.time, limit: LIMIT };
         goes_on |= self.engine.update(&wish);

@@ -34,6 +34,7 @@ mod start;
 mod state;
 #[cfg(test)]
 mod tests_picture;
+mod tidy;
 mod view;
 mod work;
 
