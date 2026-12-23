@@ -32,11 +32,11 @@ pub fn load_file(path: &str) -> Result<Molecule, String> {
         return Err(format!("This is a folder, not a molecule file ({file_name})"));
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Err(format!("file is too large ({} MB; limit is 32 MB)", meta.len() / (1024 * 1024)));
+        return Err(format!("File is too large ({} MB; limit is 32 MB)", meta.len() / (1024 * 1024)));
     }
     let bytes = fs::read(path).map_err(|e| format!("Can't read the file: {e} ({file_name})"))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err("file is too large (limit is 32 MB)".to_string());
+        return Err("File is too large (limit is 32 MB)".to_string());
     }
     let text = String::from_utf8_lossy(&bytes);
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
@@ -47,7 +47,7 @@ pub fn load_file(path: &str) -> Result<Molecule, String> {
 /// Parses a molecule string using the file extension, or sniffs the format when empty.
 pub fn parse_str(name: &str, text: &str, ext: &str) -> Result<Molecule, String> {
     if text.len() as u64 > MAX_FILE_BYTES {
-        return Err("input is too large (limit is 32 MB)".to_string());
+        return Err("Input is too large (limit is 32 MB)".to_string());
     }
     // Some editors on Windows put a byte order mark at the start.
     let text = text.trim_start_matches('\u{feff}');
@@ -73,7 +73,7 @@ fn sniff_and_parse(name: &str, text: &str) -> Result<Molecule, String> {
             return parse_xyz(name, text);
         }
     }
-    Err("unrecognized format; open a .pdb, .xyz, .mol or .sdf file".to_string())
+    Err("Unrecognized format; open a .pdb, .xyz, .mol or .sdf file".to_string())
 }
 
 /// Safely slices 1-based inclusive character columns `[from..=to]` without panicking on short or UTF-8 lines.
@@ -119,7 +119,7 @@ fn check_crowding(atoms: &[Atom]) -> Result<(), String> {
         let count = counts.entry((cell(a.pos.x), cell(a.pos.y), cell(a.pos.z))).or_insert(0);
         *count += 1;
         if *count > MAX_CROWD {
-            return Err(format!("more than {MAX_CROWD} atoms are in one place; the coordinates must be in \u{00c5}ngstr\u{00f6}ms"));
+            return Err(format!("More than {MAX_CROWD} atoms are in one place; the coordinates must be in \u{00c5}ngstr\u{00f6}ms"));
         }
     }
     Ok(())
@@ -236,7 +236,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
             }
             "ATOM  " | "HETATM" => {
                 if atoms.len() >= MAX_ATOMS {
-                    return Err(format!("too many atoms (limit is {MAX_ATOMS})"));
+                    return Err(format!("Too many atoms (limit is {MAX_ATOMS})"));
                 }
                 let atom_name = cols(line, 13, 16).trim().to_string();
                 let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
@@ -251,11 +251,11 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     }
                 }
                 let x = valid_coord(cols(line, 31, 38))
-                    .ok_or_else(|| format!("invalid X coordinate on PDB line {}", line_no + 1))?;
+                    .ok_or_else(|| format!("Invalid X coordinate on PDB line {}", line_no + 1))?;
                 let y = valid_coord(cols(line, 39, 46))
-                    .ok_or_else(|| format!("invalid Y coordinate on PDB line {}", line_no + 1))?;
+                    .ok_or_else(|| format!("Invalid Y coordinate on PDB line {}", line_no + 1))?;
                 let z_pos = valid_coord(cols(line, 47, 54))
-                    .ok_or_else(|| format!("invalid Z coordinate on PDB line {}", line_no + 1))?;
+                    .ok_or_else(|| format!("Invalid Z coordinate on PDB line {}", line_no + 1))?;
 
                 let is_het = rec == "HETATM";
                 let serial = cols(line, 7, 11).trim().parse::<i32>().unwrap_or((atoms.len() + 1) as i32);
@@ -308,7 +308,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     }
 
     if atoms.is_empty() {
-        return Err("no ATOM or HETATM records found in PDB file".to_string());
+        return Err("No ATOM or HETATM records found in PDB file".to_string());
     }
 
     check_crowding(&atoms)?;
@@ -351,7 +351,7 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     let count_line = lines.next().ok_or("XYZ file is empty")?.trim();
     let count: usize = count_line
         .parse()
-        .map_err(|_| format!("first line of XYZ must be an atom count, found \"{}\"", shortened(count_line, 40)))?;
+        .map_err(|_| format!("First line of XYZ must be an atom count, found \"{}\"", shortened(count_line, 40)))?;
     if count == 0 {
         return Err("XYZ file declares 0 atoms".to_string());
     }
@@ -371,9 +371,9 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
             return Err(format!("XYZ line {} needs symbol and x y z coordinates", i + 3));
         }
         let z = element_by_symbol(parts[0]);
-        let x = valid_coord(parts[1]).ok_or_else(|| format!("invalid X coordinate on XYZ line {}", i + 3))?;
-        let y = valid_coord(parts[2]).ok_or_else(|| format!("invalid Y coordinate on XYZ line {}", i + 3))?;
-        let z_pos = valid_coord(parts[3]).ok_or_else(|| format!("invalid Z coordinate on XYZ line {}", i + 3))?;
+        let x = valid_coord(parts[1]).ok_or_else(|| format!("Invalid X coordinate on XYZ line {}", i + 3))?;
+        let y = valid_coord(parts[2]).ok_or_else(|| format!("Invalid Y coordinate on XYZ line {}", i + 3))?;
+        let z_pos = valid_coord(parts[3]).ok_or_else(|| format!("Invalid Z coordinate on XYZ line {}", i + 3))?;
         atoms.push(Atom::simple(z, x, y, z_pos));
     }
     check_crowding(&atoms)?;
@@ -409,11 +409,11 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         _ => {
             let parts: Vec<&str> = counts.split_whitespace().collect();
             if parts.len() >= 2 {
-                let a = parts[0].parse::<usize>().map_err(|_| "invalid atom count in MOL/SDF counts line".to_string())?;
-                let b = parts[1].parse::<usize>().map_err(|_| "invalid bond count in MOL/SDF counts line".to_string())?;
+                let a = parts[0].parse::<usize>().map_err(|_| "Invalid atom count in MOL/SDF counts line".to_string())?;
+                let b = parts[1].parse::<usize>().map_err(|_| "Invalid bond count in MOL/SDF counts line".to_string())?;
                 (a, b)
             } else {
-                return Err("can't read atom and bond counts in MOL/SDF line 4".to_string());
+                return Err("Can't read atom and bond counts in MOL/SDF line 4".to_string());
             }
         }
     };
@@ -440,9 +440,9 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         if parts.len() < 4 {
             return Err(format!("MOL/SDF atom line {} is incomplete", 5 + i));
         }
-        let x = valid_coord(parts[0]).ok_or_else(|| format!("invalid X on MOL/SDF line {}", 5 + i))?;
-        let y = valid_coord(parts[1]).ok_or_else(|| format!("invalid Y on MOL/SDF line {}", 5 + i))?;
-        let z_pos = valid_coord(parts[2]).ok_or_else(|| format!("invalid Z on MOL/SDF line {}", 5 + i))?;
+        let x = valid_coord(parts[0]).ok_or_else(|| format!("Invalid X on MOL/SDF line {}", 5 + i))?;
+        let y = valid_coord(parts[1]).ok_or_else(|| format!("Invalid Y on MOL/SDF line {}", 5 + i))?;
+        let z_pos = valid_coord(parts[2]).ok_or_else(|| format!("Invalid Z on MOL/SDF line {}", 5 + i))?;
         let z = element_by_symbol(parts[3]);
         atoms.push(Atom::simple(z, x, y, z_pos));
     }
@@ -469,9 +469,9 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 }
             }
         };
-        let (a1, b1, order) = parsed.ok_or_else(|| format!("invalid bond on MOL/SDF line {}", 5 + atom_count + i))?;
+        let (a1, b1, order) = parsed.ok_or_else(|| format!("Invalid bond on MOL/SDF line {}", 5 + atom_count + i))?;
         if a1 == 0 || b1 == 0 || a1 > atom_count || b1 > atom_count || a1 == b1 {
-            return Err(format!("bond index out of range on MOL/SDF line {}", 5 + atom_count + i));
+            return Err(format!("Bond index out of range on MOL/SDF line {}", 5 + atom_count + i));
         }
         // Types 5 to 8 are for searches, such as "single or double", and no real bond.
         let order = if order >= 5 { 1 } else { order.max(1) };
