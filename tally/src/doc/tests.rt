@@ -1,0 +1,418 @@
+//! Changes to a workbook: whether references follow, and whether undoing gives back what was there.
+
+use super::*;
+use crate::filter::Pick;
+use crate::moves::Paste;
+use crate::recompute::cells;
+use crate::sheet::Sheet;
+use crate::tables::Query;
+
+fn at(name: &str) -> At {
+    read_at(name).unwrap()
+}
+
+fn area(name: &str) -> Area {
+    Area::read(name).unwrap()
+}
+
+fn doc(cells: &[(&str, &str)]) -> Doc {
+    let mut doc = Doc::new();
+    doc.clock = || 45_000.0;
+    for (name, text) in cells {
+        doc.enter(at(name), text, &[]).unwrap_or_else(|p| panic!("{text}: {}", p.what));
+    }
+    doc
+}
+
+impl Doc {
+    fn get(&self, name: &str) -> String {
+        let sheet = self.now();
+        let style = self.styles.get(sheet.style(at(name)));
+        self.styles.format_of(style).value(sheet.value(at(name)), 40).text
+    }
+
+    fn all(&self, names: &str) -> String {
+        names.split(' ').map(|n| self.get(n)).collect::<Vec<String>>().join(" ")
+    }
+
+    fn src(&self, name: &str) -> String {
+        self.source_of(self.id(), at(name))
+    }
+}
+
+#[test]
+fn typing_finds_out_what_is_meant() {
+    let mut doc = doc(&[
+        ("A1", "12"), ("A2", "$1,200"), ("A3", "15%"), ("A4", "2024-03-05"), ("A5", "'007"), ("A6", "true"), ("A7", "=A1*2"), ("A8", "-A1"),
+        ("A9", "=A2+1"), ("A10", "=TODAY()"), ("A11", "=A4+30"), ("A12", "=A4-A4"), ("A13", "=PMT(0.01,12,-1000)"),
+    ]);
+    assert_eq!(doc.all("A1 A2 A3 A4 A5 A6 A7 A8"), "12 $1,200 15% 2024-03-05 007 TRUE 24 -12");
+    assert_eq!(doc.all("A9 A10 A11 A12 A13"), "$1,201 2023-03-15 2024-04-04 0 88.85");
+    assert_eq!((doc.src("A3"), doc.src("A4"), doc.src("A5"), doc.src("A7")), ("15%".into(), "2024-03-05".into(), "'007".into(), "=A1*2".into()));
+    doc.enter(at("A3"), "20", &[]).unwrap();
+    assert_eq!(doc.get("A3"), "20%");
+    assert!(doc.enter(at("B1"), "=SUM(", &[]).is_err());
+    assert!(doc.enter(at("B1"), "=1+*2", &[]).is_err());
+    assert_eq!(doc.src("B1"), "");
+    doc.enter(at("B1"), "=A1+1", &[area("B1:B2")]).unwrap();
+    assert_eq!((doc.src("B2"), doc.can_undo()), ("=A2+1".into(), Some("Typing")));
+}
+
+#[test]
+fn references_follow_rows_and_columns() {
+    let mut doc = doc(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("C1", "=SUM(A1:A3)"), ("C2", "=A3"), ("C3", "=$A$1"), ("C4", "=SUM(A:A)"), ("C5", "=ROW(A3)")]);
+    doc.change_lines(true, 1, 2, true).unwrap();
+    assert_eq!((doc.src("C1"), doc.src("C4"), doc.src("C5"), doc.src("C6"), doc.src("C7")), ("=SUM(A1:A5)".into(), "=A5".into(), "=$A$1".into(), "=SUM(A:A)".into(), "=ROW(A5)".into()));
+    assert_eq!(doc.all("C1 C4 C5 C6 C7"), "6 3 1 6 5");
+    doc.change_lines(true, 4, 1, false).unwrap();
+    assert_eq!((doc.src("C1"), doc.src("C4")), ("=SUM(A1:A4)".into(), "=#REF!".into()));
+    doc.undo();
+    doc.change_lines(false, 0, 1, true).unwrap();
+    assert_eq!((doc.src("D1"), doc.src("D6")), ("=SUM(B1:B5)".into(), "=SUM(B:B)".into()));
+    doc.change_lines(false, 1, 1, false).unwrap();
+    assert_eq!((doc.src("C1"), doc.get("C1")), ("=SUM(#REF!)".into(), "#REF!".into()));
+    for _ in 0..3 {
+        doc.undo();
+    }
+    assert_eq!((doc.src("C1"), doc.get("C1")), ("=SUM(A1:A3)".into(), "6".into()));
+    doc.enter(at("XFD1"), "x", &[]).unwrap();
+    assert!(doc.change_lines(false, 0, 1, true).is_err());
+}
+
+/// Each cell has a power of two, so a sum says which cells it is of.
+#[test]
+fn sums_keep_their_cells() {
+    let mut seed: u32 = 3;
+    let mut next = |below: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % below
+    };
+    for round in 0..60 {
+        let mut doc = doc(&[]);
+        let id = doc.id();
+        let mut places: Vec<Option<At>> = Vec::new();
+        for i in 0..40u32 {
+            let place = At::new(i / 5 + 1, i % 5 + 1);
+            doc.put(id, place, Value::Number(2f64.powi(i as i32)), None);
+            places.push(Some(place));
+        }
+        // Formulas in the last columns, where nothing goes away, each with the cells that it adds up.
+        let mut sums: Vec<(At, u64)> = Vec::new();
+        for i in 0..12 {
+            let part = Area::between(At::new(1 + next(8), 1 + next(5)), At::new(1 + next(8), 1 + next(5)));
+            let sheets = if i % 3 == 0 { "Sheet1!" } else { "" };
+            let text = format!("=SUM({sheets}{})", if i % 2 == 0 { fixed(part) } else { part.name() });
+            let host = At::new(60 + i, 40);
+            doc.type_into(id, host, &text);
+            let mask = places.iter().enumerate().filter(|(_, p)| part.has(p.unwrap())).fold(0u64, |all, (i, _)| all | 1 << i);
+            sums.push((host, mask));
+        }
+        doc.finish();
+        for _ in 0..4 {
+            let (is_rows, line, count, comes) = (next(2) == 0, next(10), 1 + next(3), next(2) == 0);
+            doc.change_lines(is_rows, line, count, comes).unwrap();
+            let shift = |p: At| crate::moves::shifted(Area::one(p), is_rows, line, count, comes).map(|a| a.first());
+            for place in places.iter_mut() {
+                *place = place.and_then(shift);
+            }
+            for sum in sums.iter_mut() {
+                sum.0 = shift(sum.0).unwrap();
+                for (i, place) in places.iter().enumerate() {
+                    sum.1 &= !((place.is_none() as u64) << i);
+                }
+            }
+            for (host, mask) in &sums {
+                let value = doc.now().value(*host).clone();
+                let wanted = if *mask == 0 { Value::Error(Error::Ref) } else { Value::Number(*mask as f64) };
+                // A sum of what was empty rows can be left.
+                let is_right = value == wanted || (*mask == 0 && value == Value::Number(0.0));
+                assert!(is_right, "round {round}: {} {} is {value:?}, not {wanted:?}", host.name(), doc.source_of(id, *host));
+            }
+        }
+    }
+}
+
+#[test]
+fn cells_can_move() {
+    let mut doc = doc(&[("A1", "1"), ("A2", "2"), ("B1", "=A1+A2"), ("B2", "=SUM(A1:A2)"), ("D1", "=A1"), ("E5", "9"), ("F1", "=E5")]);
+    doc.selection = Selection::area(area("A1:B2"));
+    let clip = doc.copy(true).unwrap();
+    assert_eq!(clip.text, "1\t3\n2\t3");
+    doc.selection = Selection::one(at("D5"));
+    doc.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!((doc.src("E5"), doc.src("E6"), doc.src("D1"), doc.src("F1")), ("=D5+D6".into(), "=SUM(D5:D6)".into(), "=D5".into(), "=#REF!".into()));
+    assert_eq!(doc.all("A1 B1 E5 E6 D1"), "  3 3 1");
+    // To another sheet.
+    doc.add_sheet();
+    doc.show_sheet(0);
+    doc.selection = Selection::area(area("D5:D6"));
+    let clip = doc.copy(true).unwrap();
+    doc.show_sheet(1);
+    doc.select(at("B2"));
+    doc.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!(doc.all("B2 B3"), "1 2");
+    doc.show_sheet(0);
+    assert_eq!((doc.src("E6"), doc.get("E6")), ("=SUM(Sheet2!B2:B3)".into(), "3".into()));
+}
+
+#[test]
+fn copies_shift_their_references() {
+    let mut doc = doc(&[("A1", "1"), ("A2", "2"), ("B1", "=A1*$A$1"), ("C1", "x")]);
+    doc.select(at("B1"));
+    doc.restyle("Bold", |s| s.bold = true);
+    let clip = doc.copy(false).unwrap();
+    doc.selection = Selection::area(area("B2:B4"));
+    doc.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!((doc.src("B2"), doc.src("B4"), doc.get("B2")), ("=A2*$A$1".into(), "=A4*$A$1".into(), "2".into()));
+    assert!(doc.style_at(at("B4")).bold);
+    doc.selection = Selection::one(at("D1"));
+    doc.paste(&clip, Paste::Values, false).unwrap();
+    assert_eq!((doc.src("D1"), doc.style_at(at("D1")).bold), ("1".into(), false));
+    doc.selection = Selection::one(at("D2"));
+    doc.paste(&clip, Paste::Looks, false).unwrap();
+    assert_eq!((doc.src("D2"), doc.style_at(at("D2")).bold), ("".into(), true));
+    doc.selection = Selection::area(area("A1:C2"));
+    let clip = doc.copy(false).unwrap();
+    doc.selection = Selection::one(at("F1"));
+    doc.paste(&clip, Paste::All, true).unwrap();
+    assert_eq!((doc.all("F1 G1 F3"), doc.src("F2"), doc.src("G2")), ("1 2 x".into(), "=F1*$A$1".into(), "=G1*$A$1".into()));
+    doc.selection = Selection::one(at("A1"));
+    let clip = doc.copy(false).unwrap();
+    doc.selection = Selection::area(area("B1:B1"));
+    doc.paste(&clip, Paste::Formulas, false).unwrap();
+    assert!(doc.src("B1") == "1" && doc.style_at(at("B1")).bold);
+}
+
+#[test]
+fn text_from_other_apps() {
+    let mut doc = doc(&[]);
+    doc.paste_text("Name\tPrice\n\"Two\nlines\"\t$5.50\n=1+1\t\n").unwrap();
+    assert_eq!(doc.all("A1 B1 A2 B2 A3 B3"), "Name Price Two\nlines $5.50 2 ");
+    assert_eq!(doc.selection.last(), area("A1:B3"));
+    assert_eq!(doc.copy(false).unwrap().text, "Name\tPrice\n\"Two\nlines\"\t$5.50\n2\t");
+    doc.selection = Selection::area(area("D1:E2"));
+    doc.paste_text("7").unwrap();
+    assert_eq!(doc.all("D1 E1 D2 E2"), "7 7 7 7");
+}
+
+#[test]
+fn cells_come_in_and_go() {
+    let mut doc = doc(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("B2", "b"), ("C1", "=A3"), ("C2", "=SUM(A1:A3)")]);
+    doc.select(at("A2"));
+    doc.insert_cells(true).unwrap();
+    assert_eq!((doc.all("A1 A2 A3 A4 B2"), doc.src("C1"), doc.get("C1")), ("1  2 3 b".into(), "=A4".into(), "3".into()));
+    doc.undo();
+    doc.select(at("A2"));
+    doc.delete_cells(true);
+    assert_eq!((doc.all("A1 A2 A3 B2"), doc.src("C1")), ("1 3  b".into(), "=A2".into()));
+    doc.undo();
+    doc.select(at("A2"));
+    doc.delete_cells(false);
+    assert_eq!((doc.all("A2 B2"), doc.src("C1")), ("b 4".into(), "=A3".into()));
+}
+
+#[test]
+fn sorting_and_filtering() {
+    let mut doc = doc(&[
+        ("A1", "Name"), ("B1", "Count"), ("C1", "Twice"), ("A2", "pear"), ("B2", "10"), ("C2", "=B2*2"), ("A3", "Apple"), ("B3", "9"), ("C3", "=B3*2"),
+        ("A4", "fig"), ("B4", "10"), ("C4", "=B4*2"), ("A5", "kiwi"), ("C5", "=B5*2"), ("E1", "=SUBTOTAL(9,B2:B5)"), ("E2", "=SUM(B2:B5)"),
+    ]);
+    doc.select(at("B3"));
+    let table = doc.table();
+    assert_eq!(table, area("A1:C5"));
+    assert!(doc.has_header(table));
+    let body = Area { top: 1, ..table };
+    doc.sort(body, &[(1, true), (0, false)]).unwrap();
+    assert_eq!(doc.all("A2 A3 A4 A5"), "fig pear Apple kiwi");
+    assert_eq!((doc.src("C4"), doc.all("C2 C3 C4 C5")), ("=B4*2".into(), "20 20 18 0".into()));
+    doc.sort(body, &[(0, false)]).unwrap();
+    assert_eq!(doc.all("A2 A3 A4 A5"), "Apple fig kiwi pear");
+    doc.toggle_filter().unwrap();
+    let texts = |all: &[(&str, u32)]| all.iter().map(|(t, n)| (t.to_string(), *n)).collect::<Vec<(String, u32)>>();
+    assert_eq!(doc.filter_values(1), texts(&[("9", 1), ("10", 2), ("", 1)]));
+    doc.set_pick(1, Some(Pick::Values { keep: vec!["10".to_string()], blanks: false }));
+    assert_eq!(doc.filtered(), Some((2, 4)));
+    assert_eq!(doc.all("E1 E2"), "20 29");
+    assert_eq!(doc.filter_values(0), texts(&[("fig", 1), ("pear", 1)]));
+    doc.set_pick(0, Some(Pick::Tests { tests: vec!["p*".to_string()], all: true }));
+    assert_eq!((doc.get("E1"), doc.filtered()), ("10".into(), Some((1, 4))));
+    doc.undo();
+    assert_eq!(doc.get("E1"), "20");
+    doc.selection = Selection::area(area("A2:B5"));
+    assert_eq!(doc.copy(false).unwrap().text, "fig\t10\npear\t10");
+    doc.toggle_filter().unwrap();
+    assert_eq!((doc.get("E1"), doc.filtered()), ("29".into(), None));
+}
+
+#[test]
+fn finding_and_replacing() {
+    let mut doc = doc(&[("A1", "Total cost"), ("A2", "Costs"), ("B1", "=SUM(C1:C2)"), ("B2", "cost"), ("C1", "10")]);
+    let mut query = Query { text: "cost".to_string(), ..Query::default() };
+    assert_eq!(doc.find_all(&query), vec![at("A1"), at("A2"), at("B2")]);
+    query.has_case = true;
+    assert_eq!(doc.find_all(&query), vec![at("A1"), at("B2")]);
+    query.is_whole = true;
+    assert_eq!(doc.find_all(&query), vec![at("B2")]);
+    let query = Query { text: "COST".to_string(), ..Query::default() };
+    let all = doc.find_all(&query);
+    assert_eq!(doc.replace(&all, &query, "price"), 3);
+    assert_eq!(doc.all("A1 A2 B2"), "Total price prices price");
+    let query = Query { text: "c1".to_string(), in_formulas: true, ..Query::default() };
+    let all = doc.find_all(&query);
+    assert_eq!((doc.replace(&all, &query, "C1*2+C1"), doc.src("B1")), (1, "=SUM(C1*2+C1:C2)".into()));
+    assert_eq!(doc.replace(&all, &Query { text: "sum".to_string(), in_formulas: true, ..Query::default() }, "MAX"), 1);
+    assert_eq!(doc.get("B1"), "30");
+}
+
+#[test]
+fn sheets_and_names() {
+    let mut doc = doc(&[("A1", "5")]);
+    doc.selection = Selection::area(area("A1:A3"));
+    doc.go_or_name("Costs").unwrap();
+    assert_eq!(doc.selection_name(), "Costs");
+    doc.enter(at("B1"), "=SUM(costs)", &[]).unwrap();
+    doc.add_sheet();
+    doc.enter(at("A1"), "=Sheet1!A1*2", &[]).unwrap();
+    assert_eq!(doc.get("A1"), "10");
+    assert_eq!(doc.bad_name(2, "sheet1"), Some("There is another sheet with this name."));
+    assert!(doc.bad_name(2, "a/b").is_some() && doc.bad_name(2, "Sheet2").is_none());
+    doc.rename_sheet(0, "My costs");
+    assert_eq!(doc.src("A1"), "='My costs'!A1*2");
+    doc.move_sheet(0, 1);
+    assert_eq!((doc.sheet, doc.src("A1")), (0, "='My costs'!A1*2".into()));
+    doc.duplicate_sheet(1);
+    assert_eq!((doc.now().name.as_str(), doc.sheet, doc.src("B1")), ("My costs 1", 2, "=SUM(costs)".into()));
+    doc.remove_sheet(2);
+    doc.show_sheet(1);
+    doc.go_or_name("Costs").unwrap();
+    assert_eq!((doc.sheet, doc.selection.last()), (1, area("A1:A3")));
+    doc.remove_sheet(1);
+    assert_eq!((doc.src("A1"), doc.get("A1")), ("=#REF!*2".into(), "#REF!".into()));
+    doc.undo();
+    assert_eq!((doc.sheet, doc.get("A1")), (1, "5".into()));
+    doc.show_sheet(0);
+    assert_eq!(doc.get("A1"), "10");
+    assert!(doc.go_or_name("a b").is_err());
+    doc.go_or_name("'My costs'!B7").unwrap();
+    assert_eq!((doc.sheet, doc.cursor()), (1, at("B7")));
+}
+
+#[test]
+fn looks_of_whole_columns_and_merged_cells() {
+    let mut doc = doc(&[("A1", "1"), ("B1", "2")]);
+    doc.selection = Selection::area(area("B:C"));
+    doc.restyle("Bold", |s| s.bold = true);
+    doc.selection = Selection::area(area("2:3"));
+    doc.restyle("Italic", |s| s.italic = true);
+    let look = |doc: &Doc, name: &str| (doc.style_at(at(name)).bold, doc.style_at(at(name)).italic);
+    assert_eq!([look(&doc, "B1"), look(&doc, "B2"), look(&doc, "A2"), look(&doc, "C900"), look(&doc, "D9")], [(true, false), (true, true), (false, true), (true, false), (false, false)]);
+    doc.selection = Selection::area(area("A1:B2"));
+    doc.toggle_merge();
+    assert_eq!((doc.now().merges.to_vec(), doc.all("A1 B1")), (vec![area("A1:B2")], "1 ".into()));
+    doc.select(at("B2"));
+    assert_eq!((doc.cursor(), doc.selection.last()), (at("A1"), area("A1:B2")));
+    doc.change_lines(true, 1, 1, true).unwrap();
+    assert_eq!(doc.now().merges.to_vec(), vec![area("A1:B3")]);
+    doc.toggle_merge();
+    assert!(doc.now().merges.is_empty());
+    doc.selection = Selection::area(area("B2:C3"));
+    doc.set_edges(Some(Edge { line: crate::style::Line::Thin, color: None }), [true; 4], false);
+    let edges = |doc: &Doc, name: &str| doc.style_at(at(name)).edges.map(|e| e != Edge::default());
+    assert_eq!((edges(&doc, "B2"), edges(&doc, "C3")), ([true, true, false, false], [false, false, true, true]));
+    doc.selection = Selection::area(area("A1:B2"));
+    doc.set_edges(None, [true; 4], true);
+    assert_eq!((edges(&doc, "B2"), edges(&doc, "B3")), ([false; 4], [true, false, false, true]));
+}
+
+/// Everything about a workbook as text, so that two can be compared.
+fn all_of(doc: &Doc) -> String {
+    let mut out = String::new();
+    for sheet in &doc.book.sheets {
+        let sheet: &Sheet = sheet;
+        out.push_str(&format!("{} {} {:?} {:?} {:?} {:?} {:?} {:?}\n", sheet.id, sheet.name, sheet.merges, sheet.frozen, sheet.rows, sheet.cols, sheet.spills, sheet.filter));
+        out.push_str(&format!("{:?} {:?}\n", sheet.row_styles, sheet.col_styles));
+        for (at, cell) in sheet.list(Area::ALL) {
+            let formula = cell.formula.as_ref().map(|f| f.write(at, &doc.book, false));
+            out.push_str(&format!("{} {:?} {formula:?} {} {}\n", at.name(), cell.value, cell.style, cell.flags));
+        }
+    }
+    for name in doc.book.names.iter() {
+        out.push_str(&format!("{name:?}\n"));
+    }
+    out
+}
+
+fn difference(a: &str, b: &str) -> String {
+    let only = |a: &str, b: &str| a.lines().filter(|l| !b.lines().any(|m| m == *l)).collect::<Vec<&str>>().join(" / ");
+    format!("{} instead of {}", only(a, b), only(b, a))
+}
+
+#[test]
+fn undoing_gives_back_what_was_there() {
+    let mut seed: u32 = 11;
+    let mut next = |below: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % below
+    };
+    for round in 0..8 {
+        let mut doc = doc(&[]);
+        let mut seen = vec![all_of(&doc)];
+        let mut steps = 0;
+        while steps < 60 {
+            let place = |next: &mut dyn FnMut(u32) -> u32| At::new(next(10), next(7));
+            let (a, b, c) = (place(&mut next), place(&mut next), place(&mut next));
+            let part = Area::between(a, b);
+            doc.selection = Selection::area(part);
+            let before = doc.past.len();
+            match next(26) {
+                0..=5 => drop(doc.enter(a, &next(100).to_string(), &[])),
+                6..=9 => drop(doc.enter(a, &format!("=SUM({}:{})+{}", b.name(), c.name(), a.name().replace(char::is_numeric, "") + "20"), &[])),
+                10 => drop(doc.enter(a, &format!("=SEQUENCE({})", 1 + next(4)), &[])),
+                11 => doc.clear(),
+                12 => doc.restyle("Bold", |s| s.bold = !s.bold),
+                13 => drop(doc.change_lines(true, next(10), 1 + next(3), true)),
+                14 => drop(doc.change_lines(true, next(10), 1 + next(3), false)),
+                15 => drop(doc.change_lines(false, next(7), 1, next(2) == 0)),
+                16 => doc.toggle_merge(),
+                17 => drop(doc.move_cells(doc.id(), part, c)),
+                18 => {
+                    let clip = doc.copy(false).unwrap();
+                    doc.selection = Selection::one(c);
+                    drop(doc.paste(&clip, Paste::All, next(4) == 0));
+                }
+                19 => drop(doc.sort(part, &[(0, next(2) == 0)])),
+                20 => doc.fill(part, Area { bottom: part.bottom + 3, ..part }, false, false),
+                21 => doc.add_sheet(),
+                22 => doc.remove_sheet(next(3) as usize),
+                23 => drop(doc.define(&format!("Name_{}", next(3)), &format!("Sheet1!{}", fixed(part)))),
+                24 => drop(doc.toggle_filter()),
+                _ => doc.set_sizes(next(2) == 0, 1, 2 + next(5), Some(30.0)),
+            }
+            if doc.past.len() > before {
+                steps += 1;
+                seen.push(all_of(&doc));
+            }
+        }
+        let last = seen.len() - 1;
+        for i in (0..last).rev() {
+            assert!(doc.undo());
+            assert!(all_of(&doc) == seen[i], "round {round}: undoing step {i}: {}", difference(&all_of(&doc), &seen[i]));
+        }
+        assert!(!doc.undo() && !doc.is_unsaved());
+        for (i, wanted) in seen.iter().enumerate().skip(1) {
+            assert!(doc.redo());
+            assert!(all_of(&doc) == *wanted, "round {round}: redoing step {i}: {}", difference(&all_of(&doc), wanted));
+        }
+        // Computing everything again changes nothing either.
+        let mut whole = doc.book.clone();
+        let mut engine = Engine::new();
+        engine.read(&whole);
+        engine.run_all(&mut whole, 45_000.0);
+        let crowd = whole.sheets.iter().any(|s| s.spills.len() > 1 || cells(area("A1:Z60")).any(|at| *s.value(at) == Value::Error(Error::Spill)));
+        for (a, b) in whole.sheets.iter().zip(&doc.book.sheets) {
+            let mut wrong = Vec::new();
+            a.differences(b, |at| wrong.push(at.name()));
+            assert!(crowd || wrong.is_empty(), "round {round}: {wrong:?}");
+        }
+    }
+}

@@ -1,0 +1,396 @@
+//! Things that people do with tables: sorting, filtering, and finding and replacing text.
+
+use crate::axis::FILTERED;
+use crate::cell::{Area, At, COLUMNS, ROWS, Value};
+use crate::doc::Doc;
+use crate::eval::Criterion;
+use crate::filter::{Filter, Pick};
+use crate::formula::Formula;
+use crate::functions::order_of;
+use crate::sheet::Cell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+/// What to look for, and where.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Query {
+    pub text: String,
+    pub has_case: bool,
+    pub is_whole: bool,
+    /// In formulas instead of their results.
+    pub in_formulas: bool,
+}
+
+impl Doc {
+    /// The table around a cell: everything that it touches, up to empty rows and columns.
+    pub fn table_at(&self, at: At) -> Area {
+        let sheet = self.now();
+        let mut area = Area::one(at);
+        let Some(used) = sheet.used() else {
+            return area;
+        };
+        let has_any = |part: Area| {
+            let mut found = false;
+            sheet.each(part, |_, cell| found |= !cell.is_blank());
+            found
+        };
+        loop {
+            let before = area;
+            let left = area.left.saturating_sub(1);
+            let right = (area.right + 1).min(COLUMNS - 1);
+            while area.top > 0 && has_any(Area { top: area.top - 1, bottom: area.top - 1, left, right }) {
+                area.top -= 1;
+            }
+            while area.bottom < used.bottom.min(ROWS - 1) && has_any(Area { top: area.bottom + 1, bottom: area.bottom + 1, left, right }) {
+                area.bottom += 1;
+            }
+            let (top, bottom) = (area.top.saturating_sub(1), (area.bottom + 1).min(ROWS - 1));
+            while area.left > 0 && has_any(Area { left: area.left - 1, right: area.left - 1, top, bottom }) {
+                area.left -= 1;
+            }
+            while area.right < used.right.min(COLUMNS - 1) && has_any(Area { left: area.right + 1, right: area.right + 1, top, bottom }) {
+                area.right += 1;
+            }
+            if area == before {
+                break;
+            }
+        }
+        // The cell itself may be empty and next to the table.
+        while area.rows() > 1 && !has_any(Area { bottom: area.top, ..area }) {
+            area.top += 1;
+        }
+        while area.rows() > 1 && !has_any(Area { top: area.bottom, ..area }) {
+            area.bottom -= 1;
+        }
+        while area.cols() > 1 && !has_any(Area { right: area.left, ..area }) {
+            area.left += 1;
+        }
+        while area.cols() > 1 && !has_any(Area { left: area.right, ..area }) {
+            area.right -= 1;
+        }
+        area
+    }
+
+    /// What to sort or filter: the selection if it is more than a cell, and otherwise the table around it.
+    pub fn table(&self) -> Area {
+        let area = self.selection.last();
+        let area = if area.is_one() || self.now().merge_at(area.first()) == Some(area) { self.table_at(self.cursor()) } else { area };
+        self.now().within_used(area).unwrap_or(area)
+    }
+
+    /// Whether the first row looks like names of the columns.
+    pub fn has_header(&self, area: Area) -> bool {
+        if area.rows() < 2 {
+            return false;
+        }
+        let sheet = self.now();
+        let (mut texts, mut others) = (0, 0);
+        for col in area.left..area.right + 1 {
+            let (first, second) = (sheet.value(At::new(area.top, col)), sheet.value(At::new(area.top + 1, col)));
+            match first {
+                Value::Text(_) => texts += 1,
+                Value::Empty => {}
+                _ => return false,
+            }
+            others += !matches!(second, Value::Text(_) | Value::Empty) as u32;
+        }
+        let is_bold = self.styles.get(sheet.style(area.first())).bold && !self.styles.get(sheet.style(At::new(area.top + 1, area.left))).bold;
+        texts > 0 && (others > 0 || is_bold)
+    }
+
+    /// Puts rows in order by some of their columns, which count from the area's first. Rows that don't show stay.
+    pub fn sort(&mut self, area: Area, keys: &[(u32, bool)]) -> Result<(), String> {
+        let sheet = self.now();
+        if sheet.merges.iter().any(|m| m.meets(area)) {
+            return Err("Cells that are merged can't be sorted. Take them apart first.".to_string());
+        }
+        let area = sheet.within_used(area).unwrap_or(area);
+        let rows: Vec<u32> = (area.top..area.bottom + 1).filter(|r| sheet.rows.is_shown(*r)).collect();
+        let mut columns: Vec<Vec<Value>> = Vec::new();
+        for (col, _) in keys {
+            columns.push(rows.iter().map(|r| sheet.value(At::new(*r, area.left + col)).clone()).collect());
+        }
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|a, b| {
+            for (values, key) in columns.iter().zip(keys) {
+                let own = order_of(&values[*a], &values[*b], key.1);
+                if own.is_ne() {
+                    return own;
+                }
+            }
+            Ordering::Equal
+        });
+        if order.iter().enumerate().all(|(i, k)| i == *k) {
+            return Ok(());
+        }
+        self.begin("Sorting");
+        let id = self.id();
+        for col in area.left..area.right + 1 {
+            let sheet = self.now();
+            let old: Vec<Cell> = rows.iter().map(|r| {
+                let at = At::new(*r, col);
+                sheet.cell(at).cloned().unwrap_or(Cell::new(sheet.usual_style(at)))
+            }).collect();
+            for (row, from) in rows.iter().zip(&order) {
+                let at = At::new(*row, col);
+                let mut cell = old[*from].clone();
+                if *row == rows[*from] {
+                    continue;
+                }
+                cell.formula = cell.formula.map(|f| Formula::copied_to(&f, at));
+                if cell.is_spilled() {
+                    cell.value = Value::Empty;
+                }
+                self.put_cell(id, at, cell);
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
+    // ---- Filters
+
+    pub fn toggle_filter(&mut self) -> Result<(), String> {
+        let i = self.sheet;
+        if self.now().filter.is_some() {
+            self.begin("Removing the filter");
+            let sheet = self.book.sheet(i);
+            sheet.filter = None;
+            sheet.rows.hide(0, ROWS, FILTERED, false);
+            self.engine.rows_changed();
+            self.finish();
+            return Ok(());
+        }
+        let area = self.table();
+        if self.now().within_used(area).is_none() || area.rows() < 2 {
+            return Err("Select a table with names in its first row, and a few rows below.".to_string());
+        }
+        self.begin("Filtering");
+        self.book.sheet(i).filter = Some(Rc::new(Filter::new(area)));
+        self.finish();
+        Ok(())
+    }
+
+    fn shown_text(&self, cell: &Cell) -> String {
+        self.styles.format_of(self.styles.get(cell.style)).value(&cell.value, 40).text
+    }
+
+    /// Every different value in a column of the filter's table, in order, with how often it is there. Only rows that
+    /// the other columns let through count.
+    pub fn filter_values(&self, col: u32) -> Vec<(String, u32)> {
+        let sheet = self.now();
+        let Some(filter) = &sheet.filter else {
+            return Vec::new();
+        };
+        let others = Filter { area: filter.area, picks: filter.picks.iter().filter(|p| p.0 != col).cloned().collect() };
+        let hidden: HashSet<u32> = self.hidden_by(&others).into_iter().collect();
+        // By their values first, so that 9 comes before 10.
+        let mut found: BTreeMap<(u8, u64, String), (String, u32)> = BTreeMap::new();
+        let mut blanks = 0;
+        for row in filter.area.top + 1..filter.area.bottom + 1 {
+            if hidden.contains(&row) {
+                continue;
+            }
+            match sheet.cell(At::new(row, filter.area.left + col)) {
+                Some(cell) if !cell.value.is_empty() => {
+                    let text = self.shown_text(cell);
+                    let key = match &cell.value {
+                        // Bits of a number, so that they are in the same order as the numbers.
+                        Value::Number(n) => (0, if *n < 0.0 { !n.to_bits() } else { n.to_bits() | 1 << 63 }, String::new()),
+                        other => (if matches!(other, Value::Text(_)) { 1 } else { 2 }, 0, text.to_lowercase()),
+                    };
+                    found.entry(key).or_insert((text, 0)).1 += 1;
+                }
+                _ => blanks += 1,
+            }
+        }
+        let mut all: Vec<(String, u32)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (text, count) in found.into_values() {
+            // Numbers that differ only in digits that don't show are one.
+            if seen.insert(text.clone()) {
+                all.push((text, count));
+            } else if let Some(known) = all.iter_mut().find(|k| k.0 == text) {
+                known.1 += count;
+            }
+        }
+        if blanks > 0 {
+            all.push((String::new(), blanks));
+        }
+        all
+    }
+
+    /// The rows that a filter leaves out, in order.
+    fn hidden_by(&self, filter: &Filter) -> Vec<u32> {
+        let sheet = self.now();
+        let area = filter.area;
+        let mut hidden = vec![false; area.rows() as usize];
+        for (col, pick) in &filter.picks {
+            let mut shows = vec![false; area.rows() as usize];
+            let column = Area { left: area.left + col, right: area.left + col, top: area.top + 1, bottom: area.bottom };
+            match pick {
+                Pick::Values { keep, blanks } => {
+                    let keep: HashSet<&str> = keep.iter().map(|k| k.as_str()).collect();
+                    shows.fill(*blanks);
+                    sheet.each(column, |at, cell| {
+                        if !cell.value.is_empty() {
+                            shows[(at.row - area.top) as usize] = keep.contains(self.shown_text(cell).as_str());
+                        }
+                    });
+                }
+                Pick::Tests { tests, all } => {
+                    let tests: Vec<Criterion> = tests.iter().map(|t| Criterion::read(&Value::text(t))).collect();
+                    let finds = |value: &Value| if *all { tests.iter().all(|t| t.finds(value)) } else { tests.iter().any(|t| t.finds(value)) };
+                    shows.fill(finds(&Value::Empty));
+                    sheet.each(column, |at, cell| shows[(at.row - area.top) as usize] = finds(&cell.value));
+                }
+            }
+            for (hidden, shows) in hidden.iter_mut().zip(&shows) {
+                *hidden |= !shows;
+            }
+        }
+        let mut rows = Vec::new();
+        for (i, is_hidden) in hidden.iter().enumerate().skip(1) {
+            if *is_hidden {
+                rows.push(area.top + i as u32);
+            }
+        }
+        rows
+    }
+
+    pub fn set_pick(&mut self, col: u32, pick: Option<Pick>) {
+        let Some(old) = self.now().filter.clone() else {
+            return;
+        };
+        let mut filter = (*old).clone();
+        filter.set(col, pick);
+        self.apply(filter);
+    }
+
+    /// Filters again, after cells have changed.
+    pub fn filter_again(&mut self) {
+        if let Some(filter) = self.now().filter.clone() {
+            self.apply((*filter).clone());
+        }
+    }
+
+    fn apply(&mut self, filter: Filter) {
+        let mut filter = filter;
+        // Rows that were added below belong to the table too.
+        let sheet = self.now();
+        let mut is_there = true;
+        while is_there && filter.area.bottom + 1 < ROWS {
+            is_there = false;
+            let row = filter.area.bottom + 1;
+            sheet.each(Area { top: row, bottom: row, ..filter.area }, |_, cell| is_there |= !cell.is_blank());
+            filter.area.bottom += is_there as u32;
+        }
+        let hidden = self.hidden_by(&filter);
+        self.begin("Filtering");
+        let i = self.sheet;
+        let sheet = self.book.sheet(i);
+        sheet.rows.hide_only(filter.area.top + 1, filter.area.bottom + 1, FILTERED, &hidden);
+        sheet.filter = Some(Rc::new(filter));
+        self.engine.rows_changed();
+        self.finish();
+    }
+
+    /// How many rows of the table show, and how many there are.
+    pub fn filtered(&self) -> Option<(u32, u32)> {
+        let sheet = self.now();
+        let filter = sheet.filter.as_ref()?;
+        if filter.picks.is_empty() {
+            return None;
+        }
+        let mut hidden = 0;
+        for (from, to, _, why) in sheet.rows.runs() {
+            if why & FILTERED != 0 {
+                hidden += to.min(filter.area.bottom + 1).saturating_sub(from.max(filter.area.top + 1));
+            }
+        }
+        let all = filter.area.rows() - 1;
+        Some((all - hidden.min(all), all))
+    }
+
+    // ---- Finding
+
+    fn looked_in(&self, id: u32, at: At, cell: &Cell, query: &Query) -> String {
+        if query.in_formulas && cell.formula.is_some() { self.source_of(id, at) } else { self.shown_text(cell) }
+    }
+
+    /// Every cell of the sheet that has the text, row by row.
+    pub fn find_all(&self, query: &Query) -> Vec<At> {
+        let mut found = Vec::new();
+        if query.text.is_empty() {
+            return found;
+        }
+        let sheet = self.now();
+        let wanted = if query.has_case { query.text.clone() } else { query.text.to_lowercase() };
+        sheet.each(Area::ALL, |at, cell| {
+            if cell.is_blank() {
+                return;
+            }
+            let text = self.looked_in(sheet.id, at, cell, query);
+            let text = if query.has_case { text } else { text.to_lowercase() };
+            if if query.is_whole { text == wanted } else { text.contains(&wanted) } {
+                found.push(at);
+            }
+        });
+        found.sort();
+        found
+    }
+
+    /// Replaces the text in these cells, and says in how many it did. Results of formulas can't be replaced, only the
+    /// formulas themselves.
+    pub fn replace(&mut self, places: &[At], query: &Query, new: &str) -> usize {
+        let id = self.id();
+        let mut changes = Vec::new();
+        for at in places {
+            let has_formula = self.now().formula(*at).is_some();
+            if has_formula && !query.in_formulas {
+                continue;
+            }
+            let old = self.source_of(id, *at);
+            let text = if query.is_whole { new.to_string() } else { replaced(&old, &query.text, new, query.has_case) };
+            if text != old {
+                changes.push((*at, text));
+            }
+        }
+        if changes.is_empty() {
+            return 0;
+        }
+        self.begin("Replacing");
+        let count = changes.len();
+        for (at, text) in changes {
+            self.type_into(id, at, &text);
+        }
+        self.finish();
+        count
+    }
+}
+
+/// A text with every place where another is in it replaced.
+pub fn replaced(text: &str, old: &str, new: &str, has_case: bool) -> String {
+    if has_case {
+        return text.replace(old, new);
+    }
+    let wanted: Vec<char> = old.chars().flat_map(|c| c.to_lowercase()).collect();
+    let all: Vec<char> = text.chars().collect();
+    let small: Vec<char> = all.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    if wanted.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < all.len() {
+        if small[i..].starts_with(&wanted) {
+            out.push_str(new);
+            i += wanted.len();
+        } else {
+            out.push(all[i]);
+            i += 1;
+        }
+    }
+    out
+}

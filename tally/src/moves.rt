@@ -1,0 +1,610 @@
+//! Cells that go elsewhere: rows and columns that come and go, moving, copying and pasting. References follow.
+
+use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value};
+use crate::chart::Chart;
+use crate::doc::{Doc, MOST_CELLS, Selection};
+use crate::formula::{Formula, HERE};
+use crate::recompute::cells;
+use crate::rules::{Rule, Test};
+use crate::sheet::{Book, Cell, Sheet};
+use std::rc::Rc;
+
+/// Where cells were before and are now, by their sheet's number.
+type Follow<'a> = &'a dyn Fn(u32, Area) -> Option<(u32, Area)>;
+
+/// What was copied or cut. It has the workbook as it was then, which costs nothing.
+pub struct Clip {
+    book: Book,
+    pub sheet: u32,
+    pub area: Area,
+    pub is_cut: bool,
+    /// The rows that a filter didn't hide.
+    rows: Vec<u32>,
+    /// What other apps get.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Paste {
+    All,
+    Values,
+    Formulas,
+    Looks,
+}
+
+/// An area after rows or columns came in before `at`, or `count` of them went from there on.
+pub fn shifted(area: Area, is_rows: bool, at: u32, count: u32, comes: bool) -> Option<Area> {
+    // Whole columns stay whole when rows change.
+    if if is_rows { area.is_whole_columns() } else { area.is_whole_rows() } {
+        return Some(area);
+    }
+    let (from, to, most) = if is_rows { (area.top, area.bottom, ROWS) } else { (area.left, area.right, COLUMNS) };
+    let (from, to) = if comes {
+        let from = if from >= at { from + count } else { from };
+        let to = if to >= at { to + count } else { to };
+        if from >= most {
+            return None;
+        }
+        (from, to.min(most - 1))
+    } else {
+        let end = at + count;
+        if from >= at && to < end {
+            return None;
+        }
+        let from = if from >= end { from - count } else { from.min(at) };
+        let to = if to >= end { to - count } else if to >= at { at - 1 } else { to };
+        (from, to)
+    };
+    Some(if is_rows { Area { top: from, bottom: to, ..area } } else { Area { left: from, right: to, ..area } })
+}
+
+fn moved(area: Area, from: At, to: At) -> Area {
+    Area {
+        top: area.top + to.row - from.row,
+        bottom: area.bottom + to.row - from.row,
+        left: area.left + to.col - from.col,
+        right: area.right + to.col - from.col,
+    }
+}
+
+impl Doc {
+    // ---- References
+
+    /// Lets all references follow cells that moved, while the formulas stay where they are.
+    pub fn follow_all(&mut self, _changed: u32, follow: Follow) {
+        self.follow_from(0, &|at| at, follow);
+    }
+
+    /// The same if the formulas of one sheet have moved already. `before` says where each was.
+    fn follow_from(&mut self, changed: u32, before: &dyn Fn(At) -> At, follow: Follow) {
+        for i in 0..self.book.sheets.len() {
+            let id = self.book.sheets[i].id;
+            let own = |sheet: u32, area: Area| {
+                let (to, area) = follow(if sheet == HERE { id } else { sheet }, area)?;
+                Some((if sheet == HERE && to == id { HERE } else { to }, area))
+            };
+            let mut new: Vec<(At, Rc<Formula>)> = Vec::new();
+            self.book.sheets[i].each(Area::ALL, |at, cell| {
+                if let Some(formula) = &cell.formula {
+                    let from = if id == changed { before(at) } else { at };
+                    if let Some(formula) = formula.moved(from, at, own) {
+                        new.push((at, Rc::new(formula)));
+                    }
+                }
+            });
+            if !new.is_empty() {
+                let sheet = self.book.sheet(i);
+                for (at, formula) in new {
+                    sheet.touch(at, |cell| cell.formula = Some(formula));
+                }
+            }
+            self.follow_rules(i, &own);
+            self.follow_charts(i, follow);
+        }
+        let mut names = self.book.names.to_vec();
+        for name in names.iter_mut() {
+            if let Some(formula) = name.formula.moved(At::default(), At::default(), follow) {
+                name.formula = Rc::new(formula);
+            }
+        }
+        self.book.names = Rc::new(names);
+    }
+
+    fn follow_rules(&mut self, i: usize, own: Follow) {
+        if self.book.sheets[i].rules.is_empty() {
+            return;
+        }
+        let mut rules: Vec<Rule> = Vec::new();
+        for rule in self.book.sheets[i].rules.iter() {
+            let areas: Vec<Area> = rule.areas.iter().filter_map(|a| own(HERE, *a).filter(|t| t.0 == HERE).map(|t| t.1)).collect();
+            let (Some(old), Some(new)) = (rule.areas.first(), areas.first()) else {
+                continue;
+            };
+            let fix = |formula: &Rc<Formula>| match formula.moved(old.first(), new.first(), own) {
+                Some(formula) => Rc::new(formula),
+                None => formula.clone(),
+            };
+            let test = match &rule.test {
+                Test::Formula(formula) => Test::Formula(fix(formula)),
+                Test::Value(compare, a, b) => Test::Value(*compare, fix(a), b.as_ref().map(|b| fix(b))),
+                other => other.clone(),
+            };
+            rules.push(Rule { areas, test, ..rule.clone() });
+        }
+        self.book.sheet(i).rules = Rc::new(rules);
+    }
+
+    fn follow_charts(&mut self, i: usize, follow: Follow) {
+        if self.book.sheets[i].charts.is_empty() {
+            return;
+        }
+        let mut charts: Vec<Chart> = self.book.sheets[i].charts.to_vec();
+        for chart in charts.iter_mut() {
+            chart.labels = chart.labels.and_then(|c| follow(c.0, c.1));
+            chart.series.retain_mut(|series| {
+                series.name = series.name.and_then(|c| follow(c.0, c.1));
+                match follow(series.values.0, series.values.1) {
+                    Some(values) => {
+                        series.values = values;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+        self.book.sheet(i).charts = Rc::new(charts);
+    }
+
+    /// Empties cells that others fill, before everything is computed again anyway.
+    fn drop_spills(&mut self, i: usize) {
+        let areas = self.book.sheets[i].spills.clone();
+        if areas.is_empty() {
+            return;
+        }
+        let sheet = self.book.sheet(i);
+        for area in areas.iter() {
+            for at in cells(*area).skip(1) {
+                if sheet.cell(at).is_some_and(|c| c.is_spilled()) {
+                    sheet.change(at, |cell| {
+                        cell.value = Value::Empty;
+                        cell.flags = 0;
+                    });
+                }
+            }
+        }
+        sheet.spills = Rc::new(Vec::new());
+    }
+
+    // ---- Rows and columns
+
+    /// Lets rows or columns come in before `at`, or takes some away.
+    pub fn change_lines(&mut self, is_rows: bool, at: u32, count: u32, comes: bool) -> Result<(), String> {
+        let (i, id) = (self.sheet, self.id());
+        if comes {
+            let (rows, cols) = if is_rows { (count, 0) } else { (0, count) };
+            if !self.now().has_room(rows, cols) {
+                return Err("There is no room: this would push cells off the end of the sheet.".to_string());
+            }
+        }
+        self.begin(match (is_rows, comes) {
+            (true, true) => "Inserting rows",
+            (true, false) => "Deleting rows",
+            (false, true) => "Inserting columns",
+            (false, false) => "Deleting columns",
+        });
+        self.drop_spills(i);
+        let sheet = self.book.sheet(i);
+        match (is_rows, comes) {
+            (true, true) => sheet.insert_rows(at, count),
+            (true, false) => sheet.remove_rows(at, count),
+            (false, true) => sheet.insert_cols(at, count),
+            (false, false) => sheet.remove_cols(at, count),
+        }
+        let shift = |area: Area| shifted(area, is_rows, at, count, comes);
+        let merges: Vec<Area> = sheet.merges.iter().filter_map(|m| shift(*m)).filter(|m| !m.is_one()).collect();
+        sheet.merges = Rc::new(merges);
+        if let Some(filter) = &sheet.filter {
+            let old = filter.area;
+            sheet.filter = shift(old).map(|area| {
+                let mut new = (**filter).clone();
+                new.area = area;
+                if !is_rows {
+                    // Each column of the filter goes with the cells below it.
+                    new.picks = filter.picks.iter().filter_map(|(col, pick)| {
+                        let own = old.left + col;
+                        shift(Area { left: own, right: own, ..old }).map(|a| (a.left - area.left, pick.clone()))
+                    }).collect();
+                }
+                Rc::new(new)
+            });
+        }
+        let mut charts = sheet.charts.to_vec();
+        for chart in charts.iter_mut() {
+            chart.at = shift(Area::one(chart.at)).map_or(if is_rows { At { row: at, ..chart.at } } else { At { col: at, ..chart.at } }, |a| a.first());
+        }
+        sheet.charts = Rc::new(charts);
+        let frozen = if is_rows { &mut sheet.frozen.0 } else { &mut sheet.frozen.1 };
+        if at < *frozen {
+            *frozen = if comes { *frozen + count } else { at + frozen.saturating_sub(at + count) };
+        }
+        let before = |to: At| {
+            let line = if is_rows { to.row } else { to.col };
+            let line = match comes {
+                true if line >= at + count => line - count,
+                false if line >= at => line + count,
+                _ => line,
+            };
+            if is_rows { At { row: line, ..to } } else { At { col: line, ..to } }
+        };
+        self.follow_from(id, &before, &|sheet, area| if sheet == id { Some((id, shift(area)?)) } else { Some((sheet, area)) });
+        self.finish_all();
+        Ok(())
+    }
+
+    /// Lets cells come in where the selection is, and moves what is there down or to the right.
+    pub fn insert_cells(&mut self, goes_down: bool) -> Result<(), String> {
+        let area = self.selection.last();
+        let used = self.now().used().unwrap_or(area);
+        let (rows, cols) = if goes_down { (area.rows(), 0) } else { (0, area.cols()) };
+        if !self.now().has_room(rows, cols) {
+            return Err("There is no room: this would push cells off the end of the sheet.".to_string());
+        }
+        self.begin("Inserting cells");
+        let rest = if goes_down { Area { bottom: used.bottom.max(area.top), ..area } } else { Area { right: used.right.max(area.left), ..area } };
+        let id = self.id();
+        self.carry(id, rest, id, At::new(rest.top + rows, rest.left + cols));
+        self.finish_all();
+        Ok(())
+    }
+
+    /// Takes the selected cells away, and moves what is below or to the right of them there.
+    pub fn delete_cells(&mut self, comes_up: bool) {
+        self.begin("Deleting cells");
+        let area = self.selection.last();
+        let used = self.now().used().unwrap_or(area);
+        let id = self.id();
+        let is_gone = |sheet: u32, own: Area| if sheet == id && area.covers(own) { None } else { Some((sheet, own)) };
+        self.follow_all(id, &is_gone);
+        let rest = if comes_up { Area { top: area.bottom + 1, bottom: used.bottom, ..area } } else { Area { left: area.right + 1, right: used.right, ..area } };
+        self.wipe(id, area);
+        if rest.top <= rest.bottom && rest.left <= rest.right {
+            self.carry(id, rest, id, area.first());
+        }
+        self.finish_all();
+    }
+
+    // ---- Moving
+
+    /// Moves cells to another place, as cutting and pasting does.
+    pub fn move_cells(&mut self, from_sheet: u32, from: Area, to: At) -> Result<(), String> {
+        let id = self.id();
+        if to.row as u64 + from.rows() as u64 > ROWS as u64 || to.col as u64 + from.cols() as u64 > COLUMNS as u64 {
+            return Err("There is no room for these cells there.".to_string());
+        }
+        if from_sheet == id && from.first() == to {
+            return Ok(());
+        }
+        self.begin("Moving cells");
+        self.carry(from_sheet, from, id, to);
+        self.finish_all();
+        self.selection = Selection::area(moved(from, from.first(), to));
+        Ok(())
+    }
+
+    fn carry(&mut self, a: u32, from: Area, b: u32, to: At) {
+        let target = moved(from, from.first(), to);
+        for id in [a, b] {
+            if let Some(i) = self.book.position(id) {
+                self.drop_spills(i);
+            }
+        }
+        // First the references, while everything is where it was.
+        self.follow_all(a, &|sheet, area| {
+            if sheet == a && from.covers(area) {
+                Some((b, moved(area, from.first(), to)))
+            } else if sheet == b && target.covers(area) {
+                None
+            } else {
+                Some((sheet, area))
+            }
+        });
+        let Some(sheet) = self.book.by_id(a) else {
+            return;
+        };
+        let mut list = sheet.list(from);
+        for (at, cell) in list.iter_mut() {
+            let new = moved(Area::one(*at), from.first(), to).first();
+            if let Some(formula) = &cell.formula {
+                let own = formula.moved(*at, new, |sheet, area| Some((if sheet == HERE && a != b { a } else if sheet == b { HERE } else { sheet }, area)));
+                if let Some(own) = own {
+                    cell.formula = Some(Rc::new(own));
+                }
+            }
+            *at = new;
+        }
+        let merges: Vec<Area> = sheet.merges.iter().filter(|m| from.covers(**m)).map(|m| moved(*m, from.first(), to)).collect();
+        self.wipe(a, from);
+        self.wipe(b, target);
+        for (at, cell) in list {
+            self.put_cell(b, at, cell);
+        }
+        if let Some(sheet) = self.book.by_id_mut(b) {
+            let mut all = sheet.merges.to_vec();
+            all.extend(merges);
+            sheet.merges = Rc::new(all);
+        }
+    }
+
+    /// Takes everything out of an area, with looks and merged cells.
+    fn wipe(&mut self, id: u32, area: Area) {
+        let Some(sheet) = self.book.by_id(id) else {
+            return;
+        };
+        let mut there = Vec::new();
+        sheet.each(area, |at, _| there.push(at));
+        let has_merges = sheet.merges.iter().any(|m| m.meets(area));
+        for at in there {
+            self.put_cell(id, at, Cell::new(0));
+        }
+        if has_merges {
+            if let Some(sheet) = self.book.by_id_mut(id) {
+                Rc::make_mut(&mut sheet.merges).retain(|m| !m.meets(area));
+            }
+        }
+    }
+
+    // ---- Copying
+
+    /// What Ctrl+C keeps. Several ranges only work if they are in the same rows or columns, so only one is taken.
+    pub fn copy(&self, is_cut: bool) -> Result<Clip, String> {
+        if self.selection.areas.len() > 1 {
+            return Err("Only one range can be copied at a time.".to_string());
+        }
+        let area = self.selection.last();
+        let sheet = self.now();
+        let used = sheet.within_used(area).unwrap_or(Area::one(area.first()));
+        let last = if area.is_whole_columns() { used.bottom.max(area.top) } else { area.bottom };
+        let rows = (area.top..last + 1).filter(|r| is_cut || sheet.rows.hidden(*r) & crate::axis::FILTERED == 0).collect();
+        let mut clip = Clip { book: self.book.clone(), sheet: sheet.id, area, is_cut, rows, text: String::new() };
+        clip.text = self.as_text(sheet, &clip.rows, area.left, if area.is_whole_rows() { used.right.max(area.left) } else { area.right });
+        Ok(clip)
+    }
+
+    /// Rows as they show, with tabs between the cells.
+    fn as_text(&self, sheet: &Sheet, rows: &[u32], left: u32, right: u32) -> String {
+        let mut out = String::new();
+        if rows.len() as u64 * (right - left + 1) as u64 > MOST_CELLS {
+            return out;
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            for col in left..right + 1 {
+                if col > left {
+                    out.push('\t');
+                }
+                let at = At::new(*row, col);
+                if let Some(cell) = sheet.cell(at) {
+                    let text = self.styles.format_of(self.styles.get(cell.style)).value(&cell.value, 40).text;
+                    if text.contains(['\t', '\n', '"']) {
+                        out.push_str(&format!("\"{}\"", text.replace('"', "\"\"")));
+                    } else {
+                        out.push_str(&text);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Puts copied cells where the selection is, as often as they fit in it.
+    pub fn paste(&mut self, clip: &Clip, what: Paste, turned: bool) -> Result<(), String> {
+        if clip.is_cut {
+            let to = self.selection.last().first();
+            return self.move_cells(clip.sheet, clip.area, to);
+        }
+        let Some(source) = clip.book.by_id(clip.sheet) else {
+            return Err("The cells that were copied are gone.".to_string());
+        };
+        let is_whole = clip.area.is_whole_columns() || clip.area.is_whole_rows();
+        let used = source.within_used(clip.area).unwrap_or(Area::one(clip.area.first()));
+        let cols: Vec<u32> = (clip.area.left..if clip.area.is_whole_rows() { used.right } else { clip.area.right } + 1).collect();
+        let (mut high, mut wide) = (clip.rows.len() as u32, cols.len() as u32);
+        if turned {
+            (high, wide) = (wide, high);
+        }
+        if high == 0 || wide == 0 {
+            return Ok(());
+        }
+        let selection = self.selection.clone();
+        let mut targets: Vec<Area> = Vec::new();
+        for area in &selection.areas {
+            let first = area.first();
+            let start = if is_whole && !turned {
+                // Whole columns can only start at the top.
+                if clip.area.is_whole_columns() { At { row: 0, ..first } } else { At { col: 0, ..first } }
+            } else {
+                first
+            };
+            let fits = !is_whole && area.rows() % high == 0 && area.cols() % wide == 0;
+            let (rows, cols) = if fits { (area.rows(), area.cols()) } else { (high, wide) };
+            if start.row as u64 + rows as u64 > ROWS as u64 || start.col as u64 + cols as u64 > COLUMNS as u64 {
+                return Err("There is no room for these cells there.".to_string());
+            }
+            if rows as u64 * cols as u64 > MOST_CELLS {
+                return Err("This is too large to paste.".to_string());
+            }
+            targets.push(Area { top: start.row, left: start.col, bottom: start.row + rows - 1, right: start.col + cols - 1 });
+        }
+        self.begin("Pasting");
+        let id = self.id();
+        for target in &targets {
+            if what == Paste::All {
+                if let Some(sheet) = self.book.by_id_mut(id) {
+                    if sheet.merges.iter().any(|m| m.meets(*target)) {
+                        Rc::make_mut(&mut sheet.merges).retain(|m| !m.meets(*target));
+                    }
+                }
+            }
+            for at in cells(*target) {
+                let (r, c) = ((at.row - target.top) % high, (at.col - target.left) % wide);
+                let (r, c) = if turned { (c, r) } else { (r, c) };
+                let from = At::new(clip.rows[r as usize], cols[c as usize]);
+                let cell = source.cell(from).cloned().unwrap_or(Cell::new(source.usual_style(from)));
+                self.paste_cell(id, at, from, &cell, clip.sheet, what, turned);
+            }
+            if what == Paste::All || what == Paste::Looks {
+                self.paste_extras(source, clip.area, *target, high, wide, turned || clip.rows.len() as u32 != clip.area.rows() && !is_whole);
+            }
+        }
+        if is_whole && !turned && what == Paste::All {
+            self.paste_sizes(source, clip.area, &targets);
+        }
+        self.finish();
+        self.selection = Selection { areas: targets.clone(), cursor: targets[targets.len() - 1].first(), tip: targets[targets.len() - 1].last() };
+        Ok(())
+    }
+
+    fn paste_cell(&mut self, id: u32, at: At, from: At, cell: &Cell, from_sheet: u32, what: Paste, turned: bool) {
+        if what == Paste::All || what == Paste::Looks {
+            self.set_style(id, at, cell.style);
+        }
+        if what == Paste::Looks {
+            return;
+        }
+        let formula = match &cell.formula {
+            Some(formula) if what != Paste::Values => {
+                let mut formula = formula.clone();
+                if turned {
+                    formula = turn(&formula, from, at);
+                }
+                // References without a sheet mean the one that the formula is on, as in any copy.
+                let _ = from_sheet;
+                Some(Formula::copied_to(&formula, at))
+            }
+            _ => None,
+        };
+        // What a formula elsewhere filled in comes again with that formula, if it is copied too.
+        if cell.is_spilled() && what != Paste::Values {
+            let is_there = self.book.by_id(id).is_some_and(|s| s.cell(at).is_some_and(|c| !c.is_blank()));
+            if is_there {
+                self.put(id, at, Value::Empty, None);
+            }
+            return;
+        }
+        let value = if formula.is_some() { Value::Empty } else { cell.value.clone() };
+        let is_same = self.book.by_id(id).and_then(|s| s.cell(at)).map_or(value.is_empty() && formula.is_none(), |c| c.is_blank() && value.is_empty() && formula.is_none());
+        if !is_same {
+            self.put(id, at, value, formula);
+        }
+    }
+
+    /// Merged cells and conditional formats that come with copied cells.
+    fn paste_extras(&mut self, source: &Sheet, from: Area, target: Area, high: u32, wide: u32, no_merges: bool) {
+        let (id, own) = (source.id, self.id());
+        let mut merges = Vec::new();
+        let mut rules: Vec<(usize, Vec<Area>)> = Vec::new();
+        for top in (target.top..target.bottom + 1).step_by(high as usize) {
+            for left in (target.left..target.right + 1).step_by(wide as usize) {
+                let to = At::new(top, left);
+                if !no_merges {
+                    merges.extend(source.merges.iter().filter(|m| from.covers(**m)).map(|m| moved(*m, from.first(), to)));
+                }
+                for (i, rule) in source.rules.iter().enumerate() {
+                    let parts: Vec<Area> = rule.areas.iter().filter_map(|a| a.common(from)).filter(|a| a.rows() <= high && a.cols() <= wide).map(|a| moved(a, from.first(), to)).collect();
+                    if !parts.is_empty() {
+                        rules.push((i, parts));
+                    }
+                }
+            }
+        }
+        let i = self.sheet;
+        let sheet = self.book.sheet(i);
+        if !merges.is_empty() {
+            Rc::make_mut(&mut sheet.merges).extend(merges);
+        }
+        for (at, parts) in rules {
+            let own_rules = Rc::make_mut(&mut sheet.rules);
+            if id == own && at < own_rules.len() {
+                for part in parts {
+                    let has = own_rules[at].areas.iter().any(|a| a.covers(part));
+                    if !has {
+                        own_rules[at].areas.push(part);
+                    }
+                }
+            } else {
+                own_rules.push(Rule { areas: parts, ..source.rules[at].clone() });
+            }
+        }
+    }
+
+    /// Whole columns bring their widths and looks, and whole rows their heights.
+    fn paste_sizes(&mut self, source: &Sheet, from: Area, targets: &[Area]) {
+        let i = self.sheet;
+        let sheet = self.book.sheet(i);
+        let is_rows = from.is_whole_rows();
+        for target in targets {
+            let (old, new, count) = if is_rows { (from.top, target.top, from.rows()) } else { (from.left, target.left, from.cols()) };
+            for k in 0..count.min(10_000) {
+                let (axis, own) = if is_rows { (&source.rows, &mut sheet.rows) } else { (&source.cols, &mut sheet.cols) };
+                let size = if axis.has_own_size(old + k) { Some(axis.full_size(old + k)) } else { None };
+                own.set_size(new + k, new + k + 1, size);
+                let bands = if is_rows { &source.row_styles } else { &source.col_styles };
+                let style = bands.get(old + k);
+                if is_rows { &mut sheet.row_styles } else { &mut sheet.col_styles }.set(new + k, new + k + 1, style);
+            }
+        }
+    }
+
+    /// Text from other apps, with tabs between cells. Each is read as if it had been typed.
+    pub fn paste_text(&mut self, text: &str) -> Result<(), String> {
+        let rows = crate::csv::read(text, '\t');
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let area = self.selection.last();
+        let (high, wide) = (rows.len() as u32, rows.iter().map(|r| r.len()).max().unwrap_or(1) as u32);
+        let id = self.id();
+        let fills = high == 1 && wide == 1 && area.count() <= MOST_CELLS;
+        let target = if fills {
+            area
+        } else {
+            let first = area.first();
+            if first.row as u64 + high as u64 > ROWS as u64 || first.col as u64 + wide as u64 > COLUMNS as u64 {
+                return Err("There is no room for this text there.".to_string());
+            }
+            Area { top: first.row, left: first.col, bottom: first.row + high - 1, right: first.col + wide - 1 }
+        };
+        self.begin("Pasting");
+        for at in cells(target) {
+            let (r, c) = if fills { (0, 0) } else { (at.row - target.top, at.col - target.left) };
+            let text = rows[r as usize].get(c as usize).map_or("", |t| t.as_str());
+            self.type_into(id, at, text);
+        }
+        self.finish();
+        self.selection = Selection::area(target);
+        Ok(())
+    }
+
+    /// Puts what a text means into a cell. A formula that can't be read stays text.
+    pub fn type_into(&mut self, id: u32, at: At, text: &str) {
+        let (value, formula, pattern) = self.meaning(id, at, text).unwrap_or((Value::text(text), None, None));
+        self.put(id, at, value, formula);
+        if let Some(pattern) = pattern {
+            let format = self.styles.format(&pattern);
+            let style = self.book.by_id(id).map_or(0, |s| s.style(at));
+            let style = self.styles.changed(style, |s| s.format = format);
+            self.set_style(id, at, style);
+        }
+    }
+}
+
+/// A formula whose references go across where they went down before.
+fn turn(formula: &Rc<Formula>, from: At, to: At) -> Rc<Formula> {
+    let new = formula.turned(from, to);
+    new.map_or(formula.clone(), Rc::new)
+}
+
+/// The error for a reference that leads nowhere.
+pub const LOST: Value = Value::Error(Error::Ref);

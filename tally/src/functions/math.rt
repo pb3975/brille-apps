@@ -369,7 +369,7 @@ pub fn round(x: f64, places: i32) -> f64 {
 }
 
 /// A number without what the last bits of a computation left over.
-fn tidy(x: f64) -> f64 {
+pub fn tidy(x: f64) -> f64 {
     sign(x) * Decimal::new(x.abs()).value()
 }
 

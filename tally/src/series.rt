@@ -1,0 +1,341 @@
+//! Filling cells from those next to them: series that go on, and formulas whose references go with them.
+
+use crate::cell::{Area, At, ROWS, Value};
+use crate::dates::{self, DAYS, MONTHS};
+use crate::doc::{Doc, MOST_CELLS, Selection};
+use crate::formula::Formula;
+use crate::recompute::cells;
+use crate::sheet::Cell;
+
+/// How the values of some neighbors go on.
+#[derive(Clone, PartialEq, Debug)]
+enum Plan {
+    Copy,
+    /// The value at place 0, and the step.
+    Line(f64, f64),
+    /// A date, and how many months lie between two.
+    Months(f64, i64),
+    /// `Item 1`: the text before, the number, the step, and how many digits it has at least.
+    Text(String, i64, i64, usize),
+    /// A place in one of the lists, and the step.
+    List(usize, i64, i64),
+}
+
+/// Texts that go on in circles.
+fn lists() -> Vec<Vec<String>> {
+    let short = |names: &[&str]| names.iter().map(|n| n[..3].to_string()).collect::<Vec<String>>();
+    let long = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+    let mut all = vec![long(&DAYS), short(&DAYS), long(&MONTHS), short(&MONTHS)];
+    for stem in ["Q", "Qtr", "Qtr ", "Quarter "] {
+        all.push((1..5).map(|n| format!("{stem}{n}")).collect());
+    }
+    all
+}
+
+fn in_lists(text: &str, all: &[Vec<String>]) -> Option<(usize, i64)> {
+    for (i, list) in all.iter().enumerate() {
+        if let Some(at) = list.iter().position(|item| item.eq_ignore_ascii_case(text)) {
+            return Some((i, at as i64));
+        }
+    }
+    None
+}
+
+/// A text that ends with a number.
+fn numbered(text: &str) -> Option<(String, i64, usize)> {
+    let digits = text.len() - text.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 || digits > 15 || digits == text.len() {
+        return None;
+    }
+    let at = text.len() - digits;
+    Some((text[..at].to_string(), text[at..].parse().ok()?, digits))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Copy,
+    Number,
+    Date,
+    Time,
+    Text,
+}
+
+struct Seeds<'a> {
+    cells: &'a [Cell],
+    is_date: &'a [bool],
+    lists: Vec<Vec<String>>,
+}
+
+impl<'a> Seeds<'a> {
+    fn kind(&self, i: usize) -> Kind {
+        let cell = &self.cells[i];
+        if cell.formula.is_some() {
+            return Kind::Copy;
+        }
+        match &cell.value {
+            Value::Number(n) if self.is_date[i] => if *n < 1.0 { Kind::Time } else { Kind::Date },
+            Value::Number(_) => Kind::Number,
+            Value::Text(text) => {
+                if in_lists(text, &self.lists).is_some() || numbered(text).is_some() { Kind::Text } else { Kind::Copy }
+            }
+            _ => Kind::Copy,
+        }
+    }
+
+    /// Whether two neighbors belong to one series.
+    fn goes_on(&self, i: usize) -> bool {
+        let kind = self.kind(i);
+        if kind != self.kind(i - 1) || kind == Kind::Copy {
+            return false;
+        }
+        if kind != Kind::Text {
+            return true;
+        }
+        let (Value::Text(a), Value::Text(b)) = (&self.cells[i - 1].value, &self.cells[i].value) else {
+            return false;
+        };
+        match (in_lists(a, &self.lists), in_lists(b, &self.lists)) {
+            (Some(a), Some(b)) => a.0 == b.0,
+            (None, None) => numbered(a).map(|n| n.0) == numbered(b).map(|n| n.0),
+            _ => false,
+        }
+    }
+
+    fn plan(&self, from: usize, to: usize, goes_up: bool) -> Plan {
+        let part = &self.cells[from..to];
+        let numbers: Vec<f64> = part.iter().map(|c| if let Value::Number(n) = c.value { n } else { 0.0 }).collect();
+        match self.kind(from) {
+            Kind::Copy => Plan::Copy,
+            Kind::Number => {
+                if part.len() == 1 {
+                    return if goes_up { Plan::Line(numbers[0], 1.0) } else { Plan::Copy };
+                }
+                line(&numbers)
+            }
+            Kind::Time => if part.len() == 1 { Plan::Line(numbers[0], 1.0 / 24.0) } else { line(&numbers) },
+            Kind::Date => {
+                if part.len() == 1 {
+                    return Plan::Line(numbers[0], 1.0);
+                }
+                let dates: Vec<(i64, i64, i64)> = numbers.iter().map(|n| dates::date(*n)).collect();
+                let months = |a: (i64, i64, i64), b: (i64, i64, i64)| (b.0 - a.0) * 12 + b.1 - a.1;
+                let step = months(dates[0], dates[1]);
+                let is_monthly = step != 0
+                    && dates.iter().all(|d| d.2 == dates[0].2 || d.2 == dates::days_in_month(d.0, d.1))
+                    && (1..dates.len()).all(|i| months(dates[i - 1], dates[i]) == step);
+                if is_monthly { Plan::Months(numbers[0], step) } else { line(&numbers) }
+            }
+            Kind::Text => {
+                let text = |i: usize| if let Value::Text(t) = &part[i].value { t.to_string() } else { String::new() };
+                if let Some((list, at)) = in_lists(&text(0), &self.lists) {
+                    let step = if part.len() > 1 { in_lists(&text(1), &self.lists).map_or(1, |n| n.1 - at) } else { 1 };
+                    return Plan::List(list, at, step);
+                }
+                let Some((stem, start, digits)) = numbered(&text(0)) else {
+                    return Plan::Copy;
+                };
+                let step = if part.len() > 1 { numbered(&text(1)).map_or(1, |n| n.1 - start) } else { 1 };
+                let has_zeros = text(0)[stem.len()..].starts_with('0');
+                Plan::Text(stem, start, step, if has_zeros { digits } else { 1 })
+            }
+        }
+    }
+}
+
+/// The straight line that is nearest to numbers, which is the series itself if their steps are the same.
+fn line(numbers: &[f64]) -> Plan {
+    let step = numbers[1] - numbers[0];
+    let is_even = (1..numbers.len()).all(|i| (numbers[i] - numbers[i - 1] - step).abs() <= step.abs() * 1.0e-9);
+    if is_even {
+        return Plan::Line(numbers[0], step);
+    }
+    let count = numbers.len() as f64;
+    let (mean_x, mean_y) = ((count - 1.0) / 2.0, numbers.iter().sum::<f64>() / count);
+    let (mut xy, mut xx) = (0.0, 0.0);
+    for (i, y) in numbers.iter().enumerate() {
+        xy += (i as f64 - mean_x) * (y - mean_y);
+        xx += (i as f64 - mean_x) * (i as f64 - mean_x);
+    }
+    let step = xy / xx;
+    Plan::Line(mean_y - step * mean_x, step)
+}
+
+/// What comes at a place of a series, counted from its first value.
+fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>]) -> Value {
+    match plan {
+        Plan::Copy => seed.value.clone(),
+        // Rounded, so that 0.1, 0.2 goes on with 0.3.
+        Plan::Line(start, step) => Value::Number(crate::functions::rounded(start + step * place as f64)),
+        Plan::Months(start, step) => {
+            dates::add_months(*start, step * place).filter(|n| *n >= 0.0).map_or(seed.value.clone(), Value::Number)
+        }
+        Plan::Text(stem, start, step, digits) => {
+            let n = (start + step * place).abs();
+            Value::string(format!("{stem}{n:0width$}", width = *digits))
+        }
+        Plan::List(list, at, step) => {
+            let list = &lists[*list];
+            let text = &list[(at + step * place).rem_euclid(list.len() as i64) as usize];
+            // Written as the first one was.
+            let is_upper = matches!(&seed.value, Value::Text(t) if t.len() > 1 && !t.chars().any(|c| c.is_lowercase()));
+            Value::string(if is_upper { text.to_uppercase() } else { text.clone() })
+        }
+    }
+}
+
+impl Doc {
+    /// Fills an area from the part of it that has something. `copies` repeats the cells and makes no series of them,
+    /// and with `counts_up` even a single number is the start of one.
+    pub fn fill(&mut self, from: Area, to: Area, copies: bool, counts_up: bool) {
+        if from == to || !to.covers(from) || to.count() > MOST_CELLS {
+            return;
+        }
+        self.begin("Filling cells");
+        let id = self.id();
+        let is_down = from.left == to.left && from.right == to.right;
+        let (first, count, lines) = if is_down { (from.top, from.rows(), from.cols()) } else { (from.left, from.cols(), from.rows()) };
+        let (start, end) = if is_down { (to.top, to.bottom) } else { (to.left, to.right) };
+        let place = |line: u32, i: u32| if is_down { At::new(i, from.left + line) } else { At::new(from.top + line, i) };
+        for line in 0..lines {
+            let mut seeds: Vec<Cell> = Vec::with_capacity(count as usize);
+            let mut is_date = Vec::new();
+            for i in first..first + count {
+                let at = place(line, i);
+                let sheet = self.now();
+                let cell = sheet.cell(at).cloned().unwrap_or(Cell::new(sheet.usual_style(at)));
+                is_date.push(self.styles.format_of(self.styles.get(cell.style)).is_date());
+                seeds.push(cell);
+            }
+            let found = Seeds { cells: &seeds, is_date: &is_date, lists: lists() };
+            // For each seed: its series, its place in it, and how many of the seeds the series has.
+            let mut plans: Vec<(Plan, i64, i64)> = Vec::new();
+            let mut i = 0;
+            while i < seeds.len() {
+                let mut last = i + 1;
+                while last < seeds.len() && !copies && found.goes_on(last) {
+                    last += 1;
+                }
+                let plan = if copies { Plan::Copy } else { found.plan(i, last, counts_up) };
+                for k in i..last {
+                    plans.push((plan.clone(), (k - i) as i64, (last - i) as i64));
+                }
+                i = last;
+            }
+            for i in start..end + 1 {
+                if i >= first && i < first + count {
+                    continue;
+                }
+                let k = i as i64 - first as i64;
+                let seed = k.rem_euclid(count as i64) as usize;
+                let block = k.div_euclid(count as i64);
+                let (plan, own, size) = &plans[seed];
+                let at = place(line, i);
+                let cell = &seeds[seed];
+                let formula = cell.formula.as_ref().map(|f| Formula::copied_to(f, at));
+                let value = if formula.is_some() || cell.is_spilled() { Value::Empty } else { next(plan, block * size + own, cell, &found.lists) };
+                self.put(id, at, value, formula);
+                self.set_style(id, at, cell.style);
+            }
+        }
+        self.finish();
+        self.selection = Selection { areas: vec![to], cursor: self.selection.cursor, tip: to.last() };
+        if !to.has(self.selection.cursor) {
+            self.selection.cursor = to.first();
+        }
+    }
+
+    /// Ctrl+D and Ctrl+R: the first row or column of the selection fills the others. If there is only one, the one
+    /// before it fills it.
+    pub fn fill_from_first(&mut self, is_down: bool) {
+        let area = self.selection.last();
+        let selection = self.selection.clone();
+        if is_down {
+            let to = if area.rows() == 1 && area.top > 0 { Area { top: area.top - 1, ..area } } else { area };
+            self.fill(Area { bottom: to.top, ..to }, to, true, false);
+        } else {
+            let to = if area.cols() == 1 && area.left > 0 { Area { left: area.left - 1, ..area } } else { area };
+            self.fill(Area { right: to.left, ..to }, to, true, false);
+        }
+        self.selection = selection;
+    }
+
+    /// Fills down as far as the column next to it goes, as a double click on the handle does.
+    pub fn fill_along(&mut self) {
+        let area = self.selection.last();
+        let sheet = self.now();
+        let is_there = |row: u32, col: u32| sheet.cell(At::new(row, col)).is_some_and(|c| !c.is_blank());
+        let mut beside = Vec::new();
+        if area.left > 0 {
+            beside.push(area.left - 1);
+        }
+        beside.push(area.right + 1);
+        let Some(col) = beside.into_iter().find(|c| area.bottom + 1 < ROWS && is_there(area.bottom + 1, *c)) else {
+            return;
+        };
+        let mut bottom = area.bottom + 1;
+        while bottom + 1 < ROWS && is_there(bottom + 1, col) && !cells(Area { top: bottom + 1, bottom: bottom + 1, ..area }).any(|at| is_there(at.row, at.col)) {
+            bottom += 1;
+        }
+        self.fill(area, Area { bottom, ..area }, false, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(seeds: &[&str], count: u32) -> String {
+        let mut doc = Doc::new();
+        for (i, text) in seeds.iter().enumerate() {
+            doc.enter(At::new(i as u32 + 10, 1), text, &[]).unwrap();
+        }
+        let from = Area { top: 10, left: 1, bottom: 9 + seeds.len() as u32, right: 1 };
+        doc.fill(from, Area { bottom: from.bottom + count, ..from }, false, false);
+        (0..count).map(|i| doc.source_of(1, At::new(from.bottom + 1 + i, 1))).collect::<Vec<String>>().join(" ")
+    }
+
+    #[test]
+    fn series_go_on() {
+        for (seeds, wanted) in [
+            (vec!["5"], "5 5 5"),
+            (vec!["1", "2"], "3 4 5"),
+            (vec!["0.1", "0.2"], "0.3 0.4 0.5"),
+            (vec!["10", "7"], "4 1 -2"),
+            (vec!["1", "2", "4"], "5.33333333333333 6.83333333333333 8.33333333333333"),
+            (vec!["Mon"], "Tue Wed Thu"),
+            (vec!["january", "march"], "May July September"),
+            (vec!["DEC"], "JAN FEB MAR"),
+            (vec!["Q3"], "Q4 Q1 Q2"),
+            (vec!["Item 9"], "Item 10 Item 11 Item 12"),
+            (vec!["A007"], "A008 A009 A010"),
+            (vec!["a", "b"], "a b a"),
+            (vec!["1", "x"], "1 x 1"),
+            (vec!["2024-01-30"], "2024-01-31 2024-02-01 2024-02-02"),
+            (vec!["2024-01-31", "2024-02-29"], "2024-03-31 2024-04-30 2024-05-31"),
+            (vec!["2024-01-01", "2024-01-08"], "2024-01-15 2024-01-22 2024-01-29"),
+            (vec!["9:00"], "10:00:00 11:00:00 12:00:00"),
+            (vec!["=A1+$A$1"], "=A2+$A$1 =A3+$A$1 =A4+$A$1"),
+        ] {
+            assert_eq!(fill(&seeds, 3), wanted, "{seeds:?}");
+        }
+    }
+
+    #[test]
+    fn upwards_and_to_the_right() {
+        let mut doc = Doc::new();
+        doc.enter(At::new(5, 5), "5", &[]).unwrap();
+        doc.enter(At::new(6, 5), "6", &[]).unwrap();
+        let from = Area { top: 5, left: 5, bottom: 6, right: 5 };
+        doc.fill(from, Area { top: 2, ..from }, false, false);
+        assert_eq!(doc.source_of(1, At::new(2, 5)), "2");
+        let one = Area::one(At::new(5, 5));
+        doc.fill(one, Area { right: 7, ..one }, false, true);
+        assert_eq!(doc.source_of(1, At::new(5, 7)), "7");
+        doc.selection = Selection::area(Area { top: 5, left: 7, bottom: 8, right: 7 });
+        doc.fill_from_first(true);
+        assert_eq!(doc.source_of(1, At::new(8, 7)), "7");
+        doc.selection = Selection::one(At::new(5, 8));
+        doc.fill_from_first(false);
+        assert_eq!(doc.source_of(1, At::new(5, 8)), "7");
+    }
+}

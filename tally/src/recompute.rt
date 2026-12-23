@@ -270,6 +270,20 @@ impl Engine {
         }
     }
 
+    /// The same for a cell whose value is known already.
+    pub fn learn(&mut self, book: &Book, place: Place) {
+        self.stale += 1;
+        if let Some(cell) = book.cell(place) {
+            if let Some(formula) = &cell.formula {
+                self.formulas += 1;
+                self.graph.add(book, place, formula, 0);
+                if cell.value == Value::Error(Error::Spill) {
+                    self.crowded.push(place);
+                }
+            }
+        }
+    }
+
     /// Has a formula computed again, though nothing that it names has changed.
     pub fn touch(&mut self, place: Place) {
         self.changed.push(place);
@@ -541,7 +555,9 @@ impl Engine {
         let spills = Rc::make_mut(&mut sheet.spills);
         spills.retain(|s| s.first() != at);
         if let Some((area, _)) = &new {
-            spills.push(*area);
+            // In order, so that the same cells always give the same list.
+            let place = spills.partition_point(|s| s.first() < at);
+            spills.insert(place, *area);
         }
         if !changed.is_empty() && self.rounds < MOST_ROUNDS {
             self.rounds += 1;

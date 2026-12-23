@@ -211,7 +211,7 @@ pub static ALL: &'static [Function] = &[
 ];
 
 /// The characters from 128 to 159 as Windows has them.
-fn windows(n: u8) -> char {
+pub fn windows(n: u8) -> char {
     const OWN: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•',
         '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',

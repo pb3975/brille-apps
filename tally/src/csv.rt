@@ -1,0 +1,127 @@
+//! Text with a cell for each part: `.csv` files, and what other apps put on the clipboard.
+
+/// Reads rows of cells. A cell in quotes may hold the sign between cells, new lines, and quotes that are doubled.
+pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut is_quoted = false;
+    let mut is_fresh = true;
+    let mut chars = text.strip_prefix('\u{feff}').unwrap_or(text).chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_quoted {
+            if c != '"' {
+                cell.push(c);
+            } else if chars.peek() == Some(&'"') {
+                chars.next();
+                cell.push('"');
+            } else {
+                is_quoted = false;
+            }
+            continue;
+        }
+        if c == between {
+            row.push(std::mem::take(&mut cell));
+            is_fresh = true;
+        } else if c == '\n' || c == '\r' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut cell));
+            rows.push(std::mem::take(&mut row));
+            is_fresh = true;
+        } else if c == '"' && is_fresh {
+            is_quoted = true;
+            is_fresh = false;
+        } else {
+            cell.push(c);
+            is_fresh = false;
+        }
+    }
+    // The last line may have no end.
+    if !cell.is_empty() || !row.is_empty() || !is_fresh {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+/// The sign between the cells of a file: the one that most lines have equally often.
+pub fn sign(text: &str) -> char {
+    let mut best = (',', 0);
+    for sign in [',', ';', '\t', '|'] {
+        let mut counts = Vec::new();
+        let mut is_quoted = false;
+        let mut count = 0;
+        for c in text.chars().take(20_000) {
+            if c == '"' {
+                is_quoted = !is_quoted;
+            } else if c == '\n' && !is_quoted {
+                counts.push(count);
+                count = 0;
+            } else if c == sign && !is_quoted {
+                count += 1;
+            }
+        }
+        if counts.is_empty() {
+            counts.push(count);
+        }
+        let usual = counts[0];
+        let same = counts.iter().filter(|c| **c == usual).count();
+        let score = if usual == 0 { 0 } else { same * 10 / counts.len() * 100 + usual.min(99) };
+        if score > best.1 {
+            best = (sign, score);
+        }
+    }
+    best.0
+}
+
+/// A cell as a file needs it.
+pub fn quoted(text: &str, between: char) -> String {
+    if text.contains([between, '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ') {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// Bytes as text: UTF-8 or UTF-16 if they say so, and otherwise as Windows writes it.
+pub fn decode(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let is_little = bytes[0] == 0xff;
+        let units: Vec<u16> = bytes[2..].chunks(2).filter(|p| p.len() == 2).map(|p| if is_little { p[0] as u16 | (p[1] as u16) << 8 } else { p[1] as u16 | (p[0] as u16) << 8 }).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|b| crate::functions::windows(*b)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_and_quotes() {
+        let rows = read("a,b\n\"x, \"\"y\"\"\",\"two\nlines\"\r\n,\n1", ',');
+        assert_eq!(rows, vec![vec!["a", "b"], vec!["x, \"y\"", "two\nlines"], vec!["", ""], vec!["1"]]);
+        assert_eq!(read("", ','), Vec::<Vec<String>>::new());
+        assert_eq!(read("a\n", ','), vec![vec!["a"]]);
+        assert_eq!(read("5\" pipe\tb", '\t'), vec![vec!["5\" pipe", "b"]]);
+        assert_eq!(read("\"open", ','), vec![vec!["open"]]);
+        assert_eq!(quoted("a,b", ','), "\"a,b\"");
+        assert_eq!(quoted("say \"hi\"", ','), "\"say \"\"hi\"\"\"");
+    }
+
+    #[test]
+    fn signs_and_bytes() {
+        assert_eq!(sign("a;b;c\n1,5;2;3\n"), ';');
+        assert_eq!(sign("a,b\n\"x;y;z\",2\n"), ',');
+        assert_eq!(sign("a\tb\n1\t2\n"), '\t');
+        assert_eq!(sign("plain"), ',');
+        assert_eq!(decode(&[0xff, 0xfe, b'h', 0, b'i', 0]), "hi");
+        assert_eq!(decode(b"caf\xe9 \x80"), "café €");
+        assert_eq!(decode("žluť".as_bytes()), "žluť");
+    }
+}

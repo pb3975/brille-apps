@@ -1,0 +1,931 @@
+//! The open workbook: its cells and looks, what is selected, and everything that can be done to it and undone.
+//!
+//! Each change starts with `begin`, which keeps the workbook as it was, and ends with `finish`, which computes what
+//! depends on the change. The kept workbooks share all cells that are the same.
+
+use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, column_name, read_at};
+use crate::dates;
+use crate::format;
+use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
+use crate::functions;
+use crate::input;
+use crate::recompute::Engine;
+use crate::sheet::{Book, Cell, Name, Sheet};
+use crate::style::{BOTTOM, Edge, LEFT, RIGHT, Style, Styles, TOP};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[cfg(test)]
+mod tests;
+
+/// How many steps can be undone.
+const STEPS: usize = 200;
+
+/// Cells that a change with one by one may touch, so that nothing takes forever.
+pub const MOST_CELLS: u64 = 5_000_000;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Selection {
+    /// There is always one, and the last is the one that grows with Shift.
+    pub areas: Vec<Area>,
+    /// The cell that is typed in.
+    pub cursor: At,
+    /// The corner across from the cursor, which moves with Shift.
+    pub tip: At,
+}
+
+impl Selection {
+    pub fn one(at: At) -> Selection {
+        Selection { areas: vec![Area::one(at)], cursor: at, tip: at }
+    }
+
+    pub fn area(area: Area) -> Selection {
+        Selection { areas: vec![area], cursor: area.first(), tip: area.last() }
+    }
+
+    pub fn last(&self) -> Area {
+        self.areas.last().copied().unwrap_or(Area::one(self.cursor))
+    }
+
+    pub fn has(&self, at: At) -> bool {
+        self.areas.iter().any(|a| a.has(at))
+    }
+}
+
+/// The workbook at one time, with what was selected.
+struct Step {
+    book: Book,
+    sheet: usize,
+    selection: Selection,
+    what: &'static str,
+    state: u64,
+    /// Whether rows, columns, sheets or names came or went, so that every formula may be another.
+    is_deep: bool,
+}
+
+pub struct Doc {
+    pub book: Book,
+    pub styles: Styles,
+    pub engine: Engine,
+    past: Vec<Step>,
+    future: Vec<Step>,
+    /// The place of the sheet that shows.
+    pub sheet: usize,
+    pub selection: Selection,
+    /// What is selected on the other sheets.
+    others: HashMap<u32, Selection>,
+    /// Counts up with every change, so that others know when to look again.
+    pub version: u64,
+    state: u64,
+    saved: u64,
+    next_state: u64,
+    pub clock: fn() -> f64,
+}
+
+impl Doc {
+    pub fn new() -> Doc {
+        Doc::with(Book::new(), Styles::new())
+    }
+
+    /// A workbook as it comes from a file. What isn't computed yet has to be marked.
+    pub fn with(book: Book, styles: Styles) -> Doc {
+        let mut engine = Engine::new();
+        engine.read(&book);
+        Doc {
+            book,
+            styles,
+            engine,
+            past: Vec::new(),
+            future: Vec::new(),
+            sheet: 0,
+            selection: Selection::one(At::default()),
+            others: HashMap::new(),
+            version: 1,
+            state: 0,
+            saved: 0,
+            next_state: 1,
+            clock: dates::now,
+        }
+    }
+
+    pub fn now(&self) -> &Sheet {
+        &self.book.sheets[self.sheet.min(self.book.sheets.len() - 1)]
+    }
+
+    pub fn id(&self) -> u32 {
+        self.now().id
+    }
+
+    pub fn cursor(&self) -> At {
+        self.selection.cursor
+    }
+
+    // ---- History
+
+    /// Keeps everything as it is before a change.
+    pub fn begin(&mut self, what: &'static str) {
+        self.past.push(self.step(what, false));
+        if self.past.len() > STEPS {
+            self.past.remove(0);
+        }
+        self.future.clear();
+        self.state = self.next_state;
+        self.next_state += 1;
+    }
+
+    fn step(&self, what: &'static str, is_deep: bool) -> Step {
+        Step { book: self.book.clone(), sheet: self.sheet, selection: self.selection.clone(), what, state: self.state, is_deep }
+    }
+
+    /// Computes what depends on the change.
+    pub fn finish(&mut self) {
+        self.engine.run(&mut self.book, (self.clock)());
+        self.version += 1;
+    }
+
+    /// The same after a change that every formula may depend on.
+    pub fn finish_all(&mut self) {
+        if let Some(step) = self.past.last_mut() {
+            step.is_deep = true;
+        }
+        self.engine.read(&self.book);
+        self.engine.run_all(&mut self.book, (self.clock)());
+        self.version += 1;
+    }
+
+    /// Takes back a change that turned out not to work, as if it had never started.
+    pub fn abandon(&mut self) {
+        if let Some(step) = self.past.pop() {
+            self.book = step.book;
+            self.state = step.state;
+            self.engine.read(&self.book);
+        }
+    }
+
+    pub fn can_undo(&self) -> Option<&'static str> {
+        self.past.last().map(|s| s.what)
+    }
+
+    pub fn can_redo(&self) -> Option<&'static str> {
+        self.future.last().map(|s| s.what)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(step) = self.past.pop() else {
+            return false;
+        };
+        let now = self.step(step.what, step.is_deep);
+        self.future.push(now);
+        self.restore(step);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(step) = self.future.pop() else {
+            return false;
+        };
+        let now = self.step(step.what, step.is_deep);
+        self.past.push(now);
+        self.restore(step);
+        true
+    }
+
+    fn restore(&mut self, step: Step) {
+        let old = std::mem::replace(&mut self.book, step.book);
+        if step.is_deep || old.sheets.len() != self.book.sheets.len() {
+            self.engine.read(&self.book);
+        } else {
+            let mut changed: Vec<Place> = Vec::new();
+            for (new, old) in self.book.sheets.iter().zip(&old.sheets) {
+                if !Rc::ptr_eq(new, old) {
+                    new.differences(old, |at| changed.push(Place::new(new.id, at)));
+                }
+            }
+            for place in changed {
+                self.engine.learn(&self.book, place);
+            }
+        }
+        self.keep_selection();
+        self.sheet = step.sheet.min(self.book.sheets.len() - 1);
+        self.selection = step.selection;
+        self.state = step.state;
+        self.finish();
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        self.state != self.saved
+    }
+
+    pub fn set_saved(&mut self) {
+        self.saved = self.state;
+    }
+
+    // ---- Which sheet, and what on it
+
+    fn keep_selection(&mut self) {
+        let id = self.id();
+        self.others.insert(id, self.selection.clone());
+    }
+
+    pub fn show_sheet(&mut self, i: usize) {
+        if i >= self.book.sheets.len() || i == self.sheet {
+            return;
+        }
+        self.keep_selection();
+        self.sheet = i;
+        self.selection = self.others.get(&self.book.sheets[i].id).cloned().unwrap_or(Selection::one(At::default()));
+    }
+
+    /// The next or last sheet that isn't hidden.
+    pub fn step_sheet(&mut self, by: i64) {
+        let mut i = self.sheet as i64 + by;
+        while i >= 0 && (i as usize) < self.book.sheets.len() {
+            if !self.book.sheets[i as usize].is_hidden {
+                self.show_sheet(i as usize);
+                return;
+            }
+            i += by;
+        }
+    }
+
+    /// Selects one cell, or the merged cells that it is in.
+    pub fn select(&mut self, at: At) {
+        let area = self.now().merge_at(at).unwrap_or(Area::one(at));
+        self.selection = Selection { areas: vec![area], cursor: area.first(), tip: area.last() };
+    }
+
+    /// The part of the selection that can have cells, for things that go through all of them.
+    pub fn chosen(&self) -> Vec<Area> {
+        let sheet = self.now();
+        let mut found: Vec<Area> = Vec::new();
+        for area in &self.selection.areas {
+            match sheet.within_used(*area) {
+                Some(part) if area.count() > 1 => found.push(part),
+                Some(_) => found.push(*area),
+                None => {}
+            }
+        }
+        found
+    }
+
+    // ---- Cells
+
+    /// Gives a cell something else to hold.
+    pub fn put(&mut self, id: u32, at: At, value: Value, formula: Option<Rc<Formula>>) {
+        let Some(sheet) = self.book.by_id(id) else {
+            return;
+        };
+        let had_formula = sheet.formula(at).is_some();
+        if let Some(source) = sheet.source(at) {
+            self.engine.touch(Place::new(id, source));
+        }
+        if let Some(sheet) = self.book.by_id_mut(id) {
+            sheet.change(at, |cell| {
+                cell.value = value;
+                cell.formula = formula;
+                cell.flags = 0;
+            });
+        }
+        self.engine.change(&self.book, Place::new(id, at), had_formula);
+    }
+
+    /// The same with its look.
+    pub fn put_cell(&mut self, id: u32, at: At, cell: Cell) {
+        let style = cell.style;
+        self.put(id, at, cell.value, cell.formula);
+        self.set_style(id, at, style);
+    }
+
+    pub fn set_style(&mut self, id: u32, at: At, style: u32) {
+        if let Some(sheet) = self.book.by_id_mut(id) {
+            if sheet.style(at) != style {
+                sheet.change(at, |cell| cell.style = style);
+            }
+        }
+    }
+
+    pub fn style_at(&self, at: At) -> &Style {
+        self.styles.get(self.now().style(at))
+    }
+
+    pub fn pattern_at(&self, at: At) -> &str {
+        self.styles.pattern(self.style_at(at).format)
+    }
+
+    /// What typing this into a cell means: its value, its formula, and a number format if it asks for one.
+    pub fn meaning(&self, id: u32, at: At, text: &str) -> Result<(Value, Option<Rc<Formula>>, Option<String>), Problem> {
+        let style = self.book.by_id(id).map_or(0, |s| s.style(at));
+        let style = self.styles.get(style);
+        let format = self.styles.format_of(style);
+        if format.is_text() && !text.is_empty() {
+            return Ok((Value::text(text), None, None));
+        }
+        if let Some(rest) = text.strip_prefix('\'') {
+            return Ok((Value::text(rest), None, None));
+        }
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix('=').filter(|r| !r.trim().is_empty()) {
+            let before = text.len() - text.trim_start().len() + 1;
+            let formula = Formula::read(rest, at, &self.book).map_err(|p| Problem { at: p.at + before, ..p })?;
+            let pattern = if style.format == 0 { self.likely_pattern(id, at, &formula) } else { None };
+            return Ok((Value::Empty, Some(Rc::new(formula)), pattern));
+        }
+        let typed = input::read(text);
+        if let Value::Text(_) = typed.value {
+            // `+A1` and `-A1*2` are formulas too.
+            if trimmed.starts_with(['+', '-']) && trimmed.len() > 1 {
+                if let Ok(formula) = Formula::read(trimmed, at, &self.book) {
+                    let has_cells = formula.ops.iter().any(|op| matches!(op, Op::Cell(..) | Op::Area(..) | Op::Call(..)));
+                    if has_cells {
+                        return Ok((Value::Empty, Some(Rc::new(formula)), None));
+                    }
+                }
+            }
+        }
+        if let Value::Number(n) = typed.value {
+            if format.is_percent() && typed.pattern.is_none() && n.abs() >= 1.0 {
+                return Ok((Value::Number(n / 100.0), None, None));
+            }
+        }
+        let pattern = if style.format == 0 { typed.pattern.map(|p| p.to_string()) } else { None };
+        Ok((typed.value, None, pattern))
+    }
+
+    /// The format that a formula's result wants: that of dates and money, or that of the first cell it reads.
+    fn likely_pattern(&self, id: u32, host: At, formula: &Formula) -> Option<String> {
+        let last = formula.ops.iter().rev().find(|op| **op != Op::Paren)?;
+        if let Op::Call(function, _) = last {
+            match functions::get(*function).name {
+                "DATE" | "TODAY" | "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" | "DATEVALUE" => return Some("yyyy-mm-dd".to_string()),
+                "NOW" => return Some("yyyy-mm-dd h:mm".to_string()),
+                "TIME" | "TIMEVALUE" => return Some("h:mm".to_string()),
+                "PMT" | "PV" | "FV" | "IPMT" | "PPMT" | "NPV" | "SLN" | "DB" | "DDB" | "SYD" => return Some("#,##0.00".to_string()),
+                "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "SUMIF" | "SUMIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MAXIFS" | "MINIFS"
+                | "SUBTOTAL" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "ABS" | "INDEX" | "IF" | "IFERROR" | "LARGE" | "SMALL" => {}
+                _ => return None,
+            }
+        }
+        let is_times = matches!(last, Op::Two(Two::Times | Two::Over));
+        let is_plain = matches!(last, Op::Cell(..) | Op::Negative | Op::Call(..) | Op::Two(Two::Plus | Two::Minus) | Op::Area(..));
+        if !is_times && !is_plain {
+            return None;
+        }
+        let mut dates = 0;
+        let mut found: Option<String> = None;
+        for (sheet, area) in formula.areas(host) {
+            let Some(sheet) = self.book.by_id(if sheet == HERE { id } else { sheet }) else {
+                continue;
+            };
+            let style = self.styles.get(sheet.style(area.first()));
+            let format = self.styles.format_of(style);
+            dates += format.is_date() as u32;
+            if found.is_none() && !format.is_general() && !format.is_text() {
+                found = Some(self.styles.pattern(style.format).to_string());
+            }
+        }
+        // The days between two dates aren't a date.
+        let is_span = dates > 1 && *last == Op::Two(Two::Minus);
+        if is_span || (is_times && dates > 0) { None } else { found }
+    }
+
+    /// Types something into a cell of the sheet that shows, and into every other one that is given.
+    pub fn enter(&mut self, at: At, text: &str, also: &[Area]) -> Result<(), Problem> {
+        let id = self.id();
+        let (value, formula, pattern) = self.meaning(id, at, text)?;
+        self.begin("Typing");
+        let mut places = vec![at];
+        for area in also {
+            if area.count() <= MOST_CELLS {
+                places.extend(crate::recompute::cells(*area).filter(|other| *other != at));
+            }
+        }
+        let format = pattern.map(|p| self.styles.format(&p));
+        for to in places {
+            let own = formula.as_ref().map(|f| Formula::copied_to(f, to));
+            self.put(id, to, value.clone(), own);
+            if let Some(format) = format {
+                let style = self.now().style(to);
+                let style = self.styles.changed(style, |s| s.format = format);
+                self.set_style(id, to, style);
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
+    /// The text that typing would have made this cell of.
+    pub fn source_of(&self, id: u32, at: At) -> String {
+        let Some(cell) = self.book.by_id(id).and_then(|s| s.cell(at)) else {
+            return String::new();
+        };
+        if let Some(formula) = &cell.formula {
+            return format!("={}", formula.write(at, &self.book, false));
+        }
+        let format = self.styles.format_of(self.styles.get(cell.style));
+        match &cell.value {
+            Value::Number(n) => {
+                if format.is_date() && *n >= 0.0 && *n < dates::END {
+                    let pattern = if *n < 1.0 { "h:mm:ss" } else if *n == n.floor() { "yyyy-mm-dd" } else { "yyyy-mm-dd h:mm:ss" };
+                    let text = format::Format::read(pattern).number(*n, 40).text;
+                    // Only if that is all there is to it.
+                    if input::moment(&text).is_some_and(|m| (m.0 - n).abs() < 1.0e-9) {
+                        return text;
+                    }
+                }
+                if format.is_percent() {
+                    return format!("{}%", format::full(n * 100.0));
+                }
+                format::full(*n)
+            }
+            Value::Text(text) => {
+                let is_plain = format.is_text() || matches!(input::read(text).value, Value::Text(_));
+                let is_plain = is_plain && !text.starts_with(['=', '\'', '+', '-']);
+                if is_plain || format.is_text() { text.to_string() } else { format!("'{text}") }
+            }
+            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+            Value::Error(error) => error.name().to_string(),
+            Value::Empty => String::new(),
+        }
+    }
+
+    /// Empties the selected cells, but leaves their looks.
+    pub fn clear(&mut self) {
+        self.begin("Clearing cells");
+        let id = self.id();
+        for area in self.chosen() {
+            let mut places = Vec::new();
+            self.now().each(area, |at, cell| {
+                if !cell.is_blank() && !(cell.is_spilled() && cell.formula.is_none()) {
+                    places.push(at);
+                }
+            });
+            for at in places {
+                self.put(id, at, Value::Empty, None);
+            }
+        }
+        self.finish();
+    }
+
+    // ---- Looks
+
+    /// Changes the look of the selected cells.
+    pub fn restyle<F: Fn(&mut Style)>(&mut self, what: &'static str, change: F) {
+        self.begin(what);
+        for area in self.selection.areas.clone() {
+            self.restyle_area(area, &change);
+        }
+        self.finish();
+    }
+
+    /// Whole rows and columns keep their look for cells that aren't there yet.
+    pub fn restyle_area<F: Fn(&mut Style)>(&mut self, area: Area, change: &F) {
+        let i = self.sheet;
+        let mut known: HashMap<u32, u32> = HashMap::new();
+        let mut styles = std::mem::replace(&mut self.styles, Styles::new());
+        let mut new_style = |id: u32| *known.entry(id).or_insert_with(|| styles.changed(id, change));
+        let sheet = self.book.sheet(i);
+        if area.is_whole_columns() || area.is_whole_rows() {
+            let is_columns = area.is_whole_columns();
+            let mut there = Vec::new();
+            sheet.each(area, |at, cell| there.push((at, cell.style)));
+            if is_columns {
+                // Where rows have looks of their own, those come first, so these cells need theirs.
+                let mut crossing = Vec::new();
+                for (from, to, style) in sheet.row_styles.all() {
+                    if (to - from) as u64 * area.cols() as u64 <= 100_000 {
+                        crossing.extend((*from..*to).flat_map(|row| (area.left..area.right + 1).map(move |col| (At::new(row, col), *style))));
+                    }
+                }
+                for (at, style) in crossing {
+                    if sheet.cell(at).is_none() {
+                        there.push((at, style));
+                    }
+                }
+            }
+            let (from, to) = if is_columns { (area.left, area.right + 1) } else { (area.top, area.bottom + 1) };
+            let bands = if is_columns { &mut sheet.col_styles } else { &mut sheet.row_styles };
+            // Each run of rows or columns that look the same.
+            let mut at = from;
+            let old = bands.all().to_vec();
+            while at < to {
+                let own = old.iter().find(|b| b.0 <= at && at < b.1);
+                let next = match own {
+                    Some(band) => band.1,
+                    None => old.iter().map(|b| b.0).find(|start| *start > at).unwrap_or(to),
+                };
+                let style = new_style(own.map_or(0, |b| b.2));
+                bands.set(at, next.min(to), if style == 0 { None } else { Some(style) });
+                at = next.min(to);
+            }
+            if !is_columns {
+                // Cells that had their column's look.
+                for (at, style) in columns_in(sheet, area) {
+                    if sheet.cell(at).is_none() {
+                        there.push((at, style));
+                    }
+                }
+            }
+            for (at, style) in there {
+                let style = new_style(style);
+                sheet.change(at, |cell| cell.style = style);
+            }
+        } else if area.count() <= MOST_CELLS {
+            for at in crate::recompute::cells(area) {
+                let style = new_style(sheet.style(at));
+                if sheet.style(at) != style {
+                    sheet.change(at, |cell| cell.style = style);
+                }
+            }
+        }
+        self.styles = styles;
+    }
+
+    pub fn set_pattern(&mut self, pattern: &str) {
+        let format = self.styles.format(pattern);
+        self.restyle("Number format", |s| s.format = format);
+    }
+
+    /// One digit more or less after the point.
+    pub fn change_places(&mut self, more: bool) {
+        let at = self.cursor();
+        let shown = match self.now().value(at) {
+            Value::Number(n) => format::full(*n),
+            _ => String::new(),
+        };
+        let pattern = format::with_places(self.pattern_at(at), more, &shown);
+        self.set_pattern(&pattern);
+    }
+
+    /// Lines around the selected areas, between their cells, or both. `None` takes lines away.
+    pub fn set_edges(&mut self, edge: Option<Edge>, sides: [bool; 4], inner: bool) {
+        self.begin("Borders");
+        let new = edge.unwrap_or_default();
+        for area in self.selection.areas.clone() {
+            let area = if area.is_whole_columns() || area.is_whole_rows() || area.count() > MOST_CELLS {
+                match self.now().within_used(area) {
+                    Some(area) => area,
+                    None => continue,
+                }
+            } else {
+                area
+            };
+            for at in crate::recompute::cells(area) {
+                let ends = [at.col == area.left, at.row == area.top, at.col == area.right, at.row == area.bottom];
+                let style = self.now().style(at);
+                let style = self.styles.changed(style, |s| {
+                    for side in 0..4 {
+                        if if ends[side] { sides[side] } else { inner } {
+                            s.edges[side] = new;
+                        }
+                    }
+                });
+                let id = self.id();
+                self.set_style(id, at, style);
+            }
+            if edge.is_none() {
+                self.clear_edges_around(area);
+            }
+        }
+        self.finish();
+    }
+
+    /// The lines that neighbors have on the sides that they share with an area.
+    fn clear_edges_around(&mut self, area: Area) {
+        let mut touching: Vec<(At, usize)> = Vec::new();
+        for row in area.top..area.bottom + 1 {
+            if area.left > 0 {
+                touching.push((At::new(row, area.left - 1), RIGHT));
+            }
+            if area.right + 1 < COLUMNS {
+                touching.push((At::new(row, area.right + 1), LEFT));
+            }
+        }
+        for col in area.left..area.right + 1 {
+            if area.top > 0 {
+                touching.push((At::new(area.top - 1, col), BOTTOM));
+            }
+            if area.bottom + 1 < ROWS {
+                touching.push((At::new(area.bottom + 1, col), TOP));
+            }
+        }
+        let id = self.id();
+        for (at, side) in touching {
+            let style = self.now().style(at);
+            if self.styles.get(style).edges[side] != Edge::default() {
+                let style = self.styles.changed(style, |s| s.edges[side] = Edge::default());
+                self.set_style(id, at, style);
+            }
+        }
+    }
+
+    /// Gives the selected cells the usual look.
+    pub fn clear_looks(&mut self) {
+        self.restyle("Clearing formats", |s| *s = Style::default());
+    }
+
+    // ---- Merged cells, sizes, and what doesn't show
+
+    pub fn is_merged(&self) -> bool {
+        self.selection.areas.iter().any(|a| self.now().merges.iter().any(|m| m.meets(*a)))
+    }
+
+    /// Merges each selected area, or takes apart what is merged. Only the first cell keeps what it has.
+    pub fn toggle_merge(&mut self) {
+        let areas = self.selection.areas.clone();
+        let is_merged = self.is_merged();
+        self.begin(if is_merged { "Unmerging cells" } else { "Merging cells" });
+        let i = self.sheet;
+        let mut merges: Vec<Area> = self.now().merges.to_vec();
+        merges.retain(|m| !areas.iter().any(|a| m.meets(*a)));
+        if !is_merged {
+            for area in &areas {
+                if area.is_one() || area.is_whole_columns() || area.is_whole_rows() {
+                    continue;
+                }
+                self.keep_first(*area);
+                merges.push(*area);
+            }
+        }
+        self.book.sheet(i).merges = Rc::new(merges);
+        self.selection.cursor = self.selection.last().first();
+        self.finish();
+    }
+
+    /// Moves the first thing in an area to its first cell and empties the others.
+    fn keep_first(&mut self, area: Area) {
+        let id = self.id();
+        let there = self.now().list(area);
+        let mut filled = there.into_iter().filter(|c| !c.1.is_blank());
+        let Some((at, cell)) = filled.next() else {
+            return;
+        };
+        for (other, _) in filled {
+            self.put(id, other, Value::Empty, None);
+        }
+        if at != area.first() {
+            self.put(id, at, Value::Empty, None);
+            self.put_cell(id, area.first(), cell);
+        }
+    }
+
+    pub fn set_sizes(&mut self, is_rows: bool, from: u32, to: u32, size: Option<f32>) {
+        self.begin(if is_rows { "Row height" } else { "Column width" });
+        let i = self.sheet;
+        let sheet = self.book.sheet(i);
+        let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+        axis.set_size(from, to, size);
+        self.finish();
+    }
+
+    pub fn hide(&mut self, is_rows: bool, hides: bool) {
+        self.begin(match (is_rows, hides) {
+            (true, true) => "Hiding rows",
+            (true, false) => "Showing rows",
+            (false, true) => "Hiding columns",
+            (false, false) => "Showing columns",
+        });
+        let i = self.sheet;
+        let areas = self.selection.areas.clone();
+        let sheet = self.book.sheet(i);
+        for area in areas {
+            let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+            let (from, to) = if is_rows { (area.top, area.bottom + 1) } else { (area.left, area.right + 1) };
+            axis.hide(from, to, crate::axis::HIDDEN, hides);
+        }
+        self.engine.rows_changed();
+        self.finish();
+    }
+
+    pub fn freeze(&mut self, rows: u32, cols: u32) {
+        self.begin("Freezing panes");
+        let i = self.sheet;
+        self.book.sheet(i).frozen = (rows, cols);
+        self.finish();
+    }
+
+    /// Changes something about the sheet that no formula depends on.
+    pub fn change_sheet<F: FnOnce(&mut Sheet)>(&mut self, what: &'static str, f: F) {
+        self.begin(what);
+        let i = self.sheet;
+        f(self.book.sheet(i));
+        self.finish();
+    }
+
+    // ---- Sheets
+
+    pub fn add_sheet(&mut self) {
+        self.begin("Adding a sheet");
+        let name = self.book.free_name("Sheet");
+        self.book.add_sheet(&name);
+        let last = self.book.sheets.len() - 1;
+        let sheet = self.book.sheets.remove(last);
+        let i = (self.sheet + 1).min(last);
+        self.book.sheets.insert(i, sheet);
+        self.finish_all();
+        self.show_sheet(i);
+    }
+
+    /// Why a sheet can't have a name, if it can't.
+    pub fn bad_name(&self, id: u32, name: &str) -> Option<&'static str> {
+        if name.trim().is_empty() {
+            return Some("A sheet needs a name.");
+        }
+        if name.chars().count() > 31 {
+            return Some("A name can have 31 characters at most.");
+        }
+        if name.contains([':', '\\', '/', '?', '*', '[', ']']) || name.starts_with('\'') || name.ends_with('\'') {
+            return Some("A name can't have any of : \\ / ? * [ ] in it.");
+        }
+        let lower = name.to_lowercase();
+        if self.book.sheets.iter().any(|s| s.id != id && s.name.to_lowercase() == lower) {
+            return Some("There is another sheet with this name.");
+        }
+        None
+    }
+
+    pub fn rename_sheet(&mut self, i: usize, name: &str) {
+        self.begin("Renaming a sheet");
+        self.book.sheet(i).name = name.to_string();
+        self.finish();
+    }
+
+    pub fn move_sheet(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.book.sheets.len() || to >= self.book.sheets.len() {
+            return;
+        }
+        self.begin("Moving a sheet");
+        let shown = self.id();
+        let sheet = self.book.sheets.remove(from);
+        self.book.sheets.insert(to, sheet);
+        self.sheet = self.book.position(shown).unwrap_or(0);
+        self.finish_all();
+    }
+
+    pub fn duplicate_sheet(&mut self, i: usize) {
+        self.begin("Duplicating a sheet");
+        let mut copy = (*self.book.sheets[i]).clone();
+        let old = copy.id;
+        copy.name = self.book.free_name(&format!("{} ", copy.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ')));
+        copy.id = self.book.next_id;
+        self.book.next_id += 1;
+        let mut charts = copy.charts.to_vec();
+        for chart in charts.iter_mut() {
+            for cells in chart.series.iter_mut().flat_map(|s| s.name.iter_mut().chain(std::iter::once(&mut s.values))).chain(chart.labels.iter_mut()) {
+                if cells.0 == old {
+                    cells.0 = copy.id;
+                }
+            }
+        }
+        copy.charts = Rc::new(charts);
+        self.book.sheets.insert(i + 1, Rc::new(copy));
+        self.finish_all();
+        self.show_sheet(i + 1);
+    }
+
+    /// Sheets that show. There always has to be one.
+    pub fn shown_sheets(&self) -> usize {
+        self.book.sheets.iter().filter(|s| !s.is_hidden).count()
+    }
+
+    pub fn remove_sheet(&mut self, i: usize) {
+        if self.shown_sheets() < 2 || i >= self.book.sheets.len() {
+            return;
+        }
+        self.begin("Deleting a sheet");
+        let gone = self.book.sheets.remove(i).id;
+        self.follow_all(gone, &|sheet, area| if sheet == gone { None } else { Some((sheet, area)) });
+        let names: Vec<Name> = self.book.names.iter().filter(|n| n.sheet != gone).cloned().collect();
+        self.book.names = Rc::new(names);
+        self.after_sheet_went(i);
+        self.finish_all();
+    }
+
+    fn after_sheet_went(&mut self, i: usize) {
+        let mut next = if i < self.sheet { self.sheet - 1 } else { self.sheet }.min(self.book.sheets.len() - 1);
+        if self.book.sheets[next].is_hidden {
+            next = self.book.sheets.iter().position(|s| !s.is_hidden).unwrap_or(0);
+        }
+        self.sheet = next;
+        self.selection = self.others.get(&self.id()).cloned().unwrap_or(Selection::one(At::default()));
+    }
+
+    pub fn hide_sheet(&mut self, i: usize, hides: bool) {
+        if hides && self.shown_sheets() < 2 {
+            return;
+        }
+        self.begin(if hides { "Hiding a sheet" } else { "Showing a sheet" });
+        self.keep_selection();
+        self.book.sheet(i).is_hidden = hides;
+        if hides {
+            self.after_sheet_went(self.book.sheets.len());
+        } else {
+            self.show_sheet(i);
+        }
+        self.finish();
+    }
+
+    // ---- Names
+
+    /// Names an area, or selects what has the name already. The text may also be a cell such as `B7`.
+    pub fn go_or_name(&mut self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if let Some(written) = Written::read(text) {
+            if let Some(name) = &written.sheet {
+                let found = self.book.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name));
+                self.show_sheet(found.ok_or(format!("There is no sheet called {name}."))?);
+            }
+            let to = written.to.map_or(written.from.0, |to| to.0);
+            let area = Area::between(written.from.0, to);
+            self.selection = Selection::area(area);
+            return Ok(());
+        }
+        let known = self.book.name(text, self.id()).map(|n| n.formula.areas(At::default()));
+        if let Some(areas) = known {
+            let Some((sheet, area)) = areas.first().copied() else {
+                return Err(format!("{text} isn't a name for cells."));
+            };
+            if let Some(i) = self.book.position(sheet) {
+                self.show_sheet(i);
+            }
+            self.selection = Selection::area(area);
+            return Ok(());
+        }
+        let area = self.selection.last();
+        self.define(text, &format!("{}!{}", quoted(&self.now().name), fixed(area)))
+    }
+
+    /// Gives a name to a formula, or changes what it stands for.
+    pub fn define(&mut self, name: &str, formula: &str) -> Result<(), String> {
+        let is_fine = name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            && name.len() < 256
+            && read_at(name).is_none()
+            && !matches!(name.to_ascii_uppercase().as_str(), "R" | "C" | "TRUE" | "FALSE");
+        if !is_fine {
+            return Err("A name is one word that starts with a letter, and isn't like a cell.".to_string());
+        }
+        let text = formula.trim().trim_start_matches('=');
+        let formula = Rc::new(Formula::read(text, At::default(), &self.book).map_err(|p| p.what)?);
+        self.begin("Naming cells");
+        let mut names = self.book.names.to_vec();
+        names.retain(|n| n.sheet != HERE || !n.name.eq_ignore_ascii_case(name));
+        names.push(Name { name: name.to_string(), sheet: HERE, formula });
+        names.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.book.names = Rc::new(names);
+        self.finish_all();
+        Ok(())
+    }
+
+    pub fn remove_name(&mut self, i: usize) {
+        self.begin("Deleting a name");
+        let mut names = self.book.names.to_vec();
+        if i < names.len() {
+            names.remove(i);
+        }
+        self.book.names = Rc::new(names);
+        self.finish_all();
+    }
+
+    /// What the name box says: the name of the selected area, or its cell, or its size while it grows.
+    pub fn selection_name(&self) -> String {
+        let area = self.selection.last();
+        for name in self.book.names.iter() {
+            if let [(sheet, own)] = name.formula.areas(At::default())[..] {
+                if sheet == self.id() && own == area && name.formula.ops.len() == 1 {
+                    return name.name.clone();
+                }
+            }
+        }
+        self.cursor().name()
+    }
+}
+
+/// Cells of whole rows that would show the look of their column.
+fn columns_in(sheet: &Sheet, area: Area) -> Vec<(At, u32)> {
+    let mut found = Vec::new();
+    for (from, to, style) in sheet.col_styles.all() {
+        if (to - from) as u64 * area.rows() as u64 <= 100_000 {
+            for row in area.top..area.bottom + 1 {
+                found.extend((*from..*to).map(|col| (At::new(row, col), *style)));
+            }
+        }
+    }
+    found
+}
+
+/// An area's name with dollar signs, as in `$A$1:$B$2`.
+pub fn fixed(area: Area) -> String {
+    if area.is_whole_columns() {
+        return format!("${}:${}", column_name(area.left), column_name(area.right));
+    }
+    if area.is_whole_rows() {
+        return format!("${}:${}", area.top + 1, area.bottom + 1);
+    }
+    let one = |at: At| format!("${}${}", column_name(at.col), at.row + 1);
+    if area.is_one() { one(area.first()) } else { format!("{}:{}", one(area.first()), one(area.last())) }
+}
+
+/// The error for something that can't be done, if a value is one.
+pub fn error_of(value: &Value) -> Option<Error> {
+    if let Value::Error(error) = value { Some(*error) } else { None }
+}

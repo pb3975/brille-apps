@@ -5,17 +5,22 @@
 mod axis;
 mod cell;
 mod chart;
+mod csv;
 mod dates;
+mod doc;
 mod eval;
 mod filter;
 mod format;
 mod formula;
 mod functions;
 mod input;
+mod moves;
 mod recompute;
 mod rules;
+mod series;
 mod sheet;
 mod style;
+mod tables;
 
 fn main() -> u8 {
     0

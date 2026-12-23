@@ -14,6 +14,10 @@ mod tests;
 
 use crate::eval::{Answer, Arg, Machine};
 
+pub use lookup::order_of;
+pub use math::tidy as rounded;
+pub use text::windows;
+
 pub struct Function {
     pub name: &'static str,
     /// What each argument is. `s` is a single value, whose error is the result. `e` is a single value that may be an

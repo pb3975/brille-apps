@@ -987,6 +987,30 @@ impl Formula {
         if has_changed { Some(Formula { ops, is_volatile: self.is_volatile, raw: self.raw.clone() }) } else { None }
     }
 
+    /// The same for a table whose rows become columns. References that aren't fixed turn too.
+    pub fn turned(&self, host: At, to: At) -> Option<Formula> {
+        let turn = |spot: Spot| {
+            if spot.row_fixed || spot.col_fixed {
+                // What is fixed stays where it was.
+                return spot.at(host).map(|at| Spot::new(at, to, spot.row_fixed, spot.col_fixed));
+            }
+            Some(Spot { row: spot.col, col: spot.row, ..spot })
+        };
+        let mut new = self.clone();
+        for op in new.ops.iter_mut() {
+            let turned = match op {
+                Op::Cell(sheet, spot) => turn(*spot).map(|spot| Op::Cell(*sheet, spot)),
+                Op::Area(sheet, from, last) => match (turn(*from), turn(*last)) {
+                    (Some(from), Some(last)) => Some(Op::Area(*sheet, from, last)),
+                    _ => None,
+                },
+                _ => continue,
+            };
+            *op = turned.unwrap_or(Op::Error(Error::Ref));
+        }
+        Some(new)
+    }
+
     /// Whether every reference is on the sheet, if the formula is in this cell.
     pub fn fits(&self, host: At) -> bool {
         self.ops.iter().all(|op| match op {
