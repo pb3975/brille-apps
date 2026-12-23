@@ -326,6 +326,18 @@ fn the_dna_duplex_is_b_form() {
     // The strands are antiparallel: B goes down where A goes up.
     assert!(at('B', 2, "C1'").y < at('B', 1, "C1'").y);
 
+    // The sugar is a real furanose: its five ring angles are near 105 degrees.
+    let ring = ["C1'", "C2'", "C3'", "C4'", "O4'"];
+    for i in 1..=12 {
+        for k in 0..5 {
+            let a = at('A', i, ring[(k + 4) % 5]);
+            let b = at('A', i, ring[k]);
+            let c = at('A', i, ring[(k + 1) % 5]);
+            let ang = measure_angle(a, b, c).expect("an angle");
+            assert!(ang > 99.0 && ang < 112.0, "{} of residue {i} is {ang:.1} degrees", ring[k]);
+        }
+    }
+
     // The closest the two backbones come is across the minor groove, which is about 12 A wide in B-DNA.
     let mut minor = f32::INFINITY;
     for i in 2..=12 {
