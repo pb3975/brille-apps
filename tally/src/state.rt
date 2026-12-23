@@ -605,7 +605,7 @@ impl State {
     }
 
     /// Does so for what was put in the selected cells, if their columns have the usual width.
-    fn widen_chosen(&mut self) {
+    pub fn widen_chosen(&mut self) {
         let areas = self.doc.selection.areas.clone();
         let mut cols = self.cols_that_fit(&areas);
         cols.retain(|c| !self.doc.now().cols.has_own_size(*c));
@@ -1098,7 +1098,10 @@ impl State {
                 self.paste_as = (part, turned);
                 tx.paste();
             }
-            Do::Fill(is_down) => self.doc.fill_from_first(is_down),
+            Do::Fill(is_down) => {
+                self.doc.fill_from_first(is_down);
+                self.widen_chosen();
+            }
             Do::Clear => match self.chart {
                 Some(_) => self.delete_chart(),
                 None => {

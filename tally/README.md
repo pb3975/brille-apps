@@ -1,0 +1,39 @@
+# Tally
+
+A spreadsheet, made with Brille. With Folio, the word processor, it is an office suite.
+
+![A budget in Tally](tally.png)
+
+```bash
+tools/build.sh --o3 apps/tally
+build/o3/tally "My budget.xlsx"
+```
+
+- **Sheets** have 1,048,576 rows and 16,384 columns, and only what shows is drawn. Rows and columns can be resized, hidden, frozen, inserted and deleted, and formulas follow.
+- **Formulas** have 292 functions, from `SUM` to `XLOOKUP` and `XIRR`, with Excel's results. References have the colors of their boxes on the sheet, and are picked with the pointer or the arrows. Names are completed, and arrays spill. Only what depends on a change is computed again.
+- **Cells** have number formats and your own patterns, fonts, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
+- **Data** can be sorted by several columns, filtered by a list of values, and found and replaced. The fill handle goes on with numbers, dates, days and months.
+- **Charts** are columns, bars, lines, areas, pies and points. They sit on the sheet and follow its cells.
+- **Files** are `.xlsx`, `.csv` and `.tsv`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it. `tally --convert FROM TO` makes one of another without a window.
+
+Everything can be undone, up to 200 steps.
+
+## Keys
+
+They are as in Excel, and F1 shows them all.
+
+| | |
+|---|---|
+| To the edge of the data, select on the way | Ctrl+arrows, Shift |
+| Edit the cell, a new line in it | F2, Alt+Enter |
+| Fix a reference with `$` | F4 |
+| Sum, insert a function | Alt+=, Shift+F3 |
+| Fill down, right, all selected cells | Ctrl+D, Ctrl+R, Ctrl+Enter |
+| Paste values only | Ctrl+Shift+V |
+| Number format, currency, percent | Ctrl+1, Ctrl+Shift+4, Ctrl+Shift+5 |
+| Insert cells, delete cells | Ctrl++, Ctrl+- |
+| Filter, chart | Ctrl+Shift+L, F11 |
+| Find, replace, go to a cell or a name | Ctrl+F, Ctrl+H, Ctrl+G |
+| The next sheet, the one before | Ctrl+Page Down, Ctrl+Page Up |
+
+Cells are set in [Inter](../../fonts/OFL-Inter.txt), under the SIL Open Font License, with digits that are all as wide. `fonts.py` made [faces.rt](src/faces.rt) from its official release.

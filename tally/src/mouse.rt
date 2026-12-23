@@ -613,6 +613,7 @@ impl State {
                 let rows = self.rows_that_fit(&[to]);
                 self.doc.fill(from, to, false, p.mods.ctrl);
                 self.fit_again(rows);
+                self.widen_chosen();
             }
             Drag::Move { from, to, .. } if from.first() != to => {
                 let id = self.doc.id();
