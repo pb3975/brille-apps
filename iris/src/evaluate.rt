@@ -283,11 +283,15 @@ struct Kept {
 }
 
 /// A picture on its way: which steps belong to which node.
+///
+/// When it is done, the graph may be another one, where a node is off or has got the number of one that is gone. So all
+/// that the graph has to say about it is noted here at the start.
 struct Way {
     job: Job,
     size: Size,
     nodes: Vec<Leg>,
-    /// The mark of what it is for.
+    /// What the preview will show, and its mark.
+    result: Option<Source>,
     mark: u64,
 }
 
@@ -296,6 +300,8 @@ struct Leg {
     kind: Kind,
     mark: u64,
     source: Source,
+    /// Its first output, for the node on the sheet.
+    front: Source,
     from: usize,
     to: usize,
 }
@@ -408,6 +414,9 @@ impl Engine {
     /// Reads a file again, for when it changed.
     pub fn reload(&mut self, path: &str) {
         self.assets.photos.remove(path);
+        // What is on its way has the old file in it, and nothing would tell its results from new ones.
+        self.loads.retain(|load| load.0 != path);
+        (self.way, self.small_way) = (None, None);
         for store in [&mut self.large, &mut self.drafts, &mut self.small] {
             store.kept.clear();
         }
@@ -474,7 +483,7 @@ impl Engine {
         let order: Vec<usize> = order.iter().copied().filter(|i| needed.contains(&wish.graph.nodes[*i].id)).collect();
         if !self.way.as_ref().is_some_and(|w| w.mark == mark && w.size == wish.size) {
             self.stop();
-            let way = self.plan(wish.graph, &self.large, &order, marks, wish.size, mark);
+            let way = self.plan(wish, &self.large, &order, marks, wish.size, mark);
             let time = self.guess(&way);
             self.way = Some(way);
             if time > wish.limit.as_secs_f32() * 1.0e9 && is_new {
@@ -482,26 +491,24 @@ impl Engine {
                 return true;
             }
             if time <= wish.limit.as_secs_f32() * 1.0e9 {
-                self.go_on(wish, None);
+                self.go_on(None);
                 return self.way.is_some();
             }
         }
-        self.go_on(wish, Some(wish.limit));
+        self.go_on(Some(wish.limit));
         self.way.is_some()
     }
 
     /// Works on the large picture, and shows it once it is done.
-    fn go_on(&mut self, wish: &Wish, limit: Option<Duration>) {
+    fn go_on(&mut self, limit: Option<Duration>) {
         let Some(way) = &self.way else {
             return;
         };
         if way.job.run(limit) {
-            let mark = way.mark;
-            let source = way.nodes.last().map(|l| l.source.clone());
-            let source = source.or_else(|| self.large.kept.get(&wish.tap.node).map(|k| k.source.clone()));
+            let (result, mark) = (way.result.clone(), way.mark);
             self.stop();
-            if let Some(source) = source {
-                self.show(output_of(wish.graph, &source, wish.tap), false, mark);
+            if let Some(source) = result {
+                self.show(source, false, mark);
             }
         }
     }
@@ -525,13 +532,12 @@ impl Engine {
         let share = wish.limit.as_secs_f32() * 1.0e9 / time.max(1.0);
         let scale = if share > 0.3 { 2 } else { if share > 0.08 { 3 } else { 5 } };
         let size = Size::new(wish.size.w.div_ceil(scale), wish.size.h.div_ceil(scale));
-        let way = self.plan(wish.graph, &self.drafts, order, marks, size, mark);
+        let way = self.plan(wish, &self.drafts, order, marks, size, mark);
         way.job.run(None);
-        let source = way.nodes.last().map(|l| l.source.clone());
-        let source = source.or_else(|| self.drafts.kept.get(&wish.tap.node).map(|k| k.source.clone()));
+        let result = way.result.clone();
         self.keep(way, 1);
-        if let Some(source) = source {
-            self.show(output_of(wish.graph, &source, wish.tap), true, mark);
+        if let Some(source) = result {
+            self.show(source, true, mark);
         }
     }
 
@@ -540,13 +546,13 @@ impl Engine {
         if self.small_way.is_none() {
             self.pictures.retain(|id, _| marks.contains_key(id));
             let order: Vec<usize> = order.iter().copied().filter(|i| wish.graph.nodes[*i].spec().is_picture()).collect();
-            let way = self.plan(wish.graph, &self.small, &order, marks, wish.small, 0);
+            let way = self.plan(wish, &self.small, &order, marks, wish.small, 0);
             if way.nodes.is_empty() {
                 // Undo may bring back a node whose picture is still here.
                 for i in order {
                     let id = wish.graph.nodes[i].id;
                     if let Some(kept) = self.small.kept.get(&id) {
-                        self.pictures.entry(id).or_insert_with(|| kept.source.clone());
+                        self.pictures.entry(id).or_insert_with(|| output_of(wish.graph, &kept.source, Tap { node: id, out: 0 }));
                     }
                 }
                 return false;
@@ -556,8 +562,7 @@ impl Engine {
         let is_done = self.small_way.as_ref().is_some_and(|w| w.job.run(Some(limit)));
         if let (true, Some(way)) = (is_done, self.small_way.take_if(|_| is_done)) {
             for leg in &way.nodes {
-                let source = output_of(wish.graph, &leg.source, Tap { node: leg.id, out: 0 });
-                self.pictures.insert(leg.id, source);
+                self.pictures.insert(leg.id, leg.front.clone());
             }
             self.keep(way, 2);
             self.small.kept.retain(|id, _| marks.contains_key(id));
@@ -567,7 +572,8 @@ impl Engine {
     }
 
     /// The steps for every node that has no result yet.
-    fn plan(&self, graph: &Graph, store: &Store, order: &[usize], marks: &HashMap<u32, u64>, size: Size, mark: u64) -> Way {
+    fn plan(&self, wish: &Wish, store: &Store, order: &[usize], marks: &HashMap<u32, u64>, size: Size, mark: u64) -> Way {
+        let graph = wish.graph;
         let mut plan = Plan::new(size);
         let mut made: HashMap<u32, Source> = HashMap::new();
         let mut nodes = Vec::new();
@@ -582,9 +588,11 @@ impl Engine {
             let set = Settings { graph, node, numbers: &self.numbers };
             let source = steps_of(graph, node, &set, &mut plan, &self.assets, |id| made.get(&id));
             made.insert(node.id, source.clone());
-            nodes.push(Leg { id: node.id, kind: node.kind, mark: own, source, from, to: plan.steps.len() });
+            let front = output_of(graph, &source, Tap { node: node.id, out: 0 });
+            nodes.push(Leg { id: node.id, kind: node.kind, mark: own, source, front, from, to: plan.steps.len() });
         }
-        Way { job: Job::new(plan.steps), size, nodes, mark }
+        let result = made.get(&wish.tap.node).map(|whole| output_of(graph, whole, wish.tap));
+        Way { job: Job::new(plan.steps), size, nodes, result, mark }
     }
 
     /// About how many nanoseconds it takes, with all threads.

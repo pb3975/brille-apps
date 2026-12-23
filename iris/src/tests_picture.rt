@@ -419,3 +419,194 @@ fn a_png_keeps_its_colors_and_what_is_see_through() {
     assert!(near(level(&picture, 0, 0, 0), 1.0) && near(level(&picture, 1, 1, 1), 64.0 / 255.0));
     let _ = Image::flat(SMALL, &[0.0]);
 }
+
+/// Goes on until all that is wanted is there. On the way, each small picture has the channels that it says it has.
+fn finish(engine: &mut Engine, wish: &Wish) {
+    let mut turns = 0;
+    while engine.update(wish) {
+        turns += 1;
+        assert!(turns < 20_000);
+        for source in engine.pictures.values() {
+            assert!(source.first + source.count <= source.image.channels, "after {turns} turns");
+        }
+    }
+}
+
+fn assert_fresh(engine: &Engine, wish: &Wish, what: &str) {
+    let shown = engine.shown.clone().expect("a picture");
+    let fresh = whole(wish.graph, &engine.assets, wish.tap, wish.size, wish.time, |_| true).expect("a picture");
+    assert!(!shown.is_draft && is_same(&shown.source, &fresh), "{what}: the large picture");
+    if wish.small.w == 0 {
+        return;
+    }
+    for node in wish.graph.nodes.iter().filter(|n| n.spec().is_picture()) {
+        let own = engine.pictures.get(&node.id).expect("a small picture");
+        let tap = Tap { node: node.id, out: 0 };
+        let fresh = whole(wish.graph, &engine.assets, tap, wish.small, wish.time, |_| true).expect("a picture");
+        assert!(is_same(own, &fresh), "{what}: the small picture of {} {}", node.spec().id, node.id);
+    }
+}
+
+/// While pictures are on their way, a person turns a node off and on again, or undo gives a number back that the next
+/// node takes.
+#[test]
+fn a_small_picture_is_of_the_node_that_it_was_begun_for() {
+    let (mut graph, ids) = chain(&[Kind::Noise, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur]);
+    let mut off = graph.clone();
+    let mut other = graph.clone();
+    let ball = graph.add(Kind::Sphere, 0.0, 0.0);
+    assert_eq!((off.add(Kind::Sphere, 0.0, 0.0), other.add(Kind::Noise, 0.0, 0.0)), (ball, ball));
+    off.edit(ball).expect("a node").is_off = true;
+    for before in [off, other] {
+        for turns in 1..6 {
+            let mut engine = Engine::new();
+            let wish = |graph| Wish {
+                graph,
+                tap: Tap { node: ids[0], out: 0 },
+                size: SMALL,
+                small: Size::new(280, 280),
+                time: 0.0,
+                limit: Duration::from_micros(1),
+            };
+            for _ in 0..turns {
+                engine.update(&wish(&before));
+            }
+            finish(&mut engine, &wish(&graph));
+            assert_fresh(&engine, &wish(&graph), &format!("{turns} turns"));
+        }
+    }
+}
+
+/// The large picture by itself.
+fn wish(graph: &Graph, node: u32, limit: u64) -> Wish<'_> {
+    let tap = Tap { node, out: 0 };
+    Wish { graph, tap, size: Size::new(400, 400), small: Size::new(0, 0), time: 0.0, limit: Duration::from_micros(limit) }
+}
+
+#[test]
+fn a_value_that_goes_back_brings_its_own_picture_back() {
+    let (mut graph, ids) = chain(&[Kind::Noise, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Invert]);
+    let mut engine = Engine::new();
+    finish(&mut engine, &wish(&graph, ids[6], 6500));
+    let before = graph.clone();
+    for turns in 1..12 {
+        number(&mut graph, ids[0], "scale", 9.0 + turns as f32);
+        for _ in 0..turns {
+            engine.update(&wish(&graph, ids[6], 300));
+        }
+        graph = before.clone();
+        finish(&mut engine, &wish(&graph, ids[6], 6500));
+        assert_fresh(&engine, &wish(&graph, ids[6], 6500), &format!("{turns} turns"));
+    }
+
+    // A twin has the same picture, so the one that is on its way will do for both.
+    let twin = graph.paste(&graph.part(&ids), 0.0, 0.0);
+    number(&mut graph, twin[0], "scale", 30.0);
+    finish(&mut engine, &wish(&graph, twin[6], 6500));
+    number(&mut graph, ids[0], "scale", 7.0);
+    engine.update(&wish(&graph, ids[6], 1));
+    number(&mut graph, twin[0], "scale", 7.0);
+    finish(&mut engine, &wish(&graph, twin[6], 6500));
+    assert_fresh(&engine, &wish(&graph, twin[6], 6500), "the twin");
+}
+
+/// Edits, steps back and forward, and not always the time to finish in between.
+#[test]
+fn kept_results_stay_right_when_changes_come_and_go() {
+    for seed in 0..16u32 {
+        let mut dice = seed + 1;
+        let mut roll = |most: u32| {
+            dice = super::noise::hash(dice as i32, 3, 5, 7);
+            dice % most
+        };
+        let mut graph = random_graph(seed + 300, 12);
+        let mut engine = Engine::new();
+        let mut past: Vec<Graph> = Vec::new();
+        for step in 0..80 {
+            let ids: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
+            let id = ids[roll(ids.len() as u32) as usize];
+            past.push(graph.clone());
+            match roll(8) {
+                0 => {
+                    let kind = SPECS[roll(SPECS.len() as u32 - 1) as usize].kind;
+                    let new = graph.add(kind, 0.0, 0.0);
+                    let slot = roll(3) as usize;
+                    let _ = graph.connect(Tap { node: id, out: roll(3) as usize }, End { node: new, slot });
+                }
+                1 => graph.dissolve(&[id]),
+                2 => {
+                    if let Some(node) = graph.edit(id) {
+                        node.is_off = !node.is_off;
+                    }
+                }
+                3 => {
+                    if let Some(node) = graph.edit(id) {
+                        if let Some(i) = node.spec().params.iter().position(|p| p.is_number()) {
+                            node.values[i] = Value::Number(node.spec().params[i].hold(node.values[i].number() * 0.7 + 0.1));
+                        }
+                    }
+                }
+                _ => {
+                    // Undo. The next new node gets the number of the one that this takes away.
+                    past.pop();
+                    graph = past.pop().unwrap_or(graph);
+                }
+            }
+            let shown = graph.nodes.iter().filter(|n| n.spec().is_picture()).nth(roll(4) as usize).map_or(1, |n| n.id);
+            let tap = Tap { node: shown, out: 0 };
+            let limit = Duration::from_micros([200, 1000, 4000][roll(3) as usize]);
+            let wish = Wish { graph: &graph, tap, size: Size::new(150, 130), small: Size::new(90, 90), time: 0.0, limit };
+            if roll(3) > 0 {
+                for _ in 0..roll(4) {
+                    engine.update(&wish);
+                }
+                continue;
+            }
+            finish(&mut engine, &wish);
+            assert_fresh(&engine, &wish, &format!("seed {seed}, step {step}"));
+        }
+    }
+}
+
+#[test]
+fn a_node_that_comes_back_has_its_first_output_on_it() {
+    let mut graph = Graph::new();
+    let before = graph.clone();
+    let cells = graph.add(Kind::Cells, 0.0, 0.0);
+    let mut engine = Engine::new();
+    for graph in [&graph, &before, &graph] {
+        let tap = Tap { node: 1, out: 0 };
+        let wish = Wish { graph, tap, size: SMALL, small: Size::new(48, 48), time: 0.0, limit: Duration::from_secs(9) };
+        finish(&mut engine, &wish);
+        assert_fresh(&engine, &wish, "Cells");
+    }
+    assert_eq!(engine.pictures[&cells].count, 1);
+}
+
+#[test]
+fn a_file_that_is_read_again_shows_what_is_in_it_now() {
+    let path = std::env::temp_dir().join(format!("iris-again-{}.png", std::process::id())).to_string_lossy().into_owned();
+    let paint = |color: u32| std::fs::write(&path, brille_paint::png::encode(&brille::Pixmap::new(8, 8, rgb(color)))).expect("a file");
+    let (mut graph, ids) = chain(&[Kind::File, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur, Kind::Blur]);
+    set(&mut graph, ids[0], "path", Value::Text(path.clone()));
+    let tap = Tap { node: ids[8], out: 0 };
+    for turns in [0, 1, 2, 3, 6, 10, 14, 1000] {
+        paint(0x400000);
+        let mut engine = Engine::new();
+        let wish = |limit| Wish { graph: &graph, tap, size: Size::new(400, 400), small: Size::new(148, 148), time: 0.0, limit: Duration::from_micros(limit) };
+        for _ in 0..turns {
+            if !engine.update(&wish(1000)) {
+                break;
+            }
+        }
+        paint(0x00ff00);
+        engine.reload(&path);
+        finish(&mut engine, &wish(6500));
+        let shown = engine.shown.clone().expect("a picture");
+        for source in [&shown.source, &engine.pictures[&ids[0]]] {
+            let [red, green, _] = source.view().pixel(5, 5);
+            assert!(red < 0.01 && green > 0.99, "{turns} turns");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
