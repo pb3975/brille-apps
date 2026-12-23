@@ -559,6 +559,8 @@ impl<'a> Machine<'a> {
         let mut finds_cells = calls("INDIRECT") || calls("OFFSET");
         // These give something else in each cell.
         let mut is_bound = finds_cells || ["ROW", "COLUMN", "SHEET", "FORMULATEXT", "ISFORMULA", "RAND", "RANDBETWEEN", "RANDARRAY"].into_iter().any(calls);
+        // And these something else when a sheet has another name or place.
+        let mut names_sheets = ["INDIRECT", "SHEET", "SHEETS", "FORMULATEXT"].into_iter().any(calls);
         let mut all = Digester::new();
         let mut areas = vec![(sheet, Area::one(host))];
         for formula in formulas {
@@ -574,7 +576,8 @@ impl<'a> Machine<'a> {
                     }
                     other => {
                         finds_cells |= *other == Op::Two(Two::Range);
-                        is_bound |= *other == Op::Single || matches!(other, Op::Unknown(name, _) if name.as_str() == "CELL");
+                        names_sheets |= matches!(other, Op::Unknown(name, _) if name.as_str() == "CELL");
+                        is_bound |= *other == Op::Single || names_sheets;
                         all.add_step(other);
                         None
                     }
@@ -589,6 +592,9 @@ impl<'a> Machine<'a> {
         }
         if finds_cells {
             all.add(self.typed());
+        }
+        if names_sheets {
+            self.book.sheets.iter().for_each(|sheet| all.add((sheet.id, &sheet.name)));
         }
         let any = if is_bound || finds_cells { None } else { Some(all.done()) };
         all.add(areas);

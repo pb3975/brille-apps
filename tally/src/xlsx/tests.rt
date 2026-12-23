@@ -492,6 +492,9 @@ fn the_name_of_a_file_can_be_asked_for_with_the_own_cell() {
     doc.recalculate();
     doc.change_lines(true, 3, 1, true).unwrap();
     assert_eq!(*doc.now().value(At::new(0, 0)), Value::text("Costs"));
+    // It isn't that any more, and nothing here knows the new one.
+    doc.rename_sheet(0, "Plan");
+    assert_eq!(*doc.now().value(At::new(0, 0)), Value::Error(Error::Name));
 }
 
 #[test]
