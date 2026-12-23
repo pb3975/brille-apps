@@ -1,134 +1,343 @@
 use crate::physics::Ball;
-pub const MISSIONS:[(&str,&str,u32,u32);5]=[
-("Thunderheads","Hit the sun bumpers",6,25000),
-("Broken trail","Drop the red targets",3,35000),
-("Moon crossing","Roll through the lanes",3,45000),
-("Dust devil","Turn the spinner",2,55000),
-("Down the hatch","Sink the ball in the den",1,75000)];
-pub const RANKS:[&str;6]=["Hatchling","Sand scout","Dune stalker","Rock rattler","Mesa viper","Canyon king"];
-pub struct Game{
-pub balls:Vec<Ball>,pub lift:[f32;2],pub held:[bool;2],pub charging:bool,pub charge:u32,
-pub score:u32,pub number:u32,pub extra:bool,pub tilt:bool,pub heat:u32,pub save:u32,
-pub lanes:u8,pub drops:u8,pub reset:u32,pub bonus:u32,pub mult:u32,
-pub mission:usize,pub rank:usize,pub progress:u32,pub done:u8,
-pub time:u32,pub flash:[u32;16],pub line:&'static str,pub until:u32,pub burst:(f32,f32,u32),
-pub over:bool,pub pause:bool,pub searches:u32,pub award:u32,pub settle:u32,
-multi:bool,fresh:bool,
+pub const MISSIONS: [(&str, &str, u32, u32); 5] = [
+    ("Thunderheads", "Hit the sun bumpers", 6, 25000),
+    ("Broken trail", "Drop the red targets", 3, 35000),
+    ("Moon crossing", "Roll through the lanes", 3, 45000),
+    ("Dust devil", "Turn the spinner", 2, 55000),
+    ("Down the hatch", "Sink the ball in the den", 1, 75000),
+];
+pub const RANKS: [&str; 6] = [
+    "Hatchling",
+    "Sand scout",
+    "Dune stalker",
+    "Rock rattler",
+    "Mesa viper",
+    "Canyon king",
+];
+pub struct Game {
+    pub balls: Vec<Ball>,
+    pub lift: [f32; 2],
+    pub held: [bool; 2],
+    pub charging: bool,
+    pub charge: u32,
+    pub score: u32,
+    pub number: u32,
+    pub extra: bool,
+    pub tilt: bool,
+    pub heat: u32,
+    pub save: u32,
+    pub lanes: u8,
+    pub drops: u8,
+    pub reset: u32,
+    pub bonus: u32,
+    pub mult: u32,
+    pub mission: usize,
+    pub rank: usize,
+    pub progress: u32,
+    pub done: u8,
+    pub time: u32,
+    pub flash: [u32; 16],
+    pub line: &'static str,
+    pub until: u32,
+    pub burst: (f32, f32, u32),
+    pub over: bool,
+    pub pause: bool,
+    pub searches: u32,
+    pub award: u32,
+    pub startled: u32,
+    pub settle: u32,
+    multi: bool,
+    fresh: bool,
 }
-impl Game{
-pub fn new()->Self{
-Self{balls:Vec::new(),lift:[0.;2],held:[false;2],charging:false,charge:0,score:0,number:1,extra:false,tilt:false,heat:0,save:0,lanes:0,drops:0,reset:0,bonus:0,mult:1,mission:0,rank:0,progress:0,done:0,time:0,flash:[0;16],line:"",until:0,burst:(0.,0.,0),over:false,pause:false,searches:0,award:0,settle:0,multi:false,fresh:true}
-}
-pub fn ready(&self)->bool{self.balls.is_empty()&&!self.over&&self.settle==0}
-pub fn say(&mut self,s:&'static str){self.line=s;self.until=self.time+2100;}
-pub fn pull(&mut self,on:bool){
-if self.ready()&&!self.pause{
-if self.charging&&!on{
-self.balls.push(Ball::new(490.,674.,0.,-1050.-self.charge as f32*0.76));
-self.charge=0;
-}
-self.charging=on;
-}
-}
-pub fn flip(&mut self,i:usize,on:bool){
-if on&&!self.held[i]&&!self.tilt&&!self.pause{
-self.lanes=if i==0{self.lanes>>1|(self.lanes&1)<<2}else{(self.lanes<<1)&7|self.lanes>>2};
-}
-self.held[i]=on;
-}
-pub fn nudge(&mut self,d:f32){
-if self.balls.is_empty()||self.tilt||self.pause{return}
-self.heat+=1800;
-if self.heat>=4700{self.tilt=true;self.save=0;self.bonus=0;self.say("TILT! I felt that.");return}
-if self.heat>2800{self.say("Easy on the rocks!");}
-for b in &mut self.balls{if b.caught==0{b.u+=d*188.;b.v-=if d==0.{210.}else{88.};}}
-}
-pub fn choose(&mut self,d:usize){
-if self.ready()&&self.progress==0{
-for _ in 0..5{self.mission=(self.mission+d)%5;if self.done&(1<<self.mission)==0{break}}
-}
-}
-fn add(&mut self,n:u32){self.score=self.score.saturating_add(n).min(999999999);}
-pub fn event(&mut self,k:usize,x:f32,y:f32){
-if k==14{if self.fresh{self.save=7500;self.fresh=false;}return}
-if k==15{self.searches+=1;self.say("Found it under a rock.");return}
-if self.tilt||k==0||self.time<self.flash[k]{return}
-self.flash[k]=self.time+110;
-self.burst=(x,y,self.time+500);
-self.bonus+=100;
-let goal=match k{
-1..=3=>{self.add(500);0}
-4..=6=>{self.add(1200);self.drops|=1<<(k-4);
-if self.drops==7{self.reset=2200;self.add(5000);self.say("Three down. Hang on!");
-if self.balls.len()==1&&!self.multi{self.multi=true;self.balls.push(Ball::new(195.,97.,-38.,240.));self.balls.push(Ball::new(303.,120.,82.,195.));}}
-1}
-7..=9=>{self.add(750);self.lanes|=1<<(k-7);
-if self.lanes==7{self.lanes=0;self.mult=(self.mult+1).min(5);self.say("Double the trouble!");}2}
-12=>{self.add(1500);3}
-13=>{self.add(4000);self.say("Hey! Rent is due.");4}
-_=>{self.add(250);5}
-};
-if goal==self.mission{
-self.progress+=1;
-let (_,_,need,reward)=MISSIONS[goal];
-if self.progress>=need{
-self.add(reward);self.rank=(self.rank+1).min(5);self.progress=0;
-self.done|=1<<goal;if self.done==31{self.done=0;}
-self.say("New skin. New rank!");
-if self.rank==2{self.extra=true;self.say("An extra ball! Mine?");}
-for _ in 0..5{self.mission=(self.mission+1)%5;if self.done&(1<<self.mission)==0{break}}
-}
-}
-}
-pub fn step(&mut self){
-if self.pause||self.over{return}
-self.time+=1;
-if self.settle>0{
-self.settle-=1;
-if self.settle==0{
-if self.extra{self.extra=false;}else if self.number==3{self.over=true;}else{self.number+=1;}
-self.mult=1;self.bonus=0;self.heat=0;self.tilt=false;self.fresh=true;self.multi=false;
-}
-return
-}
-self.heat=self.heat.saturating_sub(1);self.save=self.save.saturating_sub(1);
-if self.reset>0{self.reset-=1;if self.reset==0{self.drops=0;}}
-if self.charging{self.charge=(self.charge+1).min(960);}
-let mut omega=[0.;2];
-for i in 0..2{
-let old=self.lift[i];
-self.lift[i]=if self.held[i]&&!self.tilt{(old+0.021).min(1.)}else{(old-0.014).max(0.)};
-omega[i]=(old-self.lift[i])*if i==0{870.}else{-870.};
-}
-for i in (0..self.balls.len()).rev(){
-let (left,right)=self.balls.split_at_mut(i);
-let b=&mut right[0];
-for other in left{b.pair(other);}
-if self.time%6==0{for j in (1..10).rev(){b.trail[j]=b.trail[j-1];}b.trail[0]=(b.x,b.y);}
-let event=b.step(self.lift,omega,self.drops,self.tilt);
-let (x,y,shooter)=(b.x,b.y,b.shooter);
-if shooter&&y>674.&&b.v>0.{self.balls.remove(i);self.say("Pull a little harder!");continue}
-if y>779.{
-self.balls.remove(i);
-if self.balls.is_empty(){
-if self.save>0{self.balls.push(Ball::new(490.,674.,0.,-1550.));self.save=0;self.say("Saved by the scales!");}
-else{self.award=self.bonus*self.mult;self.add(self.award);self.settle=1750;}
-}
-}else{self.event(event,x,y);}
-}
-}
-pub fn bot(&mut self,seed:u32){
-if self.ready(){self.pull(self.charge<520+seed%440);}
-if self.time%60==0{
-for i in 0..2{
-let mut on=false;
-for b in &self.balls{
-let x=if i==0{b.x}else{500.-b.x};
-if x>108.&&x<251.&&b.y>627.+(seed%48) as f32&&b.y<729.&&b.v>0.{on=true;}
-}
-self.flip(i,on);
-}
-}
-self.step();
-}
+impl Game {
+    pub fn new() -> Self {
+        Self {
+            balls: Vec::new(),
+            lift: [0.; 2],
+            held: [false; 2],
+            charging: false,
+            charge: 0,
+            score: 0,
+            number: 1,
+            extra: false,
+            tilt: false,
+            heat: 0,
+            save: 0,
+            lanes: 0,
+            drops: 0,
+            reset: 0,
+            bonus: 0,
+            mult: 1,
+            mission: 0,
+            rank: 0,
+            progress: 0,
+            done: 0,
+            time: 0,
+            flash: [0; 16],
+            line: "",
+            until: 0,
+            burst: (0., 0., 0),
+            over: false,
+            pause: false,
+            searches: 0,
+            award: 0,
+            startled: 0,
+            settle: 0,
+            multi: false,
+            fresh: true,
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.balls.is_empty() && !self.over && self.settle == 0
+    }
+    pub fn say(&mut self, s: &'static str) {
+        self.line = s;
+        self.until = self.time + 2100;
+    }
+    pub fn pull(&mut self, on: bool) {
+        if self.ready() && !self.pause {
+            if self.charging && !on {
+                self.balls
+                    .push(Ball::new(490., 674., 0., -1050. - self.charge as f32 * 0.76));
+                self.charge = 0;
+            }
+            self.charging = on;
+        }
+    }
+    pub fn flip(&mut self, i: usize, on: bool) {
+        if on && !self.held[i] && !self.tilt && !self.pause {
+            self.lanes = if i == 0 {
+                self.lanes >> 1 | (self.lanes & 1) << 2
+            } else {
+                (self.lanes << 1) & 7 | self.lanes >> 2
+            };
+        }
+        self.held[i] = on;
+    }
+    pub fn nudge(&mut self, d: f32) {
+        if self.balls.is_empty() || self.tilt || self.pause || self.balls.iter().all(|b| b.shooter) {
+            return;
+        }
+        self.heat += 1800;
+        if self.heat >= 4700 {
+            self.tilt = true;
+            self.save = 0;
+            self.bonus = 0;
+            self.say("TILT! I felt that.");
+            return;
+        }
+        if self.heat > 2800 {
+            self.say("Easy on the rocks!");
+        }
+        for b in &mut self.balls {
+            if b.caught == 0 {
+                b.u += d * 188.;
+                b.v -= if d == 0. { 210. } else { 88. };
+            }
+        }
+    }
+    pub fn choose(&mut self, d: usize) {
+        if self.ready() && self.progress == 0 {
+            for _ in 0..5 {
+                self.mission = (self.mission + d) % 5;
+                if self.done & (1 << self.mission) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    fn add(&mut self, n: u32) {
+        self.score = self.score.saturating_add(n).min(999999999);
+    }
+    pub fn event(&mut self, k: usize, x: f32, y: f32) {
+        if k == 14 {
+            if self.fresh {
+                self.save = 7500;
+                self.fresh = false;
+            }
+            return;
+        }
+        if k == 15 {
+            self.searches += 1;
+            self.say("Found it under a rock.");
+            return;
+        }
+        if self.tilt || k == 0 || self.time < self.flash[k] {
+            return;
+        }
+        self.flash[k] = self.time + 110;
+        self.burst = (x, y, self.time + 500);
+        self.bonus = (self.bonus + 100).min(99999900);
+        let goal = match k {
+            1..=3 => {
+                self.add(500);
+                0
+            }
+            4..=6 => {
+                self.add(1200);
+                self.drops |= 1 << (k - 4);
+                if self.drops == 7 {
+                    self.reset = 2200;
+                    self.add(5000);
+                    self.say("Three down. Hang on!");
+                    if self.balls.len() == 1 && !self.multi {
+                        self.multi = true;
+                        self.balls.push(Ball::new(195., 97., -38., 240.));
+                        self.balls.push(Ball::new(303., 120., 82., 195.));
+                    }
+                }
+                1
+            }
+            7..=9 => {
+                self.add(750);
+                self.lanes |= 1 << (k - 7);
+                if self.lanes == 7 {
+                    self.lanes = 0;
+                    self.mult = (self.mult + 1).min(5);
+                    self.say("Double the trouble!");
+                }
+                2
+            }
+            12 => {
+                self.add(1500);
+                3
+            }
+            13 => {
+                self.add(4000);
+                self.say("Hey! Rent is due.");
+                4
+            }
+            _ => {
+                self.add(250);
+                5
+            }
+        };
+        if goal == self.mission {
+            self.progress += 1;
+            let (_, _, need, reward) = MISSIONS[goal];
+            if self.progress >= need {
+                self.add(reward);
+                self.rank = (self.rank + 1).min(5);
+                self.progress = 0;
+                self.done |= 1 << goal;
+                if self.done == 31 {
+                    self.done = 0;
+                }
+                self.say("New skin. New rank!");
+                if self.rank == 2 {
+                    self.extra = true;
+                    self.say("An extra ball! Mine?");
+                }
+                for _ in 0..5 {
+                    self.mission = (self.mission + 1) % 5;
+                    if self.done & (1 << self.mission) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pub fn step(&mut self) {
+        if self.pause || self.over {
+            return;
+        }
+        self.time += 1;
+        if self.settle > 0 {
+            self.settle -= 1;
+            if self.settle == 0 {
+                if self.extra {
+                    self.extra = false;
+                } else if self.number == 3 {
+                    self.over = true;
+                } else {
+                    self.number += 1;
+                }
+                self.mult = 1;
+                self.bonus = 0;
+                self.heat = 0;
+                self.tilt = false;
+                self.fresh = true;
+                self.multi = false;
+            }
+            return;
+        }
+        self.heat = self.heat.saturating_sub(1);
+        self.save = self.save.saturating_sub(1);
+        if self.reset > 0 {
+            self.reset -= 1;
+            if self.reset == 0 {
+                self.drops = 0;
+            }
+        }
+        if self.charging {
+            self.charge = (self.charge + 1).min(960);
+        }
+        let mut omega = [0.; 2];
+        for i in 0..2 {
+            let old = self.lift[i];
+            self.lift[i] = if self.held[i] && !self.tilt {
+                (old + 0.021).min(1.)
+            } else {
+                (old - 0.014).max(0.)
+            };
+            omega[i] = (old - self.lift[i]) * if i == 0 { 870. } else { -870. };
+        }
+        for i in (0..self.balls.len()).rev() {
+            let (left, right) = self.balls.split_at_mut(i);
+            let b = &mut right[0];
+            for other in left {
+                b.pair(other);
+            }
+            if self.time % 6 == 0 {
+                for j in (1..10).rev() {
+                    b.trail[j] = b.trail[j - 1];
+                }
+                b.trail[0] = (b.x, b.y);
+            }
+            let event = b.step(self.lift, omega, self.drops, self.tilt);
+            let (x, y, shooter) = (b.x, b.y, b.shooter);
+            if shooter && y > 674. && b.v > 0. {
+                self.balls.remove(i);
+                self.say("Pull a little harder!");
+                continue;
+            }
+            if y > 707. && x > 160. && x < 340. {
+                self.startled = self.time + 780;
+            }
+            if y > 760. {
+                self.balls.remove(i);
+                if self.balls.is_empty() {
+                    if self.save > 0 {
+                        self.balls.push(Ball::new(490., 674., 0., -1550.));
+                        self.save = 0;
+                        self.say("Saved by the scales!");
+                    } else {
+                        self.award = self.bonus * self.mult;
+                        self.add(self.award);
+                        self.settle = 1750;
+                    }
+                }
+            } else {
+                self.event(event, x, y);
+            }
+        }
+    }
+    pub fn bot(&mut self, seed: u32) {
+        if self.ready() {
+            self.pull(self.charge < 520 + seed % 440);
+        }
+        if self.time % 60 == 0 {
+            for i in 0..2 {
+                let mut on = false;
+                for b in &self.balls {
+                    let x = if i == 0 { b.x } else { 500. - b.x };
+                    if x > 108. && x < 251. && b.y > 627. + (seed % 48) as f32 && b.y < 729. && b.v > 0. {
+                        on = true;
+                    }
+                }
+                self.flip(i, on);
+            }
+        }
+        self.step();
+    }
 }

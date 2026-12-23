@@ -1,0 +1,78 @@
+key d
+expect Broken trail
+key a
+expect Thunderheads
+hold Space
+wait 0.9
+release Space
+wait 0.7
+hold LeftShift
+wait 0.2
+release LeftShift
+key F3
+expect Paused
+key F3
+wait 40
+expect Ball   2 / 3
+point table 715 603
+down
+wait 0.8
+up
+wait 2
+hold /
+wait 0.25
+release /
+wait 60
+expect Ball   3 / 3
+hold Space
+wait 0.96
+release Space
+wait 2
+key x
+key .
+key Up
+expect T I L T
+wait 60
+expect Game over
+key s
+key w
+key r
+key Enter
+expect Score entered
+key F2
+expect Ball   1 / 3
+point table 834 295
+press
+expect Broken trail
+hold Space
+wait 0.72
+release Space
+wait 2
+hold RightShift
+wait 0.15
+release RightShift
+wait 45
+expect Ball   2 / 3
+hold Space
+wait 0.81
+release Space
+wait 2
+hold z
+wait 0.2
+release z
+wait 45
+expect Ball   3 / 3
+hold Space
+wait 0.87
+release Space
+wait 45
+expect Game over
+point table 90 518
+press
+point table 130 518
+press
+point table 170 518
+press
+point table 225 632
+press
+expect Score entered

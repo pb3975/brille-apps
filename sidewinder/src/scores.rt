@@ -1,0 +1,94 @@
+use std::path::PathBuf;
+use std::{env, fs};
+pub struct Scores {
+    pub path: Option<PathBuf>,
+    pub list: Vec<(u32, String)>,
+    pub error: bool,
+    pub initials: String,
+    pub saved: bool,
+}
+pub fn path() -> Option<PathBuf> {
+    if let Ok(file) = env::var("SIDEWINDER_SCORES") {
+        return Some(PathBuf::from(file));
+    }
+    if env::args().skip(1).next().is_some() {
+        return None;
+    }
+    let root = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var("HOME").ok().map(|s| PathBuf::from(s).join(".local/share")))?;
+    Some(root.join("sidewinder/scores"))
+}
+fn parse(data: &str) -> Option<Vec<(u32, String)>> {
+    let mut list = Vec::new();
+    for row in data.lines() {
+        let (score, name) = row.split_once(' ')?;
+        let n = score.parse::<u32>().ok()?;
+        if n > 999999999 || name.len() != 3 || !name.chars().all(|c| c.is_ascii_uppercase()) || list.len() >= 5 {
+            return None;
+        }
+        list.push((n, name.to_owned()));
+    }
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    Some(list)
+}
+impl Scores {
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let mut list = Vec::new();
+        let mut error = false;
+        if let Some(file) = &path {
+            match fs::metadata(file) {
+                Ok(m) => {
+                    if let Some(rows) = if m.len() <= 256 {
+                        fs::read_to_string(file).ok().and_then(|data| parse(&data))
+                    } else {
+                        None
+                    } {
+                        list = rows;
+                    } else {
+                        error = true;
+                    }
+                }
+                Err(e) => error = e.kind() != std::io::ErrorKind::NotFound,
+            }
+        }
+        Self {
+            path,
+            list,
+            error,
+            initials: String::new(),
+            saved: false,
+        }
+    }
+    pub fn save(&mut self, n: u32) {
+        if self.saved || self.initials.len() != 3 || self.error {
+            return;
+        }
+        self.list.push((n, self.initials.clone()));
+        self.list.sort_by(|a, b| b.0.cmp(&a.0));
+        self.list.truncate(5);
+        self.saved = true;
+        if let Some(file) = &self.path {
+            let mut data = String::new();
+            for (score, name) in &self.list {
+                data.push_str(&format!("{} {}\n", score, name));
+            }
+            if let Some(dir) = file.parent() {
+                let tmp = file.with_extension("new");
+                self.error = fs::create_dir_all(dir)
+                    .and_then(|_| fs::write(&tmp, data))
+                    .and_then(|_| fs::rename(&tmp, file))
+                    .is_err();
+            }
+        }
+    }
+}
+#[test]
+fn reject_bad_scores() {
+    assert!(parse("111 AAA\n43 BBB").is_some());
+    for bad in ["1 A", "-1 ABC", "99999999999 ABC", "42 aaa", "42 💎"] {
+        assert!(parse(bad).is_none());
+    }
+}

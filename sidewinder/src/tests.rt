@@ -1,0 +1,111 @@
+use crate::rules;
+#[test]
+fn games() {
+    for i in 0..120 {
+        let mut g = rules::Game::new();
+        while !g.over && g.time < 450000 {
+            g.bot(i * 173);
+            for b in &g.balls {
+                assert!(b.x >= 29. && b.x <= 511. && b.y >= 35. && b.y <= 760.);
+            }
+        }
+        println!("{} {} {} {}", i, g.time, g.score, g.searches);
+        assert!(g.over && g.score > 0 && g.score < 2000000 && g.searches == 0);
+    }
+}
+
+use crate::{scores::Scores, Ball, Game, Key, State};
+use std::cell::RefCell;
+
+fn run(hz: u32) -> Game {
+    let mut state = State {
+        g: Game::new(),
+        scores: Scores::load(None),
+        rest: 0.,
+        keys: Vec::new(),
+        pointer: None,
+        demo: false,
+        cache: RefCell::new(None),
+    };
+    for i in 0..hz * 6 {
+        if i == 0 || i == hz {
+            state.input(Key::Char(' '), i == 0);
+        }
+        if i == hz * 3 || i == hz * 4 {
+            state.input(Key::LeftShift, i == hz * 3);
+        }
+        state.frame(1. / hz as f32);
+    }
+    state.g
+}
+#[test]
+fn same_game_at_different_rates() {
+    let a = run(60);
+    assert_eq!(a.time, 6000);
+    for hz in [30, 50, 90, 120, 144] {
+        let b = run(hz);
+        assert_eq!(a.time, b.time);
+        assert_eq!(a.score, b.score);
+        assert_eq!(a.balls.len(), b.balls.len());
+        for i in 0..a.balls.len() {
+            assert_eq!(a.balls[i].x, b.balls[i].x);
+            assert_eq!(a.balls[i].y, b.balls[i].y);
+        }
+    }
+}
+#[test]
+fn cradle_then_release() {
+    let mut g = Game::new();
+    g.balls.push(Ball::new(145., 663., 0., 25.));
+    g.lift[0] = 1.;
+    g.flip(0, true);
+    for _ in 0..5000 {
+        g.step();
+    }
+    assert!(g.balls[0].near(145., 667., 6.) && g.searches == 0);
+    g.flip(0, false);
+    for _ in 0..1400 {
+        g.step();
+    }
+    assert!(g.balls.is_empty());
+}
+#[test]
+fn rank_rewards_and_bank() {
+    let mut g = Game::new();
+    g.balls.push(Ball::new(250., 500., 0., 0.));
+    for k in [1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 12, 13] {
+        g.time += 200;
+        g.event(k, 100., 100.);
+    }
+    assert_eq!(g.rank, 5);
+    assert!(g.extra && g.balls.len() == 3 && g.mult == 2 && g.done == 0);
+    assert!(g.score > 235000);
+}
+#[test]
+fn tilt_cancels_save_and_bonus() {
+    let mut g = Game::new();
+    g.save = 5000;
+    g.bonus = 4000;
+    g.balls.push(Ball::new(250., 753., 0., 100.));
+    for d in [-1., 1., 0.] {
+        g.nudge(d);
+    }
+    assert!(g.tilt && g.bonus == 0 && g.save == 0);
+    for _ in 0..3000 {
+        g.step();
+    }
+    assert!(g.ready() && g.number == 2 && g.score == 0 && !g.tilt);
+}
+#[test]
+fn save_and_bonus() {
+    let mut g = Game::new();
+    g.save = 5000;
+    g.bonus = 4000;
+    g.mult = 3;
+    g.balls.push(Ball::new(250., 760., 0., 100.));
+    g.step();
+    assert!(g.balls[0].shooter && g.save == 0);
+    g.balls[0] = Ball::new(250., 760., 0., 100.);
+    g.step();
+    assert!(g.settle > 0 && g.score == 12000);
+}

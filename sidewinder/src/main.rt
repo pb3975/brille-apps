@@ -1,18 +1,250 @@
 #![dialect(Rust)]
+mod drawing;
 mod physics;
 mod rules;
+mod scores;
 mod table;
-fn main(){}
-#[test]
-fn games(){
-for i in 0..24{
-let mut g=rules::Game::new();
-while !g.over&&g.time<450000{
-g.bot(i*173);
-for b in &g.balls{assert!(b.x>=29.&&b.x<=511.&&b.y>=35.&&b.y<=780.);}
+#[cfg(test)]
+mod tests;
+use brille::{canvas, rgb, Act, App, Cursor, Cx, El, Key, Picture};
+use physics::Ball;
+use rules::Game;
+use std::cell::RefCell;
+struct State {
+    g: Game,
+    scores: scores::Scores,
+    rest: f64,
+    keys: Vec<Key>,
+    pointer: Option<Key>,
+    demo: bool,
+    cache: RefCell<Option<(f32, Picture)>>,
 }
-println!("{} {} {} {}",i,g.time,g.score,g.searches);
-assert!(g.over&&g.score>0&&g.score<2000000&&g.searches==0);
-
+fn control(k: Key) -> Key {
+    match k {
+        Key::LeftShift | Key::Char('z') | Key::Char('Z') => Key::Left,
+        Key::RightShift | Key::Char('/') | Key::Char('?') => Key::Right,
+        Key::Char('X') => Key::Char('x'),
+        Key::Char('>') => Key::Char('.'),
+        _ => k,
+    }
 }
+impl State {
+    fn input(&mut self, key: Key, on: bool) {
+        if on {
+            if self.keys.contains(&key) {
+                return;
+            }
+            self.keys.push(key);
+        } else {
+            self.keys.retain(|k| *k != key);
+        }
+        let k = control(key);
+        if self.keys.iter().any(|held| *held != key && control(*held) == k) {
+            return;
+        }
+        if on && k == Key::F(2) {
+            self.g = Game::new();
+            self.scores.saved = false;
+            self.scores.initials.clear();
+            self.demo = false;
+            self.rest = 0.;
+            return;
+        }
+        let g = &mut self.g;
+        if g.over {
+            if on && !self.scores.saved {
+                match key {
+                    Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
+                        self.scores.initials.push(c.to_ascii_uppercase())
+                    }
+                    Key::Backspace => {
+                        self.scores.initials.pop();
+                    }
+                    Key::Enter => self.scores.save(g.score),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        match k {
+            Key::Left | Key::Right => g.flip(if k == Key::Left { 0 } else { 1 }, on),
+            Key::Char(' ') => g.pull(on),
+            Key::F(3) if on => {
+                g.pause = !g.pause;
+                g.charging = false;
+                g.charge = 0;
+            }
+            Key::Char('x') if on => g.nudge(-1.),
+            Key::Char('.') if on => g.nudge(1.),
+            Key::Up if on => g.nudge(0.),
+            Key::Char('a') if on => g.choose(4),
+            Key::Char('d') if on => g.choose(1),
+            _ => {}
+        }
+    }
+    fn frame(&mut self, dt: f32) -> bool {
+        if self.g.over && self.demo {
+            self.g = Game::new();
+        }
+        if self.g.pause || self.g.over {
+            return false;
+        }
+        self.rest += dt as f64 * 1000.;
+        while self.rest >= 0.5 {
+            self.rest -= 1.;
+            if self.demo {
+                self.g.bot(346);
+            } else {
+                self.g.step();
+            }
+        }
+        true
+    }
+    fn play(&mut self) {
+        let g = &mut self.g;
+        g.balls.push(Ball::new(292., 508., -358., 862.));
+        g.score = 128450;
+        g.lanes = 5;
+        g.mult = 3;
+        g.number = 2;
+        g.bonus = 4200;
+        g.rank = 2;
+        g.progress = 4;
+        g.time = 1800;
+        g.drops = 2;
+        g.burst = (316., 202., 2130);
+        g.flash[2] = 1920;
+        g.say("Look, no hands!");
+        for j in 0..10 {
+            g.balls[0].trail[j] = (292. + j as f32 * 2.15, 508. - j as f32 * 5.17);
+        }
+    }
+}
+fn pointer(x: f32, y: f32, g: &Game) -> Option<Key> {
+    if g.over && x < 525. {
+        if y >= 502. && y < 602. && x >= 70. && x < 430. {
+            let i = ((y - 502.) / 33.) as u8 * 9 + ((x - 70.) / 40.) as u8;
+            return Some(if i < 26 {
+                Key::Char((b'A' + i) as char)
+            } else {
+                Key::Backspace
+            });
+        }
+        return if y >= 610. && y < 654. { Some(Key::Enter) } else { None };
+    }
+    if x < 525. {
+        let u = 270. + (x - 270.) / (0.91 + y * 0.00012);
+        return Some(if u > 470. {
+            Key::Char(' ')
+        } else if u < 250. {
+            Key::Left
+        } else {
+            Key::Right
+        });
+    }
+    if x < 550. || x > 870. {
+        return None;
+    }
+    if y >= 280. && y <= 367. {
+        return Some(Key::Char(if x < 773. { 'a' } else { 'd' }));
+    }
+    if y >= 583. && y < 635. {
+        return Some(Key::Char(' '));
+    }
+    if y >= 645. && y < 690. {
+        return Some(if x < 656. {
+            Key::Char('x')
+        } else if x < 764. {
+            Key::Up
+        } else {
+            Key::Char('.')
+        });
+    }
+    if y >= 703. && y < 750. {
+        return Some(Key::F(if x < 710. { 2 } else { 3 }));
+    }
+    None
+}
+fn view(s: &State, cx: &Cx) -> El<State> {
+    let scale = (cx.width / 900.).min(cx.height / 800.);
+    let ox = (cx.width - 900. * scale) * 0.5;
+    let oy = (cx.height - 800. * scale) * 0.5;
+    canvas(cx, "table", |p| {
+        let density = scale * cx.scale;
+        let mut cache = s.cache.borrow_mut();
+        if cache.as_ref().map(|v| v.0) != Some(density) {
+            let pix = canvas::picture(cx.fonts(), 900., 800., density, rgb(0x090e1c), drawing::ground);
+            *cache = Some((density, Picture::new(pix)));
+        }
+        if let Some((_, pic)) = &*cache {
+            p.image(pic, brille::Rect::new(ox, oy, 900. * scale, 800. * scale));
+        }
+        drawing::live(p, s, scale, ox, oy);
+    })
+    .full()
+    .fill(rgb(0x090e1c))
+    .focusable(true)
+    .autofocus()
+    .cursor(Cursor::Hand)
+    .on_key(|s: &mut State, k, _| {
+        s.input(k.key, true);
+        true
+    })
+    .on_key_up(|s, k| s.input(k, false))
+    .on_pointer(move |s, e, _| {
+        if e.act == Act::Down {
+            s.pointer = pointer((e.x - ox) / scale, (e.y - oy) / scale, &s.g);
+            if let Some(k) = s.pointer {
+                s.input(k, true);
+            }
+        } else if e.act == Act::Up {
+            if let Some(k) = s.pointer.take() {
+                s.input(k, false);
+            }
+        }
+    })
+}
+fn main() -> u8 {
+    let bench = std::env::args().any(|a| a == "--bench");
+    let s = State {
+        g: Game::new(),
+        scores: scores::Scores::load(scores::path()),
+        rest: 0.,
+        keys: Vec::new(),
+        pointer: None,
+        demo: bench,
+        cache: RefCell::new(None),
+    };
+    App::new("Sidewinder", (900., 800.), s, view)
+        .min_size(450., 400.)
+        .on_frame(State::frame)
+        .scene("start", |_| {})
+        .scene("play", State::play)
+        .scene("multiball", |s| {
+            s.play();
+            s.g.balls.push(Ball::new(358., 260., -480., -591.));
+            s.g.balls.push(Ball::new(154., 413., 640., 578.));
+            s.g.drops = 7;
+            s.g.reset = 1800;
+        })
+        .scene("mission", |s| {
+            s.play();
+            s.g.mission = 1;
+            s.g.progress = 2;
+            s.g.drops = 5;
+        })
+        .scene("over", |s| {
+            s.play();
+            s.g.balls.clear();
+            s.g.over = true;
+            s.g.number = 3;
+            s.scores.list = vec![
+                (185240, "ASP".to_string()),
+                (96250, "BOA".to_string()),
+                (67500, "VIP".to_string()),
+            ];
+            s.scores.path = None;
+        })
+        .scene("demo", |s| s.demo = true)
+        .run()
 }

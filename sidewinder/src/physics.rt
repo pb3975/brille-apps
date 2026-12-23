@@ -1,92 +1,177 @@
 //! A step takes one millisecond. Even a flipper tip moves less than two units.
 use crate::table::*;
-#[derive(Clone,Copy)]
-pub struct Ball{
-pub x:f32,pub y:f32,pub u:f32,pub v:f32,
-pub caught:u32,pub spin:f32,pub trail:[(f32,f32);10],
-anchor:(f32,f32),still:u32,pub shooter:bool,
+#[derive(Clone, Copy)]
+pub struct Ball {
+    pub x: f32,
+    pub y: f32,
+    pub u: f32,
+    pub v: f32,
+    pub caught: u32,
+    pub spin: f32,
+    pub trail: [(f32, f32); 10],
+    anchor: (f32, f32),
+    still: u32,
+    pub shooter: bool,
 }
-impl Ball{
-pub fn new(x:f32,y:f32,u:f32,v:f32)->Self{
-Self{x,y,u,v,caught:0,spin:0.,trail:[(x,y);10],anchor:(x,y),still:0,shooter:x>470.}
-}
-pub fn near(&self,x:f32,y:f32,r:f32)->bool{
-let dx=self.x-x;let dy=self.y-y;dx*dx+dy*dy<r*r
-}
-// Resolve contact in the moving surface's frame. Friction trades slip for spin.
-fn hit(&mut self,line:Line,r:f32,bounce:f32,kick:f32,omega:f32)->bool{
-let (x,y,a,b)=line;
-if self.y<y.min(b)-r||self.y>y.max(b)+r||self.x<x.min(a)-r||self.x>x.max(a)+r{return false}
-let (dx,dy)=(a-x,b-y);
-let t=(((self.x-x)*dx+(self.y-y)*dy)/(dx*dx+dy*dy).max(0.001)).clamp(0.,1.);
-let (mut nx,mut ny)=(self.x-x-t*dx,self.y-y-t*dy);
-let d=nx*nx+ny*ny;
-if d>=r*r{return false}
-let len=d.sqrt().max(0.0001);
-nx/=len;ny/=len;
-self.x+=nx*(r-len);self.y+=ny*(r-len);
-let u=self.u+omega*t*dy;let v=self.v-omega*t*dx;
-let speed=-(nx*u+ny*v);
-if speed<=0.{return false}
-let impulse=speed*(1.+bounce)+kick;
-let drag=((ny*u-nx*v-self.spin)*0.24).clamp(-impulse*0.16,impulse*0.16);
-self.spin+=drag*2.4;
-self.u+=nx*impulse-ny*drag;self.v+=ny*impulse+nx*drag;
-true
-}
-pub fn pair(&mut self,b:&mut Ball){
-if self.caught+b.caught>0||!self.near(b.x,b.y,20.){return}
-let dx=b.x-self.x;let dy=b.y-self.y;let len=(dx*dx+dy*dy).sqrt().max(0.001);
-let (x,y)=(dx/len,dy/len);
-let push=(20.-len)*0.5;
-self.x-=x*push;self.y-=y*push;b.x+=x*push;b.y+=y*push;
-let j=((self.u-b.u)*x+(self.v-b.v)*y).max(0.)*0.94;
-self.u-=x*j;self.v-=y*j;b.u+=x*j;b.v+=y*j;
-}
-pub fn step(&mut self,lift:[f32;2],speed:[f32;2],drops:u8,tilt:bool)->usize{
-if self.caught>0{
-self.caught-=1;
-if self.caught==0{self.u=-480.;self.v=415.;}
-return 0
-}
-let before=self.y;
-self.u*=0.99988;self.v=self.v*0.99988+0.94;self.spin*=0.998;
-self.x+=self.u*0.001;self.y+=self.v*0.001;
-let mut event=0;
-if self.shooter && self.x<413. && self.y<120.{self.shooter=false;event=14;}
-if !self.shooter{self.hit((425.,86.,458.,53.),13.,0.8,0.,0.);}
-for line in &RAILS{self.hit(*line,14.,0.78,0.,0.);}
-if self.y>475.{
-for i in 0..6{
-let active=i%3==0&&!tilt;
-if self.hit(SLINGS[i],15.,0.78,if active{350.}else{0.},0.)&&active{event=10+i/3;}
-}
-for i in 0..2{
-self.hit(bat(i,lift[i]),21.,if speed[i]==0.{0.32}else{0.56},0.,speed[i]);
-}
-}
-if self.y<335.{
-for i in 0..3{
-let (x,y)=POPS[i];
-if self.hit((x,y,x,y),39.,0.76,if tilt{0.}else{445.},0.){event=i+1;}
-}
-if before<112.&&self.y>=112.&&self.x>175.&&self.x<325.{event=7+((self.x-175.)/50.) as usize;}
-}
-if self.y>310.&&self.y<460.{
-for i in 0..3{if drops&(1<<i)==0&&self.hit(target(i),16.,0.62,65.,0.){event=4+i;}}
-if (before<351.)!=(self.y<351.)&&self.x>388.&&self.x<458.{event=12;self.v*=0.95;}
-if self.near(348.,398.,18.)&&!self.near(348.,398.,1.)&&(self.u>0.||self.v<0.)&&!tilt{
-self.x=348.;self.y=398.;self.u=0.;self.v=0.;self.caught=900;event=13;
-}
-}
-let power=self.u*self.u+self.v*self.v;
-if power>3240000.{let factor=1800./power.sqrt();self.u*=factor;self.v*=factor;}
-if !self.near(self.anchor.0,self.anchor.1,32.)||self.y>650.&&(lift[0]>0.||lift[1]>0.) {
-self.anchor=(self.x,self.y);self.still=0;
-}else{self.still+=1;}
-if self.still>=3200{
-*self=Ball::new(250.,90.,42.,150.);event=15;
-}
-event
-}
+impl Ball {
+    pub fn new(x: f32, y: f32, u: f32, v: f32) -> Self {
+        Self {
+            x,
+            y,
+            u,
+            v,
+            caught: 0,
+            spin: 0.,
+            trail: [(x, y); 10],
+            anchor: (x, y),
+            still: 0,
+            shooter: x > 470.,
+        }
+    }
+    pub fn near(&self, x: f32, y: f32, r: f32) -> bool {
+        let dx = self.x - x;
+        let dy = self.y - y;
+        dx * dx + dy * dy < r * r
+    }
+    // Resolve contact in the moving surface's frame. Friction trades slip for spin.
+    fn hit(&mut self, line: Line, r: f32, bounce: f32, kick: f32, omega: f32) -> bool {
+        let (x, y, a, b) = line;
+        if self.y < y.min(b) - r || self.y > y.max(b) + r || self.x < x.min(a) - r || self.x > x.max(a) + r {
+            return false;
+        }
+        let (dx, dy) = (a - x, b - y);
+        let t = (((self.x - x) * dx + (self.y - y) * dy) / (dx * dx + dy * dy).max(0.001)).clamp(0., 1.);
+        let (mut nx, mut ny) = (self.x - x - t * dx, self.y - y - t * dy);
+        let d = nx * nx + ny * ny;
+        if d >= r * r {
+            return false;
+        }
+        let len = d.sqrt().max(0.0001);
+        nx /= len;
+        ny /= len;
+        self.x += nx * (r - len);
+        self.y += ny * (r - len);
+        let u = self.u + omega * t * dy;
+        let v = self.v - omega * t * dx;
+        let speed = -(nx * u + ny * v);
+        if speed <= 0. {
+            return false;
+        }
+        let impulse = speed * (1. + bounce) + kick;
+        let drag = ((ny * u - nx * v - self.spin) * 0.24).clamp(-impulse * 0.16, impulse * 0.16);
+        self.spin += drag * 2.4;
+        self.u += nx * impulse - ny * drag;
+        self.v += ny * impulse + nx * drag;
+        true
+    }
+    pub fn pair(&mut self, b: &mut Ball) {
+        if self.caught + b.caught > 0 || !self.near(b.x, b.y, 20.) {
+            return;
+        }
+        let dx = b.x - self.x;
+        let dy = b.y - self.y;
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        let (x, y) = (dx / len, dy / len);
+        let push = (20. - len) * 0.5;
+        self.x -= x * push;
+        self.y -= y * push;
+        b.x += x * push;
+        b.y += y * push;
+        let j = ((self.u - b.u) * x + (self.v - b.v) * y).max(0.) * 0.94;
+        self.u -= x * j;
+        self.v -= y * j;
+        b.u += x * j;
+        b.v += y * j;
+    }
+    pub fn step(&mut self, lift: [f32; 2], speed: [f32; 2], drops: u8, tilt: bool) -> usize {
+        if self.caught > 0 {
+            self.caught -= 1;
+            if self.caught == 0 {
+                self.u = -480. + self.spin.clamp(-150., 150.) * 0.45;
+                self.v = 415.;
+            }
+            return 0;
+        }
+        let before = self.y;
+        self.u *= 0.99988;
+        self.v = self.v * 0.99988 + 0.94;
+        self.spin *= 0.998;
+        self.x += self.u * 0.001;
+        self.y += self.v * 0.001;
+        let mut event = 0;
+        if self.shooter && self.x < 413. && self.y < 120. {
+            self.shooter = false;
+            event = 14;
+        }
+        if !self.shooter {
+            self.hit((425., 86., 458., 53.), 13., 0.8, 0., 0.);
+        }
+        for line in &RAILS {
+            self.hit(*line, 14., 0.78, 0., 0.);
+        }
+        if self.y > 475. {
+            for i in 0..6 {
+                let active = i % 3 == 0 && !tilt;
+                if self.hit(SLINGS[i], 15., 0.78, if active { 350. } else { 0. }, 0.) && active {
+                    event = 10 + i / 3;
+                }
+            }
+            for i in 0..2 {
+                self.hit(
+                    bat(i, lift[i]),
+                    21.,
+                    if speed[i] == 0. { 0.32 } else { 0.56 },
+                    0.,
+                    speed[i],
+                );
+            }
+        }
+        if self.y < 335. {
+            for i in 0..3 {
+                let (x, y) = POPS[i];
+                if self.hit((x, y, x, y), 39., 0.76, if tilt { 0. } else { 445. }, 0.) {
+                    event = i + 1;
+                }
+            }
+            if before < 112. && self.y >= 112. && self.x > 175. && self.x < 325. {
+                event = 7 + ((self.x - 175.) / 50.) as usize;
+            }
+        }
+        if self.y > 310. && self.y < 460. {
+            for i in 0..3 {
+                if drops & (1 << i) == 0 && self.hit(target(i), 16., 0.62, 65., 0.) {
+                    event = 4 + i;
+                }
+            }
+            if (before < 351.) != (self.y < 351.) && self.x > 388. && self.x < 458. {
+                event = 12;
+                self.v *= 0.95;
+            }
+            if self.near(348., 398., 18.) && !self.near(348., 398., 1.) && (self.u > 0. || self.v < 0.) && !tilt {
+                self.x = 348.;
+                self.y = 398.;
+                self.u = 0.;
+                self.v = 0.;
+                self.caught = 900;
+                event = 13;
+            }
+        }
+        let power = self.u * self.u + self.v * self.v;
+        if power > 3240000. {
+            let factor = 1800. / power.sqrt();
+            self.u *= factor;
+            self.v *= factor;
+        }
+        if !self.near(self.anchor.0, self.anchor.1, 32.) || self.y > 650. && (lift[0] > 0. || lift[1] > 0.) {
+            self.anchor = (self.x, self.y);
+            self.still = 0;
+        } else {
+            self.still += 1;
+        }
+        if self.still >= 3200 {
+            *self = Ball::new(250., 90., 42., 150.);
+            event = 15;
+        }
+        event
+    }
 }
