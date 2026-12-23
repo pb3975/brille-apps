@@ -28,6 +28,13 @@ impl Step {
     fn is_ready(&self) -> bool {
         self.from.iter().all(|s| s.image.is_done())
     }
+
+    /// Lets go of all pictures that it has to do with, once it is done.
+    fn release(&mut self) {
+        self.from = Vec::new();
+        self.run = Box::new(|_: &[View], _: &mut Part| {});
+        self.to = Arc::new(Image::flat(Size::new(1, 1), &[0.0]));
+    }
 }
 
 /// Collects the steps that make one picture after the other.
@@ -67,6 +74,16 @@ impl Job {
 
     pub fn is_done(&self) -> bool {
         self.first.load(Ordering::Acquire) >= self.steps.len()
+    }
+
+    /// Lets go of the pictures of these steps, if all of them are done, and gives whether they are.
+    pub fn release(&mut self, from: usize, to: usize) -> bool {
+        let steps = &mut self.steps[from..to];
+        let is_done = steps.iter().all(|s| s.to.is_done());
+        if is_done {
+            steps.iter_mut().for_each(Step::release);
+        }
+        is_done
     }
 
     /// How much is done, from 0 to 1.

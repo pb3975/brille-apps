@@ -293,17 +293,70 @@ struct Way {
     /// What the preview will show, and its mark.
     result: Option<Source>,
     mark: u64,
+    /// The first of the nodes that may not be done yet.
+    first: usize,
 }
 
 struct Leg {
     id: u32,
     kind: Kind,
     mark: u64,
-    source: Source,
-    /// Its first output, for the node on the sheet.
-    front: Source,
+    /// None if there was no room to keep it.
+    source: Option<Source>,
+    /// How many channels its first output has, which the node on the sheet shows.
+    front: usize,
     from: usize,
     to: usize,
+}
+
+impl Way {
+    /// Lets go of what is done and has no use any more, and of results beyond this many bytes. With all that a long row
+    /// of nodes makes on the way, it could take all the memory.
+    fn release(&mut self, most: usize) {
+        while self.first < self.nodes.len() && self.job.release(self.nodes[self.first].from, self.nodes[self.first].to) {
+            self.first += 1;
+        }
+        let mut all: Vec<Weight> = Vec::new();
+        for (i, leg) in self.nodes[..self.first].iter().enumerate() {
+            if let Some(source) = &leg.source {
+                all.push(weight(i, source, self.size, cost(&self.job.steps[leg.from..leg.to])));
+            }
+        }
+        // What still waits for one of them has it for as long as it needs it.
+        for i in too_many(all, most) {
+            self.nodes[i].source = None;
+        }
+    }
+}
+
+/// How long a result takes to make again for each of its bytes, which one it is, and its bytes.
+type Weight = (u64, usize, usize);
+
+fn weight(i: usize, source: &Source, size: Size, cost: u64) -> Weight {
+    let bytes = size.pixels() * source.image.channels * 4;
+    (cost * 1000 / bytes.max(1) as u64, i, bytes)
+}
+
+/// Those to let go of, quickest to make again first, so that the rest takes no more than this many bytes.
+fn too_many(mut all: Vec<Weight>, most: usize) -> Vec<usize> {
+    let mut sum: usize = all.iter().map(|w| w.2).sum();
+    let mut gone = Vec::new();
+    if sum > most {
+        all.sort();
+        for (_, i, bytes) in all {
+            if sum <= most {
+                break;
+            }
+            gone.push(i);
+            sum -= bytes;
+        }
+    }
+    gone
+}
+
+/// Nanoseconds that all threads spent on these.
+fn cost(steps: &[Step]) -> u64 {
+    steps.iter().map(|s| s.spent.load(Ordering::Relaxed)).sum()
 }
 
 #[derive(Default)]
@@ -318,20 +371,9 @@ impl Store {
 
     /// Lets go of what is quickest to make again, until the rest takes no more than this many bytes.
     fn shrink(&mut self, most: usize) {
-        let bytes = |k: &Kept| k.size.pixels() * k.source.image.channels * 4;
-        let mut sum: usize = self.kept.values().map(bytes).sum();
-        if sum <= most {
-            return;
-        }
-        let mut all: Vec<(u64, u32, usize)> =
-            self.kept.iter().map(|(id, k)| (k.cost * 1000 / bytes(k).max(1) as u64, *id, bytes(k))).collect();
-        all.sort();
-        for (_, id, size) in all {
-            if sum <= most {
-                break;
-            }
-            self.kept.remove(&id);
-            sum -= size;
+        let all = self.kept.iter().map(|(id, k)| weight(*id as usize, &k.source, k.size, k.cost)).collect();
+        for id in too_many(all, most) {
+            self.kept.remove(&(id as u32));
         }
     }
 }
@@ -359,8 +401,9 @@ pub struct Wish<'a> {
     pub limit: Duration,
 }
 
-/// How much the large results may take.
+/// How much the large results may take, and those of drafts.
 const MOST_KEPT: usize = 900 << 20;
+const MOST_DRAFTS: usize = 200 << 20;
 
 pub struct Engine {
     pub assets: Assets,
@@ -501,10 +544,12 @@ impl Engine {
 
     /// Works on the large picture, and shows it once it is done.
     fn go_on(&mut self, limit: Option<Duration>) {
-        let Some(way) = &self.way else {
+        let Some(way) = &mut self.way else {
             return;
         };
-        if way.job.run(limit) {
+        if !way.job.run(limit) {
+            way.release(MOST_KEPT);
+        } else {
             let (result, mark) = (way.result.clone(), way.mark);
             self.stop();
             if let Some(source) = result {
@@ -532,10 +577,13 @@ impl Engine {
         let share = wish.limit.as_secs_f32() * 1.0e9 / time.max(1.0);
         let scale = if share > 0.3 { 2 } else { if share > 0.08 { 3 } else { 5 } };
         let size = Size::new(wish.size.w.div_ceil(scale), wish.size.h.div_ceil(scale));
-        let way = self.plan(wish, &self.drafts, order, marks, size, mark);
-        way.job.run(None);
+        let mut way = self.plan(wish, &self.drafts, order, marks, size, mark);
+        while !way.job.run(Some(Duration::from_millis(20))) {
+            way.release(MOST_DRAFTS);
+        }
         let result = way.result.clone();
         self.keep(way, 1);
+        self.drafts.shrink(MOST_DRAFTS);
         if let Some(source) = result {
             self.show(source, true, mark);
         }
@@ -560,9 +608,15 @@ impl Engine {
             self.small_way = Some(way);
         }
         let is_done = self.small_way.as_ref().is_some_and(|w| w.job.run(Some(limit)));
+        if let (false, Some(way)) = (is_done, &mut self.small_way) {
+            // Every node shows its own, so all of these are kept.
+            way.release(usize::MAX);
+        }
         if let (true, Some(way)) = (is_done, self.small_way.take_if(|_| is_done)) {
             for leg in &way.nodes {
-                self.pictures.insert(leg.id, leg.front.clone());
+                if let Some(source) = &leg.source {
+                    self.pictures.insert(leg.id, Source { count: leg.front, ..source.clone() });
+                }
             }
             self.keep(way, 2);
             self.small.kept.retain(|id, _| marks.contains_key(id));
@@ -588,11 +642,11 @@ impl Engine {
             let set = Settings { graph, node, numbers: &self.numbers };
             let source = steps_of(graph, node, &set, &mut plan, &self.assets, |id| made.get(&id));
             made.insert(node.id, source.clone());
-            let front = output_of(graph, &source, Tap { node: node.id, out: 0 });
-            nodes.push(Leg { id: node.id, kind: node.kind, mark: own, source, front, from, to: plan.steps.len() });
+            let front = output_of(graph, &source, Tap { node: node.id, out: 0 }).count;
+            nodes.push(Leg { id: node.id, kind: node.kind, mark: own, source: Some(source), front, from, to: plan.steps.len() });
         }
         let result = made.get(&wish.tap.node).map(|whole| output_of(graph, whole, wish.tap));
-        Way { job: Job::new(plan.steps), size, nodes, result, mark }
+        Way { job: Job::new(plan.steps), size, nodes, result, mark, first: 0 }
     }
 
     /// About how many nanoseconds it takes, with all threads.
@@ -618,10 +672,10 @@ impl Engine {
         };
         for leg in way.nodes {
             let steps: &[Step] = &way.job.steps[leg.from..leg.to];
-            if !leg.source.image.is_done() || !steps.iter().all(|s| s.to.is_done()) {
+            if !steps.iter().all(|s| s.to.is_done()) || leg.source.as_ref().is_some_and(|s| !s.image.is_done()) {
                 continue;
             }
-            let cost: u64 = steps.iter().map(|s| s.spent.load(Ordering::Relaxed)).sum();
+            let cost = cost(steps);
             if !steps.is_empty() {
                 self.made += 1;
                 let own = cost as f32 / way.size.pixels().max(1) as f32;
@@ -631,7 +685,9 @@ impl Engine {
                     *speed = *speed * 0.7 + own * 0.3;
                 }
             }
-            store.kept.insert(leg.id, Kept { mark: leg.mark, size: way.size, source: leg.source, cost });
+            if let Some(source) = leg.source {
+                store.kept.insert(leg.id, Kept { mark: leg.mark, size: way.size, source, cost });
+            }
         }
     }
 
@@ -644,5 +700,46 @@ impl Engine {
         }
         let view: View = shown.source.view();
         Some(view.pixel((x * size.w as f32) as usize, (y * size.h as f32) as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graph::End;
+    use super::*;
+
+    #[test]
+    fn a_long_row_of_nodes_holds_only_what_it_needs() {
+        let mut graph = Graph::new();
+        let mut last = graph.add(Kind::Noise, 0.0, 0.0);
+        for i in 0..40 {
+            let next = graph.add([Kind::Glow, Kind::Blur, Kind::Sharpen][i % 3], 0.0, 0.0);
+            graph.connect(Tap { node: last, out: 0 }, End { node: next, slot: 0 }).unwrap();
+            last = next;
+        }
+        let (engine, size, tap) = (Engine::new(), Size::new(200, 160), Tap { node: last, out: 0 });
+        let wish = Wish { graph: &graph, tap, size, small: Size::new(0, 0), time: 0.0, limit: Duration::ZERO };
+        let order: Vec<usize> = graph.order().into_iter().filter(|i| graph.nodes[*i].kind != Kind::Output).collect();
+        let marks = marks(&graph, &HashMap::new(), &engine.assets, &order);
+        let mut way = engine.plan(&wish, &Store::default(), &order, &marks, size, 1);
+        let count = way.job.steps.len();
+        let images: Vec<_> = way.job.steps.iter().map(|s| Arc::downgrade(&s.to)).collect();
+        // Room for four results, each of one channel or of three.
+        let most = 4 * size.pixels() * 3 * 4;
+        let mut fullest = 0;
+        while !way.job.run(Some(Duration::from_micros(300))) {
+            way.release(most);
+            let there = images.iter().filter_map(|i| i.upgrade()).filter(|i| i.is_done()).count();
+            fullest = fullest.max(there);
+        }
+        way.release(most);
+        assert!(count > 100 && fullest < count / 2, "{fullest} of {count}");
+        let kept: usize = way.nodes.iter().filter_map(|l| l.source.as_ref()).map(|s| s.image.channels * size.pixels() * 4).sum();
+        assert!(kept > 0 && kept <= most);
+        // And it is the right picture.
+        let (own, fresh) = (way.result.unwrap(), whole(&graph, &engine.assets, tap, size, 0.0, |_| true).unwrap());
+        for (x, y) in [(0, 0), (77, 31), (199, 159)] {
+            assert_eq!(own.view().pixel(x, y), fresh.view().pixel(x, y));
+        }
     }
 }
