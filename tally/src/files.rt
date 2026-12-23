@@ -175,27 +175,33 @@ fn put(path: &Path, contents: &[u8]) -> io::Result<Option<Stamp>> {
         // Without the right to write, replacing it would go around that.
         drop(fs::OpenOptions::new().write(true).open(&own)?);
     }
-    // Written next to the old one first, so that a full disk can't take both.
+    match replace(&own, old.as_ref(), contents) {
+        // The file may be written, but its folder takes no new ones, or lets nobody replace those of others.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && old.is_some() => write_over(&own, contents),
+        done => done,
+    }
+}
+
+/// Writes a file next to the old one first, so that a full disk can't take both.
+fn replace(own: &Path, old: Option<&fs::Metadata>, contents: &[u8]) -> io::Result<Option<Stamp>> {
     let mut number = 0;
     let (part, mut file) = loop {
         let part = own.with_file_name(format!(".tally-{number}.part"));
         match File::create_new(&part) {
             Ok(file) => break (part, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
-            // The file may be written, but nothing may be added to its folder.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied && old.is_some() => return write_over(&own, contents),
             Err(e) => return Err(e),
         }
     };
     let mut fill = || -> io::Result<Option<Stamp>> {
         // Before there is anything in it that others may not read.
-        if let Some(old) = &old {
+        if let Some(old) = old {
             fs::set_permissions(&part, old.permissions())?;
         }
         file.write_all(contents)?;
         file.sync_all()?;
         let stamp = stamp_of(&file.metadata()?);
-        fs::rename(&part, &own)?;
+        fs::rename(&part, own)?;
         Ok(stamp)
     };
     let written = fill();

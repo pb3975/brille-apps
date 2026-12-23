@@ -49,6 +49,9 @@ use state::{After, State};
 fn convert(from: &str, to: &str) -> u8 {
     let result = files::open(from).and_then(|found| {
         let form = files::form_for(to, found.form.map(|form| (from, form)));
+        if form.is_none() && !files::has_ending(to) {
+            return Err(format!("{to} has to end in one of {}", files::ENDINGS.join(", ")));
+        }
         for what in found.missing {
             eprintln!("tally: {what} couldn't be opened");
         }
