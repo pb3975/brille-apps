@@ -1574,6 +1574,16 @@ fn a_row_dragged_to_nothing_leaves_the_sum() {
 }
 
 #[test]
+fn a_whole_column_says_that_it_cannot_be_merged() {
+    let mut app = sheet(TABLE);
+    key(&mut app, Key::Char(' '), CTRL);
+    let steps = app.state.doc.steps();
+    run(&mut app, Do::Merge);
+    assert!(app.state.note.is_some());
+    assert_eq!(app.state.doc.steps(), steps);
+}
+
+#[test]
 fn the_list_of_keys_can_be_read_in_a_narrow_window() {
     for width in [560.0, 690.0, 700.0, 1280.0] {
         let mut app = sheet("");

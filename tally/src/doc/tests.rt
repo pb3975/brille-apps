@@ -1019,3 +1019,16 @@ fn a_name_comes_to_another_workbook_as_its_result() {
     other.paste(&clip, Paste::All, false).unwrap();
     assert_eq!([other.src("A1"), other.src("B1"), other.src("C1")], ["100", "20", "=A1+1"]);
 }
+
+#[test]
+fn only_a_few_cells_can_be_merged() {
+    let mut own = doc(&[("A1", "1")]);
+    for (name, can) in [("A1", false), ("A:A", false), ("A:C", false), ("2:3", false), ("A1:B1", true)] {
+        own.selection = Selection::area(area(name));
+        assert_eq!(own.can_merge().is_ok(), can, "{name}");
+    }
+    // One cell is enough to take them apart.
+    own.toggle_merge();
+    own.select(at("A1"));
+    assert!(own.can_merge().is_ok());
+}

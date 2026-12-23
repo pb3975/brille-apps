@@ -751,6 +751,15 @@ impl Doc {
         self.selection.areas.iter().any(|a| self.now().merges.iter().any(|m| m.meets(*a)))
     }
 
+    /// Why the selected cells can't be merged, if they can't.
+    pub fn can_merge(&self) -> Result<(), String> {
+        let can = |area: &Area| !area.is_one() && !area.is_whole_columns() && !area.is_whole_rows();
+        if self.is_merged() || self.selection.areas.iter().any(can) {
+            return Ok(());
+        }
+        Err("Select several cells to merge, but not whole rows or columns.".to_string())
+    }
+
     /// Merges each selected area, or takes apart what is merged. Only the first cell keeps what it has.
     pub fn toggle_merge(&mut self) {
         let areas = self.selection.areas.clone();

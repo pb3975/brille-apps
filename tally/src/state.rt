@@ -1313,9 +1313,12 @@ impl State {
                 self.restyle("Wrapping", |s| s.wrap = is_on);
             }
             Do::Merge => {
-                self.doc.toggle_merge();
-                if self.doc.is_merged() {
-                    self.doc.restyle_last(|s| s.across = Across::Center);
+                let can = self.doc.can_merge();
+                if self.check(can).is_some() {
+                    self.doc.toggle_merge();
+                    if self.doc.is_merged() {
+                        self.doc.restyle_last(|s| s.across = Across::Center);
+                    }
                 }
             }
             Do::Pattern(pattern) => self.set_pattern(pattern),
