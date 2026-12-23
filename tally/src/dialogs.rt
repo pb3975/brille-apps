@@ -62,17 +62,20 @@ fn close(s: &mut State) {
     s.dialog = None;
 }
 
-/// Like the kit's dialog, as wide as it has to be.
+/// Like the kit's dialog, as wide as it has to be. In a window that is too low for it, the body scrolls.
 fn dialog(cx: &Cx, key: &str, title: &str, width: f32, body: El<State>, actions: Vec<El<State>>) -> El<State> {
     let t = cx.theme;
-    let panel = col().key(key).role("dialog").label(title).w((cx.width - 32.0).min(width)).p(20.0).gap(12.0)
+    let side = 20.0;
+    // The body's padding is inside of what scrolls, so that the rings around its controls aren't cut.
+    let panel = col().key(key).role("dialog").label(title).w((cx.width - 32.0).min(width)).max_h((cx.height - 24.0).max(120.0)).py(side)
         .radius(radius::DIALOG).fill(t.raised).border(1.0, t.border).shadow(16.0, 48.0, t.shadow)
         .enter(0.0, 12.0, motion::SNAPPY).modal().on_dismiss_tx(|s: &mut State, tx: &mut Tx| {
             close(s);
             tx.focus(SHEET_KEY);
         })
-        .child(text(title).font(ui::TITLE).wrap()).child(body)
-        .child(row().pt(6.0).gap(8.0).justify(brille::Justify::End).children(actions));
+        .child(text(title).font(ui::TITLE).wrap().px(side))
+        .child(col().key(&format!("{key}/body")).shrink().scroll().px(side).py(12.0).child(body))
+        .child(row().px(side).pt(6.0).gap(8.0).justify(brille::Justify::End).children(actions));
     row().key(&format!("{key}/scrim")).cover().center().fill(t.scrim).enter(0.0, 0.0, motion::QUICK).child(panel)
 }
 

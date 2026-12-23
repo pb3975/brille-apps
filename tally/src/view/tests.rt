@@ -1502,15 +1502,39 @@ fn every_field_has_a_name() {
 
 #[test]
 fn dialogs_fit_the_smallest_window() {
-    for what in [Do::Format, Do::Function, Do::Names, Do::SortForm, Do::Keys, Do::Size(false)] {
-        let mut app = sheet(TABLE);
-        app.resize(560.0, 400.0, 1.0);
-        let name = format!("{what:?}");
-        run(&mut app, what);
-        app.finish_motion();
-        let rect = app.rect("dialog/ok").unwrap_or_else(|| panic!("{name}: {}", app.tree()));
-        assert!(rect.y >= 0.0 && rect.bottom() <= 392.0, "{name}: {rect:?}");
+    // The last size is what a desktop may give that doesn't ask how small the window can be.
+    for (width, height) in [(560.0, 400.0), (400.0, 300.0)] {
+        for what in [Do::Format, Do::Function, Do::Names, Do::SortForm, Do::Keys, Do::Size(false), Do::AskCells(true)] {
+            let mut app = sheet(TABLE);
+            app.resize(width, height, 1.0);
+            let name = format!("{what:?}");
+            run(&mut app, what);
+            app.finish_motion();
+            let button = if matches!(what, Do::AskCells(_)) { "dialog/cancel" } else { "dialog/ok" };
+            let rect = app.rect(button).unwrap_or_else(|| panic!("{name}: {}", app.tree()));
+            assert!(rect.y >= 0.0 && rect.bottom() <= height - 8.0, "{name}: {rect:?}");
+        }
     }
+}
+
+#[test]
+fn many_columns_to_sort_by_leave_the_buttons_in_the_window() {
+    let mut app = sheet("a\tb\tc\td\te\tf\tg\th\n1\t2\t3\t4\t5\t6\t7\t8\n8\t7\t6\t5\t4\t3\t2\t1");
+    app.resize(560.0, 400.0, 1.0);
+    run(&mut app, Do::SortForm);
+    for _ in 0..7 {
+        go_to(&mut app, "sort/add");
+        keys(&mut app, &[Key::Enter]);
+    }
+    app.finish_motion();
+    assert!(app.rect("sort/7").is_some());
+    // What has the focus is scrolled to, and the buttons stay below.
+    go_to(&mut app, "sort/header");
+    app.finish_motion();
+    let (last, ok) = (app.rect("sort/header").unwrap(), app.rect("dialog/ok").unwrap());
+    assert!(last.bottom() < ok.y && ok.bottom() < 392.0, "{last:?} {ok:?}");
+    assert!(app.click("dialog/ok"));
+    assert!(app.state.dialog.is_none());
 }
 
 #[test]
