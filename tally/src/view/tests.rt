@@ -1576,6 +1576,38 @@ fn long_sums_leave_the_zoom_in_the_window() {
 }
 
 #[test]
+fn the_last_line_of_a_long_menu_can_be_reached_in_a_low_window() {
+    let fits = |app: &mut App, line: &str, list: &str| {
+        let (line, list) = (app.rect(line).unwrap(), app.rect(list).unwrap());
+        list.y >= 0.0 && line.y >= list.y && line.bottom() <= list.bottom()
+    };
+    for (width, height) in [(560.0, 400.0), (400.0, 300.0)] {
+        let mut app = sheet(TABLE);
+        app.resize(width, height, 1.0);
+        let edit = menus(&app.state).iter().position(|m| m.0 == "Edit").unwrap();
+        let (list, last) = (format!("menu/{edit}/list"), format!("menu/{edit}/{}", menus(&app.state)[edit].1.len() - 1));
+        // With the wheel and a click.
+        assert!(app.click(&format!("menu/{edit}")));
+        app.finish_motion();
+        assert!(!fits(&mut app, &last, &list));
+        let (x, y) = app.find(&list).unwrap();
+        app.pointer_move(x, y);
+        app.wheel(900.0);
+        app.finish_motion();
+        assert!(fits(&mut app, &last, &list) && app.click(&last));
+        assert!(app.state.in_name_box);
+        keys(&mut app, &[Key::Escape]);
+        // With keys.
+        assert!(app.click(&format!("menu/{edit}")));
+        app.finish_motion();
+        keys(&mut app, &[Key::Up]);
+        app.finish_motion();
+        assert_eq!(key_of(&mut app), last);
+        assert!(fits(&mut app, &last, &list));
+    }
+}
+
+#[test]
 fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
     let mut app = sheet(TABLE);
     run(&mut app, Do::Find);
