@@ -74,6 +74,24 @@ fn selected(app: &App) -> String {
     names.join(" ")
 }
 
+/// A change without a step could not be taken back, and would be lost with the next one that is.
+#[test]
+fn what_could_not_be_done_leaves_the_sizes_alone() {
+    let mut app = sheet("1234567890123\n5");
+    let cols = app.state.doc.now().cols.clone();
+    // There is nothing above it.
+    key(&mut app, Key::Char('d'), CTRL);
+    app.state.doc.selection = Selection::area(Area::read("4:5").unwrap());
+    app.state.restyle("", |s| s.size = 60);
+    app.state.doc.enter(at("B3"), "=SEQUENCE(3)", &[]).unwrap();
+    app.state.doc.selection = Selection::area(Area::read("C4:D5").unwrap());
+    app.state.doc.toggle_merge();
+    let (steps, rows) = (app.state.doc.steps(), app.state.doc.now().rows.clone());
+    app.state.paste("1\n2", &mut Tx::new());
+    assert!(app.state.note.is_some());
+    assert!(app.state.doc.steps() == steps && app.state.doc.now().rows == rows && app.state.doc.now().cols == cols);
+}
+
 /// Opens a menu with the pointer, and clicks a line of it.
 fn choose(app: &mut App, name: &str, line: &str) {
     let menus = menus(&app.state);

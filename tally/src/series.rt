@@ -204,6 +204,10 @@ impl Doc {
             return Err(TOO_MANY.to_string());
         }
         let mut covered = self.now().covered(to);
+        // All others may be parts of one merged cell. Then there is nothing to fill, and no step to take back.
+        if cells(to).all(|at| from.has(at) || covered.has(at)) {
+            return Ok(());
+        }
         self.begin("Filling cells");
         let id = self.id();
         let is_down = from.left == to.left && from.right == to.right;

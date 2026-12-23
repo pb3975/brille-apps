@@ -623,10 +623,10 @@ impl State {
             }
             Drag::Fill { from, to } if from != to => {
                 let rows = self.rows_that_fit(&[to]);
+                let steps = self.doc.steps();
                 let result = self.doc.fill(from, to, false, p.mods.ctrl);
                 self.check(result);
-                self.fit_again(rows);
-                self.widen_chosen();
+                self.make_room(steps, rows);
             }
             Drag::Move { from, to, .. } if from.first() != to => {
                 let id = self.doc.id();

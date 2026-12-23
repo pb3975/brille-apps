@@ -626,8 +626,17 @@ impl State {
         }
     }
 
-    /// Does so for what was put in the selected cells, if their columns have the usual width.
-    pub fn widen_chosen(&mut self) {
+    /// Gives these rows and the selected columns the room that they need after a change. `steps` is how many there were
+    /// before it. If there is none since, because it couldn't be done, nothing would take the new sizes back.
+    pub fn make_room(&mut self, steps: usize, rows: Vec<u32>) {
+        if self.doc.steps() > steps {
+            self.fit_again(rows);
+            self.widen_chosen();
+        }
+    }
+
+    /// Makes columns wider for what was put in the selected cells, if they have the usual width.
+    fn widen_chosen(&mut self) {
         let areas = self.doc.selection.areas.clone();
         let mut cols = self.cols_that_fit(&areas);
         cols.retain(|c| !self.doc.now().cols.has_own_size(*c));
@@ -896,6 +905,7 @@ impl State {
         let areas = self.doc.selection.areas.clone();
         let rows = self.rows_that_fit(&areas);
         let is_moved = clip.as_ref().is_some_and(|c| c.is_moved(&self.doc));
+        let steps = self.doc.steps();
         let result = match &clip {
             Some(clip) => self.doc.paste(clip, what, turned),
             None => self.doc.paste_text(&text),
@@ -906,8 +916,7 @@ impl State {
             self.cells_moved();
         }
         self.after_sheet_change(from);
-        self.fit_again(rows);
-        self.widen_chosen();
+        self.make_room(steps, rows);
         tx.focus(SHEET_KEY);
     }
 
@@ -1164,9 +1173,10 @@ impl State {
                 tx.paste();
             }
             Do::Fill(is_down) => {
+                let steps = self.doc.steps();
                 let result = self.doc.fill_from_first(is_down);
                 self.check(result);
-                self.widen_chosen();
+                self.make_room(steps, Vec::new());
             }
             Do::Clear => match self.chart {
                 Some(_) => self.delete_chart(),
@@ -1271,14 +1281,16 @@ impl State {
                 let pattern = if what == Do::Today { "yyyy-mm-dd" } else { "h:mm" };
                 let text = crate::format::Format::read(pattern).number(value, 40).text;
                 let at = self.doc.cursor();
+                let steps = self.doc.steps();
                 let result = self.doc.enter(at, &text, &[]).map_err(|p| p.what);
                 self.check(result);
-                self.widen_chosen();
+                self.make_room(steps, Vec::new());
             }
             Do::Names => self.open_names(),
             Do::Sum(name) => {
+                let steps = self.doc.steps();
                 self.add_up(name);
-                self.widen_chosen();
+                self.make_room(steps, Vec::new());
             }
             Do::Format => self.open_format(),
             Do::Bold => {

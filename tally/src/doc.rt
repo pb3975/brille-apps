@@ -356,6 +356,10 @@ impl Doc {
         let Some(sheet) = self.book.by_id(id) else {
             return;
         };
+        // Whole columns may be emptied or filled with nothing, and very many formulas may read them.
+        if formula.is_none() && value.is_empty() && sheet.cell(at).map_or(true, |c| c.is_blank()) {
+            return;
+        }
         let had_formula = sheet.formula(at).is_some();
         if let Some(source) = sheet.source(at) {
             self.engine.touch(Place::new(id, source));
