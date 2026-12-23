@@ -828,6 +828,9 @@ const SUGAR_BONDS: [BaseBond; 11] = [
 ];
 /// How far the middle of a base pair lies from the helix axis, toward the minor groove.
 const BASE_PAIR_SHIFT: f32 = -0.821;
+/// How far each base moves toward its partner. The standard frames put them a little too far apart: this gives hydrogen
+/// bonds of 2.8 to 3.0 A, and the bond to the sugar its usual length.
+const BASE_PAIR_CLOSER: f32 = 0.03;
 
 /// Validates and builds an all-heavy-atom canonical B-DNA duplex from a sequence of A, T, G, C.
 pub fn build_dna(seq_input: &str) -> Result<Molecule, String> {
@@ -908,8 +911,8 @@ fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], 
         let mut placed: Vec<(&str, usize)> = Vec::with_capacity(21);
         let (base_atoms, base_bonds) = base_atoms(base);
         for &(name, z, x, y) in base_atoms {
-            // Only the bases are moved off the axis, by the pair's shift toward the minor groove.
-            let pos = to_world(Vec3::new(x + BASE_PAIR_SHIFT, y, 0.0));
+            // Only the bases are moved: off the axis, toward the minor groove, and toward each other.
+            let pos = to_world(Vec3::new(x + BASE_PAIR_SHIFT, y - BASE_PAIR_CLOSER, 0.0));
             placed.push((name, add_bio_atom(atoms, z, pos, name, res, res_seq, chain, SecStruct::Nucleic)));
         }
         for &(name, z, x, y, zl) in SUGAR.iter() {

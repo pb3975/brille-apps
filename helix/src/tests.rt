@@ -435,9 +435,13 @@ fn the_dna_duplex_is_b_form() {
         };
         for &(a, b) in pairs {
             let d = at('A', i, a).dist(at('B', 13 - i, b));
-            assert!(d > 2.7 && d < 3.1, "{base}{i} {a}-{b} is {d:.2} A");
+            assert!(d > 2.8 && d < 3.0, "{base}{i} {a}-{b} is {d:.3} A");
             bonds += 1;
         }
+        // The bond from the base to its sugar.
+        let n = if base == "DG" || base == "DA" { "N9" } else { "N1" };
+        let d = at('A', i, "C1'").dist(at('A', i, n));
+        assert!(d > 1.44 && d < 1.50, "{base}{i} C1'-{n} is {d:.3} A");
     }
     assert_eq!(bonds, 8 * 3 + 4 * 2);
 
