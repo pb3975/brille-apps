@@ -6,7 +6,7 @@ use crate::state::{After, State};
 use brille::Tx;
 use brille_kit::{FilePicker, Tone};
 
-/// How many things a note about a file names.
+/// How many things are named at once. The first few say enough about what kind of file it is.
 const MOST_NAMED: usize = 8;
 
 /// What is known about the file that the workbook is from.
@@ -16,8 +16,9 @@ pub struct Source {
     form: Option<Form>,
     /// What it was like when it was last opened or saved here.
     stamp: Option<Stamp>,
-    /// Cells of it that couldn't be opened.
+    /// Parts of it that couldn't be opened, and those that Tally doesn't know.
     missing: Vec<&'static str>,
+    lost: Vec<&'static str>,
     /// What it has no place for, and may lose.
     agreed: Vec<&'static str>,
 }
@@ -40,6 +41,9 @@ impl Doubts {
 
 /// Things in a sentence, as in `this, that and more`.
 fn listed(things: &[&str]) -> String {
+    if things.len() > MOST_NAMED + 1 {
+        return format!("{} and {} more things", things[..MOST_NAMED].join(", "), things.len() - MOST_NAMED);
+    }
     match things {
         [] => String::new(),
         [one] => one.to_string(),
@@ -58,11 +62,7 @@ impl State {
             words.push(format!("Only a part of this file could be opened, without {}.", listed(&found.missing)));
         }
         if !found.lost.is_empty() {
-            // The first few say enough about what kind of file it is.
-            let more = found.lost.len().saturating_sub(MOST_NAMED);
-            let named = if more > 1 { &found.lost[..MOST_NAMED] } else { &found.lost[..] };
-            let rest = if more > 1 { format!(" and {more} more things") } else { String::new() };
-            words.push(format!("Tally can't keep some of this file: {}{rest}.", named.join(", ")));
+            words.push(format!("Tally can't keep some of this file: {}.", listed(&found.lost)));
         }
         if found.has_unknown {
             words.push("Some of its formulas can't be computed here.".to_string());
@@ -70,7 +70,7 @@ impl State {
         if !words.is_empty() {
             self.say(Tone::Warning, &words.join(" "));
         }
-        self.source = Source { form: found.form, stamp: found.stamp, missing: found.missing, agreed: Vec::new() };
+        self.source = Source { form: found.form, stamp: found.stamp, missing: found.missing, lost: found.lost, agreed: Vec::new() };
     }
 
     fn form_for(&self, path: &str) -> Option<Form> {
@@ -89,6 +89,9 @@ impl State {
             }
             if !self.source.missing.is_empty() {
                 reasons.push(format!("Only a part of this file could be opened. It would lose {}.", listed(&self.source.missing)));
+            }
+            if !self.source.lost.is_empty() {
+                reasons.push(format!("Tally can't keep all of this file. It would lose {}.", listed(&self.source.lost)));
             }
         }
         let mut lost = files::no_place_for(&self.doc, is_text);
@@ -111,7 +114,7 @@ impl State {
             return;
         };
         let agreed = files::no_place_for(&self.doc, form.is_some());
-        self.source = Source { form, stamp, missing: Vec::new(), agreed };
+        self.source = Source { form, stamp, missing: Vec::new(), lost: Vec::new(), agreed };
         self.path = Some(path.to_string());
         self.doc.set_saved();
         tx.title(&format!("{} - Tally", self.name()));

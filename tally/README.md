@@ -14,7 +14,7 @@ build/o3/tally "My budget.xlsx"
 - **Cells** have number formats and your own patterns, bold and italic, sizes, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
 - **Data** can be sorted by several columns, filtered by a list of values, and found and replaced. The fill handle goes on with numbers, dates, days and months.
 - **Charts** are columns, bars, lines, areas, pies and points. They sit on the sheet and follow its cells.
-- **Files** are `.xlsx`, `.csv` and `.tsv`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it. `tally --convert FROM TO` makes one of another without a window.
+- **Files** are `.xlsx`, `.xlsm`, `.csv`, `.tsv` and `.txt`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it, and asks before it saves over it. Only small things go without a word: the zoom, split panes, the paper and its margins, and who made the file. Text files keep every digit, their separator and their letters, and formulas go into them as the results that show. `tally --convert FROM TO` makes one file of another without a window.
 
 Everything can be undone, up to 200 steps, or fewer if they are very large.
 

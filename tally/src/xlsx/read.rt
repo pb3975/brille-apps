@@ -289,6 +289,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
             reader.lose(flaw);
         }
     }
+    reader.lost.sort_by_key(|what| MINOR.contains(what));
     Ok(Opened {
         book: reader.book,
         styles: reader.styles,
@@ -300,6 +301,12 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         has_unknown: reader.has_unknown,
     })
 }
+
+/// What goes last when all that is lost is said, as it is the least that somebody would miss.
+const MINOR: [&str; 7] = [
+    "print settings", "properties of the file", "hidden zeros and headings", "settings for computing", "looks of single words in cells",
+    "signs for how words sound", "fonts",
+];
 
 /// Whether a formula has brackets outside its texts, as names of tables and of other files do. Without the table or the
 /// link, Excel calls a file with such a formula damaged.

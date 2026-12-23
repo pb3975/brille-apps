@@ -596,8 +596,7 @@ fn unsaved_work_is_asked_about() {
 
 #[test]
 fn a_file_is_saved_and_opened() {
-    let folder = std::env::temp_dir().join(format!("tally-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder("book");
     let path = folder.join("a book.xlsx").to_string_lossy().to_string();
     let mut app = sheet(TABLE);
     click(&mut app, "B2");
@@ -617,6 +616,100 @@ fn a_file_is_saved_and_opened() {
     other.state.open_path(&folder.join("bad.xlsx").to_string_lossy());
     assert!(other.state.note.is_some());
     assert_eq!(source(&other, "A3"), "Cocoa");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A folder for the files of one test.
+fn folder(name: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("tally-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn open(path: &std::path::Path) -> App {
+    let mut app = sheet("");
+    app.state.open_path(&path.to_string_lossy());
+    app.touch();
+    app.render();
+    app
+}
+
+#[test]
+fn a_text_file_that_would_lose_something_asks() {
+    let folder = folder("text");
+    let path = folder.join("a.csv");
+    std::fs::write(&path, "Tea;007\r\n").unwrap();
+    let mut app = open(&path);
+    click(&mut app, "C1");
+    write(&mut app, "5");
+    keys(&mut app, &[Key::Enter]);
+    // What is only text is saved as it was.
+    key(&mut app, Key::Char('s'), CTRL);
+    assert_eq!((std::fs::read(&path).unwrap(), app.state.doubts.is_none()), (b"Tea;007;5\r\n".to_vec(), true));
+    write(&mut app, "=C1*2");
+    keys(&mut app, &[Key::Enter]);
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.as_ref().is_some_and(|d| d.reasons == ["A text file only has the values of one sheet. It would lose the formulas."]));
+    assert_eq!(std::fs::read(&path).unwrap(), b"Tea;007;5\r\n");
+    keys(&mut app, &[Key::Escape]);
+    assert!(app.state.doubts.is_none() && app.state.doc.is_unsaved());
+    // It is asked on the way out too, and goes on after the answer.
+    assert!(!app.may_close(|s, tx| s.leave(After::Quit, tx)));
+    app.render();
+    assert!(app.click("unsaved/save"));
+    app.render();
+    assert!(!app.quits() && app.click("doubt/save"));
+    assert!(app.quits());
+    assert_eq!(std::fs::read(&path).unwrap(), b"Tea;007;5\r\n;;10\r\n");
+    // Once is enough, as long as nothing else would be lost.
+    write(&mut app, "=C1*3");
+    keys(&mut app, &[Key::Enter]);
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.is_none() && !app.state.doc.is_unsaved());
+    key(&mut app, Key::Char('b'), CTRL);
+    key(&mut app, Key::Char('s'), CTRL);
+    // A workbook next to it keeps everything.
+    assert!(app.click("doubt/other"));
+    app.render();
+    assert!(app.state.picker.is_some() && app.state.doubts.is_none());
+    app.state.picker = None;
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_file_that_changed_in_the_meantime_asks() {
+    let folder = folder("changed");
+    let path = folder.join("a.csv");
+    std::fs::write(&path, "1\n").unwrap();
+    let mut app = open(&path);
+    write(&mut app, "2");
+    keys(&mut app, &[Key::Enter]);
+    std::fs::write(&path, "1\nfrom somebody else\n").unwrap();
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.as_ref().is_some_and(|d| d.reasons[0].starts_with("Another program has changed this file")));
+    assert!(app.click("doubt/save"));
+    app.render();
+    assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
+    // What was saved here isn't a change by somebody else.
+    write(&mut app, "3");
+    keys(&mut app, &[Key::Enter]);
+    key(&mut app, Key::Char('s'), CTRL);
+    assert_eq!((app.state.doubts.is_none(), std::fs::read(&path).unwrap()), (true, b"2\n3\n".to_vec()));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn what_couldnt_be_opened_isnt_overwritten_without_asking() {
+    let folder = folder("part");
+    let path = folder.join("a.csv");
+    let old = format!("1{}2\n", ",".repeat(20_000));
+    std::fs::write(&path, &old).unwrap();
+    let mut app = open(&path);
+    assert!(app.state.note.as_ref().is_some_and(|n| n.1 == "Only a part of this file could be opened, without the columns after column XFD."));
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.is_some());
+    app.click("doubt/cancel");
+    assert!(app.state.doubts.is_none() && std::fs::read(&path).unwrap() == old.as_bytes());
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

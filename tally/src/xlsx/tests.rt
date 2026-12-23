@@ -323,7 +323,7 @@ fn looks_that_there_is_no_place_for_are_said_if_they_are_used() {
         <cellXfs><xf/><xf fontId='1'/><xf fillId='1' borderId='1' numFmtId='30'><alignment textRotation='45' shrinkToFit='1' horizontal='fill'/></xf></cellXfs></styleSheet>";
     let open = |look: &str| with_parts(&[("xl/styles.xml", styles), ("xl/s.xml", &format!("<worksheet><sheetData><row><c s='{look}'><v>1</v></c></row></sheetData></worksheet>"))]).unwrap();
     assert_eq!(flaws(&open("0")).0.len(), 0);
-    assert_eq!(open("1").lost, vec!["fonts", "raised and lowered text", "double underlines"]);
+    assert_eq!(open("1").lost, vec!["raised and lowered text", "double underlines", "fonts"]);
     assert_eq!(open("2").lost, vec!["patterns and gradients", "some kinds of lines around cells", "diagonal lines", "some number formats", "some alignments", "turned text", "text that shrinks to fit"]);
     // The usual font has a name that stays.
     assert!(part(&open("0").doc(), "xl/styles.xml").contains("<name val=\"Aptos\"/>"));

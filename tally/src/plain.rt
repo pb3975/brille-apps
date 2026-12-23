@@ -13,6 +13,7 @@ use crate::input;
 use crate::sheet::{Book, Cell, LONGEST_NAME, SPILLED, Sheet, shortened};
 use crate::style::Styles;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// More digits than these don't fit in a number.
 const DIGITS: usize = 15;
@@ -23,6 +24,26 @@ const MOST_FILLED: u64 = 100_000_000;
 /// Half of a thousandth of a second, as a part of a day. Times are written no more exactly than that.
 const INSTANT: f64 = 0.0005 / 86_400.0;
 
+/// Patterns that were taken apart before, since most cells of a column have the same.
+#[derive(Default)]
+struct Known(HashMap<String, Rc<Format>>);
+
+impl Known {
+    fn format(&mut self, pattern: &str) -> Rc<Format> {
+        if let Some(format) = self.0.get(pattern) {
+            return format.clone();
+        }
+        let format = Rc::new(Format::read(pattern));
+        self.0.insert(pattern.to_string(), format.clone());
+        format
+    }
+
+    /// What a pattern makes of a number.
+    fn show(&mut self, pattern: &str, n: f64) -> String {
+        self.format(pattern).number(n, 40).text
+    }
+}
+
 /// A workbook with the cells of a text file, and what there was no room for. What looks like a formula stays text, since
 /// anyone can have made the file.
 pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
@@ -31,6 +52,7 @@ pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
     let mut styles = Styles::new();
     let mut widths: Vec<u32> = Vec::new();
     let mut lost = Vec::new();
+    let mut known = Known::default();
     let sheet = book.sheet(0);
     if let Some(name) = sheet_name(name) {
         sheet.name = name;
@@ -46,7 +68,7 @@ pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
             if row < 1000 {
                 widths[col] = widths[col].max(text.chars().count().min(60) as u32);
             }
-            let (value, pattern) = typed(text);
+            let (value, pattern) = typed(text, &mut known);
             let at = At::new(row as u32, col as u32);
             sheet.change(at, |cell| cell.value = value);
             if let Some(pattern) = pattern {
@@ -88,7 +110,7 @@ fn fit(cols: &mut Axis, col: u32, characters: u32) {
 // ---- Which text is what
 
 /// The value of a cell's text, and the pattern that shows it as it was written.
-fn typed(text: &str) -> (Value, Option<String>) {
+fn typed(text: &str, known: &mut Known) -> (Value, Option<String>) {
     // An apostrophe is a sign for "text" only when it is typed.
     if text.starts_with('\'') || is_code(text) {
         return (Value::text(text), None);
@@ -104,13 +126,13 @@ fn typed(text: &str) -> (Value, Option<String>) {
         None if clean.ends_with('0') && clean.contains('.') => "0",
         None => return (typed.value, None),
     };
-    if Format::read(usual).is_date() {
-        return match pattern_of_date(clean, usual, n) {
+    if known.format(usual).is_date() {
+        return match pattern_of_date(clean, usual, n, known) {
             Some(pattern) => (typed.value, Some(pattern)),
             None => (Value::text(text), None),
         };
     }
-    let comes_back = |pattern: &String| input::to_number(&Format::read(pattern).number(n, 40).text) == Some(n);
+    let comes_back = |pattern: &String| input::to_number(&known.show(pattern, n)) == Some(n);
     let pattern = if usual.contains('/') {
         ["# ?/?", "# ?/??", "# ?/???"].iter().map(|p| p.to_string()).find(comes_back)
     } else {
@@ -150,13 +172,13 @@ fn with_places(usual: &str, text: &str) -> String {
 
 /// The pattern that shows a day or a time exactly as the text has it. `None` if none does, or if the text doesn't say the
 /// year, as `3-4` and `Dec 5` don't.
-fn pattern_of_date(text: &str, usual: &str, n: f64) -> Option<String> {
+fn pattern_of_date(text: &str, usual: &str, n: f64, known: &mut Known) -> Option<String> {
     let has_long_number = text.split(|c: char| !c.is_ascii_digit()).any(|part| part.len() == 4);
     if usual == "d-mmm" || (usual == "mmm-yy" && !(has_long_number && text.contains(|c: char| c.is_alphabetic()))) {
         return None;
     }
-    let shows = |pattern: &String| Format::read(pattern).number(n, 40).text.eq_ignore_ascii_case(text);
-    Some(usual.to_string()).filter(shows).or_else(|| pattern_like(text).filter(shows))
+    let mut shows = |pattern: &String| known.show(pattern, n).eq_ignore_ascii_case(text);
+    Some(usual.to_string()).filter(&mut shows).or_else(|| pattern_like(text).filter(&mut shows))
 }
 
 /// Takes a day or a time apart for its pattern, as in `dd mmm yyyy` for `05 Mar 2026`. Whether that is right has to be
@@ -224,6 +246,7 @@ fn pattern_like(text: &str) -> Option<String> {
 /// A sheet as text, in the form that a file has.
 pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
     let right = sheet.used().filter(|u| u.right as u64 * (u.bottom as u64 + 1) <= MOST_FILLED).map_or(0, |u| u.right);
+    let mut known = Known::default();
     let mut dates_known: HashMap<u32, bool> = HashMap::new();
     let mut put = |quotes_more: bool| {
         let mut out = String::new();
@@ -245,7 +268,7 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
                     out.push(form.between);
                     col += 1;
                 }
-                out.push_str(&csv::quoted(&written(doc, cell, &mut dates_known), form.between, quotes_more));
+                out.push_str(&csv::quoted(&written(doc, cell, &mut dates_known, &mut known), form.between, quotes_more));
             }
             while col < right {
                 out.push(form.between);
@@ -265,7 +288,7 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
 }
 
 /// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
-fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>) -> String {
+fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>, known: &mut Known) -> String {
     let style = doc.styles.get(cell.style);
     let format = doc.styles.format_of(style);
     let shown = format.value(&cell.value, 40);
@@ -280,8 +303,8 @@ fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>) -> Stri
         return if (is_typed && text.parse::<f64>() != Ok(n)) || has_many_digits(&text) { exact(n) } else { text };
     }
     if format.is_date() {
-        let is_known = *dates_known.entry(style.format).or_insert_with(|| is_read_again(format));
-        let is_same = |text: &str| matches!(typed(text).0, Value::Number(m) if (m - n).abs() < INSTANT);
+        let is_known = *dates_known.entry(style.format).or_insert_with(|| is_read_again(format, known));
+        let mut is_same = |text: &str| matches!(typed(text, known).0, Value::Number(m) if (m - n).abs() < INSTANT);
         if is_known && !shown.is_too_long && (!is_typed || is_same(&shown.text)) {
             return shown.text;
         }
@@ -294,11 +317,11 @@ fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>) -> Stri
 }
 
 /// Whether what a pattern shows is read again as the same day or time. Not so for `dd/mm/yyyy`, `mmm yy` and `mm:ss`.
-fn is_read_again(format: &Format) -> bool {
+fn is_read_again(format: &Format, known: &mut Known) -> bool {
     // It has a day after the 12th, a year that two digits are enough for, and a minute that can't be an hour.
     let day = if format.is_day() { dates::serial(1999, 10, 23).unwrap_or(0.0) } else { 0.0 };
     let probe = day + (5.0 * 60.0 + 37.0) / 1440.0;
-    match typed(&format.number(probe, 40).text).0 {
+    match typed(&format.number(probe, 40).text, known).0 {
         Value::Number(n) if format.is_day() => n.floor() == day || dates::date(n) == (1999, 10, 1),
         Value::Number(n) => (n - probe).abs() < INSTANT,
         _ => false,
@@ -354,7 +377,7 @@ mod tests {
     }
 
     fn value(text: &str) -> Value {
-        typed(text).0
+        typed(text, &mut Known::default()).0
     }
 
     #[test]

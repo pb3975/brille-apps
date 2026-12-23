@@ -20,7 +20,7 @@ use brille::tok::{motion, radius, type_ as ui};
 use brille::{
     Act, Align, Color, Cx, El, Font, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text,
 };
-use brille_kit::{Icon, button, icon, icon_button, quiet, slider, toast};
+use brille_kit::{Icon, Tone, button, icon, icon_button, quiet, slider};
 use office::ui::{Item, context_menu, letter_tool, menu_bar, status_bar, swatches, tool, tool_bar, tool_gap};
 use std::rc::Rc;
 
@@ -53,25 +53,23 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
         .maybe(typing_help(s, cx))
         .maybe(popup(s, cx))
         .maybe(s.context.map(|at| context(s, cx, at)))
-        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, &in_lines(cx, note), None)))
+        .maybe(s.note.as_ref().map(|(tone, words)| note(cx, *tone, words)))
         .maybe(dialogs::dialog_of(s, cx))
 }
 
-/// A note is one line, unless there is too much to say.
-fn in_lines(cx: &Cx, note: &str) -> String {
+/// Says briefly that something happened. It looks like the kit's own, but has room for more than a line.
+fn note(cx: &Cx, tone: Tone, words: &str) -> El<State> {
+    let t = cx.theme;
     let room = (cx.width - 96.0).min(640.0);
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    for word in note.split(' ') {
-        let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if line.is_empty() || cx.text_width(ui::LABEL, &longer) <= room {
-            line = longer;
-        } else {
-            lines.push(std::mem::replace(&mut line, word.to_string()));
-        }
+    let mut inner = text(words).font(ui::LABEL);
+    if cx.text_width(ui::LABEL, words) > room {
+        inner = inner.wrap().w(room);
     }
-    lines.push(line);
-    lines.join("\n")
+    let body = row().key("note").role("status").label(words).items_center().gap(10.0).px(14.0).py(11.0).min_h(42.0)
+        .radius(radius::CARD).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow).enter(0.0, 16.0, motion::SNAPPY)
+        .child(el().size(8.0, 8.0).radius(radius::FULL).fill(tone.color(&t)))
+        .child(inner);
+    row().inset(Some(0.0), None, Some(0.0), Some(20.0)).justify(brille::Justify::Center).child(body)
 }
 
 fn sheet(s: &State, cx: &Cx) -> El<State> {
