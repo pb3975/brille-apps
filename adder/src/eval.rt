@@ -1,0 +1,362 @@
+//! Works out what a tree is worth, exactly where it can, or in floats where it has to be quick.
+
+use super::expr::{Entry, Node, Op, Problem, Reading, constant, read, rebase};
+use super::func::Func;
+use super::value::Value;
+use std::collections::BTreeMap;
+
+/// The numbers of a processor, for when a calculation should go as it does there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Word {
+    /// 8, 16, 32 or 64.
+    pub bits: u32,
+    pub is_signed: bool,
+}
+
+impl Word {
+    /// What is left of a number when only the lowest bits are kept.
+    pub fn wrap(&self, value: i128) -> i128 {
+        let low = value & ((1i128 << self.bits) - 1);
+        if self.is_signed && low >> (self.bits - 1) != 0 { low - (1i128 << self.bits) } else { low }
+    }
+
+    /// The bits of a number.
+    pub fn pattern(&self, value: i128) -> u64 {
+        (value & ((1i128 << self.bits) - 1)) as u64
+    }
+}
+
+/// What the value of an expression depends on, besides its text.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Setting {
+    pub names: BTreeMap<String, Value>,
+    pub is_degrees: bool,
+    pub word: Option<Word>,
+    /// In which digits are read.
+    pub base: u32,
+}
+
+impl Setting {
+    pub fn new() -> Setting {
+        Setting { names: BTreeMap::new(), is_degrees: true, word: None, base: 10 }
+    }
+
+    fn read(&self, text: &str, free: Option<&str>) -> Result<Entry, Problem> {
+        read(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) || Some(name) == free })
+    }
+
+    /// Reads digits in another base from now on, and gives the text as it is written then.
+    pub fn rebase(&mut self, text: &str, base: u32) -> String {
+        let text = rebase(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) }, base);
+        self.base = base;
+        text
+    }
+
+    /// The value of what was typed, and the name to keep it under if it has one.
+    pub fn work_out(&self, text: &str) -> Result<(Option<String>, Value), Problem> {
+        let entry = self.read(text, None)?;
+        let value = self.value(&entry.node).map_err(|why| Problem { text: why, at: text.len(), is_unfinished: false })?;
+        Ok((entry.name, value))
+    }
+
+    /// The same as a function of `x`, for a graph.
+    pub fn compile(&self, text: &str) -> Result<Program, Problem> {
+        let entry = self.read(text, Some("x"))?;
+        let mut program = Program { steps: Vec::new(), is_degrees: self.is_degrees };
+        self.steps(&entry.node, &mut program.steps).map_err(|why| Problem { text: why, at: 0, is_unfinished: false })?;
+        Ok(program)
+    }
+
+    fn named(&self, name: &str) -> Result<Value, String> {
+        if let Some(value) = self.names.get(name) {
+            return Ok(value.clone());
+        }
+        match constant(name) {
+            Some(value) => Ok(Value::Real(value)),
+            None if name == "ans" => Err("There is no answer yet".to_string()),
+            None => Err(format!("“{name}” has no value")),
+        }
+    }
+
+    fn value(&self, node: &Node) -> Result<Value, String> {
+        let value = match node {
+            Node::Number(value) => value.clone(),
+            Node::Name(name) => self.named(name)?,
+            Node::Minus(inner) => self.value(inner)?.negated(),
+            Node::Not(inner) => Value::whole(!bits(&self.value(inner)?)?),
+            Node::Factorial(inner) => self.value(inner)?.factorial()?,
+            Node::Percent(inner) => self.value(inner)?.over(&Value::whole(100))?,
+            Node::Pair(op, left, right) => {
+                let a = self.value(left)?;
+                // 200 + 10% is 220 on every calculator.
+                let b = match (op, &**right) {
+                    (Op::Plus | Op::Minus, Node::Percent(share)) => a.times(&self.value(share)?.over(&Value::whole(100))?)?,
+                    _ => self.value(right)?,
+                };
+                self.pair(*op, &a, &b)?
+            }
+            Node::Call(func, given) => {
+                let mut values = Vec::with_capacity(given.len());
+                for node in given {
+                    values.push(self.value(node)?);
+                }
+                func.value(&values, self.is_degrees)?
+            }
+        };
+        let Some(word) = self.word else {
+            return Ok(value);
+        };
+        // A processor keeps the lowest bits of a whole number, and drops what is behind the point.
+        let whole = if value.is_negative() { value.negated().floor()?.negated() } else { value.floor()? };
+        let whole = match &whole {
+            Value::Real(x) if x.abs() < 1e37 => *x as i128,
+            Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
+            Value::Exact(r) => {
+                // The lowest 128 bits of a long one.
+                let low = r.top.divide(&super::whole::Whole::from(1 << 100)).1.to_u128().unwrap_or(0) as i128;
+                if r.is_negative { -low } else { low }
+            }
+        };
+        Ok(Value::whole(word.wrap(whole)))
+    }
+
+    fn pair(&self, op: Op, a: &Value, b: &Value) -> Result<Value, String> {
+        match op {
+            Op::Plus => a.plus(b),
+            Op::Minus => a.minus(b),
+            Op::Times => a.times(b),
+            Op::Over => a.over(b),
+            Op::Modulo => a.modulo(b),
+            Op::Power => a.power(b),
+            Op::And => Ok(Value::whole(bits(a)? & bits(b)?)),
+            Op::Or => Ok(Value::whole(bits(a)? | bits(b)?)),
+            Op::Xor => Ok(Value::whole(bits(a)? ^ bits(b)?)),
+            Op::Left | Op::Right => {
+                let by = b.to_i128().filter(|by| *by >= 0).ok_or("A shift needs a whole number from 0 up")?;
+                let two = Value::whole(2).power(&Value::whole(by.min(4096)))?;
+                if op == Op::Left { a.times(&two) } else { a.over(&two)?.floor() }
+            }
+        }
+    }
+
+    fn steps(&self, node: &Node, out: &mut Vec<Step>) -> Result<(), String> {
+        match node {
+            Node::Number(value) => out.push(Step::Number(value.to_real())),
+            Node::Name(name) if name == "x" => out.push(Step::X),
+            Node::Name(name) => out.push(Step::Number(self.named(name)?.to_real())),
+            Node::Minus(inner) => {
+                self.steps(inner, out)?;
+                out.push(Step::Minus);
+            }
+            Node::Factorial(inner) => {
+                self.steps(inner, out)?;
+                out.push(Step::Factorial);
+            }
+            Node::Percent(inner) => {
+                self.steps(inner, out)?;
+                out.push(Step::Number(0.01));
+                out.push(Step::Pair(Op::Times));
+            }
+            Node::Not(_) => return Err("not can't be drawn".to_string()),
+            Node::Pair(op, left, right) => {
+                if !matches!(op, Op::Plus | Op::Minus | Op::Times | Op::Over | Op::Modulo | Op::Power) {
+                    return Err("Operations on bits can't be drawn".to_string());
+                }
+                self.steps(left, out)?;
+                self.steps(right, out)?;
+                out.push(Step::Pair(*op));
+            }
+            Node::Call(func, given) => {
+                if matches!(func, Func::Gcd | Func::Lcm | Func::Choose | Func::Arrange) {
+                    return Err(format!("{} can't be drawn", func.name()));
+                }
+                for node in given {
+                    self.steps(node, out)?;
+                }
+                out.push(Step::Call(*func, given.len()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bits(value: &Value) -> Result<i128, String> {
+    value.to_i128().ok_or("Bits need whole numbers".to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    Number(f64),
+    X,
+    Minus,
+    Factorial,
+    Pair(Op),
+    Call(Func, usize),
+}
+
+/// A function of `x` as steps on a stack, for thousands of values in a frame.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Program {
+    steps: Vec<Step>,
+    is_degrees: bool,
+}
+
+impl Program {
+    /// NaN where it has no value. `stack` is only there to be used again.
+    pub fn run(&self, x: f64, stack: &mut Vec<f64>) -> f64 {
+        stack.clear();
+        for step in &self.steps {
+            let value = match step {
+                Step::Number(value) => *value,
+                Step::X => x,
+                Step::Minus => -stack.pop().unwrap_or(f64::NAN),
+                Step::Factorial => {
+                    let n = stack.pop().unwrap_or(f64::NAN);
+                    if n >= 0.0 && n < 171.0 && n.fract() == 0.0 { (1..n as u32 + 1).fold(1.0, |all, i| all * i as f64) } else { f64::NAN }
+                }
+                Step::Pair(op) => {
+                    let b = stack.pop().unwrap_or(f64::NAN);
+                    let a = stack.pop().unwrap_or(f64::NAN);
+                    match op {
+                        Op::Plus => a + b,
+                        Op::Minus => a - b,
+                        Op::Times => a * b,
+                        Op::Over => a / b,
+                        Op::Modulo => a - (a / b).floor() * b,
+                        Op::Power => a.powf(b),
+                        _ => f64::NAN,
+                    }
+                }
+                Step::Call(func, count) => {
+                    let from = stack.len().saturating_sub(*count);
+                    let value = func.float(&stack[from..], self.is_degrees);
+                    stack.truncate(from);
+                    value
+                }
+            };
+            stack.push(value);
+        }
+        stack.pop().unwrap_or(f64::NAN)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(setting: &Setting, cases: &[(&str, &str)]) {
+        for (text, wanted) in cases {
+            let got = match setting.work_out(text) {
+                Ok((_, value)) => {
+                    let shown = value.show();
+                    if shown.is_rounded { format!("≈{}", shown.text) } else { shown.text }
+                }
+                Err(problem) => format!("! {}", problem.text),
+            };
+            assert_eq!(got.as_str(), *wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn everyday_sums() {
+        all(&Setting::new(), &[
+            ("1 + 2 × 3", "7"), ("(1+2)*3", "9"), ("10 − 4 − 3", "3"), ("2^3^2", "512"), ("−2²", "−4"), ("(−2)²", "4"),
+            ("2^-2", "0.25"), ("0.1 + 0.2", "0.3"), ("1 ÷ 3 × 3", "1"), ("200 + 10%", "220"), ("200 − 10%", "180"),
+            ("200 × 10%", "20"), ("15% of 80", "12"), ("5!", "120"), ("3! + 2", "8"), ("−3!", "−6"), ("7 mod 3", "1"),
+            ("1,234 + 1", "1,235"), ("1.5e3", "1,500"), ("2e-3", "0.002"), (".5 + .5", "1"), ("0xff + 0b101", "260"),
+            ("((2 + 3) × 4", "20"), ("2(3 + 4)", "14"), ("(1+1)(2+2)", "8"), ("6 ÷ 2(1 + 2)", "9"), ("+5", "5"), ("5--3", "8"),
+        ]);
+    }
+
+    #[test]
+    fn functions() {
+        all(&Setting::new(), &[
+            ("sin 30", "0.5"), ("cos(60)", "0.5"), ("tan 45", "1"), ("tan 90", "! tan has no value there"), ("sin⁻¹(0.5)", "30"),
+            ("acos(−1)", "180"), ("atan 1", "45"), ("sin 45", "≈0.707106781186547"), ("sin² 30", "0.25"), ("√9 + 1", "4"), ("√(9 + 16)", "5"),
+            ("√2^2", "2"), ("√4 × 2", "4"), ("2√9", "6"), ("cbrt(−27)", "−3"), ("root(32, 5)", "2"), ("log 1000", "3"), ("log(8, 2)", "3"),
+            ("log2 1024", "10"), ("ln 1", "0"), ("ln e", "1"), ("ln(0)", "! A logarithm needs a number above 0"), ("max(1,234)", "234"),
+            ("min(3, 1, 2)", "1"), ("round(2.345, 2)", "2.35"), ("round(−2.5)", "−3"), ("floor(−1.5)", "−2"), ("ceil 1.2", "2"),
+            ("gcd(12, 18)", "6"), ("lcm(4, 6)", "12"), ("choose(5, 2)", "10"), ("arrange(5, 2)", "20"), ("abs(−3)", "3"),
+            ("asin 2", "! asin needs a number from −1 to 1"), ("max(1)", "1"), ("root(9)", "! root takes two numbers, with a comma between them"),
+        ]);
+        let radians = Setting { is_degrees: false, ..Setting::new() };
+        all(&radians, &[
+            ("sin π", "0"), ("sin 2π", "0"), ("cos π", "−1"), ("sin(π ÷ 6)", "0.5"), ("cos(π ÷ 3)", "0.5"), ("tan(π/4)", "1"),
+            ("sin(100π)", "0"), ("sin 3.14159", "≈0.00000265358979335273"), ("cos 0", "1"), ("π r", "! “r” has no value"),
+        ]);
+    }
+
+    #[test]
+    fn names() {
+        let mut setting = Setting::new();
+        let (name, value) = setting.work_out("r = 5").unwrap();
+        assert_eq!(name.as_deref(), Some("r"));
+        setting.names.insert("r".to_string(), value);
+        setting.names.insert("ans".to_string(), Value::whole(7));
+        all(&setting, &[
+            ("2r", "10"), ("ans + 1", "8"), ("rr", "25"), ("r²", "25"), ("πr²", "≈78.5398163397448"), ("area", "! “area” has no value"),
+            ("sin = 3", "! sin already has a meaning"), ("e = 3", "! e already has a meaning"), ("5 = 3", "! Only a name can be before ="),
+        ]);
+    }
+
+    #[test]
+    fn mistakes_say_what_is_wrong() {
+        all(&Setting::new(), &[
+            ("5 +", "! Something is missing at the end"), ("5 × × 3", "! A number is missing here"), ("2)", "! This bracket was never opened"),
+            ("1.2.3", "! A number has one point"), ("3 $ 4", "! “$” means nothing here"), ("1 ÷ 0", "! Can't divide by zero"),
+            ("(1, 2)", "! This comma isn't in a function"), ("(−8)^0.5", "! That isn't a real number"), ("9^9^9", "! That is too large"),
+            ("0xzz", "! “zz” isn't a number in base 16"), ("sin()", "! A number is missing here"), ("", "! Something is missing at the end"),
+        ]);
+        let setting = Setting::new();
+        assert!(setting.work_out("5 +").unwrap_err().is_unfinished && setting.work_out("max(1,").unwrap_err().is_unfinished);
+        assert_eq!(setting.work_out("12 $").unwrap_err().at, 3);
+        assert_eq!(setting.work_out(&"(".repeat(5000)).unwrap_err().text, "That is too long".to_string());
+        assert_eq!(setting.work_out(&"(".repeat(300)).unwrap_err().text, "There are too many brackets".to_string());
+        assert_eq!(setting.work_out(&"1+".repeat(1500)).unwrap_err().is_unfinished, true);
+    }
+
+    #[test]
+    fn words_wrap_as_a_processor_does() {
+        let byte = Setting { word: Some(Word { bits: 8, is_signed: true }), ..Setting::new() };
+        all(&byte, &[
+            ("127 + 1", "−128"), ("−128 − 1", "127"), ("7 ÷ 2", "3"), ("−7 ÷ 2", "−3"), ("not 0", "−1"), ("12 and 10", "8"),
+            ("12 or 3", "15"), ("12 xor 10", "6"), ("1 << 7", "−128"), ("−128 >> 3", "−16"), ("1 << 8", "0"), ("2^200 + 5", "5"),
+        ]);
+        let hex = Setting { base: 16, word: Some(Word { bits: 32, is_signed: false }), ..Setting::new() };
+        all(&hex, &[("FF + 1", "256"), ("dead and ff", "173"), ("not 0", "4,294,967,295"), ("0b11", "2,833"), ("10", "16")]);
+        let binary = Setting { base: 2, ..Setting::new() };
+        all(&binary, &[("101 + 1", "6"), ("12", "! “12” isn't a number in base 2")]);
+    }
+
+    #[test]
+    fn another_base_keeps_the_sum() {
+        let mut setting = Setting::new();
+        let text = setting.rebase(" 12 + (255 and 0x0f) × ans", 16);
+        assert_eq!(text.as_str(), " C + (FF and 0x0f) × ans");
+        let text = setting.rebase(&text, 2);
+        assert_eq!(text.as_str(), " 1100 + (11111111 and 0x0f) × ans");
+        assert_eq!(setting.rebase("1100 +", 10).as_str(), "12 +");
+        assert_eq!(setting.rebase("5 $", 8).as_str(), "5 $");
+    }
+
+    #[test]
+    fn programs_agree_with_values() {
+        let mut setting = Setting { is_degrees: false, ..Setting::new() };
+        let mut stack = Vec::new();
+        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x"] {
+            let Ok(program) = setting.compile(text) else {
+                assert_eq!(text, "|");
+                continue;
+            };
+            for x in [-3i128, 1, 2, 7] {
+                setting.names.insert("x".to_string(), Value::whole(x));
+                let fast = program.run(x as f64, &mut stack);
+                match setting.work_out(text) {
+                    Ok((_, value)) => assert!((value.to_real() - fast).abs() <= 1e-9 * fast.abs().max(1.0), "{text} at {x}: {fast}"),
+                    Err(_) => assert!(!fast.is_finite(), "{text} at {x}: {fast}"),
+                }
+            }
+            setting.names.remove("x");
+        }
+    }
+}

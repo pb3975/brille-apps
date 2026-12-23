@@ -1,0 +1,355 @@
+//! How it looks.
+
+use super::eval::Word;
+use super::graph::{self, MOST_CURVES};
+use super::{MODES, Mode, SIZES, State};
+use brille::tok::{radius, type_};
+use brille::{Act, Align, Button, Color, Cursor, Cx, El, Font, Justify, Key, KeyPress, Pointer, Tx, canvas, col, el, row, spacer, text, text_input};
+use brille_kit::*;
+
+/// What a key of the window does.
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Put(&'static str),
+    Bracket,
+    Clear,
+    Back,
+    Enter,
+    Angles,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Digit,
+    Sign,
+    More,
+    Main,
+}
+
+/// A key: what is on it, what it is called if that isn't enough, what it does, and how it looks.
+type Cap = (&'static str, &'static str, Does, Kind);
+
+const fn digit(face: &'static str) -> Cap {
+    (face, "", Does::Put(face), Kind::Digit)
+}
+
+const fn sign(face: &'static str, name: &'static str) -> Cap {
+    (face, name, Does::Put(face), Kind::Sign)
+}
+
+const fn more(face: &'static str, name: &'static str, puts: &'static str) -> Cap {
+    (face, name, Does::Put(puts), Kind::More)
+}
+
+const BASIC: [&[Cap]; 5] = [
+    &[("AC", "Clear", Does::Clear, Kind::More), ("( )", "Bracket", Does::Bracket, Kind::More), more("%", "Percent", "%"), sign("÷", "Divide")],
+    &[digit("7"), digit("8"), digit("9"), sign("×", "Times")],
+    &[digit("4"), digit("5"), digit("6"), sign("−", "Minus")],
+    &[digit("1"), digit("2"), digit("3"), sign("+", "Plus")],
+    &[digit("0"), digit("."), ("⌫", "Delete the last one", Does::Back, Kind::Digit), ("=", "Equals", Does::Enter, Kind::Main)],
+];
+
+const SCIENTIFIC: [&[Cap]; 4] = [
+    &[more("sin", "Sine", "sin("), more("cos", "Cosine", "cos("), more("tan", "Tangent", "tan("),
+        more("ln", "Natural logarithm", "ln("), more("log", "Logarithm to base 10. log(8, 2) is to base 2", "log("), more("√", "Square root", "√(")],
+    &[more("sin⁻¹", "Angle with this sine", "sin⁻¹("), more("cos⁻¹", "Angle with this cosine", "cos⁻¹("), more("tan⁻¹", "Angle with this tangent", "tan⁻¹("),
+        more("eˣ", "e to a power", "e^"), more("10ˣ", "10 to a power", "10^"), more("³√", "Cube root", "∛(")],
+    &[more("x²", "Square", "²"), more("xʸ", "Power", "^"), more("x⁻¹", "One divided by it", "⁻¹"), more("x!", "Factorial", "!"),
+        more("π", "Pi", "π"), more("e", "Euler's number", "e")],
+    &[("", "", Does::Angles, Kind::More), more("|x|", "Size without the sign", "abs("), more("mod", "What is left after division", " mod "),
+        more("EXP", "Times ten to the power of", "×10^"), more(",", "Between two numbers", ", "), more("ans", "The last answer", "ans")],
+];
+
+const PROGRAMMER: [&[Cap]; 6] = [
+    &[more("and", "Bits that are in both", " and "), more("or", "Bits that are in either", " or "), more("xor", "Bits that are in one of them", " xor "),
+        more("not", "All bits turned over", "not "), more("<<", "Shift left", " << "), more(">>", "Shift right", " >> ")],
+    &[("AC", "Clear", Does::Clear, Kind::More), more("(", "Open a bracket", "("), more(")", "Close a bracket", ")"), more("mod", "What is left after division", " mod "),
+        ("⌫", "Delete the last one", Does::Back, Kind::More), sign("÷", "Divide")],
+    &[digit("A"), digit("B"), digit("7"), digit("8"), digit("9"), sign("×", "Times")],
+    &[digit("C"), digit("D"), digit("4"), digit("5"), digit("6"), sign("−", "Minus")],
+    &[digit("E"), digit("F"), digit("1"), digit("2"), digit("3"), sign("+", "Plus")],
+    &[more("ans", "The last answer", "ans"), digit("0"), ("=", "Equals", Does::Enter, Kind::Main)],
+];
+
+const GAP: f32 = 6.0;
+const ENTRY: Font = Font::new(Font::REGULAR, 21.0, 30.0);
+/// The height of the display without the tape.
+const DISPLAY: f32 = 118.0;
+
+fn font(size: f32) -> Font {
+    Font::new(Font::REGULAR, size, (size * 1.3).ceil())
+}
+
+fn act(s: &mut State, does: Does, tx: &mut Tx) {
+    match does {
+        Does::Put(what) => s.put(what),
+        Does::Bracket => s.put_bracket(),
+        Does::Clear => s.clear(),
+        Does::Back => s.back(),
+        Does::Enter => s.submit(),
+        Does::Angles => s.turn_angles(),
+    }
+    tx.focus("entry");
+}
+
+fn cap(s: &State, cx: &Cx, cap: &Cap, height: f32) -> El<State> {
+    let t = cx.theme;
+    let (face, name, does, kind) = *cap;
+    let (face, name) = match does {
+        Does::Angles if s.setting.is_degrees => ("Deg", "Angles are in degrees. Press for radians"),
+        Does::Angles => ("Rad", "Angles are in radians. Press for degrees"),
+        _ => (face, name),
+    };
+    let (fill, hover, press, color) = match kind {
+        Kind::Digit => (t.control, t.control_hover, t.control_press, t.text),
+        Kind::Sign => (t.accent_soft, t.accent_soft.fade(1.6), t.accent_soft.fade(1.2), t.accent),
+        Kind::More => (t.control.fade(0.45), t.control, t.control_press, t.text.mix(t.muted, 0.5)),
+        Kind::Main => (t.accent, t.accent_hover, t.accent_press, t.on_accent),
+    };
+    let size = if kind == Kind::More { (height * 0.36).max(12.5).min(17.0) } else { (height * 0.42).max(14.0).min(24.0) };
+    // A digit that the base doesn't have.
+    let is_off = kind == Kind::Digit && s.mode == Mode::Programmer && face.chars().all(|c| c.to_digit(16).map_or(false, |d| d >= s.base));
+    row().key(&format!("cap/{face}")).role("button").label(if name.is_empty() { face } else { name }).grow(1.0).w(10.0).h(height)
+        .center().radius((height * 0.24).max(7.0).min(12.0)).fill(fill).hover_fill(hover).press_fill(press).color(color)
+        .when(!name.is_empty(), |el| el.help(name))
+        .when(is_off, |el| el.disabled(true).opacity(0.35))
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| act(s, does, tx))
+        .child(text(face).font(font(size)))
+}
+
+fn pad(s: &State, cx: &Cx, rows: &[&[Cap]], height: f32) -> El<State> {
+    col().gap(GAP).children(rows.iter().map(|caps| row().gap(GAP).children(caps.iter().map(|c| cap(s, cx, c, height)))))
+}
+
+pub fn view(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let is_dark = t.is_dark;
+    let mode = MODES.iter().position(|m| m.0 == s.mode).unwrap_or(0);
+    let names: Vec<&str> = MODES.iter().map(|m| m.1).collect();
+    let head = row().p(12.0).pb(8.0).gap(8.0).items_center()
+        .child(segmented(cx, "mode", &names, mode, |s: &mut State, i| s.set_mode(MODES[i].0)))
+        .child(spacer())
+        .child(icon_button(cx, if is_dark { Icon::Sun } else { Icon::Moon }, if is_dark { "Light" } else { "Dark" }).key("theme")
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.set_dark(!is_dark)));
+    let root = col().full().fill(t.bg).on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| s.key(press, tx));
+    if s.mode == Mode::Graph {
+        return root.child(head).child(graph_page(s, cx));
+    }
+
+    let is_wide = cx.width >= 760.0;
+    let has_tape = !is_wide && s.mode != Mode::Programmer;
+    let rows = match s.mode {
+        Mode::Basic => 5.0,
+        Mode::Scientific => 5.0 + 4.0 * 0.76,
+        _ => 6.0,
+    };
+    let is_programmer = s.mode == Mode::Programmer;
+    let mut free = cx.height - 52.0 - DISPLAY - 12.0 - if has_tape { 84.0 } else { 0.0 } - if is_programmer { 148.0 } else { 0.0 };
+    // In a low window the keys matter more than the bits.
+    let bits = (s.word.bits as f32 / 16.0).ceil() * 28.0 + 10.0;
+    let has_bits = is_programmer && free - bits > rows * 34.0;
+    if has_bits {
+        free -= bits;
+    }
+    let most = if is_wide { 76.0 } else { 58.0 };
+    let height = (free / rows - GAP).max(24.0).min(most).floor();
+
+    let mut main = col().grow(1.0).px(12.0).pb(12.0);
+    main = if has_tape { main.child(tape(s, cx).grow(1.0)) } else { main.child(spacer()) };
+    main = main.child(display(s, cx));
+    main = match s.mode {
+        Mode::Basic => main.child(pad(s, cx, &BASIC, height)),
+        Mode::Scientific => main.child(pad(s, cx, &SCIENTIFIC, (height * 0.76).floor()).pb(GAP)).child(pad(s, cx, &BASIC, height)),
+        _ => main.child(programmer(s, cx, has_bits)).child(pad(s, cx, &PROGRAMMER, height)),
+    };
+    if !is_wide {
+        return root.child(head).child(main);
+    }
+    let side = col().w(300.0).fill(t.surface).child(el().inset(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0).fill(t.border))
+        .child(row().p(12.0).pl(18.0).pb(4.0).between().items_center()
+            .child(text("Tape").font(type_::HEADING))
+            .child(icon_button(cx, Icon::Trash, "Clear the tape").key("clear").disabled(s.tape.is_empty()).on_press(State::clear_tape)))
+        .child(tape(s, cx).grow(1.0).px(8.0).pb(8.0));
+    root.child(row().grow(1.0).child(col().grow(1.0).child(head).child(main)).child(side))
+}
+
+/// What was worked out before. Both halves of a line can be used again.
+fn tape(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mut lines = col().key("tape").role("list").label("Tape").scroll_to_end().shrink();
+    if s.tape.is_empty() {
+        lines = lines.child(text("What you work out stays here. Click it to use it again.").font(type_::SMALL).color(t.faint).wrap().text_align(Align::End).p(8.0));
+    }
+    let part = || row().role("button").justify(Justify::End).px(8.0).radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control);
+    for (i, line) in s.tape.iter().enumerate() {
+        let words = line.text.clone();
+        lines = lines.child(
+            col().key(&format!("line/{}", line.id)).role("listitem").py(3.0)
+                .child(part().key(&format!("sum/{}", line.id)).label(&format!("Use {} again", line.text))
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.clear();
+                        s.put(&words);
+                        tx.focus("entry");
+                    })
+                    .child(text(&line.text).font(type_::BODY).color(t.muted).truncate()))
+                .child(part().key(&format!("answer/{}", line.id)).label(&format!("Put {} in", line.answer.text))
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.put_answer(i);
+                        tx.focus("entry");
+                    })
+                    .child(text(&format!("{} {}", if line.answer.is_rounded { "≈" } else { "=" }, line.answer.text)).font(Font::new(Font::MEDIUM, 16.0, 24.0)).truncate())),
+        );
+    }
+    // The newest line is next to the display, as paper comes out of a machine.
+    col().justify(Justify::End).child(lines)
+}
+
+fn display(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let last = s.tape.last().map(|line| &line.answer);
+    let answer = if s.entry.is_empty() { last } else { s.preview.as_ref() };
+    let room = (cx.size("result").0 - 44.0).max(100.0);
+    let mut line = row().key("result").h(48.0).gap(8.0).items_center().justify(Justify::End);
+    if let Some(answer) = answer.filter(|_| s.problem.is_none()) {
+        let size = [36.0, 30.0, 25.0, 21.0, 17.0].into_iter().find(|size| cx.text_width(font(*size), &answer.text) <= room).unwrap_or(14.0);
+        line = line.child(text(if answer.is_rounded { "≈" } else { "=" }).font(font(20.0)).color(t.faint))
+            .child(text(&answer.text).font(font(size)).truncate().color(if s.is_partial { t.faint } else { t.text }));
+    }
+    let more = match (&s.problem, answer.and_then(|a| a.fraction.as_ref())) {
+        (Some(problem), _) => Some(text(problem).font(type_::LABEL).color(t.danger).label(problem).role("alert")),
+        (None, Some(fraction)) => Some(text(fraction).font(type_::LABEL).color(t.muted)),
+        _ => None,
+    };
+    col().h(DISPLAY).pt(6.0)
+        .child(text_input(&s.entry).key("entry").label("Calculation").font(ENTRY).h(34.0).w_full().px(8.0).placeholder("0").autofocus()
+            .on_edit(|s: &mut State| &mut s.entry).on_change(State::typed).on_submit(|s: &mut State, _: &mut Tx| s.submit()))
+        .child(line.px(8.0))
+        .child(row().h(24.0).px(8.0).items_center().justify(Justify::End).maybe(more))
+}
+
+// ---- The programmer mode
+
+const BASES: [(u32, &str, &str); 4] = [(16, "HEX", "Sixteen"), (10, "DEC", "Ten"), (8, "OCT", "Eight"), (2, "BIN", "Two")];
+
+fn programmer(s: &State, cx: &Cx, has_bits: bool) -> El<State> {
+    let t = cx.theme;
+    let number = s.number();
+    let mut bases = col().key("bases").role("radiogroup").label("Base");
+    for (base, name, words) in BASES {
+        let is_on = base == s.base;
+        bases = bases.child(row().key(&format!("base/{base}")).role("radio").label(words).checked(is_on).h(26.0).px(8.0).gap(12.0).items_center()
+            .radius(radius::SMALL).fill(if is_on { t.accent_soft } else { t.control.fade(0.0) }).hover_fill(if is_on { t.accent_soft } else { t.control })
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.set_base(base);
+                tx.focus("entry");
+            })
+            .child(text(name).font(type_::CAPTION).color(if is_on { t.accent } else { t.muted }).w(30.0))
+            .child(text(&s.in_base(number, base, true)).font(type_::MONO).truncate().grow(1.0)));
+    }
+    let word = s.word;
+    let size = SIZES.iter().position(|bits| *bits == word.bits).unwrap_or(2);
+    let sizes = row().h(44.0).gap(12.0).items_center().between()
+        .child(segmented(cx, "bits", &["8 bit", "16 bit", "32 bit", "64 bit"], size, move |s: &mut State, i| s.set_word(Word { bits: SIZES[i], ..word })).align_self(Align::Center))
+        .child(switch(cx, "signed", "Signed", word.is_signed, move |s: &mut State, is_signed| s.set_word(Word { is_signed, ..word })));
+
+    let pattern = word.pattern(number);
+    let across = word.bits.min(16);
+    let mut bits = col().gap(4.0).pb(10.0).label("Bits");
+    for line in 0..word.bits / across {
+        let first = word.bits - line * across;
+        let mut cells = row().gap(3.0).items_center();
+        for i in 1..across + 1 {
+            let bit = first - i;
+            let is_on = pattern >> bit & 1 != 0;
+            cells = cells.child(row().key(&format!("bit/{bit}")).role("switch").label(&format!("Bit {bit}")).help(&format!("Bit {bit}")).checked(is_on)
+                .h(24.0).grow(1.0).w(4.0).center().radius(4.0)
+                .fill(if is_on { t.accent_soft } else { t.control.fade(0.45) }).hover_fill(if is_on { t.accent_soft.fade(1.6) } else { t.control_hover })
+                .on_press(move |s: &mut State| s.flip_bit(bit))
+                .child(text(if is_on { "1" } else { "0" }).font(type_::MONO_SMALL).color(if is_on { t.accent } else { t.faint })));
+            if bit % 4 == 0 && i < across {
+                cells = cells.child(el().w(4.0));
+            }
+        }
+        bits = bits.child(cells);
+    }
+    col().child(bases).child(sizes).maybe(has_bits.then(|| bits))
+}
+
+// ---- The graph
+
+fn graph_page(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let is_wide = cx.width >= 640.0;
+    let (width, height) = cx.size("plot");
+    let middle = (width as f64 / 2.0, height as f64 / 2.0);
+    let sheet = canvas(cx, "plot", |p| graph::draw(p, &s.graph, &t)).label("Graph").full().focusable(true)
+        .cursor(if s.graph.pointer.is_some() { Cursor::Cross } else { Cursor::Move })
+        .on_pointer(|s: &mut State, at: Pointer, _: &mut Tx| {
+            match at.act {
+                Act::Down if at.button == Button::Left => s.graph.grab(),
+                Act::Move => s.graph.drag(at.dx, at.dy),
+                Act::Up => s.graph.drop(),
+                _ => {}
+            }
+            s.graph.pointer = if at.act == Act::Leave { None } else { Some((at.x, at.y)) };
+        })
+        .on_wheel(move |s: &mut State, turn| {
+            s.graph.zoom((-turn.dy as f64 * 0.004).exp(), turn.x as f64 - middle.0, turn.y as f64 - middle.1);
+            true
+        })
+        .on_key(|s: &mut State, press: KeyPress, _: &mut Tx| {
+            match press.key {
+                Key::Left => s.graph.pan(-60.0, 0.0),
+                Key::Right => s.graph.pan(60.0, 0.0),
+                Key::Up => s.graph.pan(0.0, 60.0),
+                Key::Down => s.graph.pan(0.0, -60.0),
+                Key::Char('+') | Key::Char('=') => s.graph.zoom(1.4, 0.0, 0.0),
+                Key::Char('-') => s.graph.zoom(1.0 / 1.4, 0.0, 0.0),
+                Key::Char('0') => s.graph.reset(),
+                _ => return false,
+            }
+            true
+        });
+    let tools = col().inset(None, Some(10.0), Some(10.0), None).p(2.0).radius(9.0).fill(t.raised).border(1.0, t.border).shadow(2.0, 8.0, t.shadow.fade(0.5))
+        .child(icon_button(cx, Icon::Plus, "Closer").key("closer").on_press(|s: &mut State| s.graph.zoom(1.6, 0.0, 0.0)))
+        .child(icon_button(cx, Icon::Minus, "Further away").key("further").on_press(|s: &mut State| s.graph.zoom(1.0 / 1.6, 0.0, 0.0)))
+        .child(icon_button(cx, Icon::Undo, "Back to the start").key("reset").on_press(|s: &mut State| s.graph.reset()));
+    let sheet = el().grow(1.0).clip().child(sheet).child(tools);
+
+    let mut list = col().key("curves").role("list").p(12.0).gap(8.0).scroll();
+    let count = s.graph.curves.len();
+    for (i, curve) in s.graph.curves.iter().enumerate() {
+        let color = curve.paint(&t);
+        let dot = row().key(&format!("show/{i}")).role("switch").checked(!curve.is_hidden).label(if curve.is_hidden { "Show the curve" } else { "Hide the curve" })
+            .help(if curve.is_hidden { "Show" } else { "Hide" }).size(28.0, 32.0).center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press(move |s: &mut State| if let Some(c) = s.graph.curves.get_mut(i) { c.is_hidden = !c.is_hidden })
+            .child(el().size(12.0, 12.0).radius(6.0).border(2.0, color).fill(if curve.is_hidden { Color { a: 0, ..color } } else { color }));
+        let field = input(cx, &format!("curve/{i}"), &curve.edit, move |s: &mut State| {
+            let last = s.graph.curves.len() - 1;
+            &mut s.graph.curves[i.min(last)].edit
+        }).label("Curve").placeholder(if i == 0 { "x² − 4" } else { "" }).grow(1.0)
+            .on_change(move |s: &mut State| s.curve_typed(i))
+            .on_submit(move |s: &mut State, tx: &mut Tx| {
+                if i + 1 < s.graph.curves.len() || s.graph.add() {
+                    tx.focus(&format!("curve/{}", i + 1));
+                }
+            })
+            .when(i == 0, |el| el.autofocus());
+        let line = row().gap(4.0).items_center().child(dot).child(text("y =").font(type_::BODY).color(t.muted).pr(4.0)).child(field)
+            .child(icon_button(cx, Icon::Close, "Remove").key(&format!("remove/{i}")).disabled(count == 1 && curve.edit.is_empty())
+                .on_press(move |s: &mut State| s.graph.remove(i)));
+        list = list.child(col().role("listitem").gap(2.0).child(line)
+            .maybe(curve.problem.as_ref().map(|why| text(why).font(type_::SMALL).color(t.danger).pl(62.0))));
+    }
+    if count < MOST_CURVES {
+        list = list.child(quiet(cx, "Add a curve").key("add").align_self(Align::Start).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.graph.add();
+            tx.focus(&format!("curve/{count}"));
+        }));
+    }
+    if is_wide {
+        row().grow(1.0).child(list.w(300.0)).child(divider(cx)).child(sheet)
+    } else {
+        col().grow(1.0).child(sheet).child(divider(cx)).child(list.max_h(cx.height * 0.4))
+    }
+}

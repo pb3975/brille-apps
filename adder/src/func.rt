@@ -1,0 +1,286 @@
+//! The functions that have names.
+
+use super::value::{NOT_REAL, TOO_LARGE, Value};
+use super::whole::Whole;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Func {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Ln,
+    Log,
+    Log2,
+    Exp,
+    Sqrt,
+    Cbrt,
+    Root,
+    Abs,
+    Sign,
+    Floor,
+    Ceil,
+    Round,
+    Min,
+    Max,
+    Gcd,
+    Lcm,
+    Choose,
+    Arrange,
+}
+
+/// Each with its names, the first of which is shown, and how many numbers it takes.
+const ALL: [(Func, &[&str], usize, usize); 27] = [
+    (Func::Sin, &["sin"], 1, 1),
+    (Func::Cos, &["cos"], 1, 1),
+    (Func::Tan, &["tan"], 1, 1),
+    (Func::Asin, &["asin", "arcsin"], 1, 1),
+    (Func::Acos, &["acos", "arccos"], 1, 1),
+    (Func::Atan, &["atan", "arctan"], 1, 1),
+    (Func::Sinh, &["sinh"], 1, 1),
+    (Func::Cosh, &["cosh"], 1, 1),
+    (Func::Tanh, &["tanh"], 1, 1),
+    (Func::Ln, &["ln"], 1, 1),
+    (Func::Log, &["log"], 1, 2),
+    (Func::Log2, &["log2", "lb"], 1, 1),
+    (Func::Exp, &["exp"], 1, 1),
+    (Func::Sqrt, &["sqrt"], 1, 1),
+    (Func::Cbrt, &["cbrt"], 1, 1),
+    (Func::Root, &["root"], 2, 2),
+    (Func::Abs, &["abs"], 1, 1),
+    (Func::Sign, &["sign"], 1, 1),
+    (Func::Floor, &["floor"], 1, 1),
+    (Func::Ceil, &["ceil"], 1, 1),
+    (Func::Round, &["round"], 1, 2),
+    (Func::Min, &["min"], 1, 99),
+    (Func::Max, &["max"], 1, 99),
+    (Func::Gcd, &["gcd"], 1, 99),
+    (Func::Lcm, &["lcm"], 1, 99),
+    (Func::Choose, &["choose", "ncr"], 2, 2),
+    (Func::Arrange, &["arrange", "npr"], 2, 2),
+];
+
+impl Func {
+    pub fn named(name: &str) -> Option<Func> {
+        let name = name.to_lowercase();
+        ALL.iter().find(|f| f.1.contains(&name.as_str())).map(|f| f.0)
+    }
+
+    pub fn name(self) -> &'static str {
+        ALL.iter().find(|f| f.0 == self).map_or("", |f| f.1[0])
+    }
+
+    /// The least and the most numbers that it takes.
+    pub fn takes(self) -> (usize, usize) {
+        ALL.iter().find(|f| f.0 == self).map_or((1, 1), |f| (f.2, f.3))
+    }
+
+    pub fn inverse(self) -> Option<Func> {
+        match self {
+            Func::Sin => Some(Func::Asin),
+            Func::Cos => Some(Func::Acos),
+            Func::Tan => Some(Func::Atan),
+            _ => None,
+        }
+    }
+
+    fn takes_angle(self) -> bool {
+        matches!(self, Func::Sin | Func::Cos | Func::Tan)
+    }
+
+    fn gives_angle(self) -> bool {
+        matches!(self, Func::Asin | Func::Acos | Func::Atan)
+    }
+
+    /// In floats, which is quick. What isn't real is NaN. `given` holds as many as it takes.
+    pub fn float(self, given: &[f64], is_degrees: bool) -> f64 {
+        let x = given.first().copied().unwrap_or(f64::NAN);
+        let y = given.get(1).copied();
+        let angle = if is_degrees && self.takes_angle() { x.to_radians() } else { x };
+        let value = match self {
+            Func::Sin => angle.sin(),
+            Func::Cos => angle.cos(),
+            Func::Tan => angle.tan(),
+            Func::Asin => x.asin(),
+            Func::Acos => x.acos(),
+            Func::Atan => x.atan(),
+            Func::Sinh => x.sinh(),
+            Func::Cosh => x.cosh(),
+            Func::Tanh => x.tanh(),
+            Func::Ln => x.ln(),
+            Func::Log => match y {
+                Some(base) => x.ln() / base.ln(),
+                None => x.log10(),
+            },
+            Func::Log2 => x.log2(),
+            Func::Exp => x.exp(),
+            Func::Sqrt => x.sqrt(),
+            Func::Cbrt => x.cbrt(),
+            Func::Root => {
+                let n = y.unwrap_or(2.0);
+                if x < 0.0 && n % 2.0 == 1.0 { -(-x).powf(1.0 / n) } else { x.powf(1.0 / n) }
+            }
+            Func::Abs => x.abs(),
+            Func::Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x },
+            Func::Floor => x.floor(),
+            Func::Ceil => x.ceil(),
+            Func::Round => {
+                let by = 10f64.powf(y.unwrap_or(0.0));
+                (x * by).round() / by
+            }
+            Func::Min => given.iter().fold(f64::INFINITY, |least, x| least.min(*x)),
+            Func::Max => given.iter().fold(f64::NEG_INFINITY, |most, x| most.max(*x)),
+            Func::Gcd | Func::Lcm | Func::Choose | Func::Arrange => f64::NAN,
+        };
+        if is_degrees && self.gives_angle() { value.to_degrees() } else { value }
+    }
+
+    pub fn value(self, given: &[Value], is_degrees: bool) -> Result<Value, String> {
+        let Some(x) = given.first() else {
+            return Err(NOT_REAL.to_string());
+        };
+        match self {
+            Func::Sqrt => return x.root(),
+            Func::Abs => return Ok(if x.is_negative() { x.negated() } else { x.clone() }),
+            Func::Sign => return Ok(Value::whole(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 })),
+            Func::Floor => return x.floor(),
+            Func::Ceil => return x.negated().floor().map(|v| v.negated()),
+            Func::Round => {
+                let by = Value::whole(10).power(given.get(1).unwrap_or(&Value::whole(0)))?;
+                let half = Value::whole(1).over(&Value::whole(2))?;
+                let size = if x.is_negative() { x.negated() } else { x.clone() };
+                let rounded = size.times(&by)?.plus(&half)?.floor()?.over(&by)?;
+                return Ok(if x.is_negative() { rounded.negated() } else { rounded });
+            }
+            Func::Min | Func::Max => {
+                let mut best = x.clone();
+                for next in &given[1..] {
+                    let is_less = next.minus(&best)?.is_negative();
+                    if is_less == (self == Func::Min) {
+                        best = next.clone();
+                    }
+                }
+                return Ok(best);
+            }
+            Func::Gcd | Func::Lcm => {
+                let mut all = whole(x, self)?;
+                for next in &given[1..] {
+                    let next = whole(next, self)?;
+                    let common = all.common(&next);
+                    all = if self == Func::Gcd || common.is_zero() { common } else { all.divide(&common).0.times(&next) };
+                }
+                return Value::from_whole(all);
+            }
+            Func::Choose | Func::Arrange => return self.count(x, given.get(1).unwrap_or(x)),
+            Func::Sin | Func::Cos | Func::Tan => {
+                if let Some(exact) = self.of_twelfths(x, is_degrees) {
+                    return exact;
+                }
+            }
+            Func::Ln | Func::Log | Func::Log2 if x.is_zero() || x.is_negative() => {
+                return Err("A logarithm needs a number above 0".to_string());
+            }
+            Func::Asin | Func::Acos if x.to_real().abs() > 1.0 => {
+                return Err(format!("{} needs a number from −1 to 1", self.name()));
+            }
+            _ => {}
+        }
+        let floats: Vec<f64> = given.iter().map(|v| v.to_real()).collect();
+        let guess = self.float(&floats, is_degrees);
+        // A whole number that is right when it is put to the test is exact.
+        let whole = Value::whole(if guess.abs() < 1e15 { guess.round() as i128 } else { 0 });
+        let is_right = if (guess - guess.round()).abs() > 1e-6 || guess.abs() >= 1e15 {
+            false
+        } else {
+            match self {
+                Func::Log => given.get(1).unwrap_or(&Value::whole(10)).power(&whole)? == *x,
+                Func::Log2 => Value::whole(2).power(&whole)? == *x,
+                Func::Cbrt => whole.power(&Value::whole(3))? == *x,
+                Func::Root => whole.power(given.get(1).unwrap_or(&whole))? == *x,
+                Func::Exp => x.is_zero(),
+                Func::Ln => *x == Value::whole(1),
+                Func::Asin => is_degrees && Func::Sin.value(&[whole.clone()], true)? == *x,
+                Func::Acos => is_degrees && Func::Cos.value(&[whole.clone()], true)? == *x,
+                Func::Atan => is_degrees && guess.abs() < 90.0 && Func::Tan.value(&[whole.clone()], true)? == *x,
+                _ => false,
+            }
+        };
+        if is_right { Ok(whole) } else { Value::from_real(guess) }
+    }
+
+    /// The exact value for an angle that is a multiple of a twelfth of a turn, or an eighth, if it is a fraction.
+    fn of_twelfths(self, x: &Value, is_degrees: bool) -> Option<Result<Value, String>> {
+        // In units of 15 degrees.
+        let step = if is_degrees {
+            x.over(&Value::whole(15)).ok()?.modulo(&Value::whole(24)).ok()?.to_i128()?
+        } else if x.is_zero() {
+            0
+        } else {
+            // An angle that was typed as digits isn't a multiple of π. One that was worked out from π may be.
+            let Value::Real(x) = x else {
+                return None;
+            };
+            let steps = x / (std::f64::consts::PI / 12.0);
+            if steps.abs() > 1e9 || (steps - steps.round()).abs() > 1e-14 * steps.abs().max(1.0) {
+                return None;
+            }
+            (steps.round() as i128).rem_euclid(24)
+        };
+        let half = Value::whole(1).over(&Value::whole(2)).ok()?;
+        let sine = |step: i128| match step.rem_euclid(24) {
+            0 | 12 => Some(Value::whole(0)),
+            2 | 10 => Some(half.clone()),
+            6 => Some(Value::whole(1)),
+            14 | 22 => Some(half.negated()),
+            18 => Some(Value::whole(-1)),
+            _ => None,
+        };
+        match self {
+            Func::Sin => sine(step).map(Ok),
+            Func::Cos => sine(step + 6).map(Ok),
+            _ => match step % 12 {
+                0 => Some(Ok(Value::whole(0))),
+                3 => Some(Ok(Value::whole(1))),
+                9 => Some(Ok(Value::whole(-1))),
+                6 => Some(Err("tan has no value there".to_string())),
+                _ => None,
+            },
+        }
+    }
+
+    /// In how many ways some of a number of things can be chosen, or put in order.
+    fn count(self, all: &Value, some: &Value) -> Result<Value, String> {
+        let (n, k) = (all.to_i128().filter(|n| *n >= 0), some.to_i128().filter(|k| *k >= 0));
+        let (Some(n), Some(k)) = (n, k) else {
+            return Err(format!("{} needs whole numbers from 0 up", self.name()));
+        };
+        if k > n {
+            return Ok(Value::whole(0));
+        }
+        let steps = if self == Func::Choose { k.min(n - k) } else { k };
+        if steps > 3000 {
+            return Err(TOO_LARGE.to_string());
+        }
+        let (mut product, mut divisor) = (Whole::from(1), Whole::from(1));
+        for i in 0..steps {
+            product = product.times(&Whole::from((n - i) as u128));
+            divisor = divisor.times(&Whole::from(i as u128 + 1));
+            if product.bits() > 100_000 {
+                return Err(TOO_LARGE.to_string());
+            }
+        }
+        Value::from_whole(if self == Func::Choose { product.divide(&divisor).0 } else { product })
+    }
+}
+
+fn whole(value: &Value, func: Func) -> Result<Whole, String> {
+    match value {
+        Value::Exact(r) if r.is_whole() => Ok(r.top.clone()),
+        _ => Err(format!("{} needs whole numbers", func.name())),
+    }
+}

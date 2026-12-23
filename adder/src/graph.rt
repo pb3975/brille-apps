@@ -1,0 +1,604 @@
+//! Curves of functions, on a sheet that can be moved and enlarged.
+
+use super::eval::{Program, Setting};
+use brille::tok::{Theme, type_};
+use brille::{Align, Color, Font, Painter, Point, Rect, TextEdit, rgb};
+
+pub const MOST_CURVES: usize = 6;
+const DARK: [u32; MOST_CURVES] = [0x3fcf8e, 0x6ea8fe, 0xf2a65a, 0xf07ab8, 0xa78bfa, 0xe3d04f];
+const LIGHT: [u32; MOST_CURVES] = [0x0f7f57, 0x2563c9, 0xb85c00, 0xb8297a, 0x6d46d6, 0x8a7500];
+
+pub struct Curve {
+    pub edit: TextEdit,
+    pub color: usize,
+    pub is_hidden: bool,
+    pub program: Option<Program>,
+    pub problem: Option<String>,
+}
+
+impl Curve {
+    pub fn paint(&self, t: &Theme) -> Color {
+        rgb(if t.is_dark { DARK[self.color] } else { LIGHT[self.color] })
+    }
+}
+
+/// What is in the middle of the sheet, and how many points one unit takes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+    pub unit: f64,
+}
+
+const START: Place = Place { x: 0.0, y: 0.0, unit: 38.0 };
+
+pub struct Graph {
+    pub curves: Vec<Curve>,
+    pub now: Place,
+    goal: Place,
+    /// While it is enlarged at the pointer: a value of x and y, and how far from the middle it stays, in points.
+    pin: Option<(f64, f64, f64, f64)>,
+    grabbed: Option<Place>,
+    pub pointer: Option<(f32, f32)>,
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        let mut graph = Graph { curves: Vec::new(), now: START, goal: START, pin: None, grabbed: None, pointer: None };
+        graph.add();
+        graph
+    }
+
+    /// Adds an empty curve in a color that is free.
+    pub fn add(&mut self) -> bool {
+        let Some(color) = (0..MOST_CURVES).find(|c| self.curves.iter().all(|curve| curve.color != *c)) else {
+            return false;
+        };
+        self.curves.push(Curve { edit: TextEdit::new(""), color, is_hidden: false, program: None, problem: None });
+        true
+    }
+
+    pub fn remove(&mut self, i: usize) {
+        if i < self.curves.len() {
+            self.curves.remove(i);
+        }
+        if self.curves.is_empty() {
+            self.add();
+        }
+    }
+
+    pub fn compile(&mut self, i: usize, setting: &Setting) {
+        let Some(curve) = self.curves.get_mut(i) else {
+            return;
+        };
+        let text = curve.edit.text().trim();
+        // “y = x²” is what people write on paper.
+        let body = match text.split_once('=') {
+            Some((name, body)) if ["y", "f(x)"].contains(&name.trim()) => body,
+            _ => text,
+        };
+        curve.program = None;
+        curve.problem = None;
+        if body.trim().is_empty() {
+            return;
+        }
+        match setting.compile(body) {
+            Ok(program) => curve.program = Some(program),
+            Err(problem) if problem.is_unfinished => {}
+            Err(problem) => curve.problem = Some(problem.text),
+        }
+    }
+
+    // ---- Moving
+
+    pub fn grab(&mut self) {
+        self.goal = self.now;
+        self.pin = None;
+        self.grabbed = Some(self.now);
+    }
+
+    pub fn drag(&mut self, dx: f32, dy: f32) {
+        if let Some(from) = self.grabbed {
+            self.now = Place { x: from.x - dx as f64 / from.unit, y: from.y + dy as f64 / from.unit, unit: from.unit };
+            self.goal = self.now;
+        }
+    }
+
+    pub fn drop(&mut self) {
+        self.grabbed = None;
+    }
+
+    pub fn pan(&mut self, dx: f64, dy: f64) {
+        self.pin = None;
+        self.goal.x += dx / self.goal.unit;
+        self.goal.y += dy / self.goal.unit;
+    }
+
+    /// Enlarges it, while what is `dx` and `dy` points from the middle stays where it is.
+    pub fn zoom(&mut self, by: f64, dx: f64, dy: f64) {
+        let (x, y) = (self.now.x + dx / self.now.unit, self.now.y - dy / self.now.unit);
+        // Beyond these, neighbors on the sheet are the same float.
+        self.goal.unit = (self.goal.unit * by).max(1e-9).min(1e12);
+        self.goal.x = x - dx / self.goal.unit;
+        self.goal.y = y + dy / self.goal.unit;
+        self.pin = Some((x, y, dx, dy));
+    }
+
+    pub fn reset(&mut self) {
+        self.pin = None;
+        self.goal = START;
+    }
+
+    /// Goes some of the way to where it should be, and gives whether there is more to go.
+    pub fn step(&mut self, dt: f32) -> bool {
+        if self.now == self.goal {
+            return false;
+        }
+        let share = 1.0 - (-18.0 * dt as f64).exp();
+        let times = (self.goal.unit / self.now.unit).ln();
+        self.now.unit *= (times * share).exp();
+        match self.pin {
+            Some((x, y, dx, dy)) => {
+                self.now.x = x - dx / self.now.unit;
+                self.now.y = y + dy / self.now.unit;
+            }
+            None => {
+                self.now.x += (self.goal.x - self.now.x) * share;
+                self.now.y += (self.goal.y - self.now.y) * share;
+            }
+        }
+        let far = ((self.goal.x - self.now.x).abs() + (self.goal.y - self.now.y).abs()) * self.now.unit;
+        if times.abs() < 0.002 && far < 0.1 {
+            self.now = self.goal;
+            self.pin = None;
+        }
+        self.now != self.goal
+    }
+
+    pub fn finish(&mut self) {
+        self.now = self.goal;
+        self.pin = None;
+    }
+}
+
+// ---- Numbers on the sheet
+
+/// The distance between two lines with numbers, as 1, 2 or 5 times a power of ten, and the thin lines in it.
+fn spacing(unit: f64) -> (f64, i32) {
+    let least = 74.0 / unit;
+    let power = 10f64.powf(least.log10().floor());
+    if least <= 2.0 * power {
+        (2.0 * power, 4)
+    } else if least <= 5.0 * power {
+        (5.0 * power, 5)
+    } else {
+        (10.0 * power, 5)
+    }
+}
+
+/// A number with so many digits behind the point as `step` needs, and no zeros at the end.
+fn label(value: f64, step: f64) -> String {
+    let places = (-step.log10().floor()).max(0.0).min(15.0) as usize;
+    let size = value.abs();
+    let text = if size >= 1e7 || size > 0.0 && size < 1e-5 {
+        let text = format!("{value:.4e}");
+        let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
+        let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
+        format!("{digits}e{power}")
+    } else {
+        let text = format!("{value:.places$}");
+        if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
+    };
+    if text == "-0" { "0".to_string() } else { text.replace('-', "−") }
+}
+
+// ---- Curves
+
+/// Lines that follow a function, in points on the sheet. It is cut where the function jumps or has no value.
+struct Tracer<'a> {
+    of: &'a dyn Fn(f64) -> f64,
+    height: f64,
+    lines: Vec<Vec<Point>>,
+    /// How many more values it may ask for between the columns.
+    left: usize,
+}
+
+impl<'a> Tracer<'a> {
+    fn put(&mut self, x: f64, y: f64) {
+        // Far outside, only the direction matters.
+        let y = y.max(-self.height).min(2.0 * self.height);
+        if let Some(line) = self.lines.last_mut() {
+            line.push(Point { x: x as f32, y: y as f32 });
+        }
+    }
+
+    fn cut(&mut self) {
+        if self.lines.last().map_or(true, |line| !line.is_empty()) {
+            self.lines.push(Vec::new());
+        }
+    }
+
+    fn is_outside(&self, a: f64, b: f64) -> bool {
+        a < 0.0 && b < 0.0 || a > self.height && b > self.height
+    }
+
+    /// Goes on from `a` to `b`.
+    fn link(&mut self, a: (f64, f64), b: (f64, f64), depth: usize) {
+        let rise = b.1 - a.1;
+        if rise.abs() <= 6.0 || self.is_outside(a.1, b.1) || self.left == 0 {
+            self.put(b.0, b.1);
+            return;
+        }
+        self.left -= 1;
+        let x = (a.0 + b.0) / 2.0;
+        let y = (self.of)(x);
+        if !y.is_finite() {
+            self.cut();
+            self.put(b.0, b.1);
+        } else if (y - (a.1 + b.1) / 2.0).abs() < 0.2 * rise.abs() {
+            // As good as straight.
+            self.put(x, y);
+            self.put(b.0, b.1);
+        } else if depth == 0 {
+            self.cut();
+            self.put(b.0, b.1);
+        } else {
+            self.link(a, (x, y), depth - 1);
+            self.link((x, y), b, depth - 1);
+        }
+    }
+
+    /// The last value before it has none, between `inside`, which has one, and `outside`.
+    fn edge(&self, inside: f64, outside: f64) -> (f64, f64) {
+        let (mut inside, mut outside) = (inside, outside);
+        for _ in 0..24 {
+            let middle = (inside + outside) / 2.0;
+            if (self.of)(middle).is_finite() {
+                inside = middle;
+            } else {
+                outside = middle;
+            }
+        }
+        (inside, (self.of)(inside))
+    }
+}
+
+/// `of` gives how far down on the sheet the function is at `x` points from the left.
+fn trace(of: &dyn Fn(f64) -> f64, width: f64, height: f64) -> Vec<Vec<Point>> {
+    let mut t = Tracer { of, height, lines: vec![Vec::new()], left: 20_000 };
+    let mut last = (-1.0, of(-1.0));
+    if last.1.is_finite() {
+        t.put(last.0, last.1);
+    }
+    for i in 0..width.ceil() as usize + 1 {
+        let next = (i as f64, of(i as f64));
+        match (last.1.is_finite(), next.1.is_finite()) {
+            (true, true) => t.link(last, next, 12),
+            (true, false) => {
+                let edge = t.edge(last.0, next.0);
+                t.link(last, edge, 8);
+                t.cut();
+            }
+            (false, true) => {
+                let edge = t.edge(next.0, last.0);
+                t.cut();
+                t.put(edge.0, edge.1);
+                t.link(edge, next, 8);
+            }
+            (false, false) => {}
+        }
+        last = next;
+    }
+    t.lines.retain(|line| line.len() > 1);
+    t.lines
+}
+
+/// Where a function is 0, between `a` and `b`, if it goes through 0 there and doesn't jump over it.
+fn crossing(of: &dyn Fn(f64) -> f64, a: f64, b: f64) -> Option<f64> {
+    let (mut a, mut b) = (a, b);
+    let (at_a, at_b) = (of(a), of(b));
+    if at_a == 0.0 {
+        return Some(a);
+    }
+    if !at_a.is_finite() || !at_b.is_finite() || at_a.signum() == at_b.signum() || at_b == 0.0 {
+        return None;
+    }
+    for _ in 0..60 {
+        let middle = (a + b) / 2.0;
+        let value = of(middle);
+        if value == 0.0 {
+            return Some(middle);
+        }
+        if value.signum() == at_a.signum() {
+            a = middle;
+        } else {
+            b = middle;
+        }
+    }
+    (of(a).abs() < 1e-3 * at_a.abs().max(at_b.abs())).then(|| (a + b) / 2.0)
+}
+
+/// Where a function is highest or lowest between `a` and `b`, with one such place there. `up` is 1 or −1.
+fn summit(of: &dyn Fn(f64) -> f64, a: f64, b: f64, up: f64) -> f64 {
+    let (mut a, mut b) = (a, b);
+    for _ in 0..60 {
+        let third = (b - a) / 3.0;
+        if of(a + third) * up < of(b - third) * up { a += third } else { b -= third }
+    }
+    (a + b) / 2.0
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mark {
+    pub x: f64,
+    pub y: f64,
+    pub what: &'static str,
+    curve: usize,
+}
+
+const MOST_MARKS: usize = 60;
+
+/// The places on the curves that people ask for: zeros, the highest and lowest, and where two of them meet.
+fn marks(programs: &[(usize, &Program)], place: Place, width: f64, height: f64) -> Vec<Mark> {
+    let mut found: Vec<Mark> = Vec::new();
+    let count = width.ceil() as usize + 1;
+    // A bit off the columns, so that neat values are between them.
+    let xs: Vec<f64> = (0..count).map(|i| place.x + (i as f64 + 0.137 - width / 2.0) / place.unit).collect();
+    let reach = height / 2.0 / place.unit;
+    let mut values: Vec<Vec<f64>> = Vec::new();
+    for (curve, program) in programs {
+        let stack = std::cell::RefCell::new(Vec::new());
+        let of = |x: f64| program.run(x, &mut *stack.borrow_mut());
+        let ys: Vec<f64> = xs.iter().map(|x| of(*x)).collect();
+        for i in 1..count {
+            if let Some(x) = crossing(&of, xs[i - 1], xs[i]) {
+                found.push(Mark { x, y: 0.0, what: "zero", curve: *curve });
+            }
+            if i + 1 < count {
+                let (a, b, c) = (ys[i - 1], ys[i], ys[i + 1]);
+                let least = 1e-10 * (b.abs() + 1.0 / place.unit);
+                let up = if b - a > least && b - c > least { 1.0 } else if a - b > least && c - b > least { -1.0 } else { 0.0 };
+                if up != 0.0 && (b - place.y).abs() < reach {
+                    let x = summit(&of, xs[i - 1], xs[i + 1], up);
+                    let y = of(x);
+                    // At a jump it only looks like one.
+                    if (y - b).abs() <= 2.0 * (b - a).abs().max((b - c).abs()) {
+                        found.push(Mark { x, y, what: if up > 0.0 { "highest" } else { "lowest" }, curve: *curve });
+                    }
+                }
+            }
+            if found.len() > MOST_MARKS * 3 {
+                return Vec::new();
+            }
+        }
+        values.push(ys);
+    }
+    for (i, (curve, first)) in programs.iter().enumerate() {
+        for (j, (_, second)) in programs.iter().enumerate().skip(i + 1) {
+            let stack = std::cell::RefCell::new(Vec::new());
+            let apart = |x: f64| {
+                let stack = &mut *stack.borrow_mut();
+                let y = first.run(x, stack);
+                y - second.run(x, stack)
+            };
+            let apart_at = |k: usize| values[i][k] - values[j][k];
+            for k in 1..count {
+                if apart_at(k - 1).signum() != apart_at(k).signum() || apart_at(k - 1) == 0.0 && apart_at(k) != 0.0 {
+                    if let Some(x) = crossing(&apart, xs[k - 1], xs[k]) {
+                        let y = first.run(x, &mut *stack.borrow_mut());
+                        found.push(Mark { x, y, what: "meet", curve: *curve });
+                    }
+                }
+            }
+        }
+    }
+    found.retain(|mark| (mark.y - place.y).abs() <= reach);
+    if found.len() > MOST_MARKS { Vec::new() } else { found }
+}
+
+const LABEL: Font = type_::MONO_SMALL;
+
+/// Everything on the sheet.
+pub fn draw(p: &mut Painter, graph: &Graph, t: &Theme) {
+    let place = graph.now;
+    let (width, height) = (p.width as f64, p.height as f64);
+    let to_x = |x: f64| (width / 2.0 + (x - place.x) * place.unit) as f32;
+    let to_y = |y: f64| (height / 2.0 - (y - place.y) * place.unit).max(-1e6).min(1e6) as f32;
+    let (left, right) = (place.x - width / 2.0 / place.unit, place.x + width / 2.0 / place.unit);
+    let (low, high) = (place.y - height / 2.0 / place.unit, place.y + height / 2.0 / place.unit);
+    p.rect(Rect::new(0.0, 0.0, p.width, p.height), t.surface);
+
+    // The paper.
+    let (step, parts) = spacing(place.unit);
+    let thin = step / parts as f64;
+    let (faint, strong) = (t.border.fade(0.55), t.border_strong.fade(0.75));
+    for (from, to, is_x) in [(left, right, true), (low, high, false)] {
+        let first = (from / thin).ceil();
+        for i in 0..((to - from) / thin) as usize + 2 {
+            let n = first + i as f64;
+            let at = if is_x { to_x(n * thin) } else { to_y(n * thin) };
+            let color = if n == 0.0 { t.muted.fade(0.8) } else if n % parts as f64 == 0.0 { strong } else { faint };
+            let line = if is_x { Rect::new(at - 0.5, 0.0, 1.0, p.height) } else { Rect::new(0.0, at - 0.5, p.width, 1.0) };
+            p.rect(line, color);
+        }
+    }
+
+    // Curves, and the marks on them.
+    let shown: Vec<(usize, &Program)> = graph.curves.iter().enumerate()
+        .filter(|(_, c)| !c.is_hidden).filter_map(|(i, c)| c.program.as_ref().map(|program| (i, program))).collect();
+    for (i, program) in &shown {
+        let stack = std::cell::RefCell::new(Vec::new());
+        let of = |x: f64| {
+            let y = program.run(place.x + (x - width / 2.0) / place.unit, &mut *stack.borrow_mut());
+            height / 2.0 - (y - place.y) * place.unit
+        };
+        let color = graph.curves[*i].paint(t);
+        for line in trace(&of, width, height) {
+            p.stroke(line, 2.0, color);
+        }
+    }
+    let marks = marks(&shown, place, width, height);
+    for mark in &marks {
+        let (x, y) = (to_x(mark.x), to_y(mark.y));
+        p.circle(x, y, 3.6, t.surface);
+        p.ring(x, y, 3.6, 1.4, if mark.what == "meet" { t.muted } else { graph.curves[mark.curve].paint(t) });
+    }
+
+    // Numbers stay at the edge when their axis is outside.
+    let (axis_x, axis_y) = (to_x(0.0), to_y(0.0));
+    let row = (axis_y + 4.0).max(4.0).min(p.height - 20.0);
+    let first = (left / step).ceil();
+    for i in 0..((right - left) / step) as usize + 1 {
+        let n = first + i as f64;
+        if n != 0.0 {
+            let text = label(n * step, step);
+            let half = p.width_of(LABEL, &text) / 2.0;
+            number(p, t, &text, to_x(n * step) - half, row);
+        }
+    }
+    let first = (low / step).ceil();
+    for i in 0..((high - low) / step) as usize + 1 {
+        let n = first + i as f64;
+        if n != 0.0 {
+            let text = label(n * step, step);
+            let wide = p.width_of(LABEL, &text);
+            number(p, t, &text, (axis_x - wide - 6.0).max(6.0).min(p.width - wide - 6.0), to_y(n * step) - 8.0);
+        }
+    }
+
+    if let Some((x, y)) = graph.pointer {
+        if graph.grabbed.is_none() {
+            point_at(p, graph, t, &shown, &marks, x, y);
+        }
+    }
+}
+
+/// A number of the axes, with some of the paper behind it so that lines don't go through it.
+fn number(p: &mut Painter, t: &Theme, text: &str, x: f32, y: f32) {
+    let width = p.width_of(LABEL, text);
+    p.round(Rect::new(x - 2.0, y + 1.0, width + 4.0, 14.0), 3.0, t.surface.fade(0.8));
+    p.text(LABEL, text, x, y, t.muted);
+}
+
+/// The value of the curve that is nearest to the pointer.
+fn point_at(p: &mut Painter, graph: &Graph, t: &Theme, shown: &[(usize, &Program)], marks: &[Mark], x: f32, y: f32) {
+    let place = graph.now;
+    let (middle_x, middle_y) = (p.width as f64 / 2.0, p.height as f64 / 2.0);
+    let to = |a: f64, b: f64| ((middle_x + (a - place.x) * place.unit) as f32, (middle_y - (b - place.y) * place.unit) as f32);
+    let near = marks.iter().map(|m| {
+        let (a, b) = to(m.x, m.y);
+        ((a - x).abs().max((b - y).abs()), *m)
+    }).filter(|m| m.0 < 9.0).min_by(|a, b| a.0.total_cmp(&b.0));
+    let mut stack = Vec::new();
+    let (curve, at, value, what) = if let Some((_, mark)) = near {
+        (mark.curve, mark.x, mark.y, mark.what)
+    } else {
+        let at = place.x + (x as f64 - middle_x) / place.unit;
+        let mut best: Option<(f32, usize, f64)> = None;
+        for (i, program) in shown {
+            let value = program.run(at, &mut stack);
+            let far = (to(at, value).1 - y).abs();
+            if value.is_finite() && far < 40.0 && best.map_or(true, |b| far < b.0) {
+                best = Some((far, *i, value));
+            }
+        }
+        let Some((_, curve, value)) = best else {
+            return;
+        };
+        (curve, at, value, "")
+    };
+    let color = graph.curves[curve].paint(t);
+    let (a, b) = to(at, value);
+    p.circle(a, b, 9.0, color.fade(0.25));
+    p.circle(a, b, 4.5, color);
+    // What two pixels of the sheet can tell apart, and for a mark some more.
+    let step = 0.5 / place.unit * if what.is_empty() { 1.0 } else { 1e-3 };
+    let values = format!("{}, {}", label(at, step), label(value, step));
+    let title = match what {
+        "zero" => "Zero",
+        "highest" => "Highest here",
+        "lowest" => "Lowest here",
+        "meet" => "They meet",
+        _ => "",
+    };
+    let width = p.width_of(type_::MONO, &values).max(p.width_of(type_::CAPTION, title)) + 20.0;
+    let tall = if title.is_empty() { 29.0 } else { 45.0 };
+    let left = if a + 14.0 + width > p.width { a - 14.0 - width } else { a + 14.0 };
+    let top = (b - tall - 10.0).max(6.0).min(p.height - tall - 6.0);
+    let card = Rect::new(left.max(4.0), top, width, tall);
+    p.glow(Rect::new(card.x, card.y + 3.0, card.w, card.h), 8.0, 14.0, t.shadow);
+    p.round(card, 8.0, t.raised);
+    p.border(card, 8.0, 1.0, t.border);
+    if !title.is_empty() {
+        p.text(type_::CAPTION, title, card.x + 10.0, card.y + 6.0, t.muted);
+    }
+    p.text_in(type_::MONO, &values, Rect::new(card.x + 10.0, card.bottom() - 25.0, card.w - 20.0, 20.0), Align::Start, t.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn radians() -> Setting {
+        Setting { is_degrees: false, ..Setting::new() }
+    }
+
+    fn found(texts: &[&str], unit: f64) -> Vec<(f64, f64, &'static str)> {
+        let programs: Vec<Program> = texts.iter().map(|text| radians().compile(text).unwrap()).collect();
+        let shown: Vec<(usize, &Program)> = programs.iter().enumerate().collect();
+        let round = |x: f64| (x * 1e6).round() / 1e6 + 0.0;
+        marks(&shown, Place { x: 0.0, y: 0.0, unit }, 400.0, 400.0).iter().map(|m| (round(m.x), round(m.y), m.what)).collect()
+    }
+
+    #[test]
+    fn marks_are_where_they_should_be() {
+        assert_eq!(found(&["x² − 4"], 40.0), vec![(-2.0, 0.0, "zero"), (0.0, -4.0, "lowest"), (2.0, 0.0, "zero")]);
+        assert_eq!(found(&["x²", "x + 2"], 40.0).iter().filter(|m| m.2 == "meet").count(), 2);
+        assert_eq!(found(&["cos x"], 40.0).len(), 7);
+        // A jump isn't a zero, and neither is a line that runs along the axis many of them.
+        assert_eq!(found(&["1 ÷ x"], 40.0), vec![]);
+        assert_eq!(found(&["tan x"], 40.0).iter().filter(|m| m.2 != "zero").count(), 0);
+        assert_eq!(found(&["sin(100x)"], 10.0), vec![]);
+    }
+
+    fn lines(text: &str, unit: f64) -> Vec<Vec<Point>> {
+        let program = radians().compile(text).unwrap();
+        trace(&|x| 200.0 - program.run((x - 200.0) / unit, &mut Vec::new()) * unit, 400.0, 400.0)
+    }
+
+    #[test]
+    fn curves_are_cut_where_they_jump() {
+        assert_eq!(lines("x³ − x", 40.0).len(), 1);
+        assert_eq!(lines("10000x", 40.0).len(), 1);
+        assert_eq!(lines("1 ÷ x", 40.0).len(), 2);
+        assert_eq!(lines("floor x", 40.0).len(), 11);
+        // From −5 to 5 there are 4 places where it has no value.
+        assert_eq!(lines("tan x", 40.0).len(), 5);
+        // It starts right at 0.
+        let root = lines("√x", 40.0);
+        assert!(root.len() == 1 && (root[0][0].x - 200.0).abs() < 0.01, "{:?}", root[0][0]);
+        assert_eq!(lines("√(−1 − x²)", 40.0).len(), 0);
+    }
+
+    #[test]
+    fn numbers_on_the_axes() {
+        assert_eq!(spacing(38.0), (2.0, 4));
+        assert_eq!(label(-0.30000000000000004, 0.1).as_str(), "−0.3");
+        assert_eq!(label(2.0, 2.0).as_str(), "2");
+        assert_eq!(label(1500.0, 500.0).as_str(), "1500");
+        assert_eq!(label(2e9, 1e9).as_str(), "2e9");
+        assert_eq!(label(-0.0, 1.0).as_str(), "0");
+    }
+
+    #[test]
+    fn zooming_keeps_the_place_under_the_pointer() {
+        let mut graph = Graph::new();
+        graph.zoom(3.0, 100.0, -50.0);
+        let before = START.x + 100.0 / START.unit;
+        for _ in 0..200 {
+            graph.step(1.0 / 60.0);
+            assert!((graph.now.x + 100.0 / graph.now.unit - before).abs() < 1e-9);
+        }
+        assert!(graph.now.unit == START.unit * 3.0 && !graph.step(0.1));
+    }
+}

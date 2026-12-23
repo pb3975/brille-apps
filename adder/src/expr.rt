@@ -1,0 +1,549 @@
+//! Reads what a person typed, as a tree.
+
+use super::func::Func;
+use super::value::Value;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Op {
+    Plus,
+    Minus,
+    Times,
+    Over,
+    Modulo,
+    Power,
+    And,
+    Or,
+    Xor,
+    Left,
+    Right,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Node {
+    Number(Value),
+    Name(String),
+    Minus(Box<Node>),
+    Not(Box<Node>),
+    Factorial(Box<Node>),
+    Percent(Box<Node>),
+    Pair(Op, Box<Node>, Box<Node>),
+    Call(Func, Vec<Node>),
+}
+
+/// What was typed: a value, perhaps with a name to keep it under.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub name: Option<String>,
+    pub node: Node,
+}
+
+/// Why it can't be worked out.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Problem {
+    pub text: String,
+    /// The byte where it is.
+    pub at: usize,
+    /// It ended too early, so more typing may mend it.
+    pub is_unfinished: bool,
+}
+
+/// What reading depends on.
+pub struct Reading<'a> {
+    /// Digits without a prefix are in this base: 2, 8, 10 or 16.
+    pub base: u32,
+    /// Whether a value is kept under this name.
+    pub knows: &'a dyn Fn(&str) -> bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Token {
+    Number(Value),
+    Name(String),
+    Func(Func),
+    Op(Op),
+    Not,
+    /// A raised whole number, as in x².
+    Raised(i32),
+    Open,
+    Close,
+    Comma,
+    Bang,
+    Percent,
+    Equals,
+    End,
+}
+
+const MOST_LEVELS: usize = 100;
+const MOST_TOKENS: usize = 4000;
+
+fn problem(text: &str, at: usize) -> Problem {
+    Problem { text: text.to_string(), at, is_unfinished: false }
+}
+
+fn raised_digit(c: char) -> Option<i32> {
+    match c {
+        '¹' => Some(1),
+        '²' => Some(2),
+        '³' => Some(3),
+        '⁰' | '⁴'..='⁹' => Some(c as i32 - '⁰' as i32),
+        _ => None,
+    }
+}
+
+/// The names of numbers that everyone knows.
+pub fn constant(name: &str) -> Option<f64> {
+    match name {
+        "π" | "pi" => Some(std::f64::consts::PI),
+        "τ" | "tau" => Some(std::f64::consts::TAU),
+        "e" => Some(std::f64::consts::E),
+        "φ" | "phi" => Some(1.618033988749895),
+        _ => None,
+    }
+}
+
+fn word(name: &str, reading: &Reading) -> Option<Token> {
+    let op = match name.to_lowercase().as_str() {
+        "mod" => Some(Op::Modulo),
+        "and" => Some(Op::And),
+        "or" => Some(Op::Or),
+        "xor" => Some(Op::Xor),
+        "of" => Some(Op::Times),
+        "not" => return Some(Token::Not),
+        _ => None,
+    };
+    if let Some(op) = op {
+        return Some(Token::Op(op));
+    }
+    // A name that was given a value here wins.
+    if (reading.knows)(name) || constant(name).is_some() {
+        return Some(Token::Name(name.to_string()));
+    }
+    Func::named(name).map(Token::Func)
+}
+
+fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem> {
+    let characters: Vec<(usize, char)> = text.char_indices().collect();
+    let at = |i: usize| characters.get(i).map_or(text.len(), |c| c.0);
+    let peek = |i: usize| characters.get(i).map_or('\0', |c| c.1);
+    let mut out: Vec<(Token, usize)> = Vec::new();
+    // For each open bracket, whether it holds what a function takes. There a comma parts two values.
+    let mut brackets: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < characters.len() {
+        let start = i;
+        let c = peek(i);
+        if out.len() > MOST_TOKENS {
+            return Err(problem("That is too long", at(i)));
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // A number with its base in front.
+        if c == '0' {
+            let base = match peek(i + 1) {
+                'x' | 'X' => 16,
+                'b' | 'B' if reading.base != 16 => 2,
+                'o' | 'O' => 8,
+                _ => 0,
+            };
+            if base != 0 {
+                let mut end = i + 2;
+                while peek(end).is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                let digits = &text[at(i + 2)..at(end)];
+                if digits.is_empty() {
+                    return Err(Problem { is_unfinished: true, ..problem("Digits are missing here", at(end)) });
+                }
+                let value = in_base(digits, base).ok_or(problem(&format!("“{digits}” isn't a number in base {base}"), at(i)))?;
+                out.push((Token::Number(value), at(start)));
+                i = end;
+                continue;
+            }
+        }
+        // In another base, letters can be digits. A word that has others in it is a name.
+        if reading.base != 10 && c.is_ascii_alphanumeric() {
+            let mut end = i;
+            while peek(end).is_ascii_alphanumeric() {
+                end += 1;
+            }
+            let digits = &text[at(i)..at(end)];
+            if let Some(value) = in_base(digits, reading.base) {
+                out.push((Token::Number(value), at(start)));
+                i = end;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                return Err(problem(&format!("“{digits}” isn't a number in base {}", reading.base), at(i)));
+            }
+        }
+        if c.is_ascii_digit() || c == '.' && peek(i + 1).is_ascii_digit() {
+            let mut digits = String::new();
+            let mut has_point = false;
+            while i < characters.len() {
+                let c = peek(i);
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                } else if c == '.' && !has_point {
+                    has_point = true;
+                    digits.push(c);
+                } else if c == '.' {
+                    return Err(problem("A number has one point", at(i)));
+                } else if c == ',' && !has_point && brackets.last() != Some(&true) && (1..4).all(|j| peek(i + j).is_ascii_digit()) {
+                    // As in 1,234.
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+            let mut value = Value::read(&digits).ok_or(problem("That number is too long", at(start)))?;
+            // As in 1.5e-3.
+            if peek(i) == 'e' || peek(i) == 'E' {
+                let has_sign = matches!(peek(i + 1), '+' | '-' | '−');
+                let mut end = if has_sign { i + 2 } else { i + 1 };
+                let first = end;
+                while peek(end).is_ascii_digit() {
+                    end += 1;
+                }
+                if end > first {
+                    let power = text[at(first)..at(end)].parse::<i32>().ok().filter(|p| *p <= 9999)
+                        .ok_or(problem("That number is too large", at(start)))?;
+                    let power = if has_sign && peek(i + 1) != '+' { -power } else { power };
+                    value = Value::whole(10).power(&Value::whole(power as i128)).and_then(|p| value.times(&p))
+                        .map_err(|text| problem(&text, at(start)))?;
+                    i = end;
+                }
+            }
+            out.push((Token::Number(value), at(start)));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let mut end = i;
+            while peek(end).is_alphanumeric() || peek(end) == '_' {
+                end += 1;
+            }
+            // The whole word if it is one, and otherwise the longest one that it starts with, so that 2πr and xsin(x)
+            // are read as a person reads them.
+            let whole = &text[at(i)..at(end)];
+            let is_new = {
+                let mut next = end;
+                while peek(next) == ' ' {
+                    next += 1;
+                }
+                out.is_empty() && peek(next) == '='
+            };
+            if is_new {
+                out.push((Token::Name(whole.to_string()), at(start)));
+                i = end;
+                continue;
+            }
+            let mut found = None;
+            let mut stop = end;
+            while stop > i && found.is_none() {
+                found = word(&text[at(i)..at(stop)], reading).map(|token| (token, stop));
+                stop -= 1;
+            }
+            let (token, stop) = found.unwrap_or((Token::Name(whole.to_string()), end));
+            out.push((token, at(start)));
+            i = stop;
+            continue;
+        }
+        let is_raised_minus = c == '⁻' && raised_digit(peek(i + 1)).is_some();
+        if is_raised_minus || raised_digit(c).is_some() {
+            i += if is_raised_minus { 1 } else { 0 };
+            let mut value = 0i32;
+            while let Some(digit) = raised_digit(peek(i)) {
+                value = value.saturating_mul(10).saturating_add(digit);
+                i += 1;
+            }
+            out.push((Token::Raised(if is_raised_minus { -value } else { value }), at(start)));
+            continue;
+        }
+        let mut length = 1;
+        let token = match c {
+            '+' => Token::Op(Op::Plus),
+            '-' | '−' | '–' => Token::Op(Op::Minus),
+            '*' if peek(i + 1) == '*' => {
+                length = 2;
+                Token::Op(Op::Power)
+            }
+            '*' | '×' | '·' | '⋅' => Token::Op(Op::Times),
+            '/' | '÷' => Token::Op(Op::Over),
+            '^' => Token::Op(Op::Power),
+            '&' => Token::Op(Op::And),
+            '|' => Token::Op(Op::Or),
+            '<' if peek(i + 1) == '<' => {
+                length = 2;
+                Token::Op(Op::Left)
+            }
+            '>' if peek(i + 1) == '>' => {
+                length = 2;
+                Token::Op(Op::Right)
+            }
+            '~' => Token::Not,
+            '√' => Token::Func(Func::Sqrt),
+            '∛' => Token::Func(Func::Cbrt),
+            '(' | '[' => {
+                brackets.push(matches!(out.last(), Some((Token::Func(_), _))));
+                Token::Open
+            }
+            ')' | ']' => {
+                brackets.pop();
+                Token::Close
+            }
+            ',' | ';' => Token::Comma,
+            '!' => Token::Bang,
+            '%' => Token::Percent,
+            '=' => Token::Equals,
+            _ => return Err(problem(&format!("“{c}” means nothing here"), at(i))),
+        };
+        out.push((token, at(start)));
+        i += length;
+    }
+    out.push((Token::End, text.len()));
+    Ok(out)
+}
+
+/// The same expression with its digits in another base. Numbers that say their own base stay as they are.
+pub fn rebase(text: &str, reading: &Reading, base: u32) -> String {
+    let Ok(all) = tokens(text, reading) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    for (i, (token, at)) in all.iter().enumerate() {
+        let end = all.get(i + 1).map_or(text.len(), |next| next.1);
+        let part = &text[*at..end];
+        if i == 0 {
+            out.push_str(&text[..*at]);
+        }
+        let own = part.len() > 1 && matches!(&part.to_lowercase()[..2], "0x" | "0o" | "0b") && (reading.base != 16 || !part.starts_with("0b"));
+        match token {
+            Token::Number(value) if !own => match value.to_i128() {
+                Some(value) => {
+                    out.push_str(&digits(value.unsigned_abs(), base));
+                    out.push_str(&part[part.trim_end().len()..]);
+                }
+                None => out.push_str(part),
+            },
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+pub fn digits(value: u128, base: u32) -> String {
+    let mut out = Vec::new();
+    let mut rest = value;
+    while rest > 0 || out.is_empty() {
+        out.push(char::from_digit((rest % base as u128) as u32, base).unwrap_or('0').to_ascii_uppercase());
+        rest /= base as u128;
+    }
+    out.iter().rev().collect()
+}
+
+/// Reads digits in base 2, 8, 10 or 16.
+fn in_base(digits: &str, base: u32) -> Option<Value> {
+    let mut value = 0u128;
+    for c in digits.chars() {
+        value = value.checked_mul(base as u128)?.checked_add(c.to_digit(base)? as u128)?;
+    }
+    i128::try_from(value).ok().map(Value::whole)
+}
+
+struct Parser {
+    tokens: Vec<(Token, usize)>,
+    next: usize,
+    levels: usize,
+}
+
+/// How strongly each holds what is beside it.
+fn strength(op: Op) -> u8 {
+    match op {
+        Op::Or => 1,
+        Op::Xor => 2,
+        Op::And => 3,
+        Op::Left | Op::Right => 4,
+        Op::Plus | Op::Minus => 5,
+        Op::Times | Op::Over | Op::Modulo => 6,
+        Op::Power => 8,
+    }
+}
+
+const SIGN: u8 = 7;
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        self.tokens.get(self.next).map_or(&Token::End, |t| &t.0)
+    }
+
+    fn at(&self) -> usize {
+        self.tokens.get(self.next).map_or(0, |t| t.1)
+    }
+
+    fn take(&mut self) -> Token {
+        let token = self.peek().clone();
+        if token != Token::End {
+            self.next += 1;
+        }
+        token
+    }
+
+    fn starts_value(&self) -> bool {
+        matches!(self.peek(), Token::Number(_) | Token::Name(_) | Token::Func(_) | Token::Open)
+    }
+
+    /// Everything that is held at least this strongly.
+    fn pairs(&mut self, least: u8) -> Result<Node, Problem> {
+        self.levels += 1;
+        if self.levels > MOST_LEVELS {
+            return Err(problem("There are too many brackets", self.at()));
+        }
+        let mut left = self.value()?;
+        loop {
+            let op = match self.peek() {
+                Token::Op(op) => *op,
+                // Two values side by side are multiplied.
+                _ if self.starts_value() => Op::Times,
+                _ => break,
+            };
+            let force = strength(op);
+            if force < least {
+                break;
+            }
+            if let Token::Op(_) = self.peek() {
+                self.next += 1;
+            }
+            // Powers are worked out from the right, and the rest from the left.
+            let right = self.pairs(if op == Op::Power { SIGN } else { force + 1 })?;
+            left = Node::Pair(op, Box::new(left), Box::new(right));
+        }
+        self.levels -= 1;
+        Ok(left)
+    }
+
+    fn value(&mut self) -> Result<Node, Problem> {
+        let at = self.at();
+        let node = match self.take() {
+            Token::Number(value) => Node::Number(value),
+            Token::Name(name) => Node::Name(name),
+            Token::Op(Op::Minus) => return Ok(Node::Minus(Box::new(self.pairs(SIGN)?))),
+            Token::Op(Op::Plus) => return self.pairs(SIGN),
+            Token::Not => return Ok(Node::Not(Box::new(self.pairs(SIGN)?))),
+            Token::Open => {
+                let inside = self.pairs(0)?;
+                self.close()?;
+                inside
+            }
+            Token::Func(func) => self.call(func, at)?,
+            Token::End => return Err(Problem { is_unfinished: true, ..problem("Something is missing at the end", at) }),
+            _ => return Err(problem("A number is missing here", at)),
+        };
+        self.after(node)
+    }
+
+    /// What stands behind a value and changes it.
+    fn after(&mut self, node: Node) -> Result<Node, Problem> {
+        let mut node = node;
+        loop {
+            node = match self.peek() {
+                Token::Bang => Node::Factorial(Box::new(node)),
+                Token::Percent => Node::Percent(Box::new(node)),
+                Token::Raised(power) => {
+                    let power = Node::Number(Value::whole(*power as i128));
+                    Node::Pair(Op::Power, Box::new(node), Box::new(power))
+                }
+                _ => return Ok(node),
+            };
+            self.next += 1;
+        }
+    }
+
+    /// The end closes all brackets, as people leave the last ones out.
+    fn close(&mut self) -> Result<(), Problem> {
+        match self.peek() {
+            Token::Close => {
+                self.next += 1;
+                Ok(())
+            }
+            Token::End => Ok(()),
+            Token::Comma => Err(problem("This comma isn't in a function", self.at())),
+            _ => Err(problem("A bracket should close here", self.at())),
+        }
+    }
+
+    fn call(&mut self, func: Func, at: usize) -> Result<Node, Problem> {
+        // sin⁻¹ is how keyboards of calculators have it. sin² x is the square of the whole.
+        let mut func = func;
+        let mut power = None;
+        if let Token::Raised(times) = self.peek() {
+            let times = *times;
+            self.next += 1;
+            match func.inverse() {
+                Some(inverse) if times == -1 => func = inverse,
+                _ => power = Some(times),
+            }
+        }
+        let mut given = Vec::new();
+        if *self.peek() == Token::Open {
+            self.next += 1;
+            if *self.peek() == Token::End {
+                return Err(Problem { is_unfinished: true, ..problem("Something is missing at the end", self.at()) });
+            }
+            loop {
+                given.push(self.pairs(0)?);
+                if *self.peek() != Token::Comma {
+                    break;
+                }
+                self.next += 1;
+            }
+            self.close()?;
+        } else {
+            // Without brackets it takes what is multiplied with no sign, so that sin 2π is that of 2π.
+            let mut value = self.pairs(SIGN)?;
+            while func != Func::Sqrt && func != Func::Cbrt && self.starts_value() {
+                let next = self.pairs(SIGN)?;
+                value = Node::Pair(Op::Times, Box::new(value), Box::new(next));
+            }
+            given.push(value);
+        }
+        let (least, most) = func.takes();
+        if given.len() < least || given.len() > most {
+            let wanted = match (least, most) {
+                (1, 1) => "one number".to_string(),
+                (2, 2) => "two numbers, with a comma between them".to_string(),
+                _ => format!("{least} to {most} numbers"),
+            };
+            return Err(Problem {
+                is_unfinished: given.len() < least && *self.peek() == Token::End,
+                ..problem(&format!("{} takes {wanted}", func.name()), at)
+            });
+        }
+        let call = Node::Call(func, given);
+        Ok(match power {
+            Some(times) => Node::Pair(Op::Power, Box::new(call), Box::new(Node::Number(Value::whole(times as i128)))),
+            None => call,
+        })
+    }
+}
+
+pub fn read(text: &str, reading: &Reading) -> Result<Entry, Problem> {
+    let mut parser = Parser { tokens: tokens(text, reading)?, next: 0, levels: 0 };
+    let mut name = None;
+    if let (Some((Token::Name(first), at)), Some((Token::Equals, _))) = (parser.tokens.first(), parser.tokens.get(1)) {
+        if constant(first).is_some() || Func::named(first).is_some() || first == "ans" {
+            return Err(problem(&format!("{first} already has a meaning"), *at));
+        }
+        name = Some(first.clone());
+        parser.next = 2;
+    }
+    let node = parser.pairs(0)?;
+    let at = parser.at();
+    match parser.peek() {
+        Token::End => Ok(Entry { name, node }),
+        Token::Close => Err(problem("This bracket was never opened", at)),
+        Token::Equals => Err(problem("Only a name can be before =", at)),
+        Token::Comma => Err(problem("This comma isn't in a function", at)),
+        _ => Err(problem("This doesn't belong here", at)),
+    }
+}

@@ -1,0 +1,462 @@
+//! A calculator that keeps numbers exact, shows results while you type, and draws graphs.
+
+#![dialect(Rust)]
+
+mod eval;
+mod expr;
+mod func;
+mod graph;
+#[cfg(test)]
+mod tests;
+mod value;
+mod view;
+mod whole;
+
+use brille::{App, Key, KeyPress, TextEdit, Tx};
+use eval::{Setting, Word};
+use expr::digits;
+use graph::Graph;
+use value::Value;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Basic,
+    Scientific,
+    Programmer,
+    Graph,
+}
+
+pub const MODES: [(Mode, &str); 4] =
+    [(Mode::Basic, "Basic"), (Mode::Scientific, "Science"), (Mode::Programmer, "Bits"), (Mode::Graph, "Graph")];
+pub const SIZES: [u32; 4] = [8, 16, 32, 64];
+
+/// A value and how it is shown.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Answer {
+    pub value: Value,
+    pub text: String,
+    pub is_rounded: bool,
+    pub fraction: Option<String>,
+    /// For the clipboard, and to calculate on with.
+    pub plain: String,
+}
+
+/// Something that was worked out before.
+pub struct Line {
+    pub id: usize,
+    pub text: String,
+    pub answer: Answer,
+}
+
+pub struct State {
+    pub mode: Mode,
+    pub entry: TextEdit,
+    pub setting: Setting,
+    /// What the programmer mode uses. `setting` has them only while that is on.
+    pub word: Word,
+    pub base: u32,
+    /// What the entry is worth so far. `is_partial` says that its end was left out.
+    pub preview: Option<Answer>,
+    pub is_partial: bool,
+    /// Why the entry has no value. It shows after Enter only.
+    pub problem: Option<String>,
+    pub tape: Vec<Line>,
+    next_id: usize,
+    /// How many lines back the entry was taken from.
+    recalled: usize,
+    was_empty: bool,
+    pub graph: Graph,
+}
+
+/// The oldest lines are dropped beyond this many.
+const MOST_LINES: usize = 200;
+
+/// With one of these first, the last answer is what comes before it.
+const AFTER_A_VALUE: [&str; 17] = [
+    "+", "−", "×", "÷", "^", "%", "!", "²", "³", "⁻¹", " mod ", " and ", " or ", " xor ", " << ", " >> ", "^(",
+];
+
+/// The signs that people type, as they are written.
+fn tidy(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '*' if out.ends_with('×') => {
+                out.pop();
+                out.push('^');
+            }
+            '*' => out.push('×'),
+            '/' => out.push('÷'),
+            '-' => out.push('−'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Digits in groups, which are easier to read.
+pub fn grouped(digits: &str, size: usize, between: char) -> String {
+    let mut out = String::with_capacity(digits.len() * 2);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % size == 0 {
+            out.push(between);
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            mode: Mode::Basic,
+            entry: TextEdit::new(""),
+            setting: Setting::new(),
+            word: Word { bits: 32, is_signed: true },
+            base: 10,
+            preview: None,
+            is_partial: false,
+            problem: None,
+            tape: Vec::new(),
+            next_id: 0,
+            recalled: 0,
+            was_empty: true,
+            graph: Graph::new(),
+        }
+    }
+
+    pub fn answer(&self, value: Value) -> Answer {
+        if self.mode == Mode::Programmer {
+            let number = value.to_i128().unwrap_or(0);
+            let (text, plain) = (self.in_base(number, self.base, true), self.in_base(number, self.base, false));
+            return Answer { value, text, is_rounded: false, fraction: None, plain };
+        }
+        let shown = value.show();
+        Answer { text: shown.text, is_rounded: shown.is_rounded, fraction: value.fraction(), plain: value.plain(), value }
+    }
+
+    /// A number as the programmer mode shows it. In bases other than ten, one below zero is shown by its bits.
+    pub fn in_base(&self, number: i128, base: u32, is_grouped: bool) -> String {
+        if base == 10 {
+            let digits = digits(number.unsigned_abs(), 10);
+            return match (number < 0, is_grouped) {
+                (true, true) => format!("−{}", grouped(&digits, 3, ',')),
+                (false, true) => grouped(&digits, 3, ','),
+                (true, false) => format!("-{digits}"),
+                (false, false) => digits,
+            };
+        }
+        let digits = digits(self.word.pattern(number) as u128, base);
+        if is_grouped { grouped(&digits, if base == 8 { 3 } else { 4 }, ' ') } else { digits }
+    }
+
+    /// The number that the programmer mode's panels show.
+    pub fn number(&self) -> i128 {
+        let answer = if self.entry.is_empty() { self.tape.last().map(|l| &l.answer) } else { self.preview.as_ref() };
+        self.word.wrap(answer.and_then(|a| a.value.to_i128()).unwrap_or(0))
+    }
+
+    // ---- The entry
+
+    /// Does what follows from a change of the entry.
+    pub fn typed(&mut self) {
+        let (before, after) = self.entry.text().split_at(self.entry.caret());
+        let (before, after) = (tidy(before), tidy(after));
+        let text = format!("{before}{after}");
+        if self.was_empty && !self.tape.is_empty() && AFTER_A_VALUE.contains(&text.as_str()) {
+            self.entry.amend(&format!("ans{text}"), text.len() + 3);
+        } else if text.as_str() != self.entry.text() {
+            self.entry.amend(&text, before.len());
+        }
+        self.recalled = 0;
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.was_empty = self.entry.is_empty();
+        self.problem = None;
+        self.preview = None;
+        self.is_partial = false;
+        let mut text = self.entry.text().trim();
+        // While the end isn't typed yet, what comes before it already has a value.
+        for _ in 0..24 {
+            if text.is_empty() {
+                break;
+            }
+            match self.setting.work_out(text) {
+                Ok((_, value)) => {
+                    self.preview = Some(self.answer(value));
+                    break;
+                }
+                Err(problem) if problem.is_unfinished => {
+                    self.is_partial = true;
+                    text = text[..text.char_indices().last().map_or(0, |c| c.0)].trim_end();
+                }
+                Err(_) if self.is_partial => {
+                    text = text[..text.char_indices().last().map_or(0, |c| c.0)].trim_end();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Puts something in the entry, as a key of the window does. A function goes around what is selected.
+    pub fn put(&mut self, what: &str) {
+        let selected = self.entry.selected().to_string();
+        if what.ends_with('(') && !selected.is_empty() {
+            self.entry.insert(&format!("{what}{selected})"));
+        } else {
+            self.entry.insert(what);
+        }
+        self.typed();
+    }
+
+    /// Puts an answer in the entry so that it stays one number there.
+    pub fn put_answer(&mut self, i: usize) {
+        let Some(line) = self.tape.get(i) else {
+            return;
+        };
+        let answer = &line.answer;
+        let what = match &answer.fraction {
+            // In thirds, say, the digits aren't all of it.
+            Some(fraction) if answer.is_rounded => format!("({fraction})"),
+            _ if answer.plain.starts_with('-') => format!("({})", answer.plain),
+            _ => answer.plain.clone(),
+        };
+        self.put(&what);
+    }
+
+    /// Opens a bracket, or closes the last one if there is something in it.
+    pub fn put_bracket(&mut self) {
+        let before = &self.entry.text()[..self.entry.caret()];
+        let open = before.matches('(').count() > before.matches(')').count();
+        let has_value = before.trim_end().ends_with(|c: char| c.is_alphanumeric() || ")!%.²³".contains(c));
+        self.put(if open && has_value { ")" } else { "(" });
+    }
+
+    pub fn back(&mut self) {
+        self.entry.delete(brille::edit::Step::Left);
+        self.typed();
+    }
+
+    pub fn clear(&mut self) {
+        self.entry.set("");
+        self.recalled = 0;
+        self.refresh();
+    }
+
+    pub fn clear_tape(&mut self) {
+        self.tape.clear();
+        self.setting.names.remove("ans");
+        self.refresh();
+    }
+
+    pub fn submit(&mut self) {
+        let text = self.entry.text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match self.setting.work_out(&text) {
+            Ok((name, value)) => {
+                let answer = self.answer(value.clone());
+                self.setting.names.insert("ans".to_string(), value.clone());
+                if let Some(name) = name {
+                    self.setting.names.insert(name, value);
+                    for i in 0..self.graph.curves.len() {
+                        self.compile(i);
+                    }
+                }
+                if self.tape.len() >= MOST_LINES {
+                    self.tape.remove(0);
+                }
+                self.tape.push(Line { id: self.next_id, text, answer });
+                self.clear();
+                self.next_id += 1;
+            }
+            Err(problem) => {
+                let lead = self.entry.text().len() - self.entry.text().trim_start().len();
+                self.entry.place((problem.at + lead).min(self.entry.text().len()), false);
+                self.problem = Some(problem.text);
+            }
+        }
+    }
+
+    /// Takes an earlier line into the entry. More steps go further back, and 0 is none.
+    fn recall(&mut self, steps: usize) {
+        if steps > self.tape.len() {
+            return;
+        }
+        let text = if steps == 0 { String::new() } else { self.tape[self.tape.len() - steps].text.clone() };
+        self.entry.set(&text);
+        self.refresh();
+        self.recalled = steps;
+    }
+
+    pub fn copy(&self, tx: &mut Tx) {
+        let answer = if self.entry.is_empty() { self.tape.last().map(|l| &l.answer) } else { self.preview.as_ref() };
+        if let Some(answer) = answer {
+            tx.copy(&answer.plain);
+        }
+    }
+
+    // ---- Modes
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        // Digits that were typed for the programmer mode's base are written in tens for the others, and back.
+        let base = if mode == Mode::Programmer { self.base } else { 10 };
+        self.mode = mode;
+        self.setting.word = (mode == Mode::Programmer).then(|| self.word);
+        self.rebase(base);
+    }
+
+    fn rebase(&mut self, base: u32) {
+        if base != self.setting.base {
+            let text = self.setting.rebase(self.entry.text(), base);
+            self.entry.set(&text);
+        }
+        let values: Vec<Value> = self.tape.iter().map(|line| line.answer.value.clone()).collect();
+        for (i, value) in values.into_iter().enumerate() {
+            // The other modes' lines keep their own look, unless it is a whole number.
+            if value.to_i128().is_some() {
+                let answer = self.answer(value);
+                self.tape[i].answer = answer;
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn set_base(&mut self, base: u32) {
+        self.base = base;
+        self.rebase(base);
+    }
+
+    pub fn set_word(&mut self, word: Word) {
+        self.word = word;
+        self.setting.word = Some(word);
+        self.rebase(self.base);
+    }
+
+    pub fn flip_bit(&mut self, bit: u32) {
+        let number = self.word.wrap(self.number() ^ (1i128 << bit));
+        self.entry.set(&tidy(&self.in_base(number, self.base, false)));
+        self.refresh();
+    }
+
+    pub fn turn_angles(&mut self) {
+        self.setting.is_degrees = !self.setting.is_degrees;
+        self.refresh();
+    }
+
+    // ---- The graph
+
+    pub fn compile(&mut self, i: usize) {
+        // Curves of angles are drawn in radians, as in every book.
+        let setting = Setting { is_degrees: false, word: None, base: 10, names: self.setting.names.clone() };
+        self.graph.compile(i, &setting);
+    }
+
+    pub fn curve_typed(&mut self, i: usize) {
+        if let Some(curve) = self.graph.curves.get_mut(i) {
+            let (before, after) = curve.edit.text().split_at(curve.edit.caret());
+            let (before, after) = (tidy(before), tidy(after));
+            let text = format!("{before}{after}");
+            if text.as_str() != curve.edit.text() {
+                curve.edit.amend(&text, before.len());
+            }
+        }
+        self.compile(i);
+    }
+
+    fn draw(&mut self, texts: &[&str]) {
+        self.set_mode(Mode::Graph);
+        self.graph.curves.clear();
+        for (i, text) in texts.iter().enumerate() {
+            self.graph.add();
+            self.graph.curves[i].edit.set(text);
+            self.compile(i);
+        }
+    }
+
+    // ---- Keys
+
+    /// The keys that a field leaves.
+    pub fn key(&mut self, press: KeyPress, tx: &mut Tx) -> bool {
+        if press.mods.ctrl {
+            match press.key {
+                Key::Char(c) if ('1'..='4').contains(&c) => self.set_mode(MODES[c as usize - '1' as usize].0),
+                Key::Char('c') if self.mode != Mode::Graph => self.copy(tx),
+                Key::Char('l') => self.clear_tape(),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.mode == Mode::Graph || press.mods.alt {
+            return false;
+        }
+        match press.key {
+            Key::Up => self.recall(self.recalled + 1),
+            Key::Down if self.recalled > 0 => self.recall(self.recalled - 1),
+            Key::Escape => self.clear(),
+            // The entry takes what is typed, wherever the focus is.
+            Key::Char(c) if c != ' ' && !c.is_control() => {
+                self.put(&c.to_string());
+                tx.focus("entry");
+            }
+            Key::Backspace => {
+                self.back();
+                tx.focus("entry");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- Pictures
+
+    fn work(&mut self, texts: &[&str]) {
+        for text in texts {
+            self.entry.set(text);
+            self.submit();
+        }
+    }
+
+    fn demo(&mut self) {
+        self.work(&["0.1 + 0.2", "1 ÷ 3", "ans × 3", "1,249 + 8.1%"]);
+        self.put("(18.5 + 4.25) × 12");
+    }
+
+    fn demo_scientific(&mut self) {
+        self.set_mode(Mode::Scientific);
+        self.work(&["r = 6.5", "4 ÷ 3 × πr³", "sin² 30"]);
+        self.put("√(3² + 4²) × 2^64");
+    }
+
+    fn demo_programmer(&mut self) {
+        self.set_mode(Mode::Programmer);
+        self.set_base(16);
+        self.put("DEAD xor FF << 4");
+    }
+
+    fn demo_graph(&mut self) {
+        self.draw(&["sin x", "x² ÷ 8 − 2", "tan(x ÷ 2)"]);
+        self.graph.pointer = Some((270.0, 195.0));
+    }
+
+    fn demo_mistake(&mut self) {
+        self.work(&["12 × 12"]);
+        self.put("ans ÷ (3 − 3)");
+        self.submit();
+    }
+}
+
+fn main() -> u8 {
+    App::new("Adder", (420.0, 700.0), State::new(), view::view)
+        .min_size(392.0, 560.0)
+        .on_frame(|s, dt| s.graph.step(dt))
+        .scene("demo", State::demo)
+        .scene("scientific", State::demo_scientific)
+        .scene("programmer", State::demo_programmer)
+        .scene("graph", State::demo_graph)
+        .scene("mistake", State::demo_mistake)
+        .run()
+}

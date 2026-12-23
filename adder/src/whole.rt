@@ -1,0 +1,330 @@
+//! Whole numbers of any size, from 0 up.
+
+use std::cmp::Ordering;
+
+/// Parts of 32 bits, the lowest first. The last one isn't 0, so zero has none.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Whole(Vec<u32>);
+
+impl Whole {
+    fn new(mut parts: Vec<u32>) -> Whole {
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Whole(parts)
+    }
+
+    pub fn from(value: u128) -> Whole {
+        Whole::new((0..4).map(|i| (value >> (32 * i)) as u32).collect())
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn is_one(&self) -> bool {
+        self.0.len() == 1 && self.0[0] == 1
+    }
+
+    pub fn is_even(&self) -> bool {
+        self.0.first().map_or(true, |low| low & 1 == 0)
+    }
+
+    pub fn bits(&self) -> usize {
+        self.0.last().map_or(0, |last| self.0.len() * 32 - last.leading_zeros() as usize)
+    }
+
+    /// `None` if it is too large.
+    pub fn to_u128(&self) -> Option<u128> {
+        if self.0.len() > 4 {
+            return None;
+        }
+        Some(self.0.iter().rev().fold(0, |all, part| all << 32 | *part as u128))
+    }
+
+    /// A number from 0.5 up to 1, and how many times to double it.
+    pub fn to_float(&self) -> (f64, i32) {
+        let mut value = 0.0;
+        for part in self.0.iter().rev().take(4) {
+            value = value * 4294967296.0 + *part as f64;
+        }
+        let bits = self.bits();
+        let taken = bits - self.0.len().saturating_sub(4) * 32;
+        (value / 2f64.powi(taken as i32), bits as i32)
+    }
+
+    pub fn compare(&self, other: &Whole) -> Ordering {
+        match self.0.len().cmp(&other.0.len()) {
+            Ordering::Equal => {}
+            unequal => return unequal,
+        }
+        for (a, b) in self.0.iter().rev().zip(other.0.iter().rev()) {
+            if a != b {
+                return a.cmp(b);
+            }
+        }
+        Ordering::Equal
+    }
+
+    pub fn plus(&self, other: &Whole) -> Whole {
+        let (long, short) = if self.0.len() >= other.0.len() { (self, other) } else { (other, self) };
+        let mut parts = Vec::with_capacity(long.0.len() + 1);
+        let mut carry = 0u64;
+        for (i, part) in long.0.iter().enumerate() {
+            let sum = *part as u64 + short.0.get(i).copied().unwrap_or(0) as u64 + carry;
+            parts.push(sum as u32);
+            carry = sum >> 32;
+        }
+        parts.push(carry as u32);
+        Whole::new(parts)
+    }
+
+    /// `other` has to be at most this. Otherwise it gives nonsense.
+    pub fn minus(&self, other: &Whole) -> Whole {
+        let mut parts = Vec::with_capacity(self.0.len());
+        let mut borrow = 0i64;
+        for (i, part) in self.0.iter().enumerate() {
+            let rest = *part as i64 - other.0.get(i).copied().unwrap_or(0) as i64 - borrow;
+            parts.push(rest as u32);
+            borrow = if rest < 0 { 1 } else { 0 };
+        }
+        Whole::new(parts)
+    }
+
+    pub fn times(&self, other: &Whole) -> Whole {
+        let mut parts = vec![0u32; self.0.len() + other.0.len()];
+        for (i, a) in self.0.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, b) in other.0.iter().enumerate() {
+                let sum = *a as u64 * *b as u64 + parts[i + j] as u64 + carry;
+                parts[i + j] = sum as u32;
+                carry = sum >> 32;
+            }
+            parts[i + other.0.len()] = carry as u32;
+        }
+        Whole::new(parts)
+    }
+
+    pub fn power(&self, times: u32) -> Whole {
+        let (mut result, mut base, mut rest) = (Whole::from(1), self.clone(), times);
+        while rest > 0 {
+            if rest & 1 != 0 {
+                result = result.times(&base);
+            }
+            rest >>= 1;
+            if rest > 0 {
+                base = base.times(&base);
+            }
+        }
+        result
+    }
+
+    fn divide_small(&self, by: u32) -> (Whole, u32) {
+        let mut parts = self.0.clone();
+        let mut rest = 0u64;
+        for part in parts.iter_mut().rev() {
+            let value = rest << 32 | *part as u64;
+            *part = (value / by as u64) as u32;
+            rest = value % by as u64;
+        }
+        (Whole::new(parts), rest as u32)
+    }
+
+    fn shift_left(&self, by: u32, extra: usize) -> Vec<u32> {
+        let mut parts = Vec::with_capacity(self.0.len() + extra);
+        let mut carry = 0u64;
+        for part in &self.0 {
+            let value = (*part as u64) << by | carry;
+            parts.push(value as u32);
+            carry = value >> 32;
+        }
+        for _ in 0..extra {
+            parts.push(carry as u32);
+            carry = 0;
+        }
+        parts
+    }
+
+    /// How many times `by` fits, and what is left. By 0 it fits 0 times.
+    pub fn divide(&self, by: &Whole) -> (Whole, Whole) {
+        if by.is_zero() || self.compare(by) == Ordering::Less {
+            return (Whole::default(), self.clone());
+        }
+        if by.0.len() == 1 {
+            let (whole, rest) = self.divide_small(by.0[0]);
+            return (whole, Whole::from(rest as u128));
+        }
+        // Long division, in digits of 32 bits. With the divisor's top bit set, a guess from the first digits is at
+        // most two too large. This is Knuth's algorithm D.
+        let n = by.0.len();
+        let shift = by.0[n - 1].leading_zeros();
+        let v = by.shift_left(shift, 0);
+        let mut u = self.shift_left(shift, 1);
+        let m = u.len() - n - 1;
+        let mut quotient = vec![0u32; m + 1];
+        for j in (0..m + 1).rev() {
+            let top = (u[j + n] as u64) << 32 | u[j + n - 1] as u64;
+            let mut guess = top / v[n - 1] as u64;
+            let mut rest = top % v[n - 1] as u64;
+            while guess >> 32 != 0 || guess * v[n - 2] as u64 > (rest << 32 | u[j + n - 2] as u64) {
+                guess -= 1;
+                rest += v[n - 1] as u64;
+                if rest >> 32 != 0 {
+                    break;
+                }
+            }
+            let (mut carry, mut borrow) = (0u64, 0i64);
+            for i in 0..n {
+                let product = guess * v[i] as u64 + carry;
+                carry = product >> 32;
+                let value = u[i + j] as i64 - borrow - (product & 0xffff_ffff) as i64;
+                u[i + j] = value as u32;
+                borrow = if value < 0 { 1 } else { 0 };
+            }
+            let value = u[j + n] as i64 - borrow - carry as i64;
+            u[j + n] = value as u32;
+            if value < 0 {
+                guess -= 1;
+                let mut carry = 0u64;
+                for i in 0..n {
+                    let sum = u[i + j] as u64 + v[i] as u64 + carry;
+                    u[i + j] = sum as u32;
+                    carry = sum >> 32;
+                }
+                u[j + n] = u[j + n].wrapping_add(carry as u32);
+            }
+            quotient[j] = guess as u32;
+        }
+        let mut rest = Vec::with_capacity(n);
+        for i in 0..n {
+            let high = if shift == 0 { 0 } else { ((u[i + 1] as u64) << (32 - shift)) as u32 };
+            rest.push(u[i] >> shift | high);
+        }
+        (Whole::new(quotient), Whole::new(rest))
+    }
+
+    /// The largest number that divides both.
+    pub fn common(&self, other: &Whole) -> Whole {
+        let (mut a, mut b) = (self.clone(), other.clone());
+        while !b.is_zero() {
+            let rest = a.divide(&b).1;
+            a = std::mem::replace(&mut b, rest);
+        }
+        a
+    }
+
+    /// The square root, rounded down.
+    pub fn root(&self) -> Whole {
+        if self.is_zero() {
+            return Whole::default();
+        }
+        // It starts too large, and each step comes closer from above.
+        let mut guess = Whole::from(1).power(1);
+        for _ in 0..self.bits() / 2 + 1 {
+            guess = guess.plus(&guess);
+        }
+        loop {
+            let next = guess.plus(&self.divide(&guess).0).divide_small(2).0;
+            if next.compare(&guess) != Ordering::Less {
+                return guess;
+            }
+            guess = next;
+        }
+    }
+
+    /// Reads digits. Other characters aren't allowed.
+    pub fn read(digits: &str) -> Option<Whole> {
+        let mut value = Whole::default();
+        let mut rest = digits;
+        while !rest.is_empty() {
+            let part = rest.get(..rest.len().min(9))?;
+            rest = &rest[part.len()..];
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value = value.times(&Whole::from(10u128.pow(part.len() as u32))).plus(&Whole::from(part.parse::<u128>().ok()?));
+        }
+        Some(value)
+    }
+
+    pub fn write(&self) -> String {
+        let mut groups = Vec::new();
+        let mut rest = self.clone();
+        while !rest.is_zero() {
+            let (next, group) = rest.divide_small(1_000_000_000);
+            groups.push(group);
+            rest = next;
+        }
+        let mut out = groups.pop().map_or("0".to_string(), |first| first.to_string());
+        for group in groups.iter().rev() {
+            out.push_str(&format!("{group:09}"));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(seed: &mut u64, parts: usize) -> Whole {
+        Whole::new((0..parts).map(|_| {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // Many digits of all ones and all zeros, where division goes wrong first.
+            match *seed >> 61 {
+                0 => 0,
+                1 => u32::MAX,
+                2 => 0x8000_0000,
+                _ => (*seed >> 24) as u32,
+            }
+        }).collect())
+    }
+
+    #[test]
+    fn division_undoes_multiplication() {
+        let mut seed = 1;
+        for i in 0..4000 {
+            let (a, b) = (random(&mut seed, 1 + i % 9), random(&mut seed, 1 + i / 9 % 6));
+            if b.is_zero() {
+                continue;
+            }
+            let (whole, rest) = a.divide(&b);
+            assert!(rest.compare(&b) == Ordering::Less);
+            assert_eq!(whole.times(&b).plus(&rest), a);
+            assert_eq!(a.plus(&b).minus(&b), a);
+        }
+    }
+
+    #[test]
+    fn digits_come_back() {
+        let mut seed = 5;
+        for i in 0..200 {
+            let a = random(&mut seed, i % 12);
+            assert_eq!(Whole::read(&a.write()), Some(a));
+        }
+        assert_eq!(Whole::from(2).power(100).write(), "1267650600228229401496703205376");
+        assert_eq!(Whole::from(10).power(30).write(), format!("1{}", "0".repeat(30)));
+        assert_eq!(Whole::read("12x"), None);
+    }
+
+    #[test]
+    fn roots_and_common_divisors() {
+        let mut seed = 9;
+        for i in 0..300 {
+            let a = random(&mut seed, i % 7);
+            let root = a.root();
+            let next = root.plus(&Whole::from(1));
+            assert!(root.times(&root).compare(&a) != Ordering::Greater && next.times(&next).compare(&a) == Ordering::Greater);
+        }
+        assert_eq!(Whole::from(360).common(&Whole::from(84)), Whole::from(12));
+        assert_eq!(Whole::from(7).common(&Whole::default()), Whole::from(7));
+    }
+
+    #[test]
+    fn it_becomes_a_float() {
+        for value in [1u128, 3, 1 << 53, u128::MAX, 123_456_789_012_345_678_901] {
+            let (part, twice) = Whole::from(value).to_float();
+            assert!((part * 2f64.powi(twice) / value as f64 - 1.0).abs() < 1e-15 && part >= 0.5 && part <= 1.0, "{value}");
+        }
+    }
+}
