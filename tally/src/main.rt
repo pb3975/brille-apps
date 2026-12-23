@@ -9,6 +9,7 @@ mod csv;
 mod dates;
 mod doc;
 mod eval;
+mod files;
 mod filter;
 mod format;
 mod formula;
@@ -21,7 +22,31 @@ mod series;
 mod sheet;
 mod style;
 mod tables;
+mod xlsx;
+
+/// `--convert FROM TO` makes one file of another, without a window.
+fn convert(from: &str, to: &str) -> u8 {
+    let result = files::open(from).and_then(|(doc, lost)| {
+        for what in lost {
+            eprintln!("tally: {what} can't be kept");
+        }
+        files::save(&doc, to)
+    });
+    match result {
+        Ok(()) => 0,
+        Err(problem) => {
+            eprintln!("tally: {problem}");
+            1
+        }
+    }
+}
 
 fn main() -> u8 {
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, option, from, to] = &args[..] {
+        if option == "--convert" {
+            return convert(from, to);
+        }
+    }
     0
 }

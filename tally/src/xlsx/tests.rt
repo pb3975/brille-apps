@@ -1,0 +1,239 @@
+//! Files that are written and read again, and files that are damaged.
+
+use super::*;
+use crate::cell::{Area, At, Value, read_at};
+use crate::chart::{Chart, Series, Shape};
+use crate::doc::{Doc, Selection};
+use crate::filter::Pick;
+use crate::formula::Formula;
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::style::{Across, Down, Edge};
+use std::rc::Rc;
+
+fn area(name: &str) -> Area {
+    Area::read(name).unwrap()
+}
+
+fn formula(doc: &Doc, text: &str, host: At) -> Rc<Formula> {
+    Rc::new(Formula::read(text, host, &doc.book).unwrap())
+}
+
+/// A workbook that uses everything that files can have.
+fn full() -> Doc {
+    let mut doc = Doc::new();
+    doc.clock = || 45_000.0;
+    let cells = [
+        ("A1", "Name & <tag>"), ("B1", "Count"), ("C1", "Price"), ("D1", "Total"), ("A2", " spaced "), ("B2", "3"), ("C2", "$2.50"), ("D2", "=B2*C2"),
+        ("A3", "two\nlines"), ("B3", "0.1"), ("C3", "1e-9"), ("D3", "=B3*C3"), ("A4", "_x000D_"), ("B4", "TRUE"), ("C4", "2024-02-29"), ("D4", "#N/A"),
+        ("A6", "=SUM(B:B)"), ("A7", "=IF(B2>2,\"yes\",\"no\")"), ("A8", "=B2=3"), ("A9", "=1/0"), ("A10", "=XLOOKUP(3,B2:B4,A2:A4)"), ("A11", "=SEQUENCE(3)"),
+        ("A15", "=SUM((B2:B3>1)*B2:B3)"), ("A16", "=FOO(1)"), ("A17", "=A17+1"), ("A18", "1E+300"), ("A19", "-12345678901234567890"), ("A20", "=COUNTA(Prices)"),
+    ];
+    for (name, text) in cells {
+        doc.enter(read_at(name).unwrap(), text, &[]).unwrap();
+    }
+    doc.selection = Selection::area(area("A1:D1"));
+    doc.restyle("", |s| {
+        s.bold = true;
+        s.italic = true;
+        s.fill = Some(0x336699);
+        s.color = Some(0xffffff);
+        s.across = Across::Center;
+        s.down = Down::Middle;
+        s.size = 33;
+    });
+    doc.selection = Selection::area(area("B2:B4"));
+    doc.set_edges(Some(Edge { line: crate::style::Line::Thin, color: Some(0x808080) }), [true; 4], true);
+    doc.set_pattern("0.000\" kg\"");
+    doc.selection = Selection::area(area("F:G"));
+    doc.restyle("", |s| {
+        s.wrap = true;
+        s.underline = true;
+        s.strike = true;
+        s.indent = 2;
+    });
+    doc.selection = Selection::area(area("30:31"));
+    doc.restyle("", |s| s.fill = Some(0xeeeeee));
+    doc.selection = Selection::area(area("H2:I3"));
+    doc.toggle_merge();
+    doc.set_sizes(false, 0, 1, Some(133.0));
+    doc.set_sizes(true, 4, 6, Some(44.0));
+    doc.selection = Selection::area(area("J:K"));
+    doc.hide(false, true);
+    doc.freeze(1, 2);
+    doc.define("Prices", "Sheet1!$C$2:$C$4").unwrap();
+    doc.selection = Selection::area(area("A1:D4"));
+    doc.toggle_filter().unwrap();
+    doc.set_pick(1, Some(Pick::Values { keep: vec!["3.000 kg".to_string()], blanks: true }));
+    doc.set_pick(2, Some(Pick::Tests { tests: vec![">1".to_string(), "<=5".to_string()], all: true }));
+    let test = |test: Test| Rule { areas: vec![area("B2:B4"), area("D2:D4")], test, look: Look { bold: Some(true), color: Some(0xaa0000), fill: Some(0xffdddd), ..Look::default() }, stops: false };
+    let host = At::new(1, 1);
+    let rules = vec![
+        Rule { look: Look::default(), ..test(Test::Scale(vec![(Stop::Least, 0xff0000), (Stop::Percentile(50.0), 0xffff00), (Stop::Most, 0x00ff00)])) },
+        Rule { look: Look::default(), ..test(Test::Bar { color: 0x5588cc, low: Stop::Number(0.0), high: Stop::Most }) },
+        test(Test::Value(Compare::Between, formula(&doc, "1", host), Some(formula(&doc, "$C$2", host)))),
+        test(Test::Text(Words::Has, "a\"b".to_string())),
+        test(Test::Rank { count: 3, percent: true, lowest: true }),
+        test(Test::Average { above: false }),
+        test(Test::Repeated { unique: false }),
+        Rule { stops: true, ..test(Test::Formula(formula(&doc, "B2>$D2", host))) },
+    ];
+    let id = doc.id();
+    let chart = Chart {
+        shape: Shape::Column,
+        title: "Costs & more".to_string(),
+        labels: Some((id, area("A2:A4"))),
+        series: vec![Series { name: Some((id, area("B1"))), values: (id, area("B2:B4")) }, Series { name: None, values: (id, area("D2:D4")) }],
+        is_stacked: true,
+        has_legend: true,
+        at: At::new(5, 3),
+        dx: 12.0,
+        dy: 7.0,
+        w: 400.0,
+        h: 240.0,
+    };
+    let scatter = Chart { shape: Shape::Scatter, title: String::new(), is_stacked: false, has_legend: false, ..chart.clone() };
+    doc.change_sheet("", |s| {
+        s.rules = Rc::new(rules);
+        s.charts = Rc::new(vec![chart, scatter]);
+        s.shows_grid = false;
+        s.color = Some(0x22aa66);
+    });
+    doc.add_sheet();
+    doc.enter(At::new(0, 0), "=Sheet1!B2*2", &[]).unwrap();
+    doc.rename_sheet(1, "It's \"2\"");
+    doc.add_sheet();
+    doc.hide_sheet(2, true);
+    doc.show_sheet(1);
+    doc
+}
+
+fn assert_same(a: &Doc, b: &Opened) {
+    assert_eq!(a.book.sheets.len(), b.book.sheets.len());
+    for (x, y) in a.book.sheets.iter().zip(&b.book.sheets) {
+        assert_eq!((&x.name, x.is_hidden, x.frozen, x.shows_grid, x.color), (&y.name, y.is_hidden, y.frozen, y.shows_grid, y.color));
+        assert_eq!((&x.merges, &x.filter, &x.charts, &x.spills), (&y.merges, &y.filter, &y.charts, &y.spills));
+        assert_eq!((&x.rows, &x.cols), (&y.rows, &y.cols));
+        let style = |styles: &Styles, id: u32| {
+            let style = *styles.get(id);
+            format!("{} {:?}", styles.pattern(style.format), crate::style::Style { format: 0, ..style })
+        };
+        let list = |book: &Book, sheet: &crate::sheet::Sheet, styles: &Styles| {
+            let mut all: Vec<String> = Vec::new();
+            for (at, cell) in sheet.list(Area::ALL) {
+                let value = if cell.value == Value::Error(crate::cell::Error::Circle) { Value::Number(0.0) } else { cell.value.clone() };
+                all.push(format!("{} {value:?} {:?} {} {}", at.name(), cell.formula.map(|f| f.write(at, book, false)), style(styles, cell.style), cell.flags));
+            }
+            all
+        };
+        assert_eq!(list(&a.book, x, &a.styles), list(&b.book, y, &b.styles));
+        let bands = |bands: &crate::sheet::Bands, styles: &Styles| bands.all().iter().map(|b| (b.0, b.1, style(styles, b.2))).collect::<Vec<(u32, u32, String)>>();
+        assert_eq!(bands(&x.col_styles, &a.styles), bands(&y.col_styles, &b.styles));
+        assert_eq!(bands(&x.row_styles, &a.styles), bands(&y.row_styles, &b.styles));
+        for (r, s) in x.rules.iter().zip(y.rules.iter()) {
+            assert_eq!(r, s);
+        }
+        assert_eq!(x.rules.len(), y.rules.len());
+    }
+    assert_eq!(a.book.names, b.book.names);
+}
+
+#[test]
+fn what_is_saved_comes_back() {
+    let doc = full();
+    let bytes = write(&doc.book, &doc.styles, doc.sheet);
+    let opened = read(&bytes).unwrap();
+    assert_same(&doc, &opened);
+    assert_eq!((opened.sheet, opened.lost.len(), opened.missing.len()), (1, 0, 0));
+    // And once more, since what was read may be written in another way.
+    let again = write(&opened.book, &opened.styles, opened.sheet);
+    assert_same(&doc, &read(&again).unwrap());
+    assert!(again == bytes);
+}
+
+/// Every kind of damage has to give an error or a workbook, and never a panic.
+#[test]
+fn damaged_files() {
+    let doc = full();
+    let bytes = write(&doc.book, &doc.styles, 0);
+    let mut seed: u32 = 77;
+    let mut next = |below: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 4) as usize % below
+    };
+    assert!(read(b"").is_err() && read(b"PK").is_err() && read(b"hello").is_err());
+    for length in (0..bytes.len()).step_by(997) {
+        assert!(read(&bytes[..length]).is_err());
+    }
+    for _ in 0..60 {
+        let mut other = bytes.clone();
+        for _ in 0..1 + next(12) {
+            let at = next(other.len());
+            other[at] = next(256) as u8;
+        }
+        drop(read(&other));
+    }
+    // The same inside the parts, where the ZIP file itself is good.
+    let archive = office::zip::Archive::read(bytes).unwrap();
+    let names: Vec<String> = archive.names().iter().map(|n| n.to_string()).collect();
+    for round in 0..names.len() * 12 {
+        let mut zip = office::zip::Builder::new();
+        for (i, name) in names.iter().enumerate() {
+            let mut part = archive.get(name, 1 << 24).unwrap();
+            if i == round % names.len() {
+                for _ in 0..1 + next(6) {
+                    let at = next(part.len());
+                    match next(4) {
+                        0 => part[at] = b"<>/\"'&=0-9A"[next(11)],
+                        1 => part.truncate(at + 1),
+                        2 => drop(part.remove(at)),
+                        _ => {
+                            let end = (at + next(40)).min(part.len());
+                            let piece = part[at..end].to_vec();
+                            let to = next(part.len());
+                            part.splice(to..to, piece);
+                        }
+                    }
+                }
+            }
+            zip.add(name, &part);
+        }
+        if let Ok(opened) = read(&zip.finish()) {
+            let mut doc = Doc::with(opened.book, opened.styles);
+            for place in opened.missing {
+                doc.engine.touch(place);
+            }
+            doc.finish();
+        }
+    }
+}
+
+fn with_sheet(sheet: &str) -> Opened {
+    let mut zip = office::zip::Builder::new();
+    zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>");
+    zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='/xl/s.xml'/></Relationships>");
+    zip.add("xl/s.xml", format!("<worksheet>{sheet}</worksheet>").as_bytes());
+    read(&zip.finish()).unwrap()
+}
+
+#[test]
+fn odd_sheets() {
+    let opened = with_sheet(
+        "<cols><col min='0' max='5' width='9'/><col min='3' max='99999' width='1e99' style='7'/></cols><sheetData>\
+        <row r='1'><c><v>1</v></c><c><v>2</v></c><c r='A0'><v>3</v></c><c r='XFE1'><v>3</v></c><c t='s'><v>9</v></c><c><v>NaN</v></c></row>\
+        <row r='99999999'><c><v>1</v></c></row><row><c r='B7' t='inlineStr'><is><r><t>a</t></r><r><t>b</t></r></is></c></row>\
+        <row r='3'><c r='A3'><f t='shared' si='0' ref='A3:A4'>B3+$B$1</f><v>5</v></c><c r='A4'><f t='shared' si='0'/></c><c r='A5'><f>[1]Other!A1</f><v>8</v></c>\
+        <c r='A6'><f t='array' ref='A6:XFD1048576'>1</f></c></row></sheetData><mergeCells><mergeCell ref='A1:B2'/><mergeCell ref='B2:C3'/><mergeCell ref='x'/></mergeCells>",
+    );
+    let sheet = &opened.book.sheets[0];
+    let value = |name: &str| sheet.value(read_at(name).unwrap()).clone();
+    assert_eq!((value("A1"), value("B1"), value("B7")), (Value::Number(1.0), Value::Number(2.0), Value::text("ab")));
+    assert_eq!(sheet.formula(read_at("A4").unwrap()).unwrap().write(read_at("A4").unwrap(), &opened.book, false), "B4+$B$1");
+    assert_eq!((value("A5"), sheet.merges.len(), opened.missing.len()), (Value::Number(8.0), 1, 3));
+    let mut doc = Doc::with(opened.book, opened.styles);
+    for place in opened.missing {
+        doc.engine.touch(place);
+    }
+    doc.finish();
+    let value = |name: &str| doc.now().value(read_at(name).unwrap()).clone();
+    assert_eq!((value("A4"), value("A5"), value("A6")), (Value::Number(2.0), Value::Number(8.0), Value::Number(1.0)));
+}

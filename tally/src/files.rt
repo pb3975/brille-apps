@@ -1,0 +1,146 @@
+//! Opens and saves workbooks, by the ending of their file's name.
+
+use crate::axis::Axis;
+use crate::cell::{At, COLUMNS, ROWS};
+use crate::csv;
+use crate::doc::Doc;
+use crate::sheet::{Book, Sheet};
+use crate::style::Styles;
+use crate::xlsx;
+
+/// The endings that can be opened.
+pub const ENDINGS: [&str; 5] = [".xlsx", ".xlsm", ".csv", ".tsv", ".txt"];
+
+/// No file is this large, and reading one would only fill the memory.
+const LARGEST: u64 = 1 << 30;
+
+fn ending(path: &str) -> String {
+    path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map_or(String::new(), |n| n.1.to_ascii_lowercase())
+}
+
+/// The name of a file without its folders and its ending.
+pub fn stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map_or(name, |n| if n.0.is_empty() { name } else { n.0 })
+}
+
+/// Opens a file. It also gives what the file has that would be gone after saving it.
+pub fn open(path: &str) -> Result<(Doc, Vec<&'static str>), String> {
+    let problem = |e: std::io::Error| format!("{path} can't be opened: {e}");
+    let size = std::fs::metadata(path).map_err(problem)?.len();
+    if size > LARGEST {
+        return Err("This file is too large.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(problem)?;
+    let is_zip = bytes.starts_with(b"PK");
+    if is_zip || matches!(ending(path).as_str(), "xlsx" | "xlsm" | "xls") {
+        let opened = xlsx::read(&bytes)?;
+        let mut doc = Doc::with(opened.book, opened.styles);
+        for place in opened.missing {
+            doc.engine.touch(place);
+        }
+        doc.sheet = opened.sheet;
+        doc.finish();
+        return Ok((doc, opened.lost));
+    }
+    if bytes.contains(&0) && !bytes.starts_with(&[0xff, 0xfe]) && !bytes.starts_with(&[0xfe, 0xff]) {
+        return Err("This isn't a file with a table in it.".to_string());
+    }
+    Ok((from_text(&csv::decode(&bytes), ending(path) == "tsv", stem(path)), Vec::new()))
+}
+
+/// A workbook with the cells of a text file. What looks like a formula stays text, since anyone can have made the file.
+pub fn from_text(text: &str, has_tabs: bool, name: &str) -> Doc {
+    let rows = csv::read(text, if has_tabs { '\t' } else { csv::sign(text) });
+    let mut book = Book::new();
+    let mut styles = Styles::new();
+    let mut widths: Vec<u32> = Vec::new();
+    let sheet = book.sheet(0);
+    let short: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']' | '\'')).take(31).collect();
+    if !short.trim().is_empty() {
+        sheet.name = short.trim().to_string();
+    }
+    for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
+        for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
+            if text.is_empty() {
+                continue;
+            }
+            if widths.len() <= col {
+                widths.resize(col + 1, 0);
+            }
+            if row < 1000 {
+                widths[col] = widths[col].max(text.chars().count().min(60) as u32);
+            }
+            let typed = crate::input::read(text);
+            let at = At::new(row as u32, col as u32);
+            sheet.change(at, |cell| cell.value = typed.value);
+            if let Some(pattern) = typed.pattern {
+                let format = styles.format(pattern);
+                let style = styles.changed(0, |s| s.format = format);
+                sheet.change(at, |cell| cell.style = style);
+            }
+        }
+    }
+    for (col, width) in widths.iter().enumerate() {
+        fit(&mut sheet.cols, col as u32, *width);
+    }
+    Doc::with(book, styles)
+}
+
+/// About as wide as so many characters need.
+fn fit(cols: &mut Axis, col: u32, characters: u32) {
+    let width = (characters as f32 * 7.6 + 16.0).round();
+    if width > cols.usual {
+        cols.set_size(col, col + 1, Some(width));
+    }
+}
+
+/// Saves everything as `.xlsx`, or only the sheet that shows as `.csv`.
+pub fn save(doc: &Doc, path: &str) -> Result<(), String> {
+    let contents = match ending(path).as_str() {
+        "csv" => as_text(doc, doc.now(), ',').into_bytes(),
+        "tsv" | "txt" => as_text(doc, doc.now(), '\t').into_bytes(),
+        _ => xlsx::write(&doc.book, &doc.styles, doc.sheet),
+    };
+    // Written next to the old file first, so that a full disk can't take both.
+    let part = format!("{path}.part");
+    let problem = |e: std::io::Error| format!("{path} can't be saved: {e}");
+    std::fs::write(&part, contents).map_err(problem)?;
+    std::fs::rename(&part, path).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        problem(e)
+    })
+}
+
+/// A sheet as text. Cells are as they show.
+pub fn as_text(doc: &Doc, sheet: &Sheet, between: char) -> String {
+    let mut out = String::new();
+    let mut next = 0;
+    let used = sheet.used();
+    let right = used.map_or(0, |u| u.right);
+    sheet.rows_with_cells(|row, cells| {
+        if cells.iter().all(|c| c.1.is_blank()) {
+            return;
+        }
+        while next < row {
+            out.push('\n');
+            next += 1;
+        }
+        let mut col = 0;
+        for (own, cell) in cells {
+            while col < *own {
+                out.push(between);
+                col += 1;
+            }
+            let text = doc.styles.format_of(doc.styles.get(cell.style)).value(&cell.value, 40).text;
+            out.push_str(&csv::quoted(&text, between));
+        }
+        while col < right {
+            out.push(between);
+            col += 1;
+        }
+        out.push('\n');
+        next = row + 1;
+    });
+    out
+}

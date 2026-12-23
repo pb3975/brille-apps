@@ -1,0 +1,65 @@
+//! Excel's files: a ZIP file with XML for the workbook, its looks, and each sheet.
+
+mod read;
+mod scan;
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use read::read;
+pub use write::write;
+
+use crate::sheet::Book;
+use crate::style::{Line, Styles};
+
+/// What a file had in it.
+pub struct Opened {
+    pub book: Book,
+    pub styles: Styles,
+    /// The sheet that shows first.
+    pub sheet: usize,
+    /// Formulas whose results the file didn't have.
+    pub missing: Vec<crate::cell::Place>,
+    /// Things that Tally doesn't know, and that would be gone after saving.
+    pub lost: Vec<&'static str>,
+}
+
+/// Number formats that have a number of their own in files.
+const FORMATS: [(u32, &str); 28] = [
+    (0, "General"), (1, "0"), (2, "0.00"), (3, "#,##0"), (4, "#,##0.00"), (9, "0%"), (10, "0.00%"), (11, "0.00E+00"), (12, "# ?/?"),
+    (13, "# ??/??"), (14, "m/d/yyyy"), (15, "d-mmm-yy"), (16, "d-mmm"), (17, "mmm-yy"), (18, "h:mm AM/PM"), (19, "h:mm:ss AM/PM"),
+    (20, "h:mm"), (21, "h:mm:ss"), (22, "m/d/yyyy h:mm"), (37, "#,##0;(#,##0)"), (38, "#,##0;[Red](#,##0)"), (39, "#,##0.00;(#,##0.00)"),
+    (40, "#,##0.00;[Red](#,##0.00)"), (45, "mm:ss"), (46, "[h]:mm:ss"), (47, "mm:ss.0"), (48, "##0.0E+0"), (49, "@"),
+];
+
+/// How files call the lines around cells. The first of each is what is written.
+const LINES: [(&str, Line); 13] = [
+    ("thin", Line::Thin), ("medium", Line::Medium), ("thick", Line::Thick), ("dashed", Line::Dashed), ("dotted", Line::Dotted),
+    ("double", Line::Double), ("hair", Line::Dotted), ("mediumDashed", Line::Dashed), ("dashDot", Line::Dashed), ("mediumDashDot", Line::Dashed),
+    ("dashDotDot", Line::Dashed), ("mediumDashDotDot", Line::Dashed), ("slantDashDot", Line::Dashed),
+];
+
+/// Points of paper as half points of the screen, where 11 is the usual size of text.
+fn from_points(size: f64) -> u16 {
+    (size * 26.0 / 11.0).round().max(8.0).min(800.0) as u16
+}
+
+fn to_points(size: u16) -> f64 {
+    (size as f64 * 22.0 / 26.0).round() / 2.0
+}
+
+fn from_width(characters: f64) -> f32 {
+    (characters * 8.0 + 5.0).round().max(0.0).min(2000.0) as f32
+}
+
+fn to_width(size: f32) -> f64 {
+    ((size as f64 - 5.0) / 8.0).max(0.1)
+}
+
+fn from_height(points: f64) -> f32 {
+    (points * 22.0 / 15.0).round().max(0.0).min(800.0) as f32
+}
+
+fn to_height(size: f32) -> f64 {
+    size as f64 * 15.0 / 22.0
+}

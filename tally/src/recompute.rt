@@ -347,7 +347,7 @@ impl Engine {
 
     /// Marks a formula, with the cells that it fills. `false` if there is none or it is marked already.
     fn mark(&mut self, book: &mut Book, place: Place) -> bool {
-        let is_new = book.cell(place).is_some_and(|c| c.formula.is_some() && !c.is_dirty());
+        let is_new = book.cell(place).is_some_and(|c| c.formula.as_ref().is_some_and(|f| !f.is_unread()) && !c.is_dirty());
         if !is_new {
             return false;
         }

@@ -1,0 +1,747 @@
+//! Writes Excel's files, in the order in which Excel wants every part.
+
+use super::{FORMATS, LINES, to_height, to_points, to_width};
+use crate::cell::{Area, At, Error, Value, column_name};
+use crate::chart::{Cells, Chart, Shape};
+use crate::doc::fixed;
+use crate::filter::{Filter, Pick};
+use crate::formula::{HERE, quoted};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::sheet::{ARRAY, Book, Cell, Sheet};
+use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
+use office::xml::escape;
+use office::zip::Builder;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
+
+const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const LINKS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
+const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+const KIND: &str = "application/vnd.openxmlformats-officedocument";
+
+/// Tells Excel that results of array formulas may fill as many cells as they need.
+const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+    xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\">\
+    <metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" \
+    rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes>\
+    <futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\">\
+    <xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>\
+    <cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
+
+/// Things that are kept once, and are named by their numbers.
+#[derive(Default)]
+struct Parts {
+    index: HashMap<String, usize>,
+    all: Vec<String>,
+}
+
+impl Parts {
+    fn add(&mut self, part: String) -> usize {
+        if let Some(i) = self.index.get(&part) {
+            return *i;
+        }
+        let i = self.all.len();
+        self.index.insert(part.clone(), i);
+        self.all.push(part);
+        i
+    }
+
+    fn write(&self, name: &str) -> String {
+        format!("<{name} count=\"{}\">{}</{name}>", self.all.len(), self.all.concat())
+    }
+}
+
+struct Writer<'a> {
+    book: &'a Book,
+    styles: &'a Styles,
+    /// The file's number for each of our styles.
+    looks: HashMap<u32, usize>,
+    fonts: Parts,
+    fills: Parts,
+    borders: Parts,
+    formats: Parts,
+    looks_text: Vec<String>,
+    rule_looks: Parts,
+    strings: HashMap<Rc<String>, usize>,
+    strings_text: String,
+    strings_used: usize,
+    has_arrays: bool,
+}
+
+fn color(rgb: u32) -> String {
+    format!("rgb=\"FF{rgb:06X}\"")
+}
+
+/// A number as short as it can be without losing anything.
+fn number(n: f64) -> String {
+    if n != 0.0 && !(1.0e-5..1.0e17).contains(&n.abs()) { format!("{n:e}") } else { format!("{n}") }
+}
+
+pub fn write(book: &Book, styles: &Styles, shown: usize) -> Vec<u8> {
+    let mut w = Writer {
+        book,
+        styles,
+        looks: HashMap::new(),
+        fonts: Parts::default(),
+        fills: Parts::default(),
+        borders: Parts::default(),
+        formats: Parts::default(),
+        looks_text: Vec::new(),
+        rule_looks: Parts::default(),
+        strings: HashMap::new(),
+        strings_text: String::new(),
+        strings_used: 0,
+        has_arrays: false,
+    };
+    // The first two fills are the same in every file.
+    w.fills.add("<fill><patternFill patternType=\"none\"/></fill>".to_string());
+    w.fills.add("<fill><patternFill patternType=\"gray125\"/></fill>".to_string());
+    w.look(0);
+
+    let mut sheets: Vec<String> = Vec::new();
+    let mut charts: Vec<Vec<String>> = Vec::new();
+    let mut drawings: Vec<String> = Vec::new();
+    for sheet in &book.sheets {
+        sheets.push(w.sheet(sheet));
+        drawings.push(w.drawing(sheet));
+        charts.push(sheet.charts.iter().map(|c| w.chart(c)).collect());
+    }
+
+    let mut types = format!(
+        "{HEAD}<Types xmlns=\"{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+        <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{KIND}.spreadsheetml.sheet.main+xml\"/>\
+        <Override PartName=\"/xl/styles.xml\" ContentType=\"{KIND}.spreadsheetml.styles+xml\"/>\
+        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>"
+    );
+    let mut links = String::new();
+    let link = |id: usize, kind: &str, target: &str| format!("<Relationship Id=\"rId{id}\" Type=\"{LINKS}/{kind}\" Target=\"{target}\"/>");
+    let mut chart_count = 0;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..sheets.len() {
+        let n = i + 1;
+        let _ = write!(types, "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"{KIND}.spreadsheetml.worksheet+xml\"/>");
+        links.push_str(&link(n, "worksheet", &format!("worksheets/sheet{n}.xml")));
+        files.push((format!("xl/worksheets/sheet{n}.xml"), std::mem::take(&mut sheets[i])));
+        if charts[i].is_empty() {
+            continue;
+        }
+        let _ = write!(types, "<Override PartName=\"/xl/drawings/drawing{n}.xml\" ContentType=\"{KIND}.drawing+xml\"/>");
+        files.push((format!("xl/worksheets/_rels/sheet{n}.xml.rels"), relationships(&link(1, "drawing", &format!("../drawings/drawing{n}.xml")))));
+        files.push((format!("xl/drawings/drawing{n}.xml"), std::mem::take(&mut drawings[i])));
+        let mut own = String::new();
+        for (k, chart) in charts[i].iter().enumerate() {
+            chart_count += 1;
+            let _ = write!(types, "<Override PartName=\"/xl/charts/chart{chart_count}.xml\" ContentType=\"{KIND}.drawingml.chart+xml\"/>");
+            own.push_str(&link(k + 1, "chart", &format!("../charts/chart{chart_count}.xml")));
+            files.push((format!("xl/charts/chart{chart_count}.xml"), chart.clone()));
+        }
+        files.push((format!("xl/drawings/_rels/drawing{n}.xml.rels"), relationships(&own)));
+    }
+    let count = book.sheets.len();
+    links.push_str(&link(count + 1, "styles", "styles.xml"));
+    links.push_str(&link(count + 2, "sharedStrings", "sharedStrings.xml"));
+    if w.has_arrays {
+        links.push_str(&link(count + 3, "sheetMetadata", "metadata.xml"));
+        let _ = write!(types, "<Override PartName=\"/xl/metadata.xml\" ContentType=\"{KIND}.spreadsheetml.sheetMetadata+xml\"/>");
+        files.push(("xl/metadata.xml".to_string(), format!("{HEAD}{METADATA}")));
+    }
+    types.push_str("</Types>");
+
+    let mut zip = Builder::new();
+    zip.add("[Content_Types].xml", types.as_bytes());
+    zip.add("_rels/.rels", relationships(&link(1, "officeDocument", "xl/workbook.xml")).as_bytes());
+    zip.add("xl/workbook.xml", w.workbook(shown).as_bytes());
+    zip.add("xl/_rels/workbook.xml.rels", relationships(&links).as_bytes());
+    for (name, contents) in &files {
+        zip.add(name, contents.as_bytes());
+    }
+    zip.add("xl/styles.xml", w.style_sheet().as_bytes());
+    let strings = format!(
+        "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
+    );
+    zip.add("xl/sharedStrings.xml", strings.as_bytes());
+    zip.finish()
+}
+
+fn relationships(links: &str) -> String {
+    format!("{HEAD}<Relationships xmlns=\"{PACKAGE}/relationships\">{links}</Relationships>")
+}
+
+/// Text in an element, which keeps the spaces around it.
+fn text(name: &str, text: &str) -> String {
+    let keeps = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) || text.contains('\n');
+    // What looks like an escaped character has to be escaped itself.
+    let safe = if text.contains("_x") { text.replace("_x", "_x005F_x") } else { text.to_string() };
+    format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, escape(&safe))
+}
+
+impl<'a> Writer<'a> {
+    fn workbook(&self, shown: usize) -> String {
+        let mut out = format!(
+            "{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\"><workbookPr/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" \
+            windowWidth=\"24000\" windowHeight=\"14000\" activeTab=\"{shown}\"/></bookViews><sheets>"
+        );
+        for (i, sheet) in self.book.sheets.iter().enumerate() {
+            let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };
+            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&sheet.name), i + 1, i + 1);
+        }
+        out.push_str("</sheets>");
+        let mut names = String::new();
+        for (i, sheet) in self.book.sheets.iter().enumerate() {
+            if let Some(filter) = &sheet.filter {
+                let _ = write!(names, "<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"{i}\" hidden=\"1\">{}</definedName>", escape(&self.cells(&(sheet.id, filter.area))));
+            }
+        }
+        for name in self.book.names.iter() {
+            let own = match self.book.position(name.sheet) {
+                Some(i) if name.sheet != HERE => format!(" localSheetId=\"{i}\""),
+                _ => String::new(),
+            };
+            let _ = write!(names, "<definedName name=\"{}\"{own}>{}</definedName>", escape(&name.name), escape(&name.formula.write(At::default(), self.book, true)));
+        }
+        if !names.is_empty() {
+            let _ = write!(out, "<definedNames>{names}</definedNames>");
+        }
+        out.push_str("<calcPr calcId=\"191029\"/></workbook>");
+        out
+    }
+
+    // ---- Looks
+
+    fn look(&mut self, id: u32) -> usize {
+        if let Some(i) = self.looks.get(&id) {
+            return *i;
+        }
+        let style = *self.styles.get(id);
+        let font = self.fonts.add(font(&style));
+        let fill = match style.fill {
+            Some(rgb) => self.fills.add(format!("<fill><patternFill patternType=\"solid\"><fgColor {}/><bgColor indexed=\"64\"/></patternFill></fill>", color(rgb))),
+            None => 0,
+        };
+        let border = self.borders.add(border(&style));
+        let pattern = self.styles.pattern(style.format);
+        // The numbers whose meaning depends on the country are left alone.
+        let format = match FORMATS.iter().find(|f| f.1 == pattern && !(14..=17).contains(&f.0) && f.0 != 22) {
+            Some((n, _)) => *n as usize,
+            None => {
+                let next = self.formats.all.len();
+                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), escape(pattern)))
+            }
+        };
+        let mut align = String::new();
+        match style.across {
+            Across::Usual => {}
+            Across::Left => align.push_str(" horizontal=\"left\""),
+            Across::Center => align.push_str(" horizontal=\"center\""),
+            Across::Right => align.push_str(" horizontal=\"right\""),
+        }
+        match style.down {
+            Down::Top => align.push_str(" vertical=\"top\""),
+            Down::Middle => align.push_str(" vertical=\"center\""),
+            Down::Bottom => {}
+        }
+        if style.wrap {
+            align.push_str(" wrapText=\"1\"");
+        }
+        if style.indent > 0 {
+            let _ = write!(align, " indent=\"{}\"", style.indent);
+        }
+        let has = |name: &str, is_on: bool| if is_on { format!(" apply{name}=\"1\"") } else { String::new() };
+        let mut out = format!(
+            "<xf numFmtId=\"{format}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\"{}{}{}{}{}",
+            has("NumberFormat", format != 0), has("Font", font != 0), has("Fill", fill != 0), has("Border", border != 0), has("Alignment", !align.is_empty())
+        );
+        if align.is_empty() {
+            out.push_str("/>");
+        } else {
+            let _ = write!(out, "><alignment{align}/></xf>");
+        }
+        let i = self.looks_text.len();
+        self.looks_text.push(out);
+        self.looks.insert(id, i);
+        i
+    }
+
+    fn style_sheet(&self) -> String {
+        let mut out = format!("{HEAD}<styleSheet xmlns=\"{MAIN}\">");
+        if !self.formats.all.is_empty() {
+            out.push_str(&self.formats.write("numFmts"));
+        }
+        out.push_str(&self.fonts.write("fonts"));
+        out.push_str(&self.fills.write("fills"));
+        out.push_str(&self.borders.write("borders"));
+        out.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+        let _ = write!(out, "<cellXfs count=\"{}\">{}</cellXfs>", self.looks_text.len(), self.looks_text.concat());
+        out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
+        out.push_str(&self.rule_looks.write("dxfs"));
+        out.push_str("</styleSheet>");
+        out
+    }
+
+    fn string(&mut self, value: &Rc<String>) -> usize {
+        self.strings_used += 1;
+        if let Some(i) = self.strings.get(value) {
+            return *i;
+        }
+        let i = self.strings.len();
+        self.strings.insert(value.clone(), i);
+        let _ = write!(self.strings_text, "<si>{}</si>", text("t", value));
+        i
+    }
+
+    // ---- A sheet
+
+    fn sheet(&mut self, sheet: &Sheet) -> String {
+        let mut out = format!("{HEAD}<worksheet xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\">");
+        if let Some(rgb) = sheet.color {
+            let _ = write!(out, "<sheetPr><tabColor {}/></sheetPr>", color(rgb));
+        }
+        let used = sheet.used().unwrap_or(Area::one(At::default()));
+        let _ = write!(out, "<dimension ref=\"{}\"/>", used.name());
+        out.push_str("<sheetViews><sheetView workbookViewId=\"0\"");
+        if !sheet.shows_grid {
+            out.push_str(" showGridLines=\"0\"");
+        }
+        let (rows, cols) = sheet.frozen;
+        if rows > 0 || cols > 0 {
+            let part = match (rows > 0, cols > 0) {
+                (true, true) => "bottomRight",
+                (true, false) => "bottomLeft",
+                _ => "topRight",
+            };
+            let split = |name: &str, n: u32| if n > 0 { format!(" {name}=\"{n}\"") } else { String::new() };
+            let _ = write!(
+                out, "><pane{}{} topLeftCell=\"{}\" activePane=\"{part}\" state=\"frozen\"/><selection pane=\"{part}\"/></sheetView></sheetViews>",
+                split("xSplit", cols), split("ySplit", rows), At::new(rows, cols).name()
+            );
+        } else {
+            out.push_str("/></sheetViews>");
+        }
+        let _ = write!(out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"/>", number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual)));
+        self.columns(sheet, &mut out);
+        out.push_str("<sheetData>");
+        self.cells_of(sheet, &mut out);
+        out.push_str("</sheetData>");
+        if let Some(filter) = &sheet.filter {
+            write_filter(filter, &mut out);
+        }
+        if !sheet.merges.is_empty() {
+            let _ = write!(out, "<mergeCells count=\"{}\">", sheet.merges.len());
+            for merge in sheet.merges.iter() {
+                let _ = write!(out, "<mergeCell ref=\"{}\"/>", merge.name());
+            }
+            out.push_str("</mergeCells>");
+        }
+        for (i, rule) in sheet.rules.iter().enumerate() {
+            self.rule(rule, i + 1, &mut out);
+        }
+        out.push_str("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+        if !sheet.charts.is_empty() {
+            out.push_str("<drawing r:id=\"rId1\"/>");
+        }
+        out.push_str("</worksheet>");
+        out
+    }
+
+    fn columns(&mut self, sheet: &Sheet, out: &mut String) {
+        // Everything that changes from one column to the next starts another run.
+        let mut starts: Vec<u32> = Vec::new();
+        for (from, to, _, _) in sheet.cols.runs() {
+            starts.extend([from, to]);
+        }
+        for (from, to, _) in sheet.col_styles.all() {
+            starts.extend([*from, *to]);
+        }
+        starts.sort();
+        starts.dedup();
+        let mut cols = String::new();
+        for i in 1..starts.len() {
+            let (from, to) = (starts[i - 1], starts[i]);
+            let style = sheet.col_styles.get(from).unwrap_or(0);
+            let is_hidden = !sheet.cols.is_shown(from);
+            if style == 0 && !is_hidden && !sheet.cols.has_own_size(from) {
+                continue;
+            }
+            let look = self.look(style);
+            let own = if sheet.cols.has_own_size(from) { " customWidth=\"1\"" } else { "" };
+            let _ = write!(cols, "<col min=\"{}\" max=\"{to}\" width=\"{}\"{own}", from + 1, number(to_width(sheet.cols.full_size(from))));
+            if look != 0 {
+                let _ = write!(cols, " style=\"{look}\"");
+            }
+            cols.push_str(if is_hidden { " hidden=\"1\"/>" } else { "/>" });
+        }
+        if !cols.is_empty() {
+            let _ = write!(out, "<cols>{cols}</cols>");
+        }
+    }
+
+    fn cells_of(&mut self, sheet: &Sheet, out: &mut String) {
+        // Rows that have something about them even if they have no cells.
+        let mut special: Vec<(u32, u32)> = sheet.rows.runs().iter().map(|r| (r.0, r.1)).collect();
+        special.extend(sheet.row_styles.all().iter().map(|b| (b.0, b.1)));
+        special.sort();
+        let mut rows: Vec<u32> = Vec::new();
+        for (from, to) in special {
+            // A file can't say something about a million rows at once, so only those near others are kept.
+            for row in from..to.min(from + 100_000) {
+                rows.push(row);
+            }
+        }
+        rows.sort();
+        rows.dedup();
+        let mut next = 0;
+        sheet.rows_with_cells(|row, cells| {
+            while next < rows.len() && rows[next] < row {
+                self.row_start(sheet, rows[next], out);
+                out.push_str("/>");
+                next += 1;
+            }
+            if next < rows.len() && rows[next] == row {
+                next += 1;
+            }
+            self.row_start(sheet, row, out);
+            out.push('>');
+            for (col, cell) in cells {
+                self.cell(sheet, At::new(row, *col), cell, out);
+            }
+            out.push_str("</row>");
+        });
+        while next < rows.len() {
+            self.row_start(sheet, rows[next], out);
+            out.push_str("/>");
+            next += 1;
+        }
+    }
+
+    fn row_start(&mut self, sheet: &Sheet, row: u32, out: &mut String) {
+        let _ = write!(out, "<row r=\"{}\"", row + 1);
+        if let Some(style) = sheet.row_styles.get(row) {
+            let _ = write!(out, " s=\"{}\" customFormat=\"1\"", self.look(style));
+        }
+        if sheet.rows.has_own_size(row) {
+            let _ = write!(out, " ht=\"{}\" customHeight=\"1\"", number(to_height(sheet.rows.full_size(row))));
+        }
+        if sheet.rows.hidden(row) != 0 {
+            out.push_str(" hidden=\"1\"");
+        }
+    }
+
+    fn cell(&mut self, sheet: &Sheet, at: At, cell: &Cell, out: &mut String) {
+        let look = self.look(cell.style);
+        let _ = write!(out, "<c r=\"{}{}\"", column_name(at.col), at.row + 1);
+        if look != 0 {
+            let _ = write!(out, " s=\"{look}\"");
+        }
+        if cell.is_blank() {
+            out.push_str("/>");
+            return;
+        }
+        let is_array = cell.formula.is_some() && cell.flags & ARRAY != 0;
+        if is_array {
+            self.has_arrays = true;
+            out.push_str(" cm=\"1\"");
+        }
+        let kind = match &cell.value {
+            Value::Text(_) if cell.formula.is_some() => " t=\"str\"",
+            Value::Text(_) => " t=\"s\"",
+            Value::Bool(_) => " t=\"b\"",
+            // Excel shows a circle as 0.
+            Value::Error(Error::Circle) => "",
+            Value::Error(_) => " t=\"e\"",
+            _ => "",
+        };
+        out.push_str(kind);
+        out.push('>');
+        if let Some(formula) = &cell.formula {
+            let source = escape(&formula.write(at, self.book, true));
+            if is_array {
+                let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
+                let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());
+            } else {
+                let _ = write!(out, "<f>{source}</f>");
+            }
+        }
+        match &cell.value {
+            Value::Number(n) => {
+                let _ = write!(out, "<v>{}</v>", number(*n));
+            }
+            Value::Text(value) if cell.formula.is_some() => out.push_str(&text("v", value)),
+            Value::Text(value) => {
+                let i = self.string(value);
+                let _ = write!(out, "<v>{i}</v>");
+            }
+            Value::Bool(value) => out.push_str(if *value { "<v>1</v>" } else { "<v>0</v>" }),
+            Value::Error(Error::Circle) => out.push_str("<v>0</v>"),
+            // Newer errors would make older programs say that the file is damaged.
+            Value::Error(Error::Spill | Error::Calc) => out.push_str("<v>#VALUE!</v>"),
+            Value::Error(error) => {
+                let _ = write!(out, "<v>{}</v>", error.name());
+            }
+            Value::Empty => {}
+        }
+        out.push_str("</c>");
+    }
+
+    // ---- Conditional formats
+
+    fn rule(&mut self, rule: &Rule, priority: usize, out: &mut String) {
+        let Some(host) = rule.areas.first().map(|a| a.first()) else {
+            return;
+        };
+        let areas: Vec<String> = rule.areas.iter().map(|a| a.name()).collect();
+        let look = if rule.look == Look::default() { String::new() } else { format!(" dxfId=\"{}\"", self.rule_looks.add(rule_look(&rule.look))) };
+        let stops = if rule.stops { " stopIfTrue=\"1\"" } else { "" };
+        let first = host.name();
+        let formula = |f: &crate::formula::Formula| format!("<formula>{}</formula>", escape(&f.write(host, self.book, true)));
+        let quoted_text = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+        let stop = |stop: Stop| match stop {
+            Stop::Least => "<cfvo type=\"min\"/>".to_string(),
+            Stop::Most => "<cfvo type=\"max\"/>".to_string(),
+            Stop::Number(n) => format!("<cfvo type=\"num\" val=\"{}\"/>", number(n)),
+            Stop::Percent(n) => format!("<cfvo type=\"percent\" val=\"{}\"/>", number(n)),
+            Stop::Percentile(n) => format!("<cfvo type=\"percentile\" val=\"{}\"/>", number(n)),
+        };
+        let (kind, inner) = match &rule.test {
+            Test::Scale(parts) => {
+                let stops: String = parts.iter().map(|p| stop(p.0)).collect();
+                let colors: String = parts.iter().map(|p| format!("<color {}/>", color(p.1))).collect();
+                ("type=\"colorScale\"".to_string(), format!("<colorScale>{stops}{colors}</colorScale>"))
+            }
+            Test::Bar { color: rgb, low, high } => ("type=\"dataBar\"".to_string(), format!("<dataBar>{}{}<color {}/></dataBar>", stop(*low), stop(*high), color(*rgb))),
+            Test::Value(compare, a, b) => {
+                let name = match compare {
+                    Compare::Less => "lessThan",
+                    Compare::LessEqual => "lessThanOrEqual",
+                    Compare::More => "greaterThan",
+                    Compare::MoreEqual => "greaterThanOrEqual",
+                    Compare::Equal => "equal",
+                    Compare::NotEqual => "notEqual",
+                    Compare::Between => "between",
+                    Compare::NotBetween => "notBetween",
+                };
+                (format!("type=\"cellIs\" operator=\"{name}\""), format!("{}{}", formula(a), b.as_ref().map_or(String::new(), |b| formula(b))))
+            }
+            Test::Text(words, wanted) => {
+                let (kind, operator, test) = match words {
+                    Words::Has => ("containsText", "containsText", format!("NOT(ISERROR(SEARCH({},{first})))", quoted_text(wanted))),
+                    Words::HasNot => ("notContainsText", "notContains", format!("ISERROR(SEARCH({},{first}))", quoted_text(wanted))),
+                    Words::Starts => ("beginsWith", "beginsWith", format!("LEFT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
+                    Words::Ends => ("endsWith", "endsWith", format!("RIGHT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
+                };
+                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", escape(wanted)), format!("<formula>{}</formula>", escape(&test)))
+            }
+            Test::Rank { count, percent, lowest } => {
+                let flags = format!("{}{}", if *percent { " percent=\"1\"" } else { "" }, if *lowest { " bottom=\"1\"" } else { "" });
+                (format!("type=\"top10\"{flags} rank=\"{count}\""), String::new())
+            }
+            Test::Average { above } => (format!("type=\"aboveAverage\"{}", if *above { "" } else { " aboveAverage=\"0\"" }), String::new()),
+            Test::Repeated { unique } => (format!("type=\"{}\"", if *unique { "uniqueValues" } else { "duplicateValues" }), String::new()),
+            Test::Formula(f) => ("type=\"expression\"".to_string(), formula(f)),
+        };
+        let _ = write!(out, "<conditionalFormatting sqref=\"{}\"><cfRule {kind}{look} priority=\"{priority}\"{stops}>{inner}</cfRule></conditionalFormatting>", areas.join(" "));
+    }
+
+    // ---- Charts
+
+    fn cells(&self, cells: &Cells) -> String {
+        let name = self.book.by_id(cells.0).map_or("#REF".to_string(), |s| quoted(&s.name));
+        format!("{name}!{}", fixed(cells.1))
+    }
+
+    fn drawing(&self, sheet: &Sheet) -> String {
+        let mut out = format!("{HEAD}<xdr:wsDr xmlns:xdr=\"{DRAWING}/spreadsheetDrawing\" xmlns:a=\"{DRAWING}/main\">");
+        let units = |size: f32| (size as f64 * 9525.0).round() as i64;
+        for (i, chart) in sheet.charts.iter().enumerate() {
+            let n = i + 1;
+            let _ = write!(
+                out,
+                "<xdr:oneCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
+                <xdr:ext cx=\"{}\" cy=\"{}\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {n}\"/><xdr:cNvGraphicFramePr/>\
+                </xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{DRAWING}/chart\">\
+                <c:chart xmlns:c=\"{DRAWING}/chart\" xmlns:r=\"{LINKS}\" r:id=\"rId{n}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>",
+                chart.at.col, units(chart.dx), chart.at.row, units(chart.dy), units(chart.w), units(chart.h), n + 1
+            );
+        }
+        out.push_str("</xdr:wsDr>");
+        out
+    }
+
+    fn chart(&self, chart: &Chart) -> String {
+        let (group, before, after) = match chart.shape {
+            Shape::Column | Shape::Bar => {
+                let grouping = if chart.is_stacked { "stacked" } else { "clustered" };
+                let direction = if chart.shape == Shape::Bar { "bar" } else { "col" };
+                let overlap = if chart.is_stacked { "<c:overlap val=\"100\"/>" } else { "" };
+                ("barChart", format!("<c:barDir val=\"{direction}\"/><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>"), format!("<c:gapWidth val=\"60\"/>{overlap}"))
+            }
+            Shape::Line => ("lineChart", "<c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>".to_string(), "<c:marker val=\"1\"/>".to_string()),
+            Shape::Area => ("areaChart", format!("<c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>", if chart.is_stacked { "stacked" } else { "standard" }), String::new()),
+            Shape::Pie => ("pieChart", "<c:varyColors val=\"1\"/>".to_string(), "<c:firstSliceAng val=\"0\"/>".to_string()),
+            Shape::Scatter => ("scatterChart", "<c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>".to_string(), String::new()),
+        };
+        let is_scatter = chart.shape == Shape::Scatter;
+        let mut series = String::new();
+        for (i, own) in chart.series.iter().enumerate() {
+            let _ = write!(series, "<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>");
+            if let Some(name) = &own.name {
+                let _ = write!(series, "<c:tx><c:strRef><c:f>{}</c:f></c:strRef></c:tx>", escape(&self.cells(name)));
+            }
+            if is_scatter {
+                series.push_str("<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr>");
+            }
+            if chart.shape == Shape::Line {
+                series.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
+            }
+            if let Some(labels) = &chart.labels {
+                let (name, kind) = if is_scatter { ("xVal", "numRef") } else { ("cat", if self.has_numbers(labels) { "numRef" } else { "strRef" }) };
+                let _ = write!(series, "<c:{name}><c:{kind}><c:f>{}</c:f></c:{kind}></c:{name}>", escape(&self.cells(labels)));
+            }
+            let name = if is_scatter { "yVal" } else { "val" };
+            let _ = write!(series, "<c:{name}><c:numRef><c:f>{}</c:f></c:numRef></c:{name}>", escape(&self.cells(&own.values)));
+            series.push_str(if chart.shape == Shape::Line || is_scatter { "<c:smooth val=\"0\"/></c:ser>" } else { "</c:ser>" });
+        }
+        let has_axes = chart.shape != Shape::Pie;
+        let (across, down) = if chart.shape == Shape::Bar { ("l", "b") } else { ("b", "l") };
+        let axis = |name: &str, id: u32, other: u32, place: &str, more: &str, grid: bool| {
+            format!(
+                "<c:{name}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"{}\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{place}\"/>{}\
+                <c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
+                <c:crossAx val=\"{other}\"/><c:crosses val=\"{}\"/>{more}</c:{name}>",
+                if chart.shape == Shape::Bar && name == "catAx" { "maxMin" } else { "minMax" },
+                if grid { "<c:majorGridlines/>" } else { "" },
+                if chart.shape == Shape::Bar && name == "valAx" { "max" } else { "autoZero" },
+            )
+        };
+        let axes = if !has_axes {
+            String::new()
+        } else if is_scatter {
+            format!("{}{}", axis("valAx", 1001, 1002, across, "", false), axis("valAx", 1002, 1001, down, "", true))
+        } else {
+            format!("{}{}", axis("catAx", 1001, 1002, across, "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>", false), axis("valAx", 1002, 1001, down, "", true))
+        };
+        let ids = if has_axes { "<c:axId val=\"1001\"/><c:axId val=\"1002\"/>" } else { "" };
+        let title = if chart.title.is_empty() {
+            "<c:autoTitleDeleted val=\"1\"/>".to_string()
+        } else {
+            format!(
+                "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:pPr><a:defRPr sz=\"1300\" b=\"1\"/></a:pPr><a:r><a:rPr lang=\"en-US\" sz=\"1300\" b=\"1\"/>{}</a:r></a:p></c:rich></c:tx>\
+                <c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>",
+                text("a:t", &chart.title)
+            )
+        };
+        let legend = if chart.has_legend { "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>" } else { "" };
+        format!(
+            "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\"><c:roundedCorners val=\"0\"/><c:chart>{title}\
+            <c:plotArea><c:layout/><c:{group}>{before}{series}{after}{ids}</c:{group}>{axes}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/>\
+            <c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>"
+        )
+    }
+
+    fn has_numbers(&self, cells: &Cells) -> bool {
+        self.book.by_id(cells.0).is_some_and(|s| s.value(cells.1.first()).is_number())
+    }
+}
+
+/// The place of a number format that is there already.
+fn known(formats: &Parts, pattern: &str) -> Option<usize> {
+    let ending = format!("formatCode=\"{}\"/>", escape(pattern));
+    formats.all.iter().position(|f| f.ends_with(&ending))
+}
+
+fn font(style: &Style) -> String {
+    let mut out = "<font>".to_string();
+    for (is_on, tag) in [(style.bold, "<b/>"), (style.italic, "<i/>"), (style.strike, "<strike/>"), (style.underline, "<u/>")] {
+        if is_on {
+            out.push_str(tag);
+        }
+    }
+    let _ = write!(out, "<sz val=\"{}\"/>", if style.size == SIZE { 11.0 } else { to_points(style.size) });
+    match style.color {
+        Some(rgb) => {
+            let _ = write!(out, "<color {}/>", color(rgb));
+        }
+        None => out.push_str("<color theme=\"1\"/>"),
+    }
+    out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>");
+    out
+}
+
+fn border(style: &Style) -> String {
+    let mut out = "<border>".to_string();
+    for (name, side) in [("left", LEFT), ("right", RIGHT), ("top", TOP), ("bottom", BOTTOM)] {
+        let edge = style.edges[side];
+        if edge.line == Line::None {
+            let _ = write!(out, "<{name}/>");
+            continue;
+        }
+        let line = LINES.iter().find(|l| l.1 == edge.line).map_or("thin", |l| l.0);
+        let color = edge.color.map_or("auto=\"1\"".to_string(), color);
+        let _ = write!(out, "<{name} style=\"{line}\"><color {color}/></{name}>");
+    }
+    out.push_str("<diagonal/></border>");
+    out
+}
+
+fn rule_look(look: &Look) -> String {
+    let mut font = String::new();
+    for (value, name) in [(look.bold, "b"), (look.italic, "i"), (look.strike, "strike"), (look.underline, "u")] {
+        match value {
+            Some(true) => {
+                let _ = write!(font, "<{name}/>");
+            }
+            Some(false) => {
+                let _ = write!(font, "<{name} val=\"{}\"/>", if name == "u" { "none" } else { "0" });
+            }
+            None => {}
+        }
+    }
+    if let Some(rgb) = look.color {
+        let _ = write!(font, "<color {}/>", color(rgb));
+    }
+    let mut out = "<dxf>".to_string();
+    if !font.is_empty() {
+        let _ = write!(out, "<font>{font}</font>");
+    }
+    if let Some(rgb) = look.fill {
+        let _ = write!(out, "<fill><patternFill patternType=\"solid\"><fgColor {0}/><bgColor {0}/></patternFill></fill>", color(rgb));
+    }
+    out.push_str("</dxf>");
+    out
+}
+
+fn write_filter(filter: &Filter, out: &mut String) {
+    let _ = write!(out, "<autoFilter ref=\"{}\"", filter.area.name());
+    if filter.picks.is_empty() {
+        out.push_str("/>");
+        return;
+    }
+    out.push('>');
+    for (col, pick) in &filter.picks {
+        let _ = write!(out, "<filterColumn colId=\"{col}\">");
+        match pick {
+            Pick::Values { keep, blanks } => {
+                let _ = write!(out, "<filters{}>", if *blanks { " blank=\"1\"" } else { "" });
+                for value in keep {
+                    let _ = write!(out, "<filter val=\"{}\"/>", escape(value));
+                }
+                out.push_str("</filters>");
+            }
+            Pick::Tests { tests, all } => {
+                let _ = write!(out, "<customFilters{}>", if *all { " and=\"1\"" } else { "" });
+                for test in tests.iter().take(2) {
+                    let signs = [("<=", "lessThanOrEqual"), (">=", "greaterThanOrEqual"), ("<>", "notEqual"), ("<", "lessThan"), (">", "greaterThan"), ("=", "")];
+                    let found = signs.iter().find_map(|s| test.strip_prefix(s.0).map(|rest| (s.1, rest)));
+                    let (name, value) = found.unwrap_or(("", test));
+                    let operator = if name.is_empty() { String::new() } else { format!(" operator=\"{name}\"") };
+                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", escape(value));
+                }
+                out.push_str("</customFilters>");
+            }
+        }
+        out.push_str("</filterColumn>");
+    }
+    out.push_str("</autoFilter>");
+}

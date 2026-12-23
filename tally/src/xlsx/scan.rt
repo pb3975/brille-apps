@@ -1,0 +1,152 @@
+//! Reads XML tag by tag, for sheets that are too large to be kept as a tree.
+
+use office::xml::unescape;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part<'a> {
+    /// An element's name without its prefix, its attributes as they are written, and whether it has nothing in it.
+    Open(&'a str, &'a str, bool),
+    Close(&'a str),
+    Text(&'a str),
+}
+
+pub struct Scan<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+fn local(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+impl<'a> Scan<'a> {
+    pub fn new(text: &'a str) -> Scan<'a> {
+        Scan { text, at: 0 }
+    }
+
+    /// The next part. `None` at the end, or where the file is damaged.
+    pub fn next(&mut self) -> Option<Part<'a>> {
+        loop {
+            let rest = self.text.get(self.at..)?;
+            if rest.is_empty() {
+                return None;
+            }
+            if !rest.starts_with('<') {
+                let end = rest.find('<').unwrap_or(rest.len());
+                self.at += end;
+                return Some(Part::Text(&rest[..end]));
+            }
+            if let Some(after) = rest.strip_prefix("</") {
+                let end = after.find('>')?;
+                self.at += end + 3;
+                return Some(Part::Close(local(after[..end].trim_end())));
+            }
+            let skipped = if rest.starts_with("<!--") {
+                Some("-->")
+            } else if rest.starts_with("<![CDATA[") {
+                Some("]]>")
+            } else if rest.starts_with("<?") || rest.starts_with("<!") {
+                Some(">")
+            } else {
+                None
+            };
+            if let Some(end) = skipped {
+                self.at += rest.find(end)? + end.len();
+                continue;
+            }
+            // A `>` can be in an attribute, so the quotes count.
+            let bytes = rest.as_bytes();
+            let mut quote = 0u8;
+            let mut end = 1;
+            loop {
+                let byte = *bytes.get(end)?;
+                if quote != 0 {
+                    if byte == quote {
+                        quote = 0;
+                    }
+                } else if byte == b'"' || byte == b'\'' {
+                    quote = byte;
+                } else if byte == b'>' {
+                    break;
+                }
+                end += 1;
+            }
+            self.at += end + 1;
+            let is_empty = bytes[end - 1] == b'/' && end > 1;
+            let inner = &rest[1..if is_empty { end - 1 } else { end }];
+            let name = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+            return Some(Part::Open(local(&inner[..name]), &inner[name..], is_empty));
+        }
+    }
+
+    /// The text up to the end of the element that has just started, with that of what is inside.
+    pub fn text(&mut self, name: &str) -> String {
+        let mut out = String::new();
+        let mut depth = 0;
+        while let Some(part) = self.next() {
+            match part {
+                Part::Text(text) => out.push_str(&unescape(text)),
+                Part::Open(other, _, false) if other == name => depth += 1,
+                Part::Close(other) if other == name => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// An attribute as it is written. A prefix in the file doesn't matter if the name has none.
+pub fn raw<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    loop {
+        let equals = rest.find('=')?;
+        let own = rest[..equals].trim();
+        let after = rest[equals + 1..].trim_start();
+        let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let end = after[1..].find(quote)? + 1;
+        if own == name || (!name.contains(':') && !own.contains(':') && own == name) {
+            return Some(&after[1..end]);
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+pub fn attribute(attributes: &str, name: &str) -> Option<String> {
+    raw(attributes, name).map(unescape)
+}
+
+pub fn number(attributes: &str, name: &str) -> Option<f64> {
+    raw(attributes, name)?.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+pub fn whole(attributes: &str, name: &str) -> Option<u32> {
+    raw(attributes, name)?.trim().parse::<u32>().ok()
+}
+
+/// `1` and `true` are true, and nothing is what `usual` says.
+pub fn flag(attributes: &str, name: &str, usual: bool) -> bool {
+    raw(attributes, name).map_or(usual, |v| v == "1" || v == "true" || v == "on")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_of_a_file() {
+        let mut scan = Scan::new("<?xml version='1.0'?><!-- <a> --><x:row r=\"3\" t='a>b'><c/>one &amp; two</x:row>");
+        assert_eq!(scan.next(), Some(Part::Open("row", " r=\"3\" t='a>b'", false)));
+        assert_eq!(scan.next(), Some(Part::Open("c", "", true)));
+        assert_eq!(scan.text("row"), "one & two");
+        assert_eq!(scan.next(), None);
+        assert_eq!((whole(" r=\"3\" t='a&gt;b'", "r"), attribute(" r=\"3\" t='a&gt;b'", "t"), raw(" rx=\"3\"", "r")), (Some(3), Some("a>b".to_string()), None));
+        for damaged in ["<a b=\"", "<", "</", "<a", "<!--", "<a b='>"] {
+            assert_eq!(Scan::new(damaged).next(), None, "{damaged}");
+        }
+    }
+}
