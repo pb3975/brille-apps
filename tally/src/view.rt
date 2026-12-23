@@ -643,17 +643,30 @@ fn typing_help(s: &State, cx: &Cx) -> Option<El<State>> {
     let parts: Vec<&str> = function.args.split(", ").collect();
     // What is repeated stays the last.
     let own = if parts.last().is_some_and(|p| p.starts_with("...") || p.ends_with("...")) || at < parts.len() { at.min(parts.len() - 1) } else { parts.len() };
-    let mut words = row().items_center().child(text(&format!("{name}(")).font(ui::SMALL).color(t.muted));
+    let room = cx.width - 36.0;
+    let start = format!("{name}(");
+    let mut used = cx.text_width(ui::SMALL, &start);
+    let mut line = row().items_center().child(text(&start).font(ui::SMALL).color(t.muted));
+    let mut lines = Vec::new();
     for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
         let is_on = i == own;
-        words = words.child(text(part).font(if is_on { Font::new(Font::SEMIBOLD, 13.0, 18.0) } else { ui::SMALL }).color(if is_on { t.text } else { t.muted }))
-            .maybe((i + 1 < parts.len()).then(|| text(", ").font(ui::SMALL).color(t.muted)));
+        let font = if is_on { Font::new(Font::SEMIBOLD, 13.0, 18.0) } else { ui::SMALL };
+        let after = if i + 1 < parts.len() { ", " } else { ")" };
+        let width = cx.text_width(font, part) + cx.text_width(ui::SMALL, after);
+        // What a narrow window has no room for goes on the next line.
+        if used + width > room {
+            lines.push(std::mem::replace(&mut line, row().items_center()));
+            used = 0.0;
+        }
+        used += width;
+        line = line.child(text(part).font(font).color(if is_on { t.text } else { t.muted })).child(text(after).font(ui::SMALL).color(t.muted));
     }
-    words = words.child(text(")").font(ui::SMALL).color(t.muted));
-    Some(float("hint").role("tooltip").px(10.0).py(7.0).gap(2.0).child(words).child(text(function.about).font(ui::CAPTION).color(t.faint)))
+    lines.push(line);
+    let mut about = text(function.about).font(ui::CAPTION).color(t.faint);
+    if cx.text_width(ui::CAPTION, function.about) > room {
+        about = about.wrap().w(room);
+    }
+    Some(float("hint").role("tooltip").px(10.0).py(7.0).gap(2.0).children(lines).child(about))
 }
 
 // ---- Lists below the tools
@@ -1049,13 +1062,20 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         None => "Ready",
     };
     let mut bar = status_bar(cx).gap(14.0).child(row().w(34.0).child(text(mode).font(ui::CAPTION)));
+    let has_slider = cx.width >= 640.0;
+    // What the sums have: not the mode, the zoom, and the gaps around them.
+    let mut room = cx.width - if has_slider { 310.0 } else { 130.0 };
     if let Some((shown, all)) = s.doc.filtered() {
-        bar = bar.child(text(&format!("{} of {} rows", grouped_count(shown as u64), grouped_count(all as u64))).font(ui::CAPTION).color(t.accent));
+        let words = format!("{} of {} rows", grouped_count(shown as u64), grouped_count(all as u64));
+        room -= cx.text_width(ui::CAPTION, &words) + 14.0;
+        bar = bar.child(text(&words).font(ui::CAPTION).color(t.accent));
     }
     if let Some(circle) = s.doc.engine.circle {
         let name = circle.at().name();
         let sheet = if circle.sheet() == s.doc.id() { String::new() } else { s.doc.book.by_id(circle.sheet()).map_or(String::new(), |k| format!("{}!", k.name)) };
-        bar = bar.child(text(&format!("Circle at {sheet}{name}")).font(ui::CAPTION).color(t.warning));
+        let words = format!("Circle at {sheet}{name}");
+        room -= cx.text_width(ui::CAPTION, &words) + 14.0;
+        bar = bar.child(text(&words).font(ui::CAPTION).color(t.warning));
     }
     // What the error in the cell means, where there is no room for it on the sheet.
     if let (Value::Error(error), true) = (s.doc.now().value(s.doc.cursor()), s.editor.is_none() && s.doc.selection.last().is_one()) {
@@ -1076,18 +1096,21 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         if totals.numbers > 0 {
             facts.push(("Sum", grouped(&s.doc, totals.sum)));
         }
-        if cx.width >= 560.0 {
-            bar = bar.children(facts.into_iter().map(|(name, value)| {
-                row().gap(5.0).items_center().child(text(name).font(ui::CAPTION)).child(text(&value).font(Font::new(type_::PLAIN, 11.5, 16.0)).color(t.text))
-            }));
+        let number = Font::new(type_::PLAIN, 11.5, 16.0);
+        // The sum matters most, and is the last. Without the others there is room for it, and the zoom stays in the window.
+        while facts.iter().map(|(name, value)| cx.text_width(ui::CAPTION, name) + cx.text_width(number, value) + 19.0).sum::<f32>() > room && !facts.is_empty() {
+            facts.remove(0);
         }
+        bar = bar.children(facts.into_iter().map(|(name, value)| {
+            row().gap(5.0).items_center().child(text(name).font(ui::CAPTION)).child(text(&value).font(number).color(t.text))
+        }));
     }
     let step = |key: &str, picture: Icon, help: &str, is_in: bool| {
         row().key(key).role("button").label(help).help(help).size(20.0, 20.0).center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
             .on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(Do::ZoomStep(is_in), tx)).child(icon(picture, 13.0))
     };
     let is_open = s.popup == Some(Popup::Zoom);
-    if cx.width >= 640.0 {
+    if has_slider {
         bar = bar.child(row().gap(8.0).items_center().child(step("zoom/out", Icon::Minus, "Zoom out", false))
             .child(slider(cx, "zoom/slider", "Zoom", s.zoom * 100.0, 50.0..=200.0, 5.0, |s: &mut State, zoom| s.set_zoom(zoom / 100.0)).w(110.0))
             .child(step("zoom/in", Icon::Plus, "Zoom in", true)));

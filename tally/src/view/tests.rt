@@ -1538,6 +1538,44 @@ fn many_columns_to_sort_by_leave_the_buttons_in_the_window() {
 }
 
 #[test]
+fn what_a_function_takes_can_be_read_in_a_narrow_window() {
+    for width in [560.0, 400.0] {
+        let mut app = sheet("");
+        app.resize(width, 400.0, 1.0);
+        write(&mut app, "=");
+        for function in functions::GROUPS.iter().flat_map(|g| g.1) {
+            let text = format!("={}(", function.name);
+            app.state.editor = Some(Editor::new(app.state.doc.id(), At::default(), &text, true));
+            app.touch();
+            app.render();
+            let rect = app.rect("hint").unwrap_or_else(|| panic!("{text}"));
+            assert!(rect.x >= 0.0 && rect.right() <= width, "{text} {rect:?}");
+            // All of it is there.
+            for part in function.args.split(", ").filter(|p| !p.is_empty()) {
+                assert!(app.find_text(part).is_some_and(|at| rect.contains(at.0, at.1)), "{text} {part}");
+            }
+        }
+    }
+}
+
+#[test]
+fn long_sums_leave_the_zoom_in_the_window() {
+    let rows: Vec<String> = (0..40).map(|i| format!("{}\t{}.123", i % 7, 123_456_789_123_i64 + i)).collect();
+    let mut app = sheet(&format!("n\tv\n{}", rows.join("\n")));
+    run(&mut app, Do::Filter);
+    app.state.doc.set_pick(0, Some(crate::filter::Pick::Values { keep: vec!["1".to_string(), "2".to_string()], blanks: false }));
+    app.state.doc.selection = Selection::area(Area::read("B1:B41").unwrap());
+    for width in [400.0, 560.0, 639.0, 640.0, 899.0, 900.0, 1280.0] {
+        app.resize(width, 400.0, 1.0);
+        app.touch();
+        app.render();
+        let zoom = app.rect("zoom").unwrap();
+        assert!(zoom.right() <= width - 11.0, "{width}: {zoom:?}");
+        assert!(app.shows("Sum") || width < 560.0, "{width}");
+    }
+}
+
+#[test]
 fn a_click_keeps_the_name_of_a_sheet_and_does_its_work() {
     let names = |app: &App| app.state.doc.book.sheets.iter().map(|s| s.name.clone()).collect::<Vec<String>>().join(" ");
     let rename = |name: &str| {
