@@ -36,6 +36,11 @@ pub fn stem(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |n| if n.0.is_empty() { name } else { n.0 })
 }
 
+/// Whether two paths lead to one file, as `a.csv` and `/home/me/a.csv` can.
+pub fn is_same(a: &str, b: &str) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// When a file was written and how long it is. If either is another, somebody has changed it.
 pub type Stamp = (SystemTime, u64);
 
@@ -245,6 +250,7 @@ mod tests {
         // A link stays one, and the file that it leads to changes.
         symlink("a", path("link")).unwrap();
         put(Path::new(&path("link")), b"newer").unwrap();
+        assert!(is_same(&path("link"), &path("a")) && is_same("/no", "/no") && !is_same("/no", "/none") && !is_same(&path("a"), "/no"));
         assert!(fs::symlink_metadata(path("link")).unwrap().file_type().is_symlink() && bytes("a") == b"newer");
         // Files that only look like ours aren't touched.
         for name in ["a.part", ".tally-0.part"] {

@@ -79,7 +79,7 @@ impl State {
 
     /// Saves as this file, or asks first if that would lose something.
     pub fn save_to(&mut self, path: &str, then: After, tx: &mut Tx) {
-        let is_same = self.path.as_deref() == Some(path);
+        let is_same = self.path.as_ref().is_some_and(|own| files::is_same(own, path));
         let is_text = self.form_for(path).is_some();
         let mut reasons = Vec::new();
         if is_same {
