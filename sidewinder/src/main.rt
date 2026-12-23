@@ -56,7 +56,7 @@ impl State {
             self.keys.push(key);
         }
         if self.g.over && k != Key::F(2) {
-            if on && !self.scores.saved {
+            if on && self.scores.asks(self.g.score) {
                 match key {
                     Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
                         self.scores.initials.push(c.to_ascii_uppercase())
@@ -78,8 +78,7 @@ impl State {
             // What was held before goes on in the new game.
             self.g.held = [self.holds(Key::Left), self.holds(Key::Right)];
             self.g.plunger = self.holds(Key::Char(' '));
-            self.scores.saved = false;
-            self.scores.initials.clear();
+            self.scores.start();
             self.demo = false;
             self.rest = 0.;
             return;

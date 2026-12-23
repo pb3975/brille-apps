@@ -1,5 +1,5 @@
 //! The glass, the lamps and the painted canyon.
-use crate::{rules::*, table::*, State};
+use crate::{rules::*, scores::Trouble, table::*, State};
 use brille::{rgb, rgba, Fill, Font, Painter, Point, Rect};
 const INK: u32 = 0x0b1020;
 const GOLD: u32 = 0xffbf58;
@@ -719,7 +719,7 @@ fn panel(p: &mut Pen, s: &State) {
         _ => "Rank up",
     };
     p.label(570., 403., 13., GOLD, &format!("+{} pts   •   {}", reward, perk), false);
-    let line = if s.scores.error {
+    let line = if g.over && s.scores.trouble.is_some() {
         "Check the scores file."
     } else if g.over {
         "I need a bigger den."
@@ -787,6 +787,27 @@ fn panel(p: &mut Pen, s: &State) {
         g.pause,
     );
 }
+/// Where the scores are, on up to three lines. Of a longer path the middle is left out. It gives where the next line
+/// goes.
+fn path(p: &mut Pen, y: f32, s: &State) -> f32 {
+    let font = Font::new(Font::SEMIBOLD, 13. * p.z, 15.6 * p.z);
+    let mut lines = vec![String::new()];
+    for c in s.scores.path.iter().flat_map(|file| file.to_string_lossy().chars().collect::<Vec<char>>()) {
+        let last = lines.len() - 1;
+        lines[last].push(c);
+        if p.p.width_of(font, &lines[last]) > 340. * p.z {
+            lines[last].pop();
+            lines.push(c.to_string());
+        }
+    }
+    if lines.len() > 3 {
+        lines = vec![lines[0].clone(), "…".to_string(), lines[lines.len() - 1].clone()];
+    }
+    for (i, line) in lines.iter().enumerate() {
+        p.text(250., y + i as f32 * 18., 13., FAINT, line);
+    }
+    y + lines.len() as f32 * 18.
+}
 fn overlay(p: &mut Pen, s: &State) {
     let g = &s.g;
     if g.over {
@@ -800,11 +821,26 @@ fn overlay(p: &mut Pen, s: &State) {
             p.label(132., y, 17., FAINT, &format!("{}     {}", i + 1, name), false);
             p.label(275., y, 17., WHITE, &format!("{:09}", n), false);
         }
-        if s.scores.error {
-            p.text(250., 500., 20., RED, "Scores unavailable");
-            p.text(250., 541., 15., WHITE, "Check the file and restart.");
-        } else if s.scores.saved {
+        if let Some(Trouble::Damaged(name)) = &s.scores.trouble {
+            p.text(250., 315., 17., RED, "The scores file is damaged");
+            let y = path(p, 343., s);
+            p.text(250., y + 10., 14., WHITE, &format!("If you save, it is kept as {}.", name));
+        }
+        if s.scores.saved {
             p.text(250., 508., 21., GOLD, "Score entered");
+            p.text(250., 555., 15., WHITE, "F2 for another round");
+        } else if let Some(Trouble::Unreadable | Trouble::Unwritable) = &s.scores.trouble {
+            let (title, what) = if s.scores.trouble == Some(Trouble::Unreadable) {
+                ("Scores unavailable", "This file can't be read:")
+            } else {
+                ("Score not saved", "This file can't be written:")
+            };
+            p.text(250., 478., 20., RED, title);
+            p.text(250., 515., 15., WHITE, what);
+            let y = path(p, 542., s);
+            p.text(250., y + 17., 15., WHITE, "Check it, then F2 for another round");
+        } else if !s.scores.takes(g.score) {
+            p.text(250., 508., 21., GOLD, "Not in the best five this time");
             p.text(250., 555., 15., WHITE, "F2 for another round");
         } else {
             p.text(

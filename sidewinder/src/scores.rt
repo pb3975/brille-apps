@@ -1,15 +1,22 @@
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
+/// What is wrong with the file.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Trouble {
+    /// Something in it isn't a score. When the next one is saved, it is kept under this name.
+    Damaged(String),
+    Unreadable,
+    Unwritable,
+}
 pub struct Scores {
     pub path: Option<PathBuf>,
     pub list: Vec<(u32, String)>,
-    pub error: bool,
+    pub trouble: Option<Trouble>,
     pub initials: String,
     pub saved: bool,
 }
 pub fn path() -> Option<PathBuf> {
-    if let Ok(file) = env::var("SIDEWINDER_SCORES") {
+    if let Some(file) = env::var("SIDEWINDER_SCORES").ok().filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(file));
     }
     if env::args().any(|a| {
@@ -29,7 +36,7 @@ pub fn path() -> Option<PathBuf> {
 }
 fn parse(data: &str) -> Option<Vec<(u32, String)>> {
     let mut list = Vec::new();
-    for row in data.lines() {
+    for row in data.lines().map(|row| row.trim()).filter(|row| !row.is_empty()) {
         let (score, name) = row.split_once(' ')?;
         let n = score.parse::<u32>().ok()?;
         if n > 999999999 || name.len() != 3 || !name.chars().all(|c| c.is_ascii_uppercase()) || list.len() >= 5 {
@@ -40,61 +47,118 @@ fn parse(data: &str) -> Option<Vec<(u32, String)>> {
     list.sort_by(|a, b| b.0.cmp(&a.0));
     Some(list)
 }
+/// A name beside the file that nothing has yet.
+fn aside(file: &Path) -> String {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut found = format!("{}.bad", name);
+    let mut i = 2;
+    while fs::symlink_metadata(file.with_file_name(&found)).is_ok() {
+        found = format!("{}.bad{}", name, i);
+        i += 1;
+    }
+    found
+}
+/// Writes the file beside the old one, which is there until the new one is whole.
+fn write(file: &Path, old: Option<&str>, data: &str) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new(""));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".sidewinder-{}.tmp", std::process::id()));
+    let written = fs::write(&tmp, data)
+        .and_then(|_| match old {
+            Some(name) => fs::rename(file, file.with_file_name(name)),
+            None => Ok(()),
+        })
+        .and_then(|_| fs::rename(&tmp, file));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
 impl Scores {
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut list = Vec::new();
-        let mut error = false;
-        if let Some(file) = &path {
-            match fs::metadata(file) {
-                Ok(m) => {
-                    if let Some(rows) = if m.len() <= 256 {
-                        fs::read_to_string(file).ok().and_then(|data| parse(&data))
-                    } else {
-                        None
-                    } {
-                        list = rows;
-                    } else {
-                        error = true;
-                    }
-                }
-                Err(e) => error = e.kind() != std::io::ErrorKind::NotFound,
-            }
-        }
-        Self {
+        let mut scores = Self {
             path,
-            list,
-            error,
+            list: Vec::new(),
+            trouble: None,
             initials: String::new(),
             saved: false,
-        }
+        };
+        scores.read();
+        scores
+    }
+    fn read(&mut self) {
+        let Some(file) = &self.path else { return };
+        self.list.clear();
+        self.trouble = match fs::metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Five scores are far shorter, so what is longer isn't read at all.
+            Ok(m) if m.is_file() && m.len() > 256 => Some(Trouble::Damaged(aside(file))),
+            Ok(m) if m.is_file() => match fs::read(file).map(|data| String::from_utf8(data).ok()) {
+                Ok(data) => match data.and_then(|data| parse(&data)) {
+                    Some(list) => {
+                        self.list = list;
+                        None
+                    }
+                    None => Some(Trouble::Damaged(aside(file))),
+                },
+                Err(_) => Some(Trouble::Unreadable),
+            },
+            _ => Some(Trouble::Unreadable),
+        };
+    }
+    /// For a new game. The file may have been mended since the last.
+    pub fn start(&mut self) {
+        self.read();
+        self.saved = false;
+        self.initials.clear();
+    }
+    /// Whether a score is one of the best five.
+    pub fn takes(&self, n: u32) -> bool {
+        self.list.len() < 5 || self.list.last().map_or(true, |row| n > row.0)
+    }
+    /// Whether the player is asked for initials.
+    pub fn asks(&self, n: u32) -> bool {
+        let is_usable = !matches!(self.trouble, Some(Trouble::Unreadable | Trouble::Unwritable));
+        !self.saved && is_usable && self.takes(n)
     }
     pub fn save(&mut self, n: u32) {
-        if self.saved || self.initials.len() != 3 || self.error {
+        if self.initials.len() != 3 || !self.asks(n) {
             return;
         }
-        self.list.push((n, self.initials.clone()));
-        self.list.sort_by(|a, b| b.0.cmp(&a.0));
-        self.list.truncate(5);
-        self.saved = true;
+        // Another window may have saved since. If it is damaged now and wasn't before, the player has to see that first.
+        let before = self.trouble.clone();
+        self.read();
+        if !self.asks(n) || self.trouble.is_some() && self.trouble != before {
+            return;
+        }
+        let mut list = self.list.clone();
+        list.push((n, self.initials.clone()));
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.truncate(5);
         if let Some(file) = &self.path {
             let mut data = String::new();
-            for (score, name) in &self.list {
+            for (score, name) in &list {
                 data.push_str(&format!("{} {}\n", score, name));
             }
-            if let Some(dir) = file.parent() {
-                let tmp = dir.join(format!(".sidewinder-{}.tmp", std::process::id()));
-                self.error = fs::create_dir_all(dir)
-                    .and_then(|_| fs::OpenOptions::new().write(true).create_new(true).open(&tmp))
-                    .and_then(|mut stream| stream.write_all(data.as_bytes()))
-                    .and_then(|_| fs::rename(&tmp, file))
-                    .is_err();
+            let old = match &self.trouble {
+                Some(Trouble::Damaged(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            if write(file, old, &data).is_err() {
+                self.trouble = Some(Trouble::Unwritable);
+                return;
             }
         }
+        self.trouble = None;
+        self.list = list;
+        self.saved = true;
     }
 }
 #[test]
 fn reject_bad_scores() {
     assert!(parse("111 AAA\n43 BBB").is_some());
+    let list = parse("\n43 BBB \r\n \n111 AAA\n\n").unwrap();
+    assert_eq!(list, [(111, "AAA".to_string()), (43, "BBB".to_string())]);
     for bad in ["1 A", "-1 ABC", "99999999999 ABC", "42 aaa", "42 💎"] {
         assert!(parse(bad).is_none());
     }

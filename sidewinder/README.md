@@ -11,7 +11,7 @@ With the pointer, hold the chute or the launch button, then hold either half of 
 - Choose a mission with **A** or **D** or the arrows on its card before launch. Progress locks in the choice. Follow the gold lights to the bumpers, drop targets, moon lanes, spinner or den. Clear all five to climb from Hatchling to Canyon king. The second promotion earns an extra ball.
 - Clear the red bank to start three-ball play once per ball. Each flip rotates the moon lights. Light all three to raise the end bonus multiplier, up to 5×.
 - The first drain within 7.5 seconds of leaving the chute gets a free relaunch. The bonus pays when the last ball drains.
-- Enter three letters and press **Enter** or use the on-screen keys. The best five scores live in `$XDG_DATA_HOME/sidewinder/scores` or `~/.local/share/sidewinder/scores`. Headless play uses memory unless `SIDEWINDER_SCORES` names a test file.
+- For one of the best five scores, enter three letters and press **Enter** or use the on-screen keys. They live in `$XDG_DATA_HOME/sidewinder/scores` or `~/.local/share/sidewinder/scores`. If that file is damaged, the next score starts a new one, and the old one is kept beside it as `scores.bad`. Headless play uses memory unless `SIDEWINDER_SCORES` names a test file.
 
 ## Headless play
 

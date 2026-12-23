@@ -14,8 +14,14 @@ fn games() {
     }
 }
 
-use crate::{scores::Scores, Ball, Game, Key, State};
+use crate::{
+    scores::{Scores, Trouble},
+    Ball, Game, Key, State,
+};
+use brille::{Env, Runtime};
 use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
 
 fn state() -> State {
     State {
@@ -234,4 +240,149 @@ fn shift_leaves_no_flipper_up() {
     s.input(Key::RightShift, false);
     s.input(Key::Char('z'), false);
     assert_eq!(s.g.held, [false; 2]);
+}
+
+/// An empty folder for a test, and the scores file in it.
+fn folder(name: &str) -> (PathBuf, PathBuf) {
+    let at = std::env::temp_dir().join(format!("sidewinder-{}-{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&at);
+    fs::create_dir_all(&at).unwrap();
+    let file = at.join("scores");
+    (at, file)
+}
+fn enter(scores: &mut Scores, name: &str, n: u32) {
+    scores.start();
+    scores.initials.push_str(name);
+    scores.save(n);
+}
+fn names(scores: &Scores) -> String {
+    let all: Vec<&str> = scores.list.iter().map(|row| row.1.as_str()).collect();
+    all.join(" ")
+}
+const FULL: &str = "999999 AAA\n888888 BBB\n777777 CCC\n666666 DDD\n555555 EEE\n";
+
+#[test]
+fn only_one_of_the_best_five_can_be_entered() {
+    let (at, file) = folder("low");
+    fs::write(&file, FULL).unwrap();
+    for (score, name) in [(555555, ""), (555556, "SWR")] {
+        let mut s = draining(3);
+        s.scores = Scores::load(Some(file.clone()));
+        s.g.score = score;
+        hold(&mut s, 3., None);
+        assert!(s.g.over);
+        for c in ['s', 'w', 'r'] {
+            s.input(Key::Char(c), true);
+        }
+        assert_eq!(s.scores.initials, name);
+        s.input(Key::Enter, true);
+        assert_eq!(s.scores.saved, !name.is_empty());
+    }
+    assert_eq!(names(&Scores::load(Some(file))), "AAA BBB CCC DDD SWR");
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn two_windows_keep_each_others_scores() {
+    let (at, file) = folder("two");
+    let mut a = Scores::load(Some(file.clone()));
+    let mut b = Scores::load(Some(file.clone()));
+    a.initials.push_str("AAA");
+    b.initials.push_str("BBB");
+    a.save(500);
+    b.save(400);
+    assert!(a.saved && b.saved);
+    assert_eq!(names(&Scores::load(Some(file.clone()))), "AAA BBB");
+    // The other window may have filled the list with better ones.
+    b.start();
+    b.initials.push_str("BBB");
+    fs::write(&file, FULL).unwrap();
+    b.save(400);
+    assert!(!b.saved && !b.takes(400));
+    assert_eq!(fs::read_to_string(&file).unwrap(), FULL);
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn a_damaged_file_is_kept_beside_a_new_one() {
+    let (at, file) = folder("damaged");
+    for (bad, aside) in [("1234 AB\n", "scores.bad"), ("99 ABC\nwhat?", "scores.bad2")] {
+        fs::write(&file, bad).unwrap();
+        let mut s = Scores::load(Some(file.clone()));
+        assert_eq!(s.trouble, Some(Trouble::Damaged(aside.to_string())));
+        assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+        enter(&mut s, "NEW", 5);
+        assert!(s.saved && s.trouble.is_none());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "5 NEW\n");
+        assert_eq!(fs::read_to_string(at.join(aside)).unwrap(), bad);
+    }
+    // Bytes that aren't text, and far too many.
+    for bad in [vec![0xff, 0, 7], vec![b'1'; 600_000]] {
+        fs::write(&file, bad).unwrap();
+        assert!(matches!(Scores::load(Some(file.clone())).trouble, Some(Trouble::Damaged(_))));
+    }
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn a_file_that_changes_during_play_is_read_again() {
+    let (at, file) = folder("mended");
+    fs::write(&file, "1234 AB\n").unwrap();
+    let mut s = Scores::load(Some(file.clone()));
+    s.initials.push_str("NEW");
+    fs::write(&file, "1234 ABC\n").unwrap();
+    s.save(5);
+    assert!(s.saved && !at.join("scores.bad").exists());
+    assert_eq!(names(&s), "ABC NEW");
+    // Nothing is moved before the player was told.
+    s.start();
+    s.initials.push_str("TWO");
+    fs::write(&file, "?").unwrap();
+    s.save(6);
+    assert!(!s.saved && s.asks(6) && file.exists() && !at.join("scores.bad").exists());
+    s.save(6);
+    assert!(s.saved && at.join("scores.bad").exists());
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn what_cannot_be_used_is_left_alone() {
+    let (at, file) = folder("folder");
+    // A folder has the file's name.
+    fs::create_dir_all(file.join("inner")).unwrap();
+    let mut s = Scores::load(Some(file.clone()));
+    assert!(s.trouble == Some(Trouble::Unreadable) && !s.asks(5));
+    enter(&mut s, "NEW", 5);
+    assert!(!s.saved && file.join("inner").exists());
+    // It is out of the way, and the next game sees that.
+    fs::remove_dir_all(&file).unwrap();
+    enter(&mut s, "NEW", 5);
+    assert!(s.saved && file.exists());
+    // A file where the folder should be.
+    let mut s = Scores::load(Some(at.join("none/scores")));
+    fs::write(at.join("none"), "x").unwrap();
+    s.initials.push_str("NEW");
+    s.save(5);
+    assert!(!s.saved && s.trouble.is_some() && !s.asks(5));
+    assert_eq!(fs::read_dir(&at).unwrap().count(), 2);
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn trouble_with_the_file_is_told_at_the_end() {
+    let mut s = state();
+    s.scores.path = Some(PathBuf::from("/some/scores"));
+    s.scores.trouble = Some(Trouble::Damaged("scores.bad".to_string()));
+    let mut r = Runtime::new(s, crate::view, (900., 800.), Env { is_dark: true, scale: 1. });
+    let shows = |r: &mut Runtime<State>, all: &[&str]| {
+        r.touch();
+        r.finish_motion();
+        all.iter().all(|text| r.find_text(text).is_some())
+    };
+    assert!(shows(&mut r, &["Hold Space to launch!"]));
+    r.state.g.over = true;
+    assert!(shows(&mut r, &["/some/scores", "If you save, it is kept as scores.bad.", "Save score    Enter"]));
+    r.state.scores.trouble = Some(Trouble::Unreadable);
+    assert!(shows(&mut r, &["Scores unavailable", "/some/scores"]) && r.find_text("Save score    Enter").is_none());
+    // A path that is too long for the window loses its middle.
+    r.state.scores.path = Some(PathBuf::from(format!("/{}/scores", "folder/".repeat(300))));
+    assert!(shows(&mut r, &["…"]));
+    r.state.scores.trouble = None;
+    r.state.scores.list = vec![(9, "AAA".to_string()); 5];
+    assert!(shows(&mut r, &["Not in the best five this time"]) && r.find_text("Save score    Enter").is_none());
 }
