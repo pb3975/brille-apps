@@ -81,6 +81,12 @@ pub fn is_too_large(error: &str) -> bool {
     error == TOO_MANY
 }
 
+/// Whether `parse` takes as many elements as there are in a document. Its text has to come from `escape`, so that each `<`
+/// starts a tag.
+pub fn fits(text: &str) -> bool {
+    text.as_bytes().windows(2).filter(|two| two[0] == b'<' && two[1] != b'/').count() <= MOST_NODES
+}
+
 /// Reads a whole document, and gives its outermost element. The error says what is wrong.
 pub fn parse(text: &str) -> Result<Node, String> {
     let mut open: Vec<Node> = Vec::new();
@@ -301,6 +307,8 @@ mod tests {
     fn a_document_with_too_many_elements_is_refused() {
         let many = |count: usize| parse(&format!("<a>{}</a>", "<b/>".repeat(count))).map(|a| a.children.len());
         assert_eq!(many(100_000), Ok(100_000));
+        let text = |count: usize| format!("<a>{}<c>&lt;</c></a>", "<b/>".repeat(count));
+        assert!(fits(&text(MOST_NODES - 2)) && !fits(&text(MOST_NODES - 1)));
         let error = many(MOST_NODES).unwrap_err();
         assert!(is_too_large(&error) && !is_too_large(&parse("<a>").unwrap_err()), "{error}");
     }

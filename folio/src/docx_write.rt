@@ -4,6 +4,7 @@ use super::doc::{
     Align, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_HANG, LIST_STEP, Level, Lines, List, Marker, OBJECT, Object, Para,
     STYLES, Setup, Style, StyleId, Table, band_parts, name,
 };
+use super::docx_read::takes;
 use super::layout::{CELL_X, CELL_Y};
 use super::type_::{self, Family};
 use brille::Color;
@@ -79,6 +80,11 @@ struct Writer<'a> {
 pub fn write(doc: &Document) -> Result<Vec<u8>, String> {
     let mut writer = Writer { doc, lists: Vec::new(), parts: HashMap::new(), images: Vec::new(), links: Vec::new(), link_places: HashMap::new(), pictures: 0, out: String::new() };
     let body = writer.document();
+    let numbering = writer.numbering();
+    // Whoever is told that it is saved wants to open it again.
+    if !takes(&body, &numbering) {
+        return Err("it is too long for Folio to open it again as a Word file".to_string());
+    }
     let setup = &doc.setup;
     let has = |band: &super::doc::Band| band.iter().any(|b| !b.is_empty());
     let (has_header, has_footer) = (has(&setup.header), has(&setup.footer));
@@ -172,7 +178,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{
     zip.add("word/document.xml", body.as_bytes());
     zip.add("word/_rels/document.xml.rels", relations(&own).as_bytes());
     zip.add("word/styles.xml", styles(setup).as_bytes());
-    zip.add("word/numbering.xml", writer.numbering().as_bytes());
+    zip.add("word/numbering.xml", numbering.as_bytes());
     zip.add("word/settings.xml", settings().as_bytes());
     zip.add("word/fontTable.xml", fonts().as_bytes());
     if has_header {

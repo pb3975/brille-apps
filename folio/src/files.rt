@@ -427,6 +427,9 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
         Kind::Text => encode(&write_text(doc, form.ends_last), form),
         Kind::Word => (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form),
     };
+    if bytes.len() as u64 > MOST_BYTES {
+        return Err(format!("Can't save {}: it is too large for Folio to open it again", file_name(path)));
+    }
     write(path, &bytes)?;
     Ok(Saved { form, print: Print::of(&bytes) })
 }

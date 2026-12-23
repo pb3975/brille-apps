@@ -35,6 +35,7 @@ They are as in Word, and F1 shows them all.
 ## What it doesn't do
 
 - Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
+- A Word file can have at most half a million paragraphs and cells here. Folio doesn't open a longer one, and doesn't save one either.
 - The built-in fonts cover Latin, Greek and Cyrillic letters. Others, such as Hebrew or Chinese, show as boxes, but are kept.
 - Only pictures in PNG are shown. Others in a Word file are kept as they are.
 - In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.

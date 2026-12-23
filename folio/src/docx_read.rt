@@ -16,7 +16,7 @@ use super::layout::INK;
 use super::type_;
 use brille::{Color, Picture, rgb};
 use brille_paint::png;
-use office::xml::{Child, Node, is_too_large, parse};
+use office::xml::{Child, Node, fits, is_too_large, parse};
 use office::zip::Archive;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -29,6 +29,11 @@ const LONGEST_CHAIN: usize = 24;
 /// The most paragraphs that a document may have, with one for each cell that has nothing in it. A small file can ask
 /// for far more than the computer has room for.
 const MOST_PARAS: usize = 500_000;
+
+/// Whether `read` takes a file with these two parts, as `docx_write` makes them.
+pub fn takes(body: &str, numbering: &str) -> bool {
+    body.matches("<w:p>").count() <= MOST_PARAS && [body, numbering].iter().all(|text| text.len() <= MOST && fits(text))
+}
 
 /// What is told when several places can lose the same.
 const CHANGES: &str = "changes that were marked";
