@@ -881,11 +881,27 @@ impl Molecule {
                         }
                     }
                 }
-                if backbone_pos.len() >= 2 {
-                    let points = build_tube_spline(&backbone_pos, &backbone_ids, 0.56, SecStruct::Nucleic);
-                    if points.len() >= 2 {
-                        self.ribbons.push(RibbonChain { is_nucleic: true, points });
+                // Split where residues are missing. One step is 5.5 to 7.5 A.
+                let mut seg_start = 0;
+                while seg_start + 1 < backbone_pos.len() {
+                    let mut seg_end = seg_start + 1;
+                    while seg_end < backbone_pos.len()
+                        && backbone_pos[seg_end - 1].dist(backbone_pos[seg_end]) < 9.0
+                    {
+                        seg_end += 1;
                     }
+                    if seg_end - seg_start >= 2 {
+                        let points = build_tube_spline(
+                            &backbone_pos[seg_start..seg_end],
+                            &backbone_ids[seg_start..seg_end],
+                            0.56,
+                            SecStruct::Nucleic,
+                        );
+                        if points.len() >= 2 {
+                            self.ribbons.push(RibbonChain { is_nucleic: true, points });
+                        }
+                    }
+                    seg_start = seg_end;
                 }
             }
         }

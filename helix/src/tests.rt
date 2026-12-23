@@ -9,7 +9,7 @@ use crate::molecule::{
     measure_torsion,
 };
 use crate::parse::{load_file, parse_pdb, parse_sdf, parse_str, parse_xyz};
-use crate::render::{RenderQuality, RenderScratch, RenderSettings, render_molecule};
+use crate::render::{RenderQuality, RenderScratch, RenderSettings, internal_size, render_molecule};
 use crate::samples::{DEFAULT_DNA_SEQ, SAMPLES, build_dna, build_sample, nerf};
 use brille::{Env, Key, KeyPress, Mods, Runtime};
 use std::collections::{HashMap, HashSet};
@@ -748,6 +748,22 @@ fn aromatic_and_query_bonds_keep_their_meaning() {
     let mol = parse_sdf("benzene", &text).unwrap();
     let orders: Vec<u8> = mol.bonds.iter().map(|b| b.order).collect();
     assert_eq!(orders, [4, 4, 4, 1, 1, 1]);
+
+    // An aromatic bond is drawn as itself, neither single, double nor triple.
+    let atoms = vec![Atom::simple(6, -0.7, 0.0, 0.0), Atom::simple(6, 0.7, 0.0, 0.0)];
+    let mut cam = Camera::new();
+    cam.target = Vec3::ZERO;
+    cam.rot = camera::Quat::IDENTITY;
+    cam.distance = 9.0;
+    let mut scratch = RenderScratch::default();
+    let settings = RenderSettings { view_mode: ViewMode::Sticks, ao: false, ..RenderSettings::default() };
+    let mut seen: Vec<Vec<u32>> = Vec::new();
+    for order in [1u8, 2, 3, 4] {
+        let bonded = Molecule::new("pair", "", atoms.clone(), vec![Bond { a: 0, b: 1, order }]);
+        let out = render_molecule(&bonded, &cam, &settings, 160, 120, &mut scratch);
+        assert!(seen.iter().all(|p| *p != out.pixels), "order {order} is drawn as another one");
+        seen.push(out.pixels);
+    }
 }
 
 #[test]
@@ -841,6 +857,148 @@ fn camera_pan_arcball_momentum_and_centering() {
     }
     let (cx, cy, _) = cam.project(pt, w, h).unwrap();
     assert!((cx - w * 0.5).abs() < 0.1 && (cy - h * 0.5).abs() < 0.1);
+}
+
+#[test]
+fn a_tall_view_shows_the_whole_molecule() {
+    for id in ["caffeine", "buckyball", "dna"] {
+        let mol = build_sample(id, DEFAULT_DNA_SEQ);
+        let mut cam = Camera::new();
+        cam.frame(mol.center, mol.radius);
+        for (w, h) in [(800.0f32, 1600.0f32), (760.0, 740.0), (1160.0, 740.0), (420.0, 900.0)] {
+            for a in &mol.atoms {
+                let (sx, sy, _) = cam.project(a.pos, w, h).expect("every atom is in front of the camera");
+                assert!(
+                    sx >= 0.0 && sx <= w && sy >= 0.0 && sy <= h,
+                    "{id} at {w}x{h}: an atom lands at ({sx}, {sy})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_scale_bar_is_as_long_as_it_says() {
+    let mut rounds: Vec<f32> = Vec::new();
+    for e in -3..=6 {
+        for &m in &[1.0f32, 2.0, 5.0] {
+            rounds.push(m * 10.0f32.powi(e));
+        }
+    }
+    let mut px_per_a = 0.001f32;
+    let mut drawn = 0;
+    while px_per_a < 100_000.0 {
+        match scale_bar_length(px_per_a) {
+            Some(a) => {
+                drawn += 1;
+                let w = a * px_per_a;
+                assert!(w >= 20.0 && w <= 120.0, "{a} A is {w} points at {px_per_a}");
+                assert!(rounds.contains(&a), "{a} A is no round length");
+                for &c in &rounds {
+                    assert!(c <= a || c * px_per_a > 120.0, "{c} A would fit too at {px_per_a}");
+                }
+            }
+            None => {
+                for &c in &rounds {
+                    let w = c * px_per_a;
+                    assert!(w < 20.0 || w > 120.0, "{c} A fits at {px_per_a}");
+                }
+            }
+        }
+        px_per_a *= 1.03;
+    }
+    assert!(drawn > 500, "the bar is hardly ever drawn");
+
+    // Zooming into caffeine, where the bar used to say 100 A beside two atoms.
+    let mol = build_sample("caffeine", DEFAULT_DNA_SEQ);
+    let mut cam = Camera::new();
+    cam.frame(mol.center, mol.radius);
+    for _ in 0..40 {
+        let a = scale_bar_length(cam.focal(740.0) / cam.distance).expect("a bar at every zoom");
+        assert!(a <= mol.radius * 2.0, "{a} A beside a molecule {} A across", mol.radius * 2.0);
+        cam.zoom_center(0.9);
+    }
+}
+
+#[test]
+fn a_gap_in_a_strand_breaks_its_ribbon() {
+    let whole = build_dna("CGCGAATTCGCG").unwrap();
+    let full = parse_pdb("full", &to_pdb(&whole.atoms, |_, _| true)).unwrap();
+    assert_eq!(full.ribbons.len(), 2);
+
+    // The same duplex with residues 5 to 8 of strand A missing.
+    let kept: Vec<Atom> = whole
+        .atoms
+        .iter()
+        .filter(|a| !(a.chain == 'A' && (5..=8).contains(&a.res_seq)))
+        .cloned()
+        .collect();
+    let mol = parse_pdb("gap", &to_pdb(&kept, |_, _| true)).unwrap();
+    assert_eq!(mol.ribbons.len(), 3, "the gapped strand must be in two parts");
+    let step = |c: &crate::molecule::RibbonChain| {
+        c.points.windows(2).map(|w| w[0].pos.dist(w[1].pos)).fold(0.0f32, f32::max)
+    };
+    for chain in &mol.ribbons {
+        assert!(step(chain) < 3.0, "a ribbon runs across the gap in {} A steps", step(chain));
+    }
+}
+
+#[test]
+fn a_ligand_keeps_its_bonds_in_ribbon() {
+    let mut atoms = small_helix();
+    let base = atoms[0].pos;
+    for i in 0..6 {
+        let ang = (i as f32 * 60.0).to_radians();
+        let mut a = Atom::simple(6, base.x + 1.397 * ang.cos(), base.y + 1.397 * ang.sin(), base.z + 25.0);
+        a.name = format!("C{}", i + 1);
+        a.res_name = "BNZ".to_string();
+        a.res_seq = 101;
+        atoms.push(a);
+    }
+    let text = to_pdb(&atoms, |res, l| {
+        if res == 101 {
+            l.record = "HETATM";
+        }
+        true
+    });
+    let mut mol = parse_pdb("ligand", &text).unwrap();
+    assert_eq!(mol.atoms.iter().filter(|a| a.is_het).count(), 6);
+    assert_eq!(mol.bonds.iter().filter(|b| mol.atoms[b.a].is_het && mol.atoms[b.b].is_het).count(), 6);
+
+    let mut cam = Camera::new();
+    cam.frame(mol.center, mol.radius);
+    let settings = RenderSettings { view_mode: ViewMode::Ribbon, ..RenderSettings::default() };
+    let mut scratch = RenderScratch::default();
+    let with_bonds = render_molecule(&mol, &cam, &settings, 200, 150, &mut scratch).pixels;
+    mol.bonds.clear();
+    let without = render_molecule(&mol, &cam, &settings, 200, 150, &mut scratch).pixels;
+    assert!(with_bonds != without, "the ligand's bonds are not drawn");
+
+    // A protein with no ligand has no visible atoms in Ribbon, and still draws.
+    let plain = parse_pdb("plain", &to_pdb(&small_helix(), |_, _| true)).unwrap();
+    assert!(plain.atoms.iter().all(|a| !a.is_het));
+    let out = render_molecule(&plain, &cam, &settings, 200, 150, &mut scratch);
+    assert_eq!(out.pixels.len(), 200 * 150);
+}
+
+#[test]
+fn an_exported_picture_is_smooth_at_every_size() {
+    // Over 2.4 megapixels the window falls back to one sample a pixel.
+    assert_eq!(internal_size(RenderQuality::Sharp, 2400, 1600, 100).0, 2400);
+    for (w, h) in [(320, 200), (1920, 1200), (2400, 1600), (4096, 4096)] {
+        let (rw, rh, _) = internal_size(RenderQuality::Export, w, h, 100);
+        assert_eq!((rw, rh), (w * 2, h * 2), "{w}x{h} is not supersampled");
+    }
+    // Below the cap an export is what the window shows, pixel for pixel.
+    let mol = build_sample("buckyball", DEFAULT_DNA_SEQ);
+    let mut cam = Camera::new();
+    cam.frame(mol.center, mol.radius);
+    let mut scratch = RenderScratch::default();
+    let sharp = RenderSettings { quality: RenderQuality::Sharp, ..RenderSettings::default() };
+    let export = RenderSettings { quality: RenderQuality::Export, ..RenderSettings::default() };
+    let a = render_molecule(&mol, &cam, &sharp, 200, 150, &mut scratch).pixels;
+    let b = render_molecule(&mol, &cam, &export, 200, 150, &mut scratch).pixels;
+    assert_eq!(a, b);
 }
 
 // ---- Picking against the rendered picture ----

@@ -312,8 +312,10 @@ impl State {
 
     fn export_png(&mut self, path: &str) {
         let (w, h, dark_bg) = self.pending_export;
-        let mut settings = self.render_settings(dark_bg, RenderQuality::Sharp);
+        let mut settings = self.render_settings(dark_bg, RenderQuality::Export);
         settings.hovered_atom = None;
+        // The measurement isn't drawn into the picture, so don't tint its atoms.
+        settings.selected_atoms.clear();
         let mut scratch = RenderScratch::default();
         let out = render_molecule(&self.mol, &self.cam, &settings, w, h, &mut scratch);
         let Some(pixmap) = Pixmap::from_pixels(out.width, out.height, out.pixels) else {
@@ -1168,22 +1170,32 @@ fn draw_triad(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
     p.circle(cx, cy, 2.0, t.muted);
 }
 
+/// The length of the scale bar in angstroms: the largest of 1, 2 and 5 times a
+/// power of ten that is at most 120 points wide. None when none of them is
+/// between 20 and 120 points, where a bar would lie about what it measures.
+pub fn scale_bar_length(px_per_a: f32) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for e in -3..=6 {
+        for &mult in &[1.0f32, 2.0, 5.0] {
+            let a = mult * 10.0f32.powi(e);
+            if a * px_per_a <= 120.0 {
+                best = Some(a);
+            }
+        }
+    }
+    best.filter(|a| a * px_per_a >= 20.0)
+}
+
 fn draw_scale_bar(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
     if p.width < 260.0 || p.height < 160.0 {
         return;
     }
-    let f = cam.focal(p.height);
+    let f = cam.focal(p.width.min(p.height));
     let px_per_a = f / cam.distance.max(0.1);
-    let choices = [0.5f32, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
-    let mut best_a = 5.0f32;
-    for &c in &choices {
-        let w = c * px_per_a;
-        best_a = c;
-        if w >= 42.0 && w <= 120.0 {
-            break;
-        }
-    }
-    let bar_w = (best_a * px_per_a).max(24.0).min(130.0);
+    let Some(best_a) = scale_bar_length(px_per_a) else {
+        return;
+    };
+    let bar_w = best_a * px_per_a;
     let right = p.width - 16.0;
     let left = right - bar_w;
     let y = p.height - 18.0;
@@ -1191,8 +1203,16 @@ fn draw_scale_bar(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
     p.line(Point { x: left, y }, Point { x: right, y }, 1.5, col);
     p.line(Point { x: left, y: y - 4.0 }, Point { x: left, y: y + 1.0 }, 1.5, col);
     p.line(Point { x: right, y: y - 4.0 }, Point { x: right, y: y + 1.0 }, 1.5, col);
-    let label = if best_a < 1.0 { format!("{best_a:.1} \u{00c5}") } else { format!("{:.0} \u{00c5}", best_a) };
-    p.text_in(type_::CAPTION, &label, Rect::new(left, y - 19.0, bar_w, 16.0), Align::Center, col);
+    let label = if best_a < 0.1 {
+        format!("{best_a:.2} \u{00c5}")
+    } else if best_a < 1.0 {
+        format!("{best_a:.1} \u{00c5}")
+    } else {
+        format!("{best_a:.0} \u{00c5}")
+    };
+    // A short bar is narrower than its label, so give the text its own room.
+    let label_w = bar_w.max(70.0);
+    p.text_in(type_::CAPTION, &label, Rect::new(right - label_w, y - 19.0, label_w, 16.0), Align::Center, col);
 }
 
 fn export_dialog_view(exp: &ExportState, cx: &Cx) -> El<State> {

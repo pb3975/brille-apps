@@ -14,8 +14,10 @@ const MAX_THREADS: usize = 12;
 pub enum RenderQuality {
     /// Fast interactive rendering while turning or dragging.
     Interactive,
-    /// Full resolution with 2x2 supersampled antialiasing when still or exporting.
+    /// Full resolution with 2x2 supersampled antialiasing when still.
     Sharp,
+    /// Like Sharp, but antialiased at every size, however much memory that takes.
+    Export,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +171,31 @@ fn tag_color(rgb24: u32, flags: u8) -> u32 {
     ((flags as u32) << 24) | (rgb24 & 0x00ffffff)
 }
 
+/// The resolution the picture is drawn at, and how it is scaled to the window:
+/// - Export: always 2x2 supersampled, so a picture of any size is smooth.
+/// - Sharp: 2x2 supersampled, capped so the internal pixels stay <= 9.6M.
+/// - Interactive: native, or half when pixels and atoms are many.
+pub fn internal_size(quality: RenderQuality, w: usize, h: usize, atoms: usize) -> (usize, usize, ScaleMode) {
+    match quality {
+        RenderQuality::Export => (w * 2, h * 2, ScaleMode::Downsample2x),
+        RenderQuality::Sharp => {
+            if w * h <= 2_400_000 {
+                (w * 2, h * 2, ScaleMode::Downsample2x)
+            } else {
+                (w, h, ScaleMode::Native)
+            }
+        }
+        RenderQuality::Interactive => {
+            let heavy = (w * h > 1_100_000) || (atoms > 14_000 && w * h > 400_000);
+            if heavy && w >= 64 && h >= 64 {
+                ((w / 2).max(1), (h / 2).max(1), ScaleMode::Upscale)
+            } else {
+                (w, h, ScaleMode::Native)
+            }
+        }
+    }
+}
+
 fn shade_flags(atom_idx: usize, z: u8, s: &RenderSettings) -> u8 {
     let mut f = 0u8;
     if s.hovered_atom == Some(atom_idx) {
@@ -197,26 +224,7 @@ pub fn render_molecule(
     let w = width.max(1);
     let h = height.max(1);
 
-    // Choose internal resolution:
-    // - Sharp mode: 2x2 SSAA (capped so total internal pixels stay <= 9.6M).
-    // - Interactive mode: 1x native for smooth scenes, or 0.5x when pixel/atom load is very heavy.
-    let (rw, rh, mode) = match settings.quality {
-        RenderQuality::Sharp => {
-            if w * h <= 2_400_000 {
-                (w * 2, h * 2, ScaleMode::Downsample2x)
-            } else {
-                (w, h, ScaleMode::Native)
-            }
-        }
-        RenderQuality::Interactive => {
-            let heavy = (w * h > 1_100_000) || (mol.atoms.len() > 14_000 && w * h > 400_000);
-            if heavy && w >= 64 && h >= 64 {
-                ((w / 2).max(1), (h / 2).max(1), ScaleMode::Upscale)
-            } else {
-                (w, h, ScaleMode::Native)
-            }
-        }
-    };
+    let (rw, rh, mode) = internal_size(settings.quality, w, h, mol.atoms.len());
 
     let threads = thread::available_parallelism()
         .map(|n| n.get())
@@ -239,7 +247,7 @@ pub fn render_molecule(
     }
 
     let strip_h = (rh + threads - 1) / threads;
-    let focal = cam.focal(rh as f32);
+    let focal = cam.focal(rw.min(rh) as f32);
     let half_w = rw as f32 * 0.5;
     let half_h = rh as f32 * 0.5;
 
@@ -315,7 +323,7 @@ pub fn render_molecule(
         let ny = &scratch.ny[..npix];
         let col = &scratch.col[..npix];
         let use_ao = settings.ao && !(settings.quality == RenderQuality::Interactive && mol.atoms.len() > 25_000);
-        let is_sharp = settings.quality == RenderQuality::Sharp;
+        let is_sharp = settings.quality != RenderQuality::Interactive;
         let is_dark = settings.is_dark;
         let depth_cue = settings.depth_cue.max(0.0).min(1.0);
         let z_span = (z_far_mol - z_near_mol).max(2.0);
@@ -458,7 +466,7 @@ pub fn render_molecule(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ScaleMode {
+pub enum ScaleMode {
     Native,
     Downsample2x,
     Upscale,
@@ -490,7 +498,7 @@ fn prepare_geometry(
     let rows = cam.rot.to_rows();
     let target = cam.target;
     let dist = cam.distance;
-    let focal = cam.focal(rh as f32);
+    let focal = cam.focal(rw.min(rh) as f32);
     let half_w = rw as f32 * 0.5;
     let half_h = rh as f32 * 0.5;
     let strip_h = (rh + threads - 1) / threads;
@@ -515,7 +523,8 @@ fn prepare_geometry(
     };
 
     let show_atoms_and_bonds = effective_mode != ViewMode::Ribbon;
-    let show_bonds = effective_mode == ViewMode::BallAndStick || effective_mode == ViewMode::Sticks;
+    // Ligands keep their bonds in Ribbon, where only HETATM atoms are visible.
+    let show_bonds = effective_mode != ViewMode::SpaceFilling;
 
     // Transform atoms once when showing atoms or bonds.
     let n_atoms = mol.atoms.len();
@@ -564,7 +573,7 @@ fn prepare_geometry(
             _ => 0.135 * settings.atom_scale,
         };
         for b in &mol.bonds {
-            if !atom_vis[b.a] || !atom_vis[b.b] {
+            if atom_vis.is_empty() || !atom_vis[b.a] || !atom_vis[b.b] {
                 continue;
             }
             let pa = cam_pos[b.a];
@@ -580,7 +589,7 @@ fn prepare_geometry(
                     rw, rh, half_w, half_h, focal,
                 );
             } else {
-                // Multi-bond parallel offset cylinders (double / triple bond).
+                // Multi-bond parallel offset cylinders (double, aromatic or triple bond).
                 let dir = pb.sub(pa).norm();
                 let mut perp = Vec3::new(-dir.y, dir.x, 0.0);
                 if perp.len_sq() < 1e-4 {
@@ -594,6 +603,16 @@ fn prepare_geometry(
                         let o = off.scale(sign);
                         push_cylinder(
                             &mut scratch.cyls, pa.add(o), pb.add(o), r2,
+                            atom_col[b.a], atom_col[b.b], b.a as i32, b.b as i32,
+                            rw, rh, half_w, half_h, focal,
+                        );
+                    }
+                } else if order == 4 {
+                    // Aromatic: one full rod with a thin one beside it.
+                    for &(sign, r) in &[(-0.55f32, 0.70f32), (1.15, 0.36)] {
+                        let o = perp.scale(stick_r * sign);
+                        push_cylinder(
+                            &mut scratch.cyls, pa.add(o), pb.add(o), stick_r * r,
                             atom_col[b.a], atom_col[b.b], b.a as i32, b.b as i32,
                             rw, rh, half_w, half_h, focal,
                         );
