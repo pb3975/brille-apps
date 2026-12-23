@@ -395,8 +395,8 @@ fn size_text(half_points: u16) -> String {
 fn tools(s: &State, cx: &Cx) -> El<State> {
     let look = s.look();
     let across = if look.across == Across::Usual { None } else { Some(look.across) };
-    // What a narrow window has no room for is still in the menus. Below what the window asks for as its least width, that
-    // goes for more of them. Colors, borders and alignment aren't in a menu, and so they stay.
+    // What a narrow window has no room for is still in the menus. Colors, borders and alignment aren't, so they stay even
+    // in one that is narrower than it asks to be.
     let room = cx.width;
     let has_most = room >= 560.0;
     let picture = |which: Sign| sign(which, 16.0);

@@ -308,9 +308,9 @@ pub struct State {
     pub dialog: Dialog,
     after: After,
     pub find: Option<Find>,
-    /// Whether the outline shows, once the person said so. Before that, it does if the window has room for it.
+    /// Whether the outline shows, if the person said so. Otherwise it does when the window has room for it.
     pub outline: Option<bool>,
-    /// Whether it has.
+    /// Whether there is that room, which only the view knows.
     pub is_wide: Cell<bool>,
     pub outline_scroll: f32,
     pub outline_room: Cell<f32>,

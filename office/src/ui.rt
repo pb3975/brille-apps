@@ -182,11 +182,11 @@ mod tests {
 
     #[test]
     fn arrow_keys_go_on_from_a_menu_with_nothing_to_pick() {
-        let view = |s: &Desk, cx: &Cx| {
+        fn view(s: &Desk, cx: &Cx) -> El<Desk> {
             let menus = [("File", vec![Item::new("New", "")]), ("Table", vec![Item::new("Delete row", "").off(true)]), ("Help", vec![Item::new("Keys", "")])];
             col().full().child(menu_bar(cx, &menus, s.open, |s: &mut Desk, open| s.open = open, |_: &mut Desk, _, _, _: &mut Tx| {}))
                 .child(el().key("page").grow(1.0).focusable(true).autofocus())
-        };
+        }
         let mut app = Runtime::new(Desk::default(), view, (400.0, 300.0), Env { is_dark: false, scale: 1.0 });
         let mut press = |key: Key| {
             app.key(KeyPress { key, mods: Mods::NONE });
