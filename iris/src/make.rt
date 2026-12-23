@@ -313,24 +313,11 @@ impl Photo {
         Photo::decode(&file).ok_or("this isn't a PNG that Iris can read".to_string())
     }
 
-    /// The decoder puts a picture on a ground. On black and on white, it tells how see-through each pixel is.
     pub fn decode(file: &[u8]) -> Option<Photo> {
-        let dark = brille_paint::png::decode(file, brille::Color::BLACK)?;
-        let has_alpha = matches!(file.get(25), Some(4 | 6)) || file.windows(4).any(|w| w == b"tRNS");
-        let light = if has_alpha { brille_paint::png::decode(file, brille::Color::WHITE) } else { None };
-        let size = Size::new(dark.width(), dark.height());
-        let mut pixels = Vec::with_capacity(size.pixels());
-        for (i, pixel) in dark.data().iter().enumerate() {
-            let c = [(pixel >> 16 & 255) as u8, (pixel >> 8 & 255) as u8, (pixel & 255) as u8];
-            let Some(light) = &light else {
-                pixels.push([c[0], c[1], c[2], 255]);
-                continue;
-            };
-            let green = (light.data()[i] >> 8 & 255) as u8;
-            let alpha = 255 - green.saturating_sub(c[1]);
-            let whole = |v: u8| if alpha == 0 { 0 } else { (v as u32 * 255 / alpha as u32).min(255) as u8 };
-            pixels.push([whole(c[0]), whole(c[1]), whole(c[2]), alpha]);
-        }
+        let (width, height, colors) = brille_paint::png::read(file)?;
+        let size = Size::new(width, height);
+        // Where nothing shows, black is as good as any other color, and doesn't bleed when the picture is made smaller.
+        let pixels = colors.into_iter().map(|c| if c.a == 0 { [0; 4] } else { [c.r, c.g, c.b, c.a] }).collect();
         Some(Photo { size, pixels })
     }
 }
