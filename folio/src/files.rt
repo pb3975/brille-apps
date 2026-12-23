@@ -349,7 +349,8 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
         if let (Some(cell), false) = (&para.cell, is_text) {
             // A cell is a line of plain text there.
             let side = para.shape.align.filter(|a| *a != Align::Left);
-            if para.style != StyleId::Body || para.list.is_some() || cell.table.lines != Lines::Rows || *sides.entry((cell.table.id, cell.col)).or_insert(side) != side {
+            let is_plain = para.style == StyleId::Body && para.list.is_none() && cell.table.lines == Lines::Rows;
+            if !is_plain || *sides.entry((cell.table.id, cell.col)).or_insert(side) != side {
                 return true;
             }
         }

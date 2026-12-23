@@ -1205,7 +1205,8 @@ fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_title
             ']' => {
                 let mut is_used = false;
                 if let Some((start, is_picture)) = brackets.pop() {
-                    let label: String = tokens[start + 1..].iter().map(|t| if t.signs > 0 { t.sign.to_string().repeat(t.signs) } else { t.text.clone() }).take(400).collect();
+                    let text_of = |t: &Token| if t.signs > 0 { t.sign.to_string().repeat(t.signs) } else { t.text.clone() };
+                    let label: String = tokens[start + 1..].iter().map(text_of).take(400).collect();
                     let by_name = |label: &str| addresses.get(&same_label(label)).cloned();
                     let after = &rest[1..];
                     let mut found = target_of(after).map(|t| {
@@ -2211,7 +2212,8 @@ mod tests {
             let mut start = 0;
             for run in &p.runs {
                 let f = &run.format;
-                let look = (f.bold == Some(true), f.italic == Some(true), f.strike, f.underline, f.font.is_some(), f.level, f.highlight.is_some(), f.link.as_ref().filter(|l| l.as_str() != &p.text[start..run.end]));
+                let link = f.link.as_ref().filter(|l| l.as_str() != &p.text[start..run.end]);
+                let look = (f.bold == Some(true), f.italic == Some(true), f.strike, f.underline, f.font.is_some(), f.level, f.highlight.is_some(), link);
                 for c in p.text[start..run.end].chars() {
                     // The ends of lines have no spaces.
                     if BLANK.contains(&c) && all.last().map_or(true, |l| l.0 == '\n') {
@@ -2377,10 +2379,17 @@ mod tests {
     #[test]
     fn anything_can_be_read() {
         let signs = ["*", "_", "[", "]", "(", ")", "`", "<", ">", "|", "-", "#", " ", "\n", "\n\n", "    ", "1.", "\\", "!", "&", ";", "é", "~~", "```", ":", "h", "http://", "\t"];
-        let more = ["\n> ", "\n- ", "\n2. ", "\n\n    ", "\n   ", "\n\n", "\n", "$", "$$", "<!--", "-->", "<div>", "</div>", "<kbd>", "</kbd>", "<b>a</b>", "[^1]:", "|---|", "|a|", "=", "---", "+", "~~~", ":::", "{%", "a", "b c", "\u{a0}", "<br>", "&amp;", "**", "*", "- ", "1. ", "# "];
+        let more = [
+            "\n> ", "\n- ", "\n2. ", "\n\n    ", "\n   ", "\n\n", "\n", "$", "$$", "<!--", "-->", "<div>", "</div>", "<kbd>", "</kbd>", "<b>a</b>",
+            "[^1]:", "|---|", "|a|", "=", "---", "+", "~~~", ":::", "{%", "a", "b c", "\u{a0}", "<br>", "&amp;", "**", "*", "- ", "1. ", "# ",
+        ];
         for seed in 0..3000 {
             let mut dice = Dice::new(seed + 9000);
-            let text: String = (0..dice.below(120)).map(|_| if seed % 2 == 0 || dice.below(2) == 0 { more[dice.below(more.len())] } else { signs[dice.below(signs.len())] }).collect();
+            let mut text = String::new();
+            for _ in 0..dice.below(120) {
+                let is_more = seed % 2 == 0 || dice.below(2) == 0;
+                text.push_str(if is_more { more[dice.below(more.len())] } else { signs[dice.below(signs.len())] });
+            }
             let (first, lost) = open(&text, &none);
             first.check();
             // What only has spaces is nothing to see.
@@ -2390,7 +2399,8 @@ mod tests {
             let again = written(&first);
             let second = doc(&again);
             let styles = |d: &Document| -> Vec<(StyleId, Option<List>)> { d.paras.iter().map(|p| (p.style, p.list)).collect() };
-            assert!(shown(&first) == shown(&second) && (styles(&first) == styles(&second) || !lost.is_empty()), "seed {seed}\n{text}\n{again}\n{:#?}\n{:#?}", told(&first), told(&second));
+            let is_same = shown(&first) == shown(&second) && (styles(&first) == styles(&second) || !lost.is_empty());
+            assert!(is_same, "seed {seed}\n{text}\n{again}\n{:#?}\n{:#?}", told(&first), told(&second));
         }
         // A search for the end of something doesn't go through all of a long line each time.
         for unit in ["<", "&", "<a ", "<!--", "<?", "$", "&#", "`<b>"] {

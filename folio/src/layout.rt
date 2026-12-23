@@ -1315,7 +1315,8 @@ mod tests {
                 check(&layout, &doc);
                 for (s, sheet) in layout.sheets.iter().enumerate() {
                     let heads = sheet.rows.iter().filter(|r| r.row == 0).count();
-                    assert!(sheet.rows.is_empty() || (heads == 1 && sheet.rows[0].row == 0 && sheet.rows.len() > 1), "seed {seed}, page {s}: {:?}", sheet.rows);
+                    let is_good = sheet.rows.is_empty() || (heads == 1 && sheet.rows[0].row == 0 && sheet.rows.len() > 1);
+                    assert!(is_good, "seed {seed}, page {s}: {:?}", sheet.rows);
                 }
             }
         }
