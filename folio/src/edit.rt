@@ -750,7 +750,7 @@ impl Editor {
         }
         self.commit(Group::Typing);
         if self.is_smart && !is_code {
-            self.correct(c, before);
+            self.correct(c);
         }
     }
 
@@ -778,12 +778,11 @@ impl Editor {
     }
 
     /// Replaces what was just typed by what was meant, as a change of its own, so that undo gives back what was typed.
-    /// `before` is the character that it came after.
-    fn correct(&mut self, typed: char, before: Option<char>) {
+    fn correct(&mut self, typed: char) {
         let text = self.here().text[..self.caret.at].to_string();
         let turn = |from: &str, to: &str| if text.ends_with(from) { Some((from.len(), to.to_string())) } else { None };
         let found = match typed {
-            '"' | '\'' => Some((1, curl(typed, before).to_string())),
+            '"' | '\'' => Some((1, curl(typed, text[..text.len() - 1].chars().next_back()).to_string())),
             '-' if text.trim_matches('-').is_empty() => None,
             '-' => turn("–-", "—").or(turn("--", "–")),
             '>' => turn("->", "→").or(turn("–>", "→")),
@@ -2052,6 +2051,16 @@ mod tests {
         assert_eq!(texts(&e), vec!["one '"]);
         e.undo();
         assert_eq!(texts(&e), vec!["one two"]);
+    }
+
+    #[test]
+    fn a_quote_in_place_of_a_selection_turns_the_right_way() {
+        for (text, at, sign, made) in [("donxt", 3, "'", "don’t"), ("a 5x pipe", 3, "\"", "a 5” pipe")] {
+            let mut e = editor(&[text]);
+            e.select(Pos::new(0, at), Pos::new(0, at + 1));
+            typed(&mut e, sign);
+            assert_eq!(texts(&e), vec![made]);
+        }
     }
 
     #[test]
