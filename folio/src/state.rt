@@ -988,6 +988,7 @@ impl State {
                 match kind {
                     Kind::Markdown if is_new || loses => self.say(tone, "Saved as Markdown, which keeps no fonts, colors or page setup"),
                     Kind::Text if is_new || loses => self.say(tone, "Saved as plain text, which keeps only the words"),
+                    Kind::Word if loses => self.say(tone, &format!("Saved {name} without the lines at the top that only Markdown has")),
                     _ if is_other => self.say(Tone::Warning, &format!("Saved {name} in UTF-8, as its old encoding lacks some of the letters")),
                     _ => self.say(tone, &format!("Saved {name}")),
                 }

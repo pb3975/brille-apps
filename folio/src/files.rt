@@ -343,6 +343,10 @@ pub fn write_text(doc: &Document, ends_last: bool) -> String {
 
 /// Whether a file of a kind can't keep all of a document. What Markdown does with links, lists and styles is no loss.
 pub fn loses(kind: Kind, doc: &Document) -> bool {
+    // Only Markdown has lines about itself at the top.
+    if kind != Kind::Markdown && !doc.setup.front.is_empty() {
+        return true;
+    }
     if kind == Kind::Word {
         return false;
     }
@@ -625,6 +629,8 @@ mod tests {
         setup.footer[1] = "{page}".to_string();
         assert!(loses(Kind::Text, &Document::from(Vec::new(), setup)));
         assert!(!loses(Kind::Text, &read_text("a\n1. b\n").0));
+        let front = markdown::read("---\ntitle: a\n---\n\ntext\n", &|_| None);
+        assert!(loses(Kind::Word, &front) && loses(Kind::Text, &front) && !loses(Kind::Markdown, &front));
     }
 
     #[test]

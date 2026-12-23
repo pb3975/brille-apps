@@ -22,6 +22,12 @@ It starts with eight pictures to take apart: marble, a planet, a neon sign, a ma
 
 F1 lists all keys. L tidies up, F brings everything into view, and Ctrl+Z takes back anything.
 
+## What it doesn't do
+
+- Photos can only be PNG.
+- A picture of hundreds of large nodes needs memory: a zoomed preview of 900 nodes took up to 3.8 GB.
+- Escape during the drag of a slider keeps the value. Ctrl+Z takes it back.
+
 ## How it works
 
 Pixels are 32-bit floats until they are drawn, and may be below 0 or above 1 on the way, so nothing bands or clips. Each result is kept until something that it depends on changes. Work is cut into bands and split over up to 12 threads, and never holds a frame for longer than about 7 ms: what isn't done by then shows as a draft and is refined in the next frames.

@@ -22,3 +22,10 @@ Run tests with `tools/test.sh apps/helix`. Use `--scenes` to list built-in scene
 - **Built-in library and DNA builder:** Includes 18 built-in small molecules, crystals and proteins, among them crambin from its crystal structure (PDB 1CRN), and a live B-DNA generator from any `A/T/G/C` sequence.
 - **Files and export:** Open `.pdb`, `.xyz`, `.sdf`, or `.mol` files with `Open` (`Ctrl+O`) or from the command line, with automatic covalent bond perception when bonds are omitted. Export high-resolution antialiased PNGs at any chosen size with `Export` (`Ctrl+E`).
 - **Panels:** Filter samples (`/`), inspect formula, molar mass, atom/bond counts, chains, and sequence, highlight or hide individual elements from the legend (`H` toggles hydrogens), and hide panels with `[`, `]`, or `F`.
+
+## What it doesn't do
+
+- An export of 4096x4096 pixels, the largest, needs about 1.6 GB of memory, since it is drawn at twice the size in one piece.
+- In old PDB files that name no elements, a ligand's atom can be misread, such as `HO1` as holmium.
+- Bonds are guessed from distances when a file has none. That works for proteins, metals and salts, but boron cages lose some.
+- Changed nucleotides show as `N` in the sequence.

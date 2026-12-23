@@ -32,4 +32,12 @@ They are as in Word, and F1 shows them all.
 
 `# `, `- `, `1. ` and `> ` at the start of a line make a heading, a list or a quote. Quotes and dashes turn into the right ones, and Ctrl+Z right after takes that back.
 
+## What it doesn't do
+
+- Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
+- The built-in fonts cover Latin, Greek and Cyrillic letters. Others, such as Hebrew or Chinese, show as boxes, but are kept.
+- Only pictures in PNG are shown. Others in a Word file are kept as they are.
+- In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.
+- It was checked with python-docx and with 3,000 real Markdown files, but not in Word itself.
+
 The text is set in [Literata](../../fonts/OFL-Literata.txt), [Inter](../../fonts/OFL-Inter.txt) and [JetBrains Mono](../../fonts/OFL-JetBrainsMono.txt), all under the SIL Open Font License. `fonts/build.py` made [faces.rt](src/faces.rt) from their official releases.
