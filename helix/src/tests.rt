@@ -436,6 +436,29 @@ fn picking_hits_projected_atoms_in_caffeine() {
     assert!(exact_hits >= 10, "only {exact_hits} exact heavy-atom hits in caffeine");
 }
 
+#[test]
+fn a_molecule_partly_beyond_an_edge_is_drawn() {
+    let mut scratch = RenderScratch::default();
+    for (id, mode) in [("caffeine", ViewMode::BallAndStick), ("aspirin", ViewMode::Sticks), ("alpha_helix", ViewMode::Ribbon)] {
+        let mol = build_sample(id, DEFAULT_DNA_SEQ);
+        for quality in [RenderQuality::Interactive, RenderQuality::Sharp] {
+            let settings = RenderSettings { view_mode: mode, quality, ..RenderSettings::default() };
+            for step in 0..12 {
+                let turn = (step as f32 * 30.0).to_radians();
+                for far in [0.5f32, 0.9, 1.2] {
+                    let mut cam = Camera::new();
+                    cam.frame(mol.center, mol.radius);
+                    let shift = Vec3::new(turn.cos(), turn.sin(), 0.0).scale(mol.radius * far);
+                    cam.target = cam.target.add(cam.rot.conj().rotate(shift));
+                    cam.distance *= 0.6;
+                    let out = render_molecule(&mol, &cam, &settings, 200, 150, &mut scratch);
+                    assert_eq!(out.pixels.len(), 200 * 150);
+                }
+            }
+        }
+    }
+}
+
 // ---- End-to-end UI Runtime tests ----
 
 #[test]

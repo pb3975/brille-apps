@@ -1033,7 +1033,8 @@ fn raster_cylinder(
             (xa.min(xb) - pad_x, xa.max(xb) + pad_x)
         };
         let x0 = (x_lo.floor() as i32).max(0) as usize;
-        let x1 = (x_hi.ceil() as i32).min(rw as i32) as usize;
+        // A slanted bond can lie wholly left of the picture on this row, where its right end is negative.
+        let x1 = (x_hi.ceil() as i32).min(rw as i32).max(0) as usize;
         if x0 >= x1 {
             continue;
         }
@@ -1107,7 +1108,7 @@ fn raster_triangle(
         return;
     }
     let min_x = (t.x0.min(t.x1).min(t.x2).floor() as i32).max(0) as usize;
-    let max_x = (t.x0.max(t.x1).max(t.x2).ceil() as i32).min(rw as i32) as usize;
+    let max_x = (t.x0.max(t.x1).max(t.x2).ceil() as i32).min(rw as i32).max(0) as usize;
     if min_x >= max_x {
         return;
     }
