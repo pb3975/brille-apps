@@ -1,7 +1,7 @@
 //! The window around the pages: menus, tools, the bar to search, the outline and the status.
 
 use super::dialogs;
-use super::doc::{Align as Lay, LOOKS, Level, Lines, Marker, STYLES, StyleId, look};
+use super::doc::{Align as Lay, LOOKS, Level, Lines, Marker, STYLES, StyleId, is_same_look, look};
 use super::edit::SIZES;
 use super::icons::{Sign, colored, sign};
 use super::page;
@@ -81,7 +81,7 @@ fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
         .collect();
     styles.push(line());
     for (i, name) in LOOKS.iter().enumerate() {
-        styles.push(ticked(entry(&format!("{name} look"), "", Do::Look(i)), setup.styles == look(i)));
+        styles.push(ticked(entry(&format!("{name} look"), "", Do::Look(i)), is_same_look(&setup.styles, &look(i))));
     }
     let mut paragraph = vec![
         ticked(entry("Align left", "Ctrl+L", Do::Align(Lay::Left)), shown.align == Some(Lay::Left)),

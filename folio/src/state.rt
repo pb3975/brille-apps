@@ -5,9 +5,8 @@ use super::edit::{Editor, Fragment, Query};
 use super::files;
 use super::layout::{Layout, Pos, Spot};
 use super::page;
-use brille::{Act, Button, Color, Fonts, Key, KeyPress, Mods, Picture, Pointer, Rect, TextEdit, Tx, Wheel};
+use brille::{Act, Button, Color, Fonts, Key, KeyPress, Mods, Pointer, Rect, TextEdit, Tx, Wheel};
 use brille_kit::{FilePicker, Tone};
-use brille_paint::png;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -387,7 +386,13 @@ impl State {
 
     pub fn open_path(&mut self, path: &str) {
         match files::open(path) {
-            Ok(doc) => self.show(doc, Some(path.to_string())),
+            Ok((doc, lost)) => {
+                self.show(doc, Some(path.to_string()));
+                if !lost.is_empty() {
+                    self.say(Tone::Warning, &format!("Folio can't keep all of this file: {}", lost.join(", ")));
+                    self.note_left = 24;
+                }
+            }
             Err(message) => self.say(Tone::Danger, &message),
         }
     }
@@ -912,15 +917,13 @@ impl State {
     }
 
     pub fn insert_picture(&mut self, path: &str) {
-        let image = match files::read_bytes(path) {
-            Ok(bytes) => super::doc::Image { picture: png::decode(&bytes, Color::WHITE).map(Picture::new), bytes, ending: "png".to_string() },
+        let image = match files::read_picture(path) {
+            Ok(image) => image,
             Err(message) => return self.say(Tone::Danger, &message),
         };
-        let Some(picture) = &image.picture else {
-            return self.say(Tone::Danger, &format!("{} isn't a PNG that Folio can read", files::file_name(path)));
-        };
+        let size = image.picture.as_ref().map_or((160, 120), |p| p.size());
         // As large as on a screen, but no wider than the text.
-        let (width, height) = (picture.size().0 as f32 * 0.75, picture.size().1 as f32 * 0.75);
+        let (width, height) = (size.0 as f32 * 0.75, size.1 as f32 * 0.75);
         let fits = (self.editor.doc.setup.page.inner_width() / width).min(1.0);
         let about = files::file_name(path).trim_end_matches(".png").to_string();
         self.editor.insert_object(Object::Picture {

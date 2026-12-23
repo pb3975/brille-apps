@@ -3,6 +3,10 @@
 
 mod dialogs;
 mod doc;
+mod docx_read;
+#[cfg(test)]
+mod docx_tests;
+mod docx_write;
 mod edit;
 mod faces;
 mod files;

@@ -219,9 +219,7 @@ impl Reader<'_> {
     }
 
     fn inline(&self, text: &str, para: &mut Para) {
-        for (text, format) in inline(text, &self.addresses, self.load) {
-            para.push(&text, format);
-        }
+        para.extend(inline(text, &self.addresses, self.load));
     }
 
     /// Reads the block that starts at a line, and gives where the next one does.

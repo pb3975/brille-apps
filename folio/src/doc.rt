@@ -337,6 +337,17 @@ impl Para {
         self.tidy();
     }
 
+    /// Adds many runs at the end at once.
+    pub fn extend(&mut self, runs: Vec<(String, Format)>) {
+        for (text, format) in runs {
+            if !text.is_empty() {
+                self.text.push_str(&text);
+                self.runs.push(Run { end: self.text.len(), format });
+            }
+        }
+        self.tidy();
+    }
+
     /// The same with a chain, for documents that are written in the source.
     pub fn with(mut self, text: &str, format: Format) -> Para {
         self.push(text, format);
@@ -536,6 +547,25 @@ impl Page {
 /// `{title}` stand for what they say.
 pub type Band = [String; 3];
 
+/// Takes a part of a band apart: text, and the names of what stands for something, which have a `true`.
+pub fn band_parts(part: &str) -> Vec<(&str, bool)> {
+    let mut all = Vec::new();
+    let mut rest = part;
+    while !rest.is_empty() {
+        let next = ["{page}", "{pages}", "{title}"].iter().filter_map(|n| rest.find(n).map(|at| (at, *n))).min_by_key(|n| n.0);
+        let Some((at, name)) = next else {
+            all.push((rest, false));
+            break;
+        };
+        if at > 0 {
+            all.push((&rest[..at], false));
+        }
+        all.push((&name[1..name.len() - 1], true));
+        rest = &rest[at + name.len()..];
+    }
+    all
+}
+
 /// What is so for the whole document.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Setup {
@@ -569,6 +599,16 @@ pub struct Frame {
 /// How much further in each level of a list is, and how far its markers hang out.
 pub const LIST_STEP: f32 = 20.0;
 pub const LIST_HANG: f32 = 16.0;
+
+/// Whether two sets of styles are the same but for what is lost when lengths are written as whole numbers.
+pub fn is_same_look(a: &[Style], b: &[Style]) -> bool {
+    let near = |x: f32, y: f32| (x - y).abs() < 0.06;
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        a.font == b.font && a.size == b.size && a.bold == b.bold && a.italic == b.italic && a.color == b.color && a.align == b.align
+            && (a.line - b.line).abs() < 0.006 && near(a.before, b.before) && near(a.after, b.after) && near(a.left, b.left)
+            && near(a.right, b.right) && near(a.first, b.first)
+    })
+}
 
 impl Setup {
     /// What a paragraph has if its shape says nothing: the style's, but with no room lost in a list or a table.

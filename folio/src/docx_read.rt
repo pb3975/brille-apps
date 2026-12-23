@@ -1,0 +1,1425 @@
+//! Reads the documents of Word and of what writes the same files.
+//!
+//! Such a file says how each paragraph looks through styles that are based on others, lists that have levels of their
+//! own, and what the paragraph itself says. All of that is added up here, and then only what differs from one of the
+//! eight styles is kept with the paragraph.
+//!
+//! A file may be damaged, or made to do harm. What can't be understood is left out, and what a document needs has a
+//! usual value.
+
+use super::doc::{
+    Align, Band, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object,
+    Page, Para, Run, STYLES, Setup, StyleId, Table, look, name,
+};
+use super::docx_write::HIGHLIGHTS;
+use super::layout::INK;
+use super::type_;
+use brille::{Color, Picture, rgb};
+use brille_paint::png;
+use office::xml::{Child, Node, parse};
+use office::zip::Archive;
+use std::rc::Rc;
+
+/// The most that one file in the archive may hold.
+const MOST: usize = 256 << 20;
+const MOST_COLUMNS: usize = 63;
+/// How long a chain of styles may be.
+const LONGEST_CHAIN: usize = 24;
+
+/// A document, and what was in its file that Folio can't show.
+pub struct Opened {
+    pub doc: Document,
+    pub lost: Vec<&'static str>,
+}
+
+// ---- What a paragraph and a run may say
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Height {
+    /// As many times as high as the font says.
+    Times(f32),
+    Points(f32),
+}
+
+#[derive(Clone, Default, Debug)]
+struct ParaSays {
+    align: Option<Align>,
+    line: Option<Height>,
+    before: Option<f32>,
+    after: Option<f32>,
+    left: Option<f32>,
+    right: Option<f32>,
+    first: Option<f32>,
+    /// The list's number, where 0 is none, and the level.
+    list: Option<(u32, u8)>,
+    starts_page: Option<bool>,
+    is_close: Option<bool>,
+    has_line: Option<bool>,
+}
+
+#[derive(Clone, Default, Debug)]
+struct RunSays {
+    font: Option<Name>,
+    size: Option<u16>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strike: Option<bool>,
+    caps: Option<bool>,
+    is_hidden: Option<bool>,
+    /// `Some(None)` is the color that text has if nothing is said.
+    color: Option<Option<Color>>,
+    highlight: Option<Option<Color>>,
+    level: Option<Level>,
+}
+
+fn value(node: &Node) -> Option<&str> {
+    node.get("w:val")
+}
+
+/// Whether a property such as `<w:b/>` is on.
+fn is_on(node: &Node) -> bool {
+    !matches!(value(node), Some("0") | Some("false") | Some("off") | Some("none"))
+}
+
+/// A length in twentieths of a point, or with its unit.
+fn length(text: Option<&str>) -> Option<f32> {
+    let text = text?.trim();
+    let units = [("pt", 1.0), ("mm", 72.0 / 25.4), ("cm", 72.0 / 2.54), ("in", 72.0), ("pc", 12.0), ("pi", 12.0)];
+    for (unit, points) in units {
+        if let Some(number) = text.strip_suffix(unit) {
+            return number.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n * points);
+        }
+    }
+    let number = text.parse::<f32>().ok().filter(|n| n.is_finite())?;
+    // Back to what it was before it was written as a whole number.
+    Some((number / 20.0 * 100.0).round() / 100.0)
+}
+
+fn within(value: f32, from: f32, to: f32) -> f32 {
+    value.max(from).min(to)
+}
+
+fn color_of(text: Option<&str>) -> Option<Option<Color>> {
+    let text = text?;
+    if text.eq_ignore_ascii_case("auto") || text == "none" {
+        return Some(None);
+    }
+    let hex = text.trim_start_matches('#');
+    if hex.len() != 6 { None } else { u32::from_str_radix(hex, 16).ok().map(|c| Some(rgb(c))) }
+}
+
+impl ParaSays {
+    /// Takes over what a `w:pPr` says.
+    fn add(&mut self, node: &Node) {
+        for part in node.nodes() {
+            match part.name.as_str() {
+                "w:jc" => {
+                    self.align = match value(part) {
+                        Some("center") => Some(Align::Center),
+                        Some("right") | Some("end") => Some(Align::Right),
+                        Some("both") | Some("distribute") => Some(Align::Justify),
+                        Some("left") | Some("start") => Some(Align::Left),
+                        _ => self.align,
+                    }
+                }
+                "w:spacing" => {
+                    let room = |own: Option<&str>, auto: Option<&str>| match auto {
+                        // As a browser does.
+                        Some("1") | Some("true") | Some("on") => Some(14.0),
+                        _ => length(own).map(|v| within(v, 0.0, 1000.0)),
+                    };
+                    self.before = room(part.get("w:before"), part.get("w:beforeAutospacing")).or(self.before);
+                    self.after = room(part.get("w:after"), part.get("w:afterAutospacing")).or(self.after);
+                    if let Some(line) = part.get("w:line").and_then(|l| l.parse::<f32>().ok()).filter(|l| l.is_finite() && *l > 0.0) {
+                        self.line = Some(match part.get("w:lineRule") {
+                            Some("exact") | Some("atLeast") => Height::Points(within(line / 20.0, 1.0, 800.0)),
+                            _ => Height::Times(within(line / 240.0, 0.4, 8.0)),
+                        });
+                    }
+                }
+                "w:ind" => {
+                    let side = |a: &str, b: &str| length(part.get(a).or(part.get(b))).map(|v| within(v, 0.0, 1000.0));
+                    self.left = side("w:left", "w:start").or(self.left);
+                    self.right = side("w:right", "w:end").or(self.right);
+                    if let Some(out) = length(part.get("w:hanging")) {
+                        self.first = Some(-within(out, 0.0, 1000.0));
+                    } else if let Some(first) = length(part.get("w:firstLine")) {
+                        self.first = Some(within(first, 0.0, 1000.0));
+                    }
+                }
+                "w:numPr" => {
+                    let number = |name: &str| part.child(name).and_then(value).and_then(|v| v.parse::<u32>().ok());
+                    let level = number("w:ilvl").unwrap_or(self.list.map_or(0, |l| l.1 as u32)).min(DEEPEST_LIST as u32) as u8;
+                    self.list = Some((number("w:numId").unwrap_or(self.list.map_or(0, |l| l.0)), level));
+                }
+                "w:pageBreakBefore" => self.starts_page = Some(is_on(part)),
+                "w:contextualSpacing" => self.is_close = Some(is_on(part)),
+                "w:pBdr" => {
+                    let has = |side: &str| part.child(side).map_or(false, |b| !matches!(value(b), None | Some("nil") | Some("none")));
+                    self.has_line = Some((has("w:bottom") || has("w:top") || has("w:between")) && !has("w:left"));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ParaSays {
+    /// Takes over what another says.
+    fn merge(&mut self, from: &ParaSays) {
+        self.align = from.align.or(self.align);
+        self.line = from.line.or(self.line);
+        self.before = from.before.or(self.before);
+        self.after = from.after.or(self.after);
+        self.left = from.left.or(self.left);
+        self.right = from.right.or(self.right);
+        self.first = from.first.or(self.first);
+        self.list = from.list.or(self.list);
+        self.starts_page = from.starts_page.or(self.starts_page);
+        self.is_close = from.is_close.or(self.is_close);
+        self.has_line = from.has_line.or(self.has_line);
+    }
+}
+
+impl RunSays {
+    fn merge(&mut self, from: &RunSays) {
+        self.font = from.font.clone().or(self.font.take());
+        self.size = from.size.or(self.size);
+        self.bold = from.bold.or(self.bold);
+        self.italic = from.italic.or(self.italic);
+        self.underline = from.underline.or(self.underline);
+        self.strike = from.strike.or(self.strike);
+        self.caps = from.caps.or(self.caps);
+        self.is_hidden = from.is_hidden.or(self.is_hidden);
+        self.color = from.color.or(self.color);
+        self.highlight = from.highlight.or(self.highlight);
+        self.level = from.level.or(self.level);
+    }
+
+    /// Takes over what a `w:rPr` says.
+    fn add(&mut self, node: &Node, theme: &(Name, Name)) {
+        for part in node.nodes() {
+            match part.name.as_str() {
+                "w:rFonts" => {
+                    let by_theme = part.get("w:asciiTheme").or(part.get("w:hAnsiTheme"));
+                    let own = part.get("w:ascii").or(part.get("w:hAnsi"));
+                    if let Some(which) = by_theme {
+                        self.font = Some(if which.starts_with("major") { theme.0.clone() } else { theme.1.clone() });
+                    } else if let Some(own) = own.filter(|o| !o.trim().is_empty() && o.len() < 100) {
+                        self.font = Some(name(own));
+                    }
+                }
+                "w:sz" => {
+                    if let Some(size) = value(part).and_then(|v| v.parse::<f32>().ok()).filter(|s| *s >= 1.0) {
+                        self.size = Some(within(size.round(), 2.0, 1000.0) as u16);
+                    }
+                }
+                "w:b" => self.bold = Some(is_on(part)),
+                "w:i" => self.italic = Some(is_on(part)),
+                "w:u" => self.underline = Some(is_on(part) && value(part).is_some()),
+                "w:strike" | "w:dstrike" => self.strike = Some(is_on(part)),
+                "w:caps" => self.caps = Some(is_on(part)),
+                "w:vanish" => self.is_hidden = Some(is_on(part)),
+                "w:color" => self.color = color_of(value(part)).or(self.color),
+                "w:highlight" => {
+                    let known = HIGHLIGHTS.iter().find(|h| Some(h.0) == value(part));
+                    self.highlight = Some(known.map(|h| rgb(h.1)));
+                }
+                "w:shd" => {
+                    if let Some(fill) = color_of(part.get("w:fill")) {
+                        self.highlight = Some(fill);
+                    }
+                }
+                "w:vertAlign" => {
+                    self.level = Some(match value(part) {
+                        Some("superscript") => Level::Super,
+                        Some("subscript") => Level::Sub,
+                        _ => Level::Base,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---- Styles
+
+struct StyleEntry {
+    key: String,
+    /// In small letters.
+    name: String,
+    kind: String,
+    based: String,
+    node: usize,
+}
+
+struct TableLook {
+    key: String,
+    lines: Lines,
+    has_head: bool,
+    /// What it says of the text in all cells, and in those of the head.
+    para: ParaSays,
+    run: RunSays,
+    head: RunSays,
+}
+
+struct Styles {
+    /// The fonts of headings and of the text.
+    theme: (Name, Name),
+    entries: Vec<StyleEntry>,
+    /// What every paragraph starts from.
+    para: ParaSays,
+    run: RunSays,
+    /// What each style and those that it is based on say together, in the order of `entries`.
+    sums: Vec<(ParaSays, RunSays)>,
+    tables: Vec<TableLook>,
+}
+
+/// Which of the eight a style's name means.
+fn style_id(name: &str) -> Option<StyleId> {
+    Some(match name {
+        "normal" => StyleId::Body,
+        "title" => StyleId::Title,
+        "subtitle" => StyleId::Subtitle,
+        "heading 1" => StyleId::Heading1,
+        "heading 2" => StyleId::Heading2,
+        "heading 3" => StyleId::Heading3,
+        "heading 4" | "heading 5" | "heading 6" | "heading 7" | "heading 8" | "heading 9" => StyleId::Heading3,
+        "quote" | "intense quote" | "quotations" | "block text" => StyleId::Quote,
+        "code" | "source code" | "html preformatted" | "macro text" | "preformatted text" | "macro" => StyleId::Code,
+        _ => return None,
+    })
+}
+
+/// The lines that borders make around cells.
+fn lines_of(borders: &Node) -> Lines {
+    let has = |side: &str| borders.child(side).map_or(false, |b| !matches!(value(b), None | Some("nil") | Some("none")));
+    if has("w:insideV") || (has("w:left") && has("w:right")) {
+        Lines::All
+    } else if has("w:insideH") || has("w:top") || has("w:bottom") {
+        Lines::Rows
+    } else {
+        Lines::None
+    }
+}
+
+impl Styles {
+    fn read(xml: Option<&Node>, theme: (Name, Name)) -> Styles {
+        let mut styles = Styles {
+            // What Word takes if a file says nothing.
+            run: RunSays { font: Some(name("Times New Roman")), size: Some(20), ..RunSays::default() },
+            para: ParaSays::default(),
+            theme,
+            entries: Vec::new(),
+            sums: Vec::new(),
+            tables: Vec::new(),
+        };
+        let Some(xml) = xml else {
+            return styles;
+        };
+        if let Some(run) = xml.find(&["w:docDefaults", "w:rPrDefault", "w:rPr"]) {
+            styles.run.add(run, &styles.theme.clone());
+        }
+        if let Some(para) = xml.find(&["w:docDefaults", "w:pPrDefault", "w:pPr"]) {
+            styles.para.add(para);
+        }
+        let nodes = xml.all("w:style");
+        for (i, node) in nodes.iter().enumerate() {
+            let text = |part: &str| node.child(part).and_then(value).unwrap_or("").to_string();
+            styles.entries.push(StyleEntry {
+                key: node.get("w:styleId").unwrap_or("").to_string(),
+                name: text("w:name").to_lowercase(),
+                kind: node.get("w:type").unwrap_or("paragraph").to_string(),
+                based: text("w:basedOn"),
+                node: i,
+            });
+        }
+        for i in 0..styles.entries.len() {
+            let chain = styles.chain(i);
+            let (mut para, mut run) = (ParaSays::default(), RunSays::default());
+            let (mut lines, mut has_head, mut head) = (Lines::None, false, RunSays::default());
+            for at in chain {
+                let node = nodes[styles.entries[at].node];
+                if let Some(says) = node.child("w:pPr") {
+                    para.add(says);
+                }
+                if let Some(says) = node.child("w:rPr") {
+                    run.add(says, &styles.theme);
+                }
+                if let Some(borders) = node.find(&["w:tblPr", "w:tblBorders"]) {
+                    lines = lines_of(borders);
+                }
+                for part in node.all("w:tblStylePr").iter().filter(|p| p.get("w:type") == Some("firstRow")) {
+                    has_head = true;
+                    if let Some(says) = part.child("w:rPr") {
+                        head.add(says, &styles.theme);
+                    }
+                }
+            }
+            if styles.entries[i].kind == "table" {
+                styles.tables.push(TableLook { key: styles.entries[i].key.clone(), lines, has_head, para: para.clone(), run: run.clone(), head });
+            }
+            styles.sums.push((para, run));
+        }
+        styles
+    }
+
+    fn position(&self, key: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.key == key)
+    }
+
+    /// A style and all that it is based on, the outermost first.
+    fn chain(&self, i: usize) -> Vec<usize> {
+        let mut chain = vec![i];
+        while chain.len() < LONGEST_CHAIN {
+            let based = &self.entries[chain[chain.len() - 1]].based;
+            match if based.is_empty() { None } else { self.position(based) } {
+                Some(next) if !chain.contains(&next) => chain.push(next),
+                _ => break,
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// The style that paragraphs have if they name none.
+    fn usual(&self) -> Option<usize> {
+        self.entries.iter().position(|e| e.kind == "paragraph" && e.name == "normal")
+    }
+
+    /// Which of the eight a style is, or is based on.
+    fn nearest(&self, i: usize) -> StyleId {
+        self.chain(i).into_iter().rev().find_map(|at| style_id(&self.entries[at].name)).unwrap_or(StyleId::Body)
+    }
+}
+
+/// How many times its font's height a line is.
+fn times(height: Option<Height>, size: u16, font: &str) -> f32 {
+    match height {
+        Some(Height::Times(times)) => (times * 1000.0).round() / 1000.0,
+        Some(Height::Points(points)) => {
+            let (up, down) = type_::reach(type_::family(font));
+            within(points / (size as f32 / 2.0 * (up + down)), 0.4, 8.0)
+        }
+        None => 1.0,
+    }
+}
+
+// ---- Lists
+
+struct Lists {
+    /// The number that a paragraph names, what its items are counted with, and each level's marker.
+    all: Vec<(u32, u32, Vec<Option<Marker>>)>,
+}
+
+impl Lists {
+    fn read(xml: Option<&Node>) -> Lists {
+        let mut lists = Lists { all: Vec::new() };
+        let Some(xml) = xml else {
+            return lists;
+        };
+        let number = |node: Option<&Node>| node.and_then(value).and_then(|v| v.parse::<u32>().ok());
+        let mut kinds: Vec<(u32, Vec<Option<Marker>>)> = Vec::new();
+        for node in xml.all("w:abstractNum") {
+            let Some(id) = node.get("w:abstractNumId").and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            let mut levels = vec![Some(Marker::Number); DEEPEST_LIST as usize + 1];
+            for level in node.all("w:lvl") {
+                let at = level.get("w:ilvl").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                if let Some(marker) = levels.get_mut(at) {
+                    *marker = match level.child("w:numFmt").and_then(value) {
+                        Some("bullet") => Some(Marker::Bullet),
+                        Some("none") => None,
+                        _ => Some(Marker::Number),
+                    };
+                }
+            }
+            kinds.push((id, levels));
+        }
+        // Lists that share a definition count on from each other, unless one says where it starts.
+        let mut shared: Vec<(u32, u32)> = Vec::new();
+        for (i, node) in xml.all("w:num").into_iter().enumerate() {
+            let (Some(id), Some(kind)) = (node.get("w:numId").and_then(|v| v.parse::<u32>().ok()), number(node.child("w:abstractNumId"))) else {
+                continue;
+            };
+            let own = i as u32 + 1;
+            let counted = if node.child("w:lvlOverride").is_some() {
+                own
+            } else {
+                match shared.iter().find(|s| s.0 == kind) {
+                    Some(known) => known.1,
+                    None => {
+                        shared.push((kind, own));
+                        own
+                    }
+                }
+            };
+            let levels = kinds.iter().find(|k| k.0 == kind).map_or(vec![Some(Marker::Number); DEEPEST_LIST as usize + 1], |k| k.1.clone());
+            lists.all.push((id, counted, levels));
+        }
+        lists
+    }
+
+    fn list(&self, number: u32, level: u8) -> Option<List> {
+        let (_, id, levels) = self.all.iter().find(|l| l.0 == number)?;
+        let marker = (*levels.get(level as usize)?)?;
+        Some(List { id: *id, marker, depth: level })
+    }
+}
+
+// ---- Relations and other files
+
+struct Relations {
+    /// The id, the last word of the kind, the target, and whether that is outside the file.
+    all: Vec<(String, String, String, bool)>,
+}
+
+impl Relations {
+    fn read(archive: &Archive, part: &str) -> Relations {
+        let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
+        let path = if folder.is_empty() { format!("_rels/{file}.rels") } else { format!("{folder}/_rels/{file}.rels") };
+        let mut all = Vec::new();
+        if let Some(xml) = archive.text(&path, MOST).and_then(|t| parse(&t).ok()) {
+            for node in xml.all("Relationship") {
+                let get = |name: &str| node.get(name).unwrap_or("").to_string();
+                let is_outside = node.get("TargetMode") == Some("External");
+                let target = if is_outside { get("Target") } else { path_from(folder, &get("Target")) };
+                all.push((get("Id"), get("Type").rsplit('/').next().unwrap_or("").to_string(), target, is_outside));
+            }
+        }
+        Relations { all }
+    }
+
+    fn target(&self, id: &str) -> Option<&(String, String, String, bool)> {
+        self.all.iter().find(|r| r.0 == id)
+    }
+
+    fn of_kind(&self, kind: &str) -> Option<&str> {
+        self.all.iter().find(|r| r.1 == kind && !r.3).map(|r| r.2.as_str())
+    }
+}
+
+/// The path in the archive that a target means, seen from a folder.
+fn path_from(folder: &str, target: &str) -> String {
+    if let Some(whole) = target.strip_prefix('/') {
+        return whole.to_string();
+    }
+    let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    for part in target.split('/') {
+        match part {
+            ".." => {
+                parts.pop();
+            }
+            "." | "" => {}
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The fonts that the theme has for headings and for the text.
+fn theme_fonts(xml: Option<&Node>) -> (Name, Name) {
+    let font = |which: &str, usual: &str| {
+        let found = xml.and_then(|x| x.find(&["a:themeElements", "a:fontScheme", which, "a:latin"])).and_then(|n| n.get("typeface"));
+        name(found.filter(|f| !f.trim().is_empty()).unwrap_or(usual))
+    };
+    (font("a:majorFont", "Calibri Light"), font("a:minorFont", "Calibri"))
+}
+
+// ---- The text
+
+/// A field, such as a link or a page's number, that has started and not ended.
+struct Field {
+    says: String,
+    is_result: bool,
+}
+
+/// The paragraph that is being read.
+struct Draft {
+    text: String,
+    runs: Vec<Run>,
+    starts_page: bool,
+    /// Whether it is what came after a break in the same paragraph.
+    is_rest: bool,
+}
+
+struct Reader<'a> {
+    archive: &'a Archive,
+    relations: Relations,
+    styles: Styles,
+    lists: Lists,
+    setup: Setup,
+    images: Vec<(String, Rc<Image>)>,
+    lost: Vec<&'static str>,
+    paras: Vec<Para>,
+    fields: Vec<Field>,
+    /// Whether the next paragraph starts a page, because of a break before it.
+    breaks: bool,
+    tables: u32,
+    /// The cell that is being read, and what its table's style says.
+    cell: Option<Cell>,
+    table_says: Option<(ParaSays, RunSays)>,
+    /// Paragraphs of text boxes, which go after the one that they are fixed to.
+    boxed: Vec<Para>,
+}
+
+pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
+    if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
+        return Err("it is from an old Word, or it has a password".to_string());
+    }
+    let archive = Archive::read(bytes).ok_or("it isn't a Word document")?;
+    let outer = Relations::read(&archive, "");
+    let main = outer.of_kind("officeDocument").unwrap_or("word/document.xml").to_string();
+    let text = archive.text(&main, MOST).ok_or("it has no text in it that can be read")?;
+    let xml = parse(&text).map_err(|e| format!("it is damaged: {e}"))?;
+    drop(text);
+    let body = xml.child("w:body").ok_or("it has no text in it")?;
+
+    let relations = Relations::read(&archive, &main);
+    let part = |kind: &str| relations.of_kind(kind).and_then(|p| archive.text(p, MOST)).and_then(|t| parse(&t).ok());
+    let theme = part("theme");
+    let styles = Styles::read(part("styles").as_ref(), theme_fonts(theme.as_ref()));
+    let lists = Lists::read(part("numbering").as_ref());
+    let mut reader = Reader {
+        archive: &archive,
+        relations,
+        styles,
+        lists,
+        setup: Setup::default(),
+        images: Vec::new(),
+        lost: Vec::new(),
+        paras: Vec::new(),
+        fields: Vec::new(),
+        breaks: false,
+        tables: 0,
+        cell: None,
+        table_says: None,
+        boxed: Vec::new(),
+    };
+    reader.set_styles();
+    if let Some(section) = last_section(body) {
+        reader.section(section);
+    }
+    reader.blocks(body);
+    if let Some(comments) = reader.relations.of_kind("comments") {
+        if reader.archive.text(comments, MOST).map_or(false, |t| t.contains("<w:comment ")) {
+            reader.lose("comments");
+        }
+    }
+    let Reader { paras, setup, lost, .. } = reader;
+    Ok(Opened { doc: Document::from(paras, setup), lost })
+}
+
+/// The section at the end, which is that of the last pages. A body that lacks one may still have others.
+fn last_section(body: &Node) -> Option<&Node> {
+    let own = body.nodes().into_iter().rev().find(|n| n.name == "w:sectPr");
+    own.or_else(|| body.nodes().into_iter().rev().find_map(|n| n.find(&["w:pPr", "w:sectPr"])))
+}
+
+impl Reader<'_> {
+    fn lose(&mut self, what: &'static str) {
+        if !self.lost.contains(&what) {
+            self.lost.push(what);
+        }
+    }
+
+    /// All that a paragraph of a style starts from: what holds for the file, for the table that it is in, and the style.
+    fn sum(&self, style: Option<usize>) -> (ParaSays, RunSays) {
+        let (mut para, mut run) = (self.styles.para.clone(), self.styles.run.clone());
+        if let Some((table_para, table_run)) = &self.table_says {
+            para.merge(table_para);
+            run.merge(table_run);
+        }
+        if let Some((own_para, own_run)) = style.and_then(|i| self.styles.sums.get(i)) {
+            para.merge(own_para);
+            run.merge(own_run);
+        }
+        (para, run)
+    }
+
+    /// Makes the eight styles what the file says of them.
+    fn set_styles(&mut self) {
+        let body = self.sum(self.styles.usual());
+        for id in STYLES {
+            // The first that has the very name. Heading 4 stands for Heading 3 only where it is used.
+            let wanted: &[&str] = match id {
+                StyleId::Body => &["normal"],
+                StyleId::Title => &["title"],
+                StyleId::Subtitle => &["subtitle"],
+                StyleId::Heading1 => &["heading 1"],
+                StyleId::Heading2 => &["heading 2"],
+                StyleId::Heading3 => &["heading 3"],
+                StyleId::Quote => &["quote", "quotations", "intense quote", "block text"],
+                StyleId::Code => &["code", "source code", "html preformatted", "preformatted text", "macro text"],
+            };
+            let found = wanted.iter().find_map(|w| self.styles.entries.iter().position(|e| e.kind == "paragraph" && e.name == *w));
+            let sums = match found {
+                Some(i) => self.sum(Some(i)),
+                None if id == StyleId::Body => body.clone(),
+                None => {
+                    // The file knows no such style, so it is as in a new document, but in the file's own font.
+                    let mut style = look(0)[id as usize].clone();
+                    if id != StyleId::Code {
+                        style.font = body.1.font.clone().unwrap_or(style.font);
+                    }
+                    self.setup.styles[id as usize] = style;
+                    continue;
+                }
+            };
+            let (para, run) = sums;
+            let style = &mut self.setup.styles[id as usize];
+            style.font = run.font.clone().unwrap_or(name(type_::SERIF));
+            style.size = run.size.unwrap_or(20);
+            style.bold = run.bold.unwrap_or(false);
+            style.italic = run.italic.unwrap_or(false);
+            style.color = run.color.unwrap_or(None);
+            style.align = para.align.unwrap_or(Align::Left);
+            style.line = times(para.line, style.size, &style.font);
+            style.before = para.before.unwrap_or(0.0);
+            style.after = para.after.unwrap_or(0.0);
+            style.left = para.left.unwrap_or(0.0);
+            style.right = para.right.unwrap_or(0.0);
+            style.first = para.first.unwrap_or(0.0);
+        }
+    }
+
+    fn section(&mut self, node: &Node) {
+        let page = &mut self.setup.page;
+        if let Some(size) = node.child("w:pgSz") {
+            page.width = length(size.get("w:w")).map_or(page.width, |v| within(v, 72.0, 4000.0));
+            page.height = length(size.get("w:h")).map_or(page.height, |v| within(v, 72.0, 4000.0));
+        }
+        if let Some(margins) = node.child("w:pgMar") {
+            // A margin below 0 lets the header lie over the text, which no one means here.
+            let side = |name: &str, usual: f32, most: f32| length(margins.get(name)).map_or(usual, |v| within(v.abs(), 0.0, most));
+            let (across, down) = (page.width / 2.0 - 18.0, page.height / 2.0 - 18.0);
+            *page = Page {
+                left: side("w:left", page.left, across),
+                right: side("w:right", page.right, across),
+                top: side("w:top", page.top, down),
+                bottom: side("w:bottom", page.bottom, down),
+                ..*page
+            };
+        }
+        page.left = page.left.min(page.width / 2.0 - 18.0);
+        page.right = page.right.min(page.width / 2.0 - 18.0);
+        page.top = page.top.min(page.height / 2.0 - 18.0);
+        page.bottom = page.bottom.min(page.height / 2.0 - 18.0);
+        let mut bands: [Option<Band>; 4] = [None, None, None, None];
+        for (i, kind, which) in [(0, "w:headerReference", "default"), (1, "w:footerReference", "default"), (2, "w:headerReference", "first"), (3, "w:footerReference", "first")] {
+            let reference = node.all(kind).into_iter().find(|n| n.get("w:type").unwrap_or("default") == which);
+            let path = reference.and_then(|r| r.get("r:id")).and_then(|id| self.relations.target(id)).map(|r| r.2.clone());
+            if let Some(xml) = path.and_then(|p| self.archive.text(&p, MOST)).and_then(|t| parse(&t).ok()) {
+                bands[i] = Some(band(&xml));
+            }
+        }
+        let is_empty = |band: &Option<Band>| band.as_ref().map_or(true, |b| b.iter().all(|t| t.is_empty()));
+        let has_own_first = node.child("w:titlePg").map_or(false, is_on);
+        self.setup.is_first_plain = has_own_first && is_empty(&bands[2]) && is_empty(&bands[3]);
+        let [header, footer, first_header, first_footer] = bands;
+        if has_own_first && !self.setup.is_first_plain {
+            self.lose("another header on the first page");
+        }
+        self.setup.header = header.or(first_header).unwrap_or_default();
+        self.setup.footer = footer.or(first_footer).unwrap_or_default();
+    }
+
+    fn blocks(&mut self, node: &Node) {
+        for part in node.nodes() {
+            match part.name.as_str() {
+                "w:p" => self.paragraph(part),
+                "w:tbl" => self.table(part),
+                "w:sdt" => {
+                    if let Some(content) = part.child("w:sdtContent") {
+                        self.blocks(content);
+                    }
+                }
+                "w:ins" | "w:moveTo" | "w:customXml" | "w:smartTag" => self.blocks(part),
+                "mc:AlternateContent" => {
+                    if let Some(choice) = part.child("mc:Choice").or(part.child("mc:Fallback")) {
+                        self.blocks(choice);
+                    }
+                }
+                "w:altChunk" => self.lose("parts of other files"),
+                _ => {}
+            }
+        }
+    }
+
+    fn paragraph(&mut self, node: &Node) {
+        let own = node.child("w:pPr");
+        let named = own.and_then(|o| o.child("w:pStyle")).and_then(value).and_then(|key| self.styles.position(key));
+        let at = named.or(self.styles.usual());
+        let id = at.map_or(StyleId::Body, |i| self.styles.nearest(i));
+        let (mut para, run) = self.sum(at);
+        // A list's level comes between the style and what the paragraph says itself. Where that puts the items is
+        // left out, as each list here has the same steps.
+        let style_left = if para.list.is_some() { None } else { para.left };
+        para.left = None;
+        let style_first = para.first.take();
+        if let Some(own) = own {
+            para.add(own);
+        }
+        let list = para.list.filter(|l| l.0 > 0).and_then(|(number, level)| {
+            let mut level = level;
+            // Word's own `List Bullet 2` has a list of its own for the second level.
+            let digit = at.and_then(|i| self.styles.entries[i].name.strip_prefix("list ").and_then(|n| n.chars().next_back())).and_then(|c| c.to_digit(10));
+            if let (Some(digit), 0) = (digit, level) {
+                level = (digit as u8).max(1) - 1;
+                return self.lists.list(number, 0).map(|l| List { depth: level, ..l });
+            }
+            self.lists.list(number, level)
+        });
+        let list = if id.heading() > 0 && list.is_some() {
+            self.lose("the numbers of headings");
+            None
+        } else {
+            list
+        };
+
+        let mark = own.and_then(|o| o.child("w:rPr"));
+        let mut draft = Draft { text: String::new(), runs: Vec::new(), starts_page: std::mem::replace(&mut self.breaks, false), is_rest: false };
+        draft.starts_page |= para.starts_page == Some(true);
+        let start = self.paras.len();
+        let shape_of = |reader: &Reader, draft: Draft, is_empty: bool| -> Para {
+            let mut done = Para::new(id, "");
+            done.text = draft.text;
+            done.list = list;
+            done.cell = reader.cell.clone();
+            done.shape.starts_page = draft.starts_page;
+            if is_empty {
+                let mut says = run.clone();
+                if let Some(mark) = mark {
+                    says.add(mark, &reader.styles.theme);
+                }
+                done.runs[0].format = reader.format(&says, id, None);
+            } else {
+                done.runs = draft.runs;
+            }
+            let usual = reader.setup.usual_frame(&done);
+            let style = reader.setup.style(id);
+            // Only what differs from the style is kept.
+            let differs = |says: Option<f32>, usual: f32, otherwise: f32| {
+                let says = says.unwrap_or(otherwise);
+                if (says - usual).abs() < 0.051 { None } else { Some(says) }
+            };
+            done.shape.align = Some(para.align.unwrap_or(Align::Left)).filter(|a| *a != usual.align);
+            let line = times(para.line, run.size.unwrap_or(style.size), &style.font);
+            done.shape.line = if (line - usual.line).abs() < 0.006 { None } else { Some(line) };
+            done.shape.before = differs(para.before, usual.before, 0.0);
+            done.shape.after = differs(para.after, usual.after, 0.0);
+            done.shape.right = differs(para.right, usual.right, 0.0);
+            let left = if list.is_some() { para.left.or(style_left.filter(|l| *l != 0.0 && *l != style.left)) } else { para.left.or(style_left).or(Some(0.0)) };
+            done.shape.left = left.and_then(|l| differs(Some(l), usual.left, usual.left));
+            let first = para.first.or(if list.is_some() { None } else { style_first });
+            // An item hangs its marker out, and that isn't how its text starts.
+            let is_marker_room = list.is_some() && first.map_or(true, |f| f < 0.0);
+            done.shape.first = if is_marker_room { None } else { differs(first, usual.first, 0.0) };
+            done
+        };
+
+        self.runs(node, &run, id, None, &mut draft, &shape_of);
+        self.fields.retain(|f| !f.is_result || f.says.contains("HYPERLINK"));
+        let is_empty = draft.text.is_empty();
+        let has_line = para.has_line == Some(true);
+        if is_empty && has_line {
+            // A paragraph with nothing in it but a line below is that line.
+            let format = Format { object: Some(Object::Rule), ..Format::default() };
+            let mut rule = Para::body("").with(&OBJECT.to_string(), format);
+            rule.shape.starts_page = draft.starts_page;
+            self.paras.push(rule);
+        } else if is_empty && draft.is_rest {
+            // Nothing is after the break, so the next paragraph is the one that starts the page.
+            self.breaks = true;
+        } else {
+            let done = shape_of(self, draft, is_empty);
+            self.paras.push(done);
+        }
+        let boxed = std::mem::take(&mut self.boxed);
+        self.paras.extend(boxed);
+        if let Some(section) = own.and_then(|o| o.child("w:sectPr")) {
+            if section.child("w:type").and_then(value) != Some("continuous") {
+                self.breaks = true;
+            }
+        }
+        if para.is_close == Some(true) && list.is_none() && self.paras.len() > start {
+            self.close_up();
+        }
+    }
+
+    /// Takes the room away between a paragraph and the one before, if both have a style that asks for that.
+    fn close_up(&mut self) {
+        let count = self.paras.len();
+        if count < 2 {
+            return;
+        }
+        let same = self.paras[count - 1].style == self.paras[count - 2].style && self.paras[count - 2].list.is_none();
+        if same && self.paras[count - 1].style != StyleId::Code && self.paras[count - 2].cell.is_none() {
+            let setup = &self.setup;
+            let zero = |usual: f32| if usual == 0.0 { None } else { Some(0.0) };
+            let (above, below) = (setup.usual_frame(&self.paras[count - 2]).after, setup.usual_frame(&self.paras[count - 1]).before);
+            self.paras[count - 2].shape.after = zero(above);
+            self.paras[count - 1].shape.before = zero(below);
+        }
+    }
+
+    /// How a run looks, as what differs from its paragraph's style.
+    fn format(&self, says: &RunSays, id: StyleId, link: Option<&Name>) -> Format {
+        let style = self.setup.style(id);
+        let color = says.color.unwrap_or(None);
+        // The head of a table is bold by itself.
+        let is_head = self.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head);
+        Format {
+            bold: Some(says.bold.unwrap_or(false)).filter(|b| *b != (style.bold || is_head)),
+            italic: Some(says.italic.unwrap_or(false)).filter(|i| *i != style.italic),
+            underline: says.underline.unwrap_or(false),
+            strike: says.strike.unwrap_or(false),
+            level: says.level.unwrap_or(Level::Base),
+            font: says.font.clone().filter(|f| *f != style.font),
+            size: says.size.filter(|s| *s != style.size),
+            // The usual ink in a style that has another color has to be said.
+            color: if color == style.color { None } else { Some(color.unwrap_or(INK)) },
+            highlight: says.highlight.unwrap_or(None),
+            link: link.cloned(),
+            object: None,
+        }
+    }
+
+    /// Reads the runs in a paragraph, or in a link or a change within it.
+    fn runs<F: Fn(&Reader, Draft, bool) -> Para>(
+        &mut self,
+        node: &Node,
+        base: &RunSays,
+        id: StyleId,
+        link: Option<&Name>,
+        draft: &mut Draft,
+        finish: &F,
+    ) {
+        for part in node.nodes() {
+            match part.name.as_str() {
+                "w:r" => self.run(part, base, id, link, draft, finish),
+                "w:hyperlink" => {
+                    let outside = part.get("r:id").and_then(|i| self.relations.target(i)).map(|r| r.2.clone());
+                    let target = match (outside, part.get("w:anchor")) {
+                        (Some(address), Some(anchor)) if !anchor.is_empty() => Some(format!("{address}#{anchor}")),
+                        (Some(address), _) => Some(address),
+                        (None, Some(anchor)) => Some(format!("#{anchor}")),
+                        (None, None) => None,
+                    };
+                    let own = target.filter(|t| !t.is_empty()).map(|t| name(&t));
+                    self.runs(part, base, id, own.as_ref().or(link), draft, finish);
+                }
+                "w:fldSimple" | "w:ins" | "w:moveTo" | "w:smartTag" | "w:customXml" | "w:dir" | "w:bdo" => {
+                    self.runs(part, base, id, link, draft, finish);
+                }
+                "w:sdt" => {
+                    if let Some(content) = part.child("w:sdtContent") {
+                        self.runs(content, base, id, link, draft, finish);
+                    }
+                }
+                "w:del" | "w:moveFrom" => self.lose("changes that were marked"),
+                "m:oMath" | "m:oMathPara" => {
+                    self.lose("the look of formulas");
+                    let format = self.format(base, id, link);
+                    push(draft, &math_text(part), format);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run<F: Fn(&Reader, Draft, bool) -> Para>(
+        &mut self,
+        node: &Node,
+        base: &RunSays,
+        id: StyleId,
+        link: Option<&Name>,
+        draft: &mut Draft,
+        finish: &F,
+    ) {
+        let mut says = base.clone();
+        if let Some(own) = node.child("w:rPr") {
+            let named = own.child("w:rStyle").and_then(value).and_then(|key| self.styles.position(key));
+            if let Some(i) = named {
+                // A link looks like one here without being told.
+                if self.styles.entries[i].name != "hyperlink" {
+                    says.merge(&self.styles.sums[i].1);
+                }
+            }
+            says.add(own, &self.styles.theme);
+        }
+        if says.is_hidden == Some(true) {
+            self.lose("hidden text");
+            return;
+        }
+        let by_field = self.fields.iter().rev().filter(|f| f.is_result).find_map(|f| link_of(&f.says));
+        let link = link.cloned().or(by_field);
+        let format = self.format(&says, id, link.as_ref());
+        let is_caps = says.caps == Some(true);
+        for part in node.nodes() {
+            match part.name.as_str() {
+                "w:t" => {
+                    let text = part.text();
+                    let keeps = part.get("xml:space") == Some("preserve");
+                    let text = if keeps { text.as_str() } else { text.trim() };
+                    let text = tidy(text);
+                    push(draft, &if is_caps { text.to_uppercase() } else { text }, format.clone());
+                }
+                "w:tab" | "w:ptab" => push(draft, "\t", format.clone()),
+                "w:cr" => push(draft, "\n", format.clone()),
+                "w:noBreakHyphen" => push(draft, "-", format.clone()),
+                "w:br" if part.get("w:type") == Some("page") => {
+                    // What comes after it is a paragraph of its own, which starts a page.
+                    let whole = std::mem::replace(draft, Draft { text: String::new(), runs: Vec::new(), starts_page: true, is_rest: true });
+                    let is_empty = whole.text.is_empty();
+                    // If nothing was before it, there is nothing to keep, unless that is a page with nothing on it.
+                    if !is_empty || whole.starts_page || self.paras.is_empty() {
+                        let done = finish(self, whole, is_empty);
+                        self.paras.push(done);
+                    }
+                }
+                "w:br" if part.get("w:type") == Some("column") => {}
+                "w:br" => push(draft, "\n", format.clone()),
+                "w:sym" => {
+                    let c = part.get("w:char").and_then(|c| u32::from_str_radix(c, 16).ok());
+                    push(draft, symbol(c.unwrap_or(0)), format.clone());
+                }
+                "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent" => self.drawing(part, draft, link.as_ref()),
+                "w:fldChar" => match part.get("w:fldCharType") {
+                    Some("begin") => self.fields.push(Field { says: String::new(), is_result: false }),
+                    Some("separate") => {
+                        if let Some(field) = self.fields.last_mut() {
+                            field.is_result = true;
+                        }
+                    }
+                    Some("end") => {
+                        self.fields.pop();
+                    }
+                    _ => {}
+                },
+                "w:instrText" => {
+                    if let Some(field) = self.fields.last_mut() {
+                        if field.says.len() < 4000 {
+                            field.says.push_str(&part.text());
+                        }
+                    }
+                }
+                "w:footnoteReference" => self.lose("footnotes"),
+                "w:endnoteReference" => self.lose("endnotes"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Pictures, and the text of boxes.
+    fn drawing(&mut self, node: &Node, draft: &mut Draft, link: Option<&Name>) {
+        let mut open: Vec<&Node> = vec![node];
+        let mut size: Option<(f32, f32)> = None;
+        let mut about = String::new();
+        let mut has_any = false;
+        while let Some(part) = open.pop() {
+            match part.name.as_str() {
+                "wp:extent" => {
+                    let side = |name: &str| part.get(name).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v / 12700.0);
+                    size = side("cx").zip(side("cy"));
+                }
+                "wp:docPr" => {
+                    about = part.get("descr").filter(|d| !d.is_empty()).or(part.get("title")).unwrap_or("").chars().take(400).collect();
+                }
+                "v:shape" => {
+                    let get = |name: &str| {
+                        part.get("style")?.split(';').find_map(|s| s.trim().strip_prefix(name)?.strip_prefix(':').map(|v| v.trim().to_string()))
+                    };
+                    let points = |text: String| length(Some(&text).map(|t| t.as_str())).map(|v| if text.ends_with(|c: char| c.is_ascii_digit()) { v * 15.0 } else { v });
+                    size = size.or(get("width").and_then(points).zip(get("height").and_then(points)));
+                }
+                "a:blip" | "v:imagedata" => {
+                    let id = part.get("r:embed").or(part.get("r:id")).or(part.get("r:link"));
+                    let found = id.and_then(|i| self.relations.target(i)).filter(|r| !r.3).map(|r| r.2.clone());
+                    if let Some(image) = found.and_then(|path| self.image(&path)) {
+                        has_any = true;
+                        self.place(image, size, &about, draft, link);
+                    } else {
+                        self.lose("pictures from elsewhere");
+                    }
+                }
+                "w:txbxContent" => {
+                    self.lose("text boxes, but for their text");
+                    has_any = true;
+                    let outer = std::mem::take(&mut self.paras);
+                    let boxed = std::mem::take(&mut self.boxed);
+                    let breaks = self.breaks;
+                    self.blocks(part);
+                    let inner = std::mem::replace(&mut self.paras, outer);
+                    self.breaks = breaks;
+                    self.boxed = boxed;
+                    self.boxed.extend(inner.into_iter().map(|mut p| {
+                        p.cell = None;
+                        p.shape.starts_page = false;
+                        p
+                    }));
+                }
+                "mc:AlternateContent" => {
+                    // Both say the same, one of them for older programs.
+                    open.extend(part.child("mc:Choice").or(part.child("mc:Fallback")));
+                }
+                "c:chart" => {
+                    has_any = true;
+                    self.lose("charts");
+                }
+                _ => {
+                    let mut inner = part.nodes();
+                    inner.reverse();
+                    open.extend(inner);
+                }
+            }
+        }
+        if !has_any {
+            self.lose("drawings");
+        }
+    }
+
+    fn image(&mut self, path: &str) -> Option<Rc<Image>> {
+        if let Some((_, image)) = self.images.iter().find(|i| i.0 == path) {
+            return Some(image.clone());
+        }
+        let bytes = self.archive.get(path, MOST)?;
+        let picture = png::decode(&bytes, Color::WHITE).map(Picture::new);
+        let ending = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("png", |(_, e)| e).to_lowercase();
+        let image = Rc::new(Image { bytes, ending, picture });
+        self.images.push((path.to_string(), image.clone()));
+        Some(image)
+    }
+
+    fn place(&mut self, image: Rc<Image>, size: Option<(f32, f32)>, about: &str, draft: &mut Draft, link: Option<&Name>) {
+        let own = image.picture.as_ref().map_or((160.0, 120.0), |p| (p.size().0 as f32 * 0.75, p.size().1 as f32 * 0.75));
+        let (width, height) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0).unwrap_or(own);
+        let round = |v: f32| (within(v, 2.0, 4000.0) * 100.0).round() / 100.0;
+        if image.picture.is_none() {
+            self.lose("pictures that aren't PNG, which are kept but not shown");
+        }
+        let object = Object::Picture { image, width: round(width), height: round(height), about: name(about) };
+        let format = Format { object: Some(object), link: link.cloned(), ..Format::default() };
+        draft.text.push(OBJECT);
+        draft.runs.push(Run { end: draft.text.len(), format });
+    }
+
+    // ---- Tables
+
+    fn table(&mut self, node: &Node) {
+        let own = node.child("w:tblPr");
+        let style = own.and_then(|o| o.child("w:tblStyle")).and_then(value);
+        let known = style.and_then(|key| self.styles.tables.iter().find(|t| t.key == key));
+        let says = known.map_or(Default::default(), |t| (t.para.clone(), t.run.clone(), t.head.clone()));
+        let mut lines = known.map_or(Lines::None, |t| t.lines);
+        if let Some(borders) = own.and_then(|o| o.child("w:tblBorders")) {
+            lines = lines_of(borders);
+        }
+        let style_has_head = known.map_or(false, |t| t.has_head);
+        let look = own.and_then(|o| o.child("w:tblLook"));
+        let asks_head = look.map_or(true, |l| match l.get("w:firstRow") {
+            Some(is_on) => is_on == "1" || is_on == "true",
+            None => l.get("w:val").and_then(|v| u32::from_str_radix(v, 16).ok()).map_or(true, |v| v & 0x20 != 0),
+        });
+
+        let mut rows: Vec<&Node> = Vec::new();
+        find_all(node, "w:tr", &mut rows);
+        let mut widths: Vec<f32> = node.child("w:tblGrid").map_or(Vec::new(), |g| {
+            g.all("w:gridCol").iter().map(|c| length(c.get("w:w")).map_or(0.0, |w| within(w, 0.0, 4000.0))).collect()
+        });
+        // Each cell with the column that it starts in and how many it goes over.
+        let mut cells: Vec<Vec<(usize, usize, &Node)>> = Vec::new();
+        for row in &rows {
+            let count = |name: &str| {
+                let found = row.child("w:trPr").and_then(|p| p.child(name)).and_then(value).and_then(|v| v.parse::<usize>().ok());
+                found.unwrap_or(0).min(MOST_COLUMNS)
+            };
+            let mut at = count("w:gridBefore");
+            let mut found: Vec<&Node> = Vec::new();
+            find_all(row, "w:tc", &mut found);
+            let mut line = Vec::new();
+            for cell in found {
+                let wide = cell.find(&["w:tcPr", "w:gridSpan"]).and_then(value).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
+                if at >= MOST_COLUMNS {
+                    self.lose("columns after the 63rd");
+                    break;
+                }
+                line.push((at, wide, cell));
+                at = at.saturating_add(wide).min(MOST_COLUMNS);
+            }
+            cells.push(line);
+        }
+        let across = cells.iter().flat_map(|row| row.iter().map(|c| c.0 + 1)).max().unwrap_or(0).max(widths.len().min(MOST_COLUMNS));
+        if across == 0 || cells.is_empty() {
+            return;
+        }
+        widths.truncate(across);
+        widths.resize(across, 0.0);
+        if widths.iter().all(|w| *w < 1.0) {
+            for row in &cells {
+                for (at, wide, cell) in row {
+                    if let (1, Some(width)) = (*wide, cell.find(&["w:tcPr", "w:tcW"]).filter(|w| w.get("w:type") != Some("pct")).and_then(|w| length(w.get("w:w")))) {
+                        widths[*at] = widths[*at].max(within(width, 0.0, 4000.0));
+                    }
+                }
+            }
+        }
+        // Columns that say nothing share what is left, and a table that is too wide is made to fit.
+        let room = self.setup.page.inner_width();
+        let known: f32 = widths.iter().sum();
+        let open = widths.iter().filter(|w| **w < 1.0).count();
+        if open > 0 {
+            let left = (room - known) / open as f32;
+            let each = if left > 24.0 { left } else { room / across as f32 };
+            for width in widths.iter_mut().filter(|w| **w < 1.0) {
+                *width = each;
+            }
+        }
+        let whole: f32 = widths.iter().sum();
+        if whole > room + 1.0 {
+            for width in &mut widths {
+                *width *= room / whole;
+            }
+        }
+        for width in &mut widths {
+            *width = ((*width * 100.0).round() / 100.0).max((room / across as f32).min(16.0));
+        }
+        let named_head = rows[0].child("w:trPr").and_then(|p| p.child("w:tblHeader")).map_or(false, is_on);
+        let table = Rc::new(Table { id: self.tables + 1, widths, has_head: named_head || (style_has_head && asks_head), lines });
+        self.tables += 1;
+
+        let outer = std::mem::take(&mut self.paras);
+        let outer_says = self.table_says.take();
+        let breaks = std::mem::replace(&mut self.breaks, false);
+        let mut all: Vec<Para> = Vec::new();
+        for (row, line) in cells.iter().enumerate() {
+            let mut run = says.1.clone();
+            if row == 0 && table.has_head {
+                run.merge(&says.2);
+            }
+            self.table_says = Some((says.0.clone(), run));
+            let mut next = 0;
+            for (at, wide, node) in line {
+                let empty = |col: usize| Para { cell: Some(Cell { table: table.clone(), row, col }), ..Para::body("") };
+                while next < *at {
+                    all.push(empty(next));
+                    next += 1;
+                }
+                let joined = node.find(&["w:tcPr", "w:vMerge"]).map_or(false, |m| value(m) != Some("restart"));
+                if *wide > 1 || joined {
+                    self.lose("cells that are joined");
+                }
+                self.cell(node, &Cell { table: table.clone(), row, col: *at }, &mut all);
+                next = at + 1;
+                while next < (at + wide).min(across) {
+                    all.push(empty(next));
+                    next += 1;
+                }
+            }
+            while next < across {
+                all.push(Para { cell: Some(Cell { table: table.clone(), row, col: next }), ..Para::body("") });
+                next += 1;
+            }
+        }
+        self.paras = outer;
+        self.table_says = outer_says;
+        self.breaks = breaks;
+        if breaks {
+            // A table can't start a page itself, so a paragraph before it does.
+            let mut before = Para::body("");
+            before.shape.starts_page = true;
+            self.paras.push(before);
+            self.breaks = false;
+        }
+        if self.paras.last().map_or(false, |p| p.cell.is_some()) {
+            self.paras.push(Para::body(""));
+        }
+        self.paras.extend(all);
+    }
+
+    fn cell(&mut self, node: &Node, cell: &Cell, all: &mut Vec<Para>) {
+        self.paras.clear();
+        let outer = self.cell.replace(cell.clone());
+        self.blocks(node);
+        self.cell = outer;
+        let mut own = std::mem::take(&mut self.paras);
+        if own.iter().any(|p| p.cell.as_ref().map(|c| c.table.id) != Some(cell.table.id) && p.cell.is_some()) {
+            self.lose("tables within tables, but for their text");
+            // After a table there is always a paragraph that says nothing.
+            if own.len() > 1 && own.last().map_or(false, |p| p.text.is_empty()) {
+                own.pop();
+            }
+        }
+        if own.is_empty() {
+            own.push(Para::body(""));
+        }
+        self.breaks = false;
+        for mut para in own {
+            para.cell = Some(cell.clone());
+            para.shape.starts_page = false;
+            all.push(para);
+        }
+    }
+}
+
+fn push(draft: &mut Draft, text: &str, format: Format) {
+    if text.is_empty() {
+        return;
+    }
+    draft.text.push_str(text);
+    let end = draft.text.len();
+    match draft.runs.last_mut() {
+        Some(last) if last.format == format => last.end = end,
+        _ => draft.runs.push(Run { end, format }),
+    }
+}
+
+/// Text with nothing in it that means something else here.
+fn tidy(text: &str) -> String {
+    text.chars().filter(|c| *c != OBJECT && (!c.is_control() || *c == '\n' || *c == '\t')).map(|c| if c == LINE_BREAK { ' ' } else { c }).collect()
+}
+
+/// The letters of a formula, in the order in which they are written.
+fn math_text(node: &Node) -> String {
+    let mut out = String::new();
+    let mut open: Vec<&Node> = vec![node];
+    while let Some(part) = open.pop() {
+        if part.name == "m:t" {
+            out.push_str(&tidy(&part.text()));
+            continue;
+        }
+        let mut inner = part.nodes();
+        inner.reverse();
+        open.extend(inner);
+    }
+    out
+}
+
+/// What the most common signs of the font Symbol are in others.
+fn symbol(c: u32) -> &'static str {
+    match c & 0xff {
+        0xb7 => "•",
+        0xa7 => "▪",
+        0xe0 => "→",
+        0xdf => "←",
+        0xb0 => "°",
+        0xb1 => "±",
+        0xb4 => "×",
+        0xa3 => "≤",
+        0xb3 => "≥",
+        0xb9 => "≠",
+        0xfc => "✓",
+        _ => "",
+    }
+}
+
+/// The address of a field such as `HYPERLINK "https://example.org"`.
+fn link_of(says: &str) -> Option<Name> {
+    let rest = says.trim().strip_prefix("HYPERLINK")?.trim();
+    let (is_inside, rest) = match rest.strip_prefix("\\l") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, rest),
+    };
+    let address = match rest.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => rest.split_whitespace().next()?,
+    };
+    if address.is_empty() { None } else { Some(name(&if is_inside { format!("#{address}") } else { address.to_string() })) }
+}
+
+/// Every element with a name, but not those within one of them. It looks into what only groups.
+fn find_all<'a>(node: &'a Node, wanted: &str, all: &mut Vec<&'a Node>) {
+    for child in &node.children {
+        let Child::Node(part) = child else {
+            continue;
+        };
+        if part.name == wanted {
+            all.push(part);
+        } else if ["w:sdt", "w:sdtContent", "w:ins", "w:customXml", "w:moveTo", "w:smartTag"].contains(&part.name.as_str()) {
+            find_all(part, wanted, all);
+        }
+    }
+}
+
+/// The three parts of a header or a footer.
+fn band(xml: &Node) -> Band {
+    let mut band: Band = Default::default();
+    let mut paras: Vec<&Node> = Vec::new();
+    find_all(xml, "w:p", &mut paras);
+    for node in paras {
+        let mut text = String::new();
+        let mut says: Option<String> = None;
+        let mut hides = false;
+        let mut open: Vec<&Node> = node.nodes();
+        open.reverse();
+        let field = |says: &str| -> Option<&'static str> {
+            Some(match says.split_whitespace().next()?.to_uppercase().as_str() {
+                "PAGE" => "{page}",
+                "NUMPAGES" | "SECTIONPAGES" => "{pages}",
+                "TITLE" => "{title}",
+                _ => return None,
+            })
+        };
+        while let Some(part) = open.pop() {
+            match part.name.as_str() {
+                "w:t" if !hides => text.push_str(&tidy(&part.text())),
+                "w:tab" if part.get("w:pos").is_none() => text.push('\t'),
+                "w:ptab" => text.push('\t'),
+                "w:pPr" | "w:rPr" | "w:del" | "mc:Fallback" => {}
+                "w:fldSimple" => match field(part.get("w:instr").unwrap_or("")) {
+                    Some(sign) => text.push_str(sign),
+                    None => text.push_str(&tidy(&part.text())),
+                },
+                "w:instrText" => {
+                    if let Some(says) = &mut says {
+                        says.push_str(&part.text());
+                    }
+                }
+                "w:fldChar" => match part.get("w:fldCharType") {
+                    Some("begin") => says = Some(String::new()),
+                    Some("separate") | Some("end") => {
+                        if let Some(sign) = says.take().as_deref().and_then(field) {
+                            text.push_str(sign);
+                            // What was there when it was saved is left out.
+                            hides = true;
+                        }
+                        if part.get("w:fldCharType") == Some("end") {
+                            hides = false;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {
+                    let mut inner = part.nodes();
+                    inner.reverse();
+                    open.extend(inner);
+                }
+            }
+            if text.len() > 2000 {
+                break;
+            }
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let align = node.find(&["w:pPr", "w:jc"]).and_then(value).unwrap_or("left");
+        let first = match align {
+            "center" => 1,
+            "right" | "end" => 2,
+            _ => 0,
+        };
+        for (i, part) in text.split('\t').enumerate() {
+            let place = &mut band[(first + i).min(2)];
+            if !part.trim().is_empty() {
+                if !place.is_empty() {
+                    place.push(' ');
+                }
+                place.push_str(part.trim());
+            }
+        }
+    }
+    band
+}

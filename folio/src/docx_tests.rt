@@ -1,0 +1,395 @@
+//! Tests of the files that Word reads: what is written reads the same, files as others write them, and damaged ones.
+
+use super::doc::tests::Dice;
+use super::doc::*;
+use super::docx_read::{Opened, read};
+use super::docx_write::write;
+use super::sample;
+use super::type_;
+use brille::{Picture, Pixmap, rgb};
+use brille_paint::png;
+use office::zip::{Archive, Builder};
+use std::rc::Rc;
+
+/// Everything that a document says, with its lists and tables counted in order, as their own numbers may change.
+fn told(doc: &Document) -> Vec<String> {
+    let (mut lists, mut tables): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut count = |all: &mut Vec<u32>, id: u32| match all.iter().position(|i| *i == id) {
+        Some(i) => i,
+        None => {
+            all.push(id);
+            all.len() - 1
+        }
+    };
+    let mut lines = vec![format!("{:?} {:?} {:?} {}", doc.setup.page, doc.setup.header, doc.setup.footer, doc.setup.is_first_plain)];
+    lines.extend(doc.setup.styles.iter().map(|s| format!("{s:?}")));
+    for p in &doc.paras {
+        let mut line = format!("{:?} {:?}", p.style, p.shape);
+        if let Some(list) = p.list {
+            line.push_str(&format!(" {:?} {} in {}", list.marker, list.depth, count(&mut lists, list.id)));
+        }
+        if let Some(cell) = &p.cell {
+            let t = &cell.table;
+            line.push_str(&format!(" cell {},{} of {} {:?} {} {:?}", cell.row, cell.col, count(&mut tables, t.id), t.widths, t.has_head, t.lines));
+        }
+        let mut start = 0;
+        for run in &p.runs {
+            line.push_str(&format!("\n    {:?} {:?}", &p.text[start..run.end], run.format));
+            if let Some(Object::Picture { image, about, .. }) = &run.format.object {
+                line.push_str(&format!(" {about} {} {} {}", image.ending, image.bytes.len(), image.picture.is_some()));
+            }
+            start = run.end;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn same(a: &Document, b: &Document, what: &str) {
+    let (a, b) = (told(a), told(b));
+    for i in 0..a.len().max(b.len()) {
+        assert_eq!(a.get(i), b.get(i), "{what}, line {i}");
+    }
+}
+
+fn opened(bytes: Vec<u8>) -> Opened {
+    let opened = read(bytes).unwrap();
+    opened.doc.check();
+    opened
+}
+
+fn image(side: usize) -> Rc<Image> {
+    let pixels = Pixmap::new(side, side, rgb(0x336699));
+    Rc::new(Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string() })
+}
+
+/// A length as it is in a file, in twentieths of a point.
+fn length(dice: &mut Dice, most: usize) -> f32 {
+    (dice.below(most * 20) as f32 / 20.0 * 100.0).round() / 100.0
+}
+
+fn some_look(dice: &mut Dice) -> Format {
+    let mut f = Format::default();
+    match dice.below(14) {
+        0 => f.bold = Some(true),
+        1 => f.italic = Some(true),
+        2 => f.underline = true,
+        3 => f.strike = true,
+        4 => f.level = if dice.below(2) == 0 { Level::Super } else { Level::Sub },
+        5 => f.font = Some(name(["Georgia", type_::MONO, "Fira & Sons"][dice.below(3)])),
+        6 => f.size = Some(dice.below(60) as u16 + 13),
+        7 => f.color = Some(rgb(dice.below(0xffffff) as u32)),
+        8 => f.highlight = Some(rgb([0xffff00, 0xfff2a8, 0x00ff00][dice.below(3)])),
+        9 => f.link = Some(name(["https://example.org/?a=1&b=\"2\"", "#here", "mailto:a@b.org"][dice.below(3)])),
+        10 => f = Format { bold: Some(true), italic: Some(true), underline: true, size: Some(31), color: Some(rgb(0x102030)), ..f },
+        _ => {}
+    }
+    f
+}
+
+fn some_para(dice: &mut Dice, images: &[Rc<Image>], cell: Option<Cell>) -> Para {
+    let style = STYLES[[0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7][dice.below(11)]];
+    let mut para = Para::new(style, "");
+    for _ in 0..dice.below(5) {
+        let text = ["word ", "<tag> & \"more\"", " two  spaces ", "tab\tand\nbreak", "ünïcode 漢字 🙂", "x"][dice.below(6)];
+        let format = some_look(dice);
+        para.push(text, format);
+        if dice.below(8) == 0 {
+            let object = Object::Picture { image: images[dice.below(images.len())].clone(), width: 40.5, height: 30.25, about: name("a \"b\" & c") };
+            para.push(&OBJECT.to_string(), Format { object: Some(object), ..Format::default() });
+        }
+    }
+    para.cell = cell;
+    let styles = look(0);
+    let usual = &styles[style as usize];
+    // What the style says already isn't a difference.
+    for i in 0..para.runs.len() {
+        let f = &mut para.runs[i].format;
+        let is_head = para.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head);
+        if f.bold == Some(usual.bold || is_head) {
+            f.bold = None;
+        }
+        if f.italic == Some(usual.italic) {
+            f.italic = None;
+        }
+        if f.font.as_ref() == Some(&usual.font) {
+            f.font = None;
+        }
+        if f.size == Some(usual.size) {
+            f.size = None;
+        }
+    }
+    let end = para.text.len();
+    para.format(0, end, |_| {});
+    if dice.below(3) == 0 {
+        para.shape.align = Some([Align::Left, Align::Center, Align::Right, Align::Justify][dice.below(4)]).filter(|a| *a != usual.align);
+    }
+    if dice.below(5) == 0 {
+        para.shape.line = Some(2.5);
+    }
+    if dice.below(5) == 0 {
+        para.shape.before = Some(length(dice, 40) + 31.0);
+        para.shape.after = Some(length(dice, 40) + 31.0);
+    }
+    if dice.below(5) == 0 {
+        para.shape.left = Some(length(dice, 40) + 51.0);
+        para.shape.first = Some(length(dice, 20) + 1.0);
+    } else if dice.below(6) == 0 {
+        para.shape.right = Some(length(dice, 40) + 51.0);
+    }
+    para
+}
+
+fn some_document(seed: u32) -> Document {
+    let mut dice = Dice::new(seed);
+    let images = [image(3), image(5)];
+    let mut paras: Vec<Para> = Vec::new();
+    // Each list has one kind of marker for each level, as in a file.
+    let kinds: Vec<Vec<Marker>> = (0..4).map(|_| (0..9).map(|_| if dice.below(2) == 0 { Marker::Bullet } else { Marker::Number }).collect()).collect();
+    for part in 0..dice.below(12) + 1 {
+        match dice.below(8) {
+            0 => {
+                let format = Format { object: Some(Object::Rule), ..Format::default() };
+                paras.push(Para::body("").with(&OBJECT.to_string(), format));
+            }
+            1 => {
+                let (rows, cols) = (dice.below(4) + 1, dice.below(4) + 1);
+                let widths = (0..cols).map(|_| length(&mut dice, 60) + 30.0).collect();
+                let lines = [Lines::All, Lines::Rows, Lines::None][dice.below(3)];
+                let table = Rc::new(Table { id: part as u32 + 70, widths, has_head: dice.below(2) == 0, lines });
+                for row in 0..rows {
+                    for col in 0..cols {
+                        for _ in 0..dice.below(2) + 1 {
+                            paras.push(some_para(&mut dice, &images, Some(Cell { table: table.clone(), row, col })));
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut para = some_para(&mut dice, &images, None);
+                if dice.below(3) == 0 && para.style.heading() == 0 {
+                    let (id, depth) = (dice.below(4), dice.below(9));
+                    para.list = Some(List { id: id as u32 + 40, marker: kinds[id][depth], depth: depth as u8 });
+                    para.shape.left = None;
+                    para.shape.first = None;
+                }
+                para.shape.starts_page = dice.below(8) == 0;
+                paras.push(para);
+            }
+        }
+    }
+    let mut setup = Setup::default();
+    if dice.below(2) == 0 {
+        setup.page = Page { width: 792.0, height: 612.0, left: 50.0, right: 60.5, top: 80.0, bottom: 90.0 };
+    }
+    if dice.below(2) == 0 {
+        setup.header = ["Left & <so>".to_string(), String::new(), "{page} of {pages}".to_string()];
+        setup.footer = [String::new(), "{title}: {page}".to_string(), String::new()];
+        setup.is_first_plain = dice.below(2) == 0;
+    }
+    Document::from(paras, setup)
+}
+
+#[test]
+fn what_is_written_reads_the_same() {
+    for seed in 0..500 {
+        let doc = some_document(seed);
+        let again = opened(write(&doc));
+        assert_eq!(again.lost, Vec::<&str>::new());
+        same(&again.doc, &doc, &format!("seed {seed}"));
+    }
+}
+
+#[test]
+fn the_samples_read_the_same() {
+    let fonts = type_::load();
+    for (doc, what) in [(sample::letter(), "letter"), (sample::report(&fonts), "report"), (sample::long(), "long")] {
+        let once = opened(write(&doc)).doc;
+        assert_eq!(once.paras.len(), doc.paras.len(), "{what}");
+        assert!((0..doc.setup.styles.len()).all(|i| is_same_look(&once.setup.styles[i..i + 1], &doc.setup.styles[i..i + 1])), "{what}");
+        // Lengths are whole numbers in a file, so the first time may round them and the second doesn't.
+        same(&opened(write(&once)).doc, &once, what);
+    }
+}
+
+/// A file with this body and these styles, as short as Word would still open it.
+fn file(body: &str, styles: &str, others: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = Builder::new();
+    let relations: String = others.iter().filter(|o| o.0.starts_with('@')).map(|o| o.1).collect();
+    zip.add("word/document.xml", format!("<?xml version=\"1.0\"?><w:document><w:body>{body}</w:body></w:document>").as_bytes());
+    zip.add("word/styles.xml", format!("<w:styles>{styles}</w:styles>").as_bytes());
+    zip.add("word/_rels/document.xml.rels", format!("<Relationships><Relationship Id=\"s\" Type=\"x/styles\" Target=\"styles.xml\"/>{relations}</Relationships>").as_bytes());
+    for (name, text) in others.iter().filter(|o| !o.0.starts_with('@')) {
+        zip.add(name, text.as_bytes());
+    }
+    zip.finish()
+}
+
+fn texts(doc: &Document) -> Vec<&str> {
+    doc.paras.iter().map(|p| p.text.as_str()).collect()
+}
+
+const STYLED: &str = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme=\"minorHAnsi\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault>\
+<w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"259\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>\
+<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\"><w:name w:val=\"Normal\"/></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"h1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"a\"/><w:pPr><w:spacing w:before=\"240\" w:after=\"0\"/></w:pPr><w:rPr><w:b/><w:color w:val=\"2F5496\"/><w:sz w:val=\"32\"/></w:rPr></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"note\"><w:name w:val=\"Side note\"/><w:basedOn w:val=\"h1\"/><w:rPr><w:i/><w:b w:val=\"0\"/></w:rPr></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"loop\"><w:name w:val=\"Loop\"/><w:basedOn w:val=\"pool\"/></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"pool\"><w:name w:val=\"Pool\"/><w:basedOn w:val=\"loop\"/></w:style>\
+<w:style w:type=\"character\" w:styleId=\"strong\"><w:name w:val=\"Strong\"/><w:rPr><w:b/></w:rPr></w:style>\
+<w:style w:type=\"table\" w:styleId=\"grid\"><w:name w:val=\"Table Grid\"/><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr>\
+<w:tblPr><w:tblBorders><w:left w:val=\"single\"/><w:insideV w:val=\"single\"/></w:tblBorders></w:tblPr></w:style>";
+
+#[test]
+fn styles_add_up() {
+    let body = "<w:p><w:r><w:t>plain</w:t></w:r><w:r><w:rPr><w:rStyle w:val=\"strong\"/></w:rPr><w:t>strong</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"h1\"/></w:pPr><w:r><w:t>head</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"note\"/><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>note</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"loop\"/></w:pPr><w:r><w:t>loop</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"none\"/></w:pPr><w:r><w:t>none</w:t></w:r></w:p>";
+    let doc = opened(file(body, STYLED, &[])).doc;
+    let (normal, head) = (doc.setup.style(StyleId::Body), doc.setup.style(StyleId::Heading1));
+    assert!(normal.font.as_str() == "Calibri" && normal.size == 22 && normal.after == 8.0 && (normal.line - 1.079).abs() < 0.001);
+    assert!(head.bold && head.size == 32 && head.color == Some(rgb(0x2f5496)) && head.before == 12.0 && head.after == 0.0);
+    assert_eq!(doc.paras[0].runs[1].format, Format { bold: Some(true), ..Format::default() });
+    assert_eq!((doc.paras[1].style, doc.paras[1].shape), (StyleId::Heading1, Shape::default()));
+    // What is based on a heading is one, with what differs.
+    assert_eq!((doc.paras[2].style, doc.paras[2].shape.align), (StyleId::Heading1, Some(Align::Center)));
+    assert_eq!(doc.paras[2].runs[0].format, Format { bold: Some(false), italic: Some(true), ..Format::default() });
+    assert!(doc.paras[3..].iter().all(|p| p.style == StyleId::Body && p.shape == Shape::default()));
+}
+
+#[test]
+fn breaks_fields_and_changes() {
+    let page = "<w:r><w:br w:type=\"page\"/></w:r>";
+    let body = format!(
+        "<w:p><w:r><w:t>one</w:t></w:r></w:p><w:p>{page}</w:p><w:p><w:r><w:t>two</w:t></w:r>{page}<w:r><w:t>three</w:t></w:r></w:p>\
+<w:p><w:ins><w:r><w:t xml:space=\"preserve\">new </w:t></w:r></w:ins><w:del><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r></w:p>\
+<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText>HYPERLINK \"https://a.org\"</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>link</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r><w:r><w:t>out</w:t></w:r></w:p>\
+<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>caps</w:t></w:r></w:p>\
+<w:p><w:hyperlink w:anchor=\"x\"><w:r><w:t>inner</w:t></w:r></w:hyperlink><w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>\
+<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\"/></w:pBdr></w:pPr></w:p>\
+<w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\"/><w:pgMar w:top=\"-1440\" w:left=\"99999\"/></w:sectPr>"
+    );
+    let all = opened(file(&body, STYLED, &[]));
+    let doc = &all.doc;
+    assert_eq!(texts(doc), vec!["one", "two", "three", "new ", "linkout", "CAPS", "inner", "\u{fffc}"]);
+    let pages: Vec<bool> = doc.paras.iter().map(|p| p.shape.starts_page).collect();
+    assert_eq!(pages, vec![false, true, true, false, false, false, true, false]);
+    let link = |i: usize, r: usize| doc.paras[i].runs[r].format.link.as_ref().map(|l| l.to_string());
+    assert_eq!((link(4, 0), link(4, 1), link(6, 0)), (Some("https://a.org".to_string()), None, Some("#x".to_string())));
+    assert!(doc.paras[7].is_rule());
+    assert_eq!(all.lost, vec!["changes that were marked", "hidden text", "footnotes"]);
+    let page = &doc.setup.page;
+    assert!(page.width == 792.0 && page.top == 72.0 && page.left <= 378.0 && page.inner_width() > 30.0);
+}
+
+#[test]
+fn lists_of_word() {
+    let numbering = "<w:numbering><w:abstractNum w:abstractNumId=\"4\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:numFmt w:val=\"bullet\"/></w:lvl></w:abstractNum>\
+<w:num w:numId=\"7\"><w:abstractNumId w:val=\"4\"/></w:num><w:num w:numId=\"8\"><w:abstractNumId w:val=\"4\"/></w:num>\
+<w:num w:numId=\"9\"><w:abstractNumId w:val=\"4\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride></w:num></w:numbering>";
+    let item = |number: u32, level: u32| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{number}\"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>");
+    let body = format!("{}{}{}{}{}{}", item(7, 0), item(7, 1), item(8, 0), item(9, 0), item(0, 0), item(77, 0));
+    let relation = "<Relationship Id=\"n\" Type=\"x/numbering\" Target=\"/word/numbering.xml\"/>";
+    let doc = opened(file(&body, STYLED, &[("word/numbering.xml", numbering), ("@", relation)])).doc;
+    let lists: Vec<Option<List>> = doc.paras.iter().map(|p| p.list).collect();
+    let list = |id: u32, marker: Marker, depth: u8| Some(List { id, marker, depth });
+    // The second counts on from the first, and the third starts over.
+    assert_eq!(lists, vec![list(1, Marker::Number, 0), list(1, Marker::Bullet, 1), list(1, Marker::Number, 0), list(3, Marker::Number, 0), None, None]);
+}
+
+#[test]
+fn tables_of_word() {
+    let cell = |inner: &str, says: &str| format!("<w:tc><w:tcPr>{says}</w:tcPr>{inner}</w:tc>");
+    let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let inner = format!("<w:tbl><w:tr>{}</w:tr></w:tbl><w:p/>", cell(&p("deep"), ""));
+    let body = format!(
+        "<w:tbl><w:tblPr><w:tblStyle w:val=\"grid\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"9000\"/><w:gridCol w:w=\"9000\"/><w:gridCol/></w:tblGrid>\
+<w:tr>{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl><w:tbl><w:tr>{}</w:tr></w:tbl><w:tbl/><w:tbl><w:tr/></w:tbl>",
+        cell(&p("wide"), "<w:gridSpan w:val=\"2\"/>"), cell(&p("c"), ""), cell("", ""), cell(&inner, "<w:vMerge/>"), cell(&format!("{}{}", p("e"), p("f")), ""),
+        cell(&p("second"), "")
+    );
+    let all = opened(file(&body, STYLED, &[]));
+    let doc = &all.doc;
+    assert_eq!(texts(doc), vec!["wide", "", "c", "", "deep", "e", "f", "", "second", ""]);
+    let places: Vec<Option<(usize, usize)>> = doc.paras.iter().map(|p| p.cell.as_ref().map(|c| (c.row, c.col))).collect();
+    assert_eq!(places[..8], [Some((0, 0)), Some((0, 1)), Some((0, 2)), Some((1, 0)), Some((1, 1)), Some((1, 2)), Some((1, 2)), None]);
+    let table = &doc.paras[0].cell.as_ref().unwrap().table;
+    assert!(table.lines == Lines::All && !table.has_head && table.widths.iter().sum::<f32>() <= doc.setup.page.inner_width() + 0.1);
+    // The style of the table takes the room between lines away that the whole file asks for.
+    assert_eq!(doc.paras[0].shape, Shape { line: Some(1.0), ..Shape::default() });
+}
+
+/// A file with some bytes that aren't what they were. Whatever comes of it, nothing may break.
+#[test]
+fn damaged_files_are_errors() {
+    let mut dice = Dice::new(77);
+    let whole = write(&some_document(12));
+    for i in 0..1200 {
+        let mut bytes = whole.clone();
+        if i % 3 == 0 {
+            bytes.truncate(dice.below(bytes.len()));
+        }
+        for _ in 0..dice.below(6) + 1 {
+            if !bytes.is_empty() {
+                let at = dice.below(bytes.len());
+                bytes[at] = dice.below(256) as u8;
+            }
+        }
+        if let Ok(opened) = read(bytes) {
+            opened.doc.check();
+        }
+    }
+    assert!(read(Vec::new()).is_err() && read(b"PK\x03\x04".to_vec()).is_err() && read(vec![0xd0, 0xcf, 0x11, 0xe0, 1]).is_err());
+}
+
+/// The archive is whole, but what is in it says strange things.
+#[test]
+fn strange_files_are_read_or_refused() {
+    let mut dice = Dice::new(3);
+    let odd = ["-1", "0", "99999999999", "1e30", "NaN", "", "auto", "\"/>", "<w:p>", "</w:p>", "65535", "2", "single", "bullet", "w:tbl", "w:tc", "w:r"];
+    for seed in 0..500 {
+        let archive = Archive::read(write(&some_document(seed + 100))).unwrap();
+        let mut zip = Builder::new();
+        for name in archive.names() {
+            let mut bytes = archive.get(name, 1 << 24).unwrap();
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                let mut text = String::from_utf8(bytes).unwrap();
+                for _ in 0..dice.below(4) {
+                    // Something else instead of a value, a name or a piece of the text.
+                    let starts: Vec<usize> = text.char_indices().filter(|(_, c)| *c == '"' || *c == '<').map(|(i, _)| i + 1).collect();
+                    let from = starts[dice.below(starts.len())];
+                    let to = text[from..].find(['"', '>', ' ', '/']).map_or(text.len(), |e| from + e);
+                    text.replace_range(from..to, odd[dice.below(odd.len())]);
+                }
+                bytes = text.into_bytes();
+            }
+            zip.add(name, &bytes);
+        }
+        if let Ok(opened) = read(zip.finish()) {
+            opened.doc.check();
+            let layout = super::layout::Layout::new(&type_::load_once(), &opened.doc);
+            assert!(!layout.sheets.is_empty());
+            opened_again(&opened.doc);
+        }
+    }
+}
+
+/// What was read can be written.
+fn opened_again(doc: &Document) {
+    opened(write(doc));
+}
+
+#[test]
+fn many_of_one_thing_take_no_longer_than_they_should() {
+    let start = std::time::Instant::now();
+    let runs = "<w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>b</w:t></w:r>".repeat(20_000);
+    assert_eq!(opened(file(&format!("<w:p>{runs}</w:p>"), STYLED, &[])).doc.paras[0].runs.len(), 40_000);
+    let cells = "<w:tc><w:p/></w:tc>".repeat(500);
+    opened(file(&format!("<w:tbl>{}</w:tbl>", format!("<w:tr>{cells}</w:tr>").repeat(40)), STYLED, &[]));
+    let deep = format!("{}{}", "<w:tbl><w:tr><w:tc>".repeat(60), "</w:tc></w:tr></w:tbl>".repeat(60));
+    opened(file(&deep, STYLED, &[]));
+    assert!(read(file(&"<w:sdt><w:sdtContent>".repeat(200), STYLED, &[])).is_err());
+    assert!(start.elapsed().as_secs_f32() < 20.0, "{:?}", start.elapsed());
+}

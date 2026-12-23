@@ -1,37 +1,233 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::Document;
+use super::doc::{Document, Format, Image, OBJECT, Object, Para, Setup, name};
+use super::edit::Fragment;
+use super::layout::{count_items, marker_text};
+use super::{docx_read, docx_write, markdown};
+use brille::{Color, Picture};
+use brille_paint::png;
+use std::fs;
+use std::rc::Rc;
 
 /// More than any document, so that a wrong file can't fill the memory.
 const MOST_BYTES: u64 = 256 << 20;
 
+/// The ending of a file's name in small letters, with no dot.
 pub fn ending(path: &str) -> String {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    file.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase())
+    file_name(path).rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase())
 }
 
 pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The folder of a file, with the slash at its end, or nothing for the current one.
+fn folder(path: &str) -> &str {
+    path.rfind('/').map_or("", |at| &path[..at + 1])
+}
+
 pub fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
-    if size.is_dir() {
+    let fail = |e: std::io::Error| format!("Can't open {}: {e}", file_name(path));
+    let found = fs::metadata(path).map_err(fail)?;
+    if found.is_dir() {
         return Err(format!("{} is a folder", file_name(path)));
     }
-    if size.len() > MOST_BYTES {
+    if found.len() > MOST_BYTES {
         return Err(format!("{} is too large to open", file_name(path)));
     }
-    std::fs::read(path).map_err(|e| format!("Can't open {}: {e}", file_name(path)))
+    fs::read(path).map_err(fail)
 }
 
-pub fn open(path: &str) -> Result<Document, String> {
-    let _ = path;
-    Err("not yet".to_string())
+/// Reads a PNG file as a picture.
+pub fn read_picture(path: &str) -> Result<Image, String> {
+    let bytes = read_bytes(path)?;
+    match png::decode(&bytes, Color::WHITE).map(Picture::new) {
+        Some(picture) => Ok(Image { picture: Some(picture), bytes, ending: "png".to_string() }),
+        None => Err(format!("{} isn't a PNG that Folio can read", file_name(path))),
+    }
 }
 
-/// Writes the whole file beside the old one first, so that nothing is lost if that fails.
+/// Opens a document, and says what in it can't be shown.
+pub fn open(path: &str) -> Result<(Document, Vec<&'static str>), String> {
+    let bytes = read_bytes(path)?;
+    let is_word = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]);
+    match ending(path).as_str() {
+        "md" | "markdown" if !is_word => {
+            let load = |to: &str| picture_beside(path, to);
+            Ok((markdown::read(&decode(&bytes), &load), Vec::new()))
+        }
+        "docx" | "docm" | "dotx" => {
+            let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
+            Ok((opened.doc, opened.lost))
+        }
+        _ if is_word => {
+            let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
+            Ok((opened.doc, opened.lost))
+        }
+        // A file with many zeros is no text in any encoding that is known here.
+        _ if bytes.iter().take(4000).filter(|b| **b == 0).count() > 0 && !has_wide_mark(&bytes) => {
+            Err(format!("{} isn't a file that Folio can read", file_name(path)))
+        }
+        _ => Ok((read_text(&decode(&bytes)), Vec::new())),
+    }
+}
+
+/// The picture that a Markdown file names, if it is a file that isn't above the document's own folder.
+fn picture_beside(path: &str, to: &str) -> Option<Object> {
+    let to = to.replace("%20", " ").replace("%28", "(").replace("%29", ")");
+    if to.contains("://") || to.starts_with('/') || to.split('/').any(|p| p == "..") || !to.to_lowercase().ends_with(".png") {
+        return None;
+    }
+    let image = read_picture(&format!("{}{to}", folder(path))).ok()?;
+    let (width, height) = image.picture.as_ref().map(|p| p.size())?;
+    let (width, height) = (width as f32 * 0.75, height as f32 * 0.75);
+    let fits = (Setup::default().page.inner_width() / width).min(1.0);
+    Some(Object::Picture { image: Rc::new(image), width: width * fits, height: height * fits, about: name("") })
+}
+
+fn has_wide_mark(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
+}
+
+/// Text in UTF-8 or UTF-16, or else in the old encoding of Western Europe.
+fn decode(bytes: &[u8]) -> String {
+    if has_wide_mark(bytes) {
+        let is_little = bytes[0] == 0xff;
+        let units: Vec<u16> = bytes[2..].chunks(2).filter(|p| p.len() == 2)
+            .map(|p| if is_little { p[0] as u16 | (p[1] as u16) << 8 } else { p[1] as u16 | (p[0] as u16) << 8 })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|b| old_letter(*b)).collect(),
+    }
+}
+
+/// A letter of Windows-1252, which is Latin-1 with quotes and dashes where that has nothing to see.
+fn old_letter(byte: u8) -> char {
+    const OWN: [char; 32] = [
+        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š',
+        '›', 'œ', ' ', 'ž', 'Ÿ',
+    ];
+    if (0x80..0xa0).contains(&byte) { OWN[(byte - 0x80) as usize] } else { byte as char }
+}
+
+/// Each line is a paragraph, and a form feed starts a page.
+pub fn read_text(text: &str) -> Document {
+    let mut paras = Vec::new();
+    for line in text.lines() {
+        let starts_page = line.starts_with('\u{c}');
+        let clean: String = line.chars().filter(|c| (!c.is_control() || *c == '\t') && *c != OBJECT).collect();
+        let mut para = Para::body(&clean);
+        para.shape.starts_page = starts_page;
+        paras.push(para);
+    }
+    Document::from(paras, Setup::default())
+}
+
+/// The text by itself, with the markers of lists.
+pub fn write_text(doc: &Document) -> String {
+    let numbers = count_items(doc.paras.iter().map(|p| p.list));
+    let paras = doc.paras.iter().zip(numbers).map(|(para, number)| {
+        let mut para = (**para).clone();
+        if let Some(list) = para.list {
+            let front = format!("{}{} ", "   ".repeat(list.depth as usize), marker_text(list, number));
+            para.insert(0, &front, Format::default());
+        }
+        para
+    });
+    let mut text = Fragment { paras: paras.collect() }.text();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// Saves a document. A new file is written beside the old one and then takes its place, so that nothing is lost if
+/// that fails halfway.
 pub fn save(path: &str, doc: &Document) -> Result<(), String> {
-    let _ = (path, doc);
-    Err("not yet".to_string())
+    match ending(path).as_str() {
+        "md" | "markdown" => {
+            let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
+            let (text, pictures) = markdown::write(doc, &format!("{stem}-pictures"));
+            if !pictures.is_empty() {
+                let into = format!("{}{stem}-pictures", folder(path));
+                fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {stem}-pictures: {e}"))?;
+            }
+            for picture in pictures {
+                write(&format!("{}{}", folder(path), picture.path), &picture.bytes.bytes)?;
+            }
+            write(path, text.as_bytes())
+        }
+        "txt" => write(path, write_text(doc).as_bytes()),
+        _ => write(path, &docx_write::write(doc)),
+    }
+}
+
+fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Can't save {}: {e}", file_name(path));
+    // A link stays one, and what it points to is replaced.
+    let whole = fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path.to_string());
+    let beside = format!("{}.{}.part", folder(&whole), file_name(&whole));
+    if let Err(e) = fs::write(&beside, bytes) {
+        let _ = fs::remove_file(&beside);
+        return Err(fail(e));
+    }
+    if let Ok(old) = fs::metadata(&whole) {
+        let _ = fs::set_permissions(&beside, old.permissions());
+    }
+    fs::rename(&beside, &whole).map_err(|e| {
+        let _ = fs::remove_file(&beside);
+        fail(e)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_in_any_encoding() {
+        assert_eq!(decode("\u{feff}über “uns”".as_bytes()), "über “uns”");
+        assert_eq!(decode(b"\x93caf\xe9\x94"), "“café”");
+        assert_eq!(decode(b"\xff\xfeh\x00i\x00"), "hi");
+        assert_eq!(decode(b"\xfe\xff\x00h\x00i\x00"), "hi");
+    }
+
+    #[test]
+    fn text_is_lines() {
+        let doc = read_text("one\r\n\n\u{c}two\tthree\n");
+        doc.check();
+        let texts: Vec<&str> = doc.paras.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, vec!["one", "", "two\tthree"]);
+        assert!(doc.paras[2].shape.starts_page);
+        assert_eq!(write_text(&doc), "one\n\ntwo\tthree\n");
+        let list = markdown::read("1. a\n   - b\n2. c\n", &|_| None);
+        assert_eq!(write_text(&list), "1. a\n   ◦ b\n2. c\n");
+    }
+
+    #[test]
+    fn saves_and_opens() {
+        let at = std::env::temp_dir().join(format!("folio-test-{}", std::process::id()));
+        fs::create_dir_all(&at).unwrap();
+        let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
+        let doc = markdown::read("# Head\n\nText **bold**\n", &|_| None);
+        for file in ["a.docx", "a.md", "a.txt"] {
+            // Twice, so that the second takes the place of the first.
+            save(&path(file), &doc).unwrap();
+            save(&path(file), &doc).unwrap();
+            let (again, lost) = open(&path(file)).unwrap();
+            assert!(lost.is_empty() && again.paras[again.paras.len() - 1].text == "Text bold", "{file}");
+        }
+        // The kind is known by what is in a file, too.
+        fs::copy(path("a.docx"), path("b")).unwrap();
+        assert_eq!(open(&path("b")).unwrap().0.paras[0].text, "Head");
+        fs::write(path("c.txt"), [1u8, 0, 0, 7]).unwrap();
+        assert!(open(&path("c.txt")).is_err() && open(&path("none.docx")).is_err() && open(&path("")).is_err());
+        assert!(save(&path("no/such/folder.docx"), &doc).is_err());
+        assert_eq!(fs::read_dir(&at).unwrap().count(), 5);
+        fs::remove_dir_all(&at).unwrap();
+    }
 }

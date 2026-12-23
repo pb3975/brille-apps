@@ -5,7 +5,7 @@
 //! lays out only the paragraphs that it made. Pages are filled anew each time, which only adds up heights.
 
 use super::doc::{
-    Align, Document, Frame, LINE_BREAK, Level, Marker, OBJECT, Object, Para, Setup, StyleId, DEEPEST_LIST,
+    Align, Document, Frame, LINE_BREAK, Level, List, Marker, OBJECT, Object, Para, Setup, StyleId, DEEPEST_LIST,
 };
 use super::type_;
 use brille::{Color, Font, Fonts, rgb};
@@ -505,38 +505,8 @@ impl Layout {
         self.laid.splice(start..end, middle);
         self.words = self.laid.iter().map(|l| l.words).sum();
         self.chars = self.laid.iter().map(|l| l.chars).sum();
-        self.count_lists();
+        self.numbers = count_items(self.laid.iter().map(|l| l.para.list));
         self.fill_pages();
-    }
-
-    /// Gives each item of a numbered list its number. A list counts on past other paragraphs, and each level starts
-    /// over below a new item of the level above.
-    fn count_lists(&mut self) {
-        self.numbers.clear();
-        let mut lists: Vec<(u32, [u32; DEEPEST_LIST as usize + 1])> = Vec::new();
-        for laid in &self.laid {
-            let Some(list) = laid.para.list else {
-                self.numbers.push(0);
-                continue;
-            };
-            let found = lists.iter().rposition(|l| l.0 == list.id);
-            let i = found.unwrap_or_else(|| {
-                lists.push((list.id, [0; DEEPEST_LIST as usize + 1]));
-                lists.len() - 1
-            });
-            let depth = list.depth.min(DEEPEST_LIST) as usize;
-            let counts = &mut lists[i].1;
-            for deeper in depth + 1..DEEPEST_LIST as usize + 1 {
-                counts[deeper] = 0;
-            }
-            if list.marker == Marker::Number {
-                counts[depth] += 1;
-                self.numbers.push(counts[depth]);
-            } else {
-                counts[depth] = 0;
-                self.numbers.push(0);
-            }
-        }
     }
 
     // ---- Pages
@@ -703,15 +673,40 @@ impl Layout {
     pub fn sheet_of(&self, para: usize) -> usize {
         self.homes.get(para).map_or(0, |h| h.0)
     }
+}
 
-    /// What is in front of an item of a list.
-    pub fn marker(&self, para: usize) -> Option<String> {
-        let list = self.laid[para].para.list?;
-        let depth = list.depth as usize;
-        Some(match list.marker {
-            Marker::Bullet => ["•", "◦", "▪"][depth % 3].to_string(),
-            Marker::Number => format!("{}.", count_as(depth, self.numbers[para])),
-        })
+/// Gives each item of a numbered list its number, and 0 to all else. A list counts on past other paragraphs, and each
+/// level starts over below a new item of the level above.
+pub fn count_items<I: Iterator<Item = Option<List>>>(paras: I) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    let mut lists: Vec<(u32, [u32; DEEPEST_LIST as usize + 1])> = Vec::new();
+    for list in paras {
+        let Some(list) = list else {
+            numbers.push(0);
+            continue;
+        };
+        let found = lists.iter().rposition(|l| l.0 == list.id);
+        let i = found.unwrap_or_else(|| {
+            lists.push((list.id, [0; DEEPEST_LIST as usize + 1]));
+            lists.len() - 1
+        });
+        let depth = list.depth.min(DEEPEST_LIST) as usize;
+        let counts = &mut lists[i].1;
+        for deeper in depth + 1..DEEPEST_LIST as usize + 1 {
+            counts[deeper] = 0;
+        }
+        counts[depth] = if list.marker == Marker::Number { counts[depth] + 1 } else { 0 };
+        numbers.push(counts[depth]);
+    }
+    numbers
+}
+
+/// What is in front of an item of a list, as text.
+pub fn marker_text(list: List, number: u32) -> String {
+    let depth = list.depth as usize;
+    match list.marker {
+        Marker::Bullet => ["•", "◦", "▪"][depth % 3].to_string(),
+        Marker::Number => format!("{}.", count_as(depth, number)),
     }
 }
 
@@ -1290,7 +1285,7 @@ mod tests {
         ];
         let doc = Document::from(paras, Setup::default());
         let layout = Layout::new(&fonts, &doc);
-        let markers: Vec<String> = (0..10).map(|i| layout.marker(i).unwrap_or_default()).collect();
+        let markers: Vec<String> = (0..10).map(|i| layout.laid[i].para.list.map_or(String::new(), |l| marker_text(l, layout.numbers[i]))).collect();
         assert_eq!(markers, vec!["1.", "2.", "a.", "b.", "", "3.", "a.", "1.", "•", "i."]);
         assert_eq!((count_as(1, 28), count_as(2, 1994)), ("ab".to_string(), "mcmxciv".to_string()));
     }

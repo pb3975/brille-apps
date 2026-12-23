@@ -33,6 +33,15 @@ pub fn load() -> Rc<Fonts> {
     Rc::new(fonts)
 }
 
+/// The same ones again and again, for tests that need them often.
+#[cfg(test)]
+pub fn load_once() -> Rc<Fonts> {
+    thread_local! {
+        static LOADED: Rc<Fonts> = load();
+    }
+    LOADED.with(|f| f.clone())
+}
+
 pub fn face(family: Family, bold: bool, italic: bool) -> u8 {
     let first = match family {
         Family::Sans => 0,
