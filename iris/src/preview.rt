@@ -166,6 +166,7 @@ fn readout(s: &State, cx: &Cx) -> El<State> {
     line.child(
         text(&format!("{:.3}  {:.3}  {:.3}", c[0], c[1], c[2])).font(type_::MONO_SMALL).color(t.muted).grow(1.0).text_align(Align::Start),
     )
+    .child(text(&super::file::hex(super::hues::solid(byte(c[0]), byte(c[1]), byte(c[2])))).font(type_::MONO_SMALL).color(t.faint))
 }
 
 impl State {

@@ -34,6 +34,8 @@ mod start;
 mod state;
 #[cfg(test)]
 mod tests_picture;
+#[cfg(test)]
+mod tests_window;
 mod tidy;
 mod view;
 mod work;
@@ -45,12 +47,15 @@ fn main() -> u8 {
     let app = App::new("Iris", (1440.0, 900.0), State::new(), view::view)
         .min_size(780.0, 540.0)
         .on_frame(|s: &mut State, dt: f32| s.tick(dt))
-        .on_close(|s: &mut State, _: &mut Tx| {
-            let is_free = !s.is_unsaved();
-            if !is_free {
-                s.dialog = Some(Dialog::Unsaved(Next::Close));
-            }
-            is_free
-        });
+        .on_close(may_close);
     scenes::all(app).run()
+}
+
+/// Whether the window may close now, without asking about unsaved work.
+fn may_close(s: &mut State, _: &mut Tx) -> bool {
+    let is_free = !s.is_unsaved();
+    if !is_free {
+        s.dialog = Some(Dialog::Unsaved(Next::Close));
+    }
+    is_free
 }

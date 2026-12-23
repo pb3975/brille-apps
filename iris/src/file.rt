@@ -138,6 +138,7 @@ pub fn write(graph: &Graph, shown: u32) -> String {
 fn read_number(text: &str) -> Result<f32, String> {
     match text.parse::<f32>() {
         Ok(n) if n.is_finite() && n.abs() <= FAR => Ok(n),
+        Ok(n) if n.is_nan() => Err(format!("{text} isn't a number")),
         Ok(_) => Err(format!("{text} is too large")),
         Err(_) => Err(format!("{} isn't a number", short(text))),
     }

@@ -1,0 +1,449 @@
+//! Tests that use the whole window as a person does.
+
+use super::graph::{End, Tap};
+use super::nodes::Kind;
+use super::place;
+use super::scenes;
+use super::state::{Action, Dialog, Held, State};
+use super::view::view;
+use brille::{Button, Env, Key, KeyPress, Mods, Point, Runtime};
+
+const NOISE: u32 = 2;
+const RAMP: u32 = 3;
+const BLEND: u32 = 4;
+const TIME: u32 = 5;
+const OUTPUT: u32 = 1;
+
+fn open(set_up: fn(&mut State)) -> Runtime<State> {
+    let mut r = Runtime::new(State::new(), view, (1200.0, 760.0), Env { is_dark: true, scale: 1.0 });
+    set_up(&mut r.state);
+    r.on_frame(|s: &mut State, dt: f32| s.tick(dt));
+    r.touch();
+    run(&mut r, 0.4);
+    r
+}
+
+fn run(r: &mut Runtime<State>, seconds: f32) {
+    for _ in 0..(seconds * 60.0).ceil() as usize {
+        r.frame(1.0 / 60.0);
+    }
+}
+
+fn few() -> Runtime<State> {
+    open(scenes::few)
+}
+
+/// Where a place of the sheet is in the window.
+fn seen(r: &mut Runtime<State>, on: Point) -> (f32, f32) {
+    let at = r.state.camera.to_window(on);
+    let corner = r.rect("sheet").unwrap();
+    (corner.x + at.x, corner.y + at.y)
+}
+
+fn input(r: &mut Runtime<State>, node: u32, slot: usize) -> (f32, f32) {
+    let on = place::input(r.state.graph.get(node).unwrap(), slot, place::shape_of(&r.state.graph));
+    seen(r, on)
+}
+
+fn output(r: &mut Runtime<State>, node: u32) -> (f32, f32) {
+    let on = place::output(r.state.graph.get(node).unwrap(), 0, place::shape_of(&r.state.graph));
+    seen(r, on)
+}
+
+/// The header of a node, to take hold of.
+fn head(r: &mut Runtime<State>, node: u32) -> (f32, f32) {
+    let node = r.state.graph.get(node).unwrap();
+    let on = Point { x: node.x + 40.0, y: node.y + 12.0 };
+    seen(r, on)
+}
+
+fn press(r: &mut Runtime<State>, at: (f32, f32)) {
+    r.pointer_down(at.0, at.1);
+    r.pointer_up(at.0, at.1);
+    run(r, 0.05);
+}
+
+/// Goes from one place to another with the button down, and leaves it down.
+fn lead(r: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)) {
+    r.pointer_down(from.0, from.1);
+    for i in 1..9 {
+        let part = i as f32 / 8.0;
+        r.pointer_move(from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+        r.frame(1.0 / 60.0);
+    }
+}
+
+fn drag(r: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)) {
+    lead(r, from, to);
+    r.pointer_up(to.0, to.1);
+    run(r, 0.6);
+}
+
+fn key(r: &mut Runtime<State>, key: Key, mods: Mods) {
+    r.key(KeyPress { key, mods });
+    r.key_up(key);
+    run(r, 0.05);
+}
+
+fn wire(r: &Runtime<State>, node: u32, slot: usize) -> Option<Tap> {
+    r.state.graph.wire(End { node, slot })
+}
+
+fn tap(node: u32) -> Option<Tap> {
+    Some(Tap { node, out: 0 })
+}
+
+fn count(r: &Runtime<State>) -> usize {
+    r.state.graph.nodes.len()
+}
+
+#[test]
+fn a_wire_goes_from_socket_to_socket() {
+    let mut r = few();
+    let (from, to) = (output(&mut r, RAMP), input(&mut r, BLEND, 1));
+    // It is drawn to the socket from a little way off.
+    lead(&mut r, from, (to.0 - 14.0, to.1 + 4.0));
+    let Some(Action::Wire(own)) = &r.state.action else {
+        panic!("no wire is led");
+    };
+    assert!(own.held == Held::From(Tap { node: RAMP, out: 0 }) && own.target.is_some() && own.refusal.is_none());
+    assert_eq!(wire(&r, BLEND, 1), None);
+    r.pointer_up(to.0 - 14.0, to.1 + 4.0);
+    assert_eq!(wire(&r, BLEND, 1), tap(RAMP));
+
+    // The other way round, from an input back to an output.
+    let (from, to) = (input(&mut r, BLEND, 2), output(&mut r, NOISE));
+    drag(&mut r, from, to);
+    assert_eq!(wire(&r, BLEND, 2), tap(NOISE));
+    // A new wire takes the place of the one that was there.
+    let (from, to) = (output(&mut r, NOISE), input(&mut r, BLEND, 1));
+    drag(&mut r, from, to);
+    assert_eq!(wire(&r, BLEND, 1), tap(NOISE));
+
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!((wire(&r, BLEND, 1), wire(&r, BLEND, 2)), (tap(RAMP), tap(NOISE)));
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!((wire(&r, BLEND, 1), wire(&r, BLEND, 2)), (tap(RAMP), None));
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!(wire(&r, BLEND, 1), None);
+    key(&mut r, Key::Char('y'), Mods::CTRL);
+    assert_eq!(wire(&r, BLEND, 1), tap(RAMP));
+}
+
+/// A place where there is nothing at all.
+fn nowhere(r: &mut Runtime<State>) -> (f32, f32) {
+    seen(r, Point { x: 340.0, y: 620.0 })
+}
+
+#[test]
+fn what_does_not_fit_is_refused() {
+    let mut r = few();
+    // A number isn't a picture.
+    let (from, to) = (output(&mut r, TIME), input(&mut r, BLEND, 0));
+    lead(&mut r, from, (to.0 - 2.0, to.1));
+    assert!(matches!(&r.state.action, Some(Action::Wire(w)) if w.refusal.is_some() && w.target.is_none()));
+    assert!(r.find_text("A number and a picture don't fit each other").is_some());
+    r.pointer_up(to.0 - 2.0, to.1);
+    run(&mut r, 0.2);
+    assert_eq!(wire(&r, BLEND, 0), None);
+    assert!(r.state.palette.is_none());
+
+    // Nor may a node come to itself by any way.
+    let (from, to) = (output(&mut r, RAMP), input(&mut r, BLEND, 0));
+    drag(&mut r, from, to);
+    let (from, to) = (output(&mut r, BLEND), input(&mut r, RAMP, 0));
+    drag(&mut r, from, to);
+    assert_eq!(wire(&r, RAMP, 0), tap(NOISE));
+    assert_eq!(r.state.graph.order().len(), count(&r));
+}
+
+#[test]
+fn a_wire_comes_off_and_goes_elsewhere() {
+    let mut r = few();
+    let (end, away) = (input(&mut r, OUTPUT, 0), nowhere(&mut r));
+    drag(&mut r, end, away);
+    assert_eq!(wire(&r, OUTPUT, 0), None);
+    // It was only taken off, so nothing asks for a new node.
+    assert!(r.state.palette.is_none());
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!(wire(&r, OUTPUT, 0), tap(RAMP));
+
+    let (end, other) = (input(&mut r, OUTPUT, 0), input(&mut r, BLEND, 0));
+    drag(&mut r, end, other);
+    assert_eq!((wire(&r, OUTPUT, 0), wire(&r, BLEND, 0)), (None, tap(RAMP)));
+
+    // Escape on the way leaves all as it was.
+    let (end, away) = (input(&mut r, BLEND, 0), nowhere(&mut r));
+    lead(&mut r, end, away);
+    assert_eq!(wire(&r, BLEND, 0), None);
+    key(&mut r, Key::Escape, Mods::NONE);
+    r.pointer_up(away.0, away.1);
+    assert_eq!(wire(&r, BLEND, 0), tap(RAMP));
+}
+
+#[test]
+fn a_wire_dropped_on_nothing_asks_for_a_node() {
+    let mut r = few();
+    let (from, to) = (output(&mut r, NOISE), nowhere(&mut r));
+    drag(&mut r, from, to);
+    assert!(r.state.palette.is_some());
+    r.type_text("blu");
+    key(&mut r, Key::Enter, Mods::NONE);
+    assert_eq!(count(&r), 6);
+    let node = r.state.only().unwrap();
+    assert_eq!(node.kind, Kind::Blur);
+    assert_eq!(node.wires[0], tap(NOISE));
+}
+
+#[test]
+fn a_node_goes_into_the_wire_that_it_is_dropped_on() {
+    let mut r = few();
+    key(&mut r, Key::Char('d'), Mods::CTRL);
+    let away = nowhere(&mut r);
+    r.pointer_move(away.0, away.1);
+    key(&mut r, Key::Char(' '), Mods::NONE);
+    r.type_text("invert");
+    key(&mut r, Key::Enter, Mods::NONE);
+    run(&mut r, 0.6);
+    let id = r.state.only().unwrap().id;
+    let before = r.state.graph.clone();
+
+    let from = head(&mut r, id);
+    let (a, b) = (output(&mut r, RAMP), input(&mut r, OUTPUT, 0));
+    let to = ((a.0 + b.0) / 2.0 - 30.0, a.1 - 120.0);
+    lead(&mut r, from, to);
+    assert!(matches!(&r.state.action, Some(Action::Move { wire: Some(End { node: OUTPUT, slot: 0 }), .. })));
+    r.pointer_up(to.0, to.1);
+    run(&mut r, 0.6);
+    assert_eq!((wire(&r, id, 0), wire(&r, OUTPUT, 0)), (tap(RAMP), tap(id)));
+    // There is room for it on both sides.
+    let x = |r: &Runtime<State>, id: u32| r.state.graph.get(id).unwrap().x;
+    assert!(x(&r, id) >= x(&r, RAMP) + place::WIDE + 40.0 && x(&r, OUTPUT) >= x(&r, id) + place::WIDE + 40.0);
+
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert!(r.state.graph == before);
+}
+
+#[test]
+fn nodes_are_copied_with_the_wires_among_them() {
+    let mut r = few();
+    // A box around the noise and the ramp.
+    r.set_mods(Mods::SHIFT);
+    let (from, to) = (seen(&mut r, Point { x: 20.0, y: 20.0 }), seen(&mut r, Point { x: 400.0, y: 200.0 }));
+    drag(&mut r, from, to);
+    r.set_mods(Mods::NONE);
+    let mut ids = r.state.selected.clone();
+    ids.sort();
+    assert_eq!(ids, [NOISE, RAMP]);
+
+    key(&mut r, Key::Char('c'), Mods::CTRL);
+    let text = r.take_copied().unwrap();
+    let away = nowhere(&mut r);
+    r.pointer_move(away.0, away.1);
+    r.paste(&text);
+    run(&mut r, 0.6);
+    assert_eq!(count(&r), 7);
+    let added = r.state.selected.clone();
+    assert!(added.len() == 2 && !added.contains(&NOISE) && !added.contains(&RAMP));
+    let ramp = added.iter().find(|id| r.state.graph.get(**id).unwrap().kind == Kind::Ramp).unwrap();
+    let noise = added.iter().find(|id| *id != ramp).unwrap();
+    assert_eq!(wire(&r, *ramp, 0), tap(*noise));
+    // They lie around the pointer.
+    let room = place::around(&r.state.graph, &added).unwrap().center();
+    assert!((room.x - 340.0).abs() < 2.0 && (room.y - 620.0).abs() < 2.0, "{room:?}");
+
+    // What isn't nodes changes nothing.
+    for text in ["", "hello", "node 1 nose 0 0", "node 9 blur 1 1\n image < 9.image"] {
+        r.paste(text);
+        run(&mut r, 0.05);
+        assert_eq!(count(&r), 7, "{text}");
+    }
+
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert_eq!(count(&r), 5);
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!(count(&r), 5);
+    key(&mut r, Key::Char('y'), Mods::CTRL);
+    assert_eq!(count(&r), 7);
+}
+
+#[test]
+fn many_nodes_move_together() {
+    let mut r = few();
+    let at = head(&mut r, NOISE);
+    press(&mut r, at);
+    r.set_mods(Mods::SHIFT);
+    let other = head(&mut r, TIME);
+    press(&mut r, other);
+    r.set_mods(Mods::NONE);
+    assert_eq!(r.state.selected.len(), 2);
+    let place = |r: &Runtime<State>, id: u32| r.state.graph.get(id).map(|n| (n.x, n.y)).unwrap();
+    let (a, b, still) = (place(&r, NOISE), place(&r, TIME), place(&r, RAMP));
+    r.set_mods(Mods { alt: true, ..Mods::NONE });
+    drag(&mut r, at, (at.0 + 33.0, at.1 + 21.0));
+    r.set_mods(Mods::NONE);
+    assert_eq!((place(&r, NOISE), place(&r, TIME)), ((a.0 + 33.0, a.1 + 21.0), (b.0 + 33.0, b.1 + 21.0)));
+    assert_eq!(place(&r, RAMP), still);
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!((place(&r, NOISE), place(&r, TIME)), (a, b));
+}
+
+#[test]
+fn deleting_a_node_joins_what_was_around_it() {
+    let mut r = few();
+    let at = head(&mut r, RAMP);
+    press(&mut r, at);
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert_eq!((count(&r), wire(&r, OUTPUT, 0)), (4, tap(NOISE)));
+    // The output stays.
+    key(&mut r, Key::Char('a'), Mods::CTRL);
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert_eq!(count(&r), 1);
+}
+
+#[test]
+fn a_slider_is_one_step_back() {
+    let mut r = few();
+    let at = head(&mut r, NOISE);
+    press(&mut r, at);
+    let value = |r: &Runtime<State>| r.state.graph.get(NOISE).unwrap().value("scale").number();
+    let before = value(&r);
+    let track = r.rect("set/scale").unwrap();
+    let from = (track.x + track.w * 0.3, track.y + 10.0);
+    drag(&mut r, from, (from.0 + 60.0, from.1));
+    assert!(value(&r) > before);
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert_eq!(value(&r), before);
+
+    // Typing takes sums too, and a click elsewhere is as good as Enter.
+    r.click("set/scale/value");
+    run(&mut r, 0.05);
+    r.type_text("2*3");
+    r.click("set/kind/1");
+    run(&mut r, 0.05);
+    assert_eq!((value(&r), r.state.graph.get(NOISE).unwrap().value("kind").choice()), (6.0, 1));
+    r.click("set/scale/value");
+    run(&mut r, 0.05);
+    r.type_text("nonsense");
+    key(&mut r, Key::Enter, Mods::NONE);
+    assert_eq!(value(&r), 6.0);
+}
+
+#[test]
+fn keys_that_close_something_do_nothing_else() {
+    let mut r = few();
+    let at = head(&mut r, RAMP);
+    press(&mut r, at);
+    r.click("stop/color");
+    run(&mut r, 0.3);
+    assert!(r.state.picker.is_some());
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert_eq!(count(&r), 5);
+    key(&mut r, Key::Escape, Mods::NONE);
+    assert!(r.state.picker.is_none() && r.state.selected == [RAMP]);
+
+    key(&mut r, Key::Char(' '), Mods::NONE);
+    r.type_text("f");
+    assert!(r.state.palette.as_ref().is_some_and(|p| p.search.text() == "f"));
+    key(&mut r, Key::Escape, Mods::NONE);
+    assert!(r.state.palette.is_none() && r.state.selected == [RAMP] && count(&r) == 5);
+}
+
+#[test]
+fn it_asks_about_unsaved_work() {
+    let ask: fn(&mut State, &mut brille::Tx) -> bool = super::may_close;
+    let mut r = few();
+    assert!(r.may_close(ask));
+    let at = head(&mut r, RAMP);
+    press(&mut r, at);
+    key(&mut r, Key::Delete, Mods::NONE);
+    assert!(!r.may_close(ask));
+    run(&mut r, 0.3);
+    assert!(matches!(r.state.dialog, Some(Dialog::Unsaved(_))));
+    key(&mut r, Key::Escape, Mods::NONE);
+    assert!(r.state.dialog.is_none() && !r.quits());
+    // Undone, there is nothing to lose.
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert!(r.may_close(ask));
+}
+
+#[test]
+fn files_are_saved_and_damaged_ones_are_refused() {
+    let folder = std::env::temp_dir().join(format!("iris-window-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("a.iris").to_string_lossy().into_owned();
+    let mut r = few();
+    let graph = r.state.graph.clone();
+    r.state.save_to(&path, &mut brille::Tx::new(), None);
+    assert!(!r.state.is_unsaved());
+    let text = std::fs::read(&path).unwrap();
+
+    // Cut off anywhere, or with any byte turned into another, it gives a message or a picture.
+    let mut seed: u32 = 5;
+    for round in 0..300 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let at = (seed >> 8) as usize % text.len();
+        let mut bad = text.clone();
+        if round % 3 == 0 {
+            bad.truncate(at);
+        } else {
+            bad[at] = (seed >> 24) as u8;
+        }
+        std::fs::write(&path, &bad).unwrap();
+        r.state.open(&path);
+        r.touch();
+        r.frame(1.0 / 60.0);
+    }
+    assert!(r.state.note.is_some());
+    std::fs::write(&path, &text).unwrap();
+    r.state.open(&path);
+    assert!(r.state.graph == graph);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_picture_moves_with_time() {
+    let mut r = few();
+    let at = head(&mut r, NOISE);
+    press(&mut r, at);
+    // From the time to the way in which the noise evolves.
+    r.click("set/evolve/socket");
+    run(&mut r, 0.1);
+    let end = End { node: NOISE, slot: r.state.graph.get(NOISE).unwrap().spec().inputs.len() + r.state.graph.get(NOISE).unwrap().spec().param("evolve").unwrap() };
+    let from = output(&mut r, TIME);
+    let to = input(&mut r, NOISE, end.slot);
+    drag(&mut r, from, to);
+    assert_eq!(r.state.graph.wire(end), tap(TIME));
+    let pixel = |r: &Runtime<State>| r.state.engine.pixel(0.4, 0.6).unwrap();
+    let before = pixel(&r);
+    key(&mut r, Key::Char('p'), Mods::NONE);
+    run(&mut r, 1.0);
+    key(&mut r, Key::Char('p'), Mods::NONE);
+    let (after, time) = (pixel(&r), r.state.time);
+    assert!(time > 0.9 && after != before);
+    run(&mut r, 0.3);
+    assert_eq!((r.state.time, pixel(&r)), (time, after));
+    key(&mut r, Key::Home, Mods::NONE);
+    run(&mut r, 0.2);
+    assert_eq!(pixel(&r), before);
+}
+
+#[test]
+fn the_middle_button_moves_the_sheet() {
+    let mut r = few();
+    let at = head(&mut r, NOISE);
+    let (x, y) = (r.state.camera.x, r.state.camera.y);
+    r.button_down(Button::Middle, at.0, at.1);
+    r.pointer_move(at.0 + 40.0, at.1 - 10.0);
+    r.button_up(Button::Middle, at.0 + 40.0, at.1 - 10.0);
+    assert_eq!((r.state.camera.x, r.state.camera.y), (x - 40.0, y + 10.0));
+    // The wheel keeps what is under the pointer where it is.
+    let on = r.state.camera.to_sheet(300.0, 200.0);
+    let corner = r.rect("sheet").unwrap();
+    r.pointer_move(corner.x + 300.0, corner.y + 200.0);
+    r.wheel(-120.0);
+    run(&mut r, 0.6);
+    let now = r.state.camera.to_sheet(300.0, 200.0);
+    assert!(r.state.camera.zoom > 1.2 && (now.x - on.x).abs() < 0.1 && (now.y - on.y).abs() < 0.1);
+}

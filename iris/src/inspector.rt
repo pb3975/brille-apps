@@ -409,7 +409,9 @@ fn lead_stop(s: &mut State, e: Pointer, width: f32, node: u32, param: usize) {
 
 // ---- Curves
 
-const TALL: f32 = 170.0;
+const TALL: f32 = 178.0;
+/// Around the chart, so that its corners can be taken hold of.
+const EDGE: f32 = 8.0;
 
 fn points_of(s: &State, node: u32, param: usize) -> Vec<(f32, f32)> {
     match s.graph.get(node).and_then(|n| n.values.get(param)) {
@@ -439,30 +441,33 @@ fn curve(s: &State, cx: &Cx, node: &Node, i: usize) -> El<State> {
     let points = points_of(s, id, i);
     let input = node.wires[0].and_then(|tap| s.engine.pictures.get(&tap.node));
     let chart = canvas(cx, "set/curve", |p| {
-        let (w, h) = (p.width, p.height);
-        p.round(Rect::new(0.0, 0.0, w, h), radius::SMALL, t.sunken);
+        let all = Rect::new(0.0, 0.0, p.width, p.height);
+        let (w, h) = (all.w - EDGE * 2.0, all.h - EDGE * 2.0);
+        let at = |x: f32, y: f32| Point { x: EDGE + x * w, y: EDGE + (1.0 - y) * h };
+        p.round(all, radius::SMALL, t.sunken);
         if let Some(source) = input {
             let counts = counts(source);
             let wide = w / counts.len() as f32;
             for (k, count) in counts.iter().enumerate() {
-                p.rect(Rect::new(k as f32 * wide, h - count * h * 0.8, wide, count * h * 0.8), t.text.fade(0.07));
+                let high = count * h * 0.8;
+                p.rect(Rect::new(EDGE + k as f32 * wide, EDGE + h - high, wide, high), t.text.fade(0.07));
             }
         }
-        for k in 1..4 {
-            let share = k as f32 / 4.0;
-            p.rect(Rect::new(w * share, 0.0, 0.5, h), t.border);
-            p.rect(Rect::new(0.0, h * share, w, 0.5), t.border);
+        for k in 0..5 {
+            let p0 = at(k as f32 / 4.0, 1.0 - k as f32 / 4.0);
+            p.rect(Rect::new(p0.x, EDGE, 0.5, h), t.border);
+            p.rect(Rect::new(EDGE, p0.y, w, 0.5), t.border);
         }
-        p.line(Point { x: 0.0, y: h }, Point { x: w, y: 0.0 }, 1.0, t.border_strong.fade(0.7));
+        p.line(at(0.0, 0.0), at(1.0, 1.0), 1.0, t.border_strong.fade(0.7));
         let table = curve_table(&points, 97);
-        let path = table.iter().enumerate().map(|(k, v)| Point { x: k as f32 / 96.0 * w, y: h - v * h }).collect();
-        p.clip(Rect::new(0.0, 0.0, w, h), |p| p.stroke(path, 2.0, t.accent));
+        let path = table.iter().enumerate().map(|(k, v)| at(k as f32 / 96.0, *v)).collect();
+        p.clip(all, |p| p.stroke(path, 2.0, t.accent));
         for (k, (x, y)) in points.iter().enumerate() {
-            let is_on = k == s.stop;
-            p.circle(x * w, h - y * h, if is_on { 5.5 } else { 4.5 }, t.accent);
-            p.circle(x * w, h - y * h, if is_on { 2.5 } else { 3.0 }, if is_on { t.on_accent } else { t.sunken });
+            let (is_on, p0) = (k == s.stop, at(*x, *y));
+            p.circle(p0.x, p0.y, if is_on { 5.5 } else { 4.5 }, t.accent);
+            p.circle(p0.x, p0.y, if is_on { 2.5 } else { 3.0 }, if is_on { t.on_accent } else { t.sunken });
         }
-        p.border(Rect::new(0.0, 0.0, w, h), radius::SMALL, 1.0, t.border);
+        p.border(all, radius::SMALL, 1.0, t.border);
     })
     .h(TALL).cursor(Cursor::Cross).label("Curve")
     .on_pointer({
@@ -490,13 +495,14 @@ fn curve(s: &State, cx: &Cx, node: &Node, i: usize) -> El<State> {
 }
 
 fn lead_point(s: &mut State, e: Pointer, size: (f32, f32), node: u32, param: usize) {
-    let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+    let (w, h) = ((size.0 - EDGE * 2.0).max(1.0), (size.1 - EDGE * 2.0).max(1.0));
     let snap = |v: f32| (v.max(0.0).min(1.0) * 500.0).round() / 500.0;
-    let (x, y) = (snap(e.x / w), snap(1.0 - e.y / h));
+    let (px, py) = (e.x - EDGE, e.y - EDGE);
+    let (x, y) = (snap(px / w), snap(1.0 - py / h));
     let mut points = points_of(s, node, param);
     match e.act {
         Act::Down => {
-            let near = |k: &usize| ((points[*k].0 * w - e.x).powi(2) + (h - points[*k].1 * h - e.y).powi(2)).sqrt();
+            let near = |k: &usize| ((points[*k].0 * w - px).powi(2) + (h - points[*k].1 * h - py).powi(2)).sqrt();
             let nearest = (0..points.len()).min_by(|a, b| near(a).total_cmp(&near(b))).filter(|k| near(k) < 12.0);
             s.begin();
             match nearest {

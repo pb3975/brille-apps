@@ -53,7 +53,7 @@ fn picked(s: &mut State, path: &str, tx: &mut Tx) {
 
 fn unsaved(s: &State, cx: &Cx, next: Next) -> El<State> {
     let t = cx.theme;
-    let body = text(&format!("{} has changes that no file has yet.", s.name)).color(t.muted).wrap();
+    let body = text(&format!("\u{201c}{}\u{201d} has changes that aren't saved yet.", s.name)).color(t.muted).wrap();
     let (saved, lost) = (next.clone(), next);
     let actions = vec![
         button(cx, "Cancel").key("unsaved/cancel").on_press(|s: &mut State| s.dialog = None),
