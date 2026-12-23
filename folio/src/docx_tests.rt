@@ -468,7 +468,9 @@ fn older_shapes_keep_their_text_and_pictures() {
         zip.add("word/one.png", &image(40).bytes);
         let all = opened(zip.finish().unwrap());
         let pictures: Vec<(f32, f32, String)> = all.doc.paras.iter().flat_map(|p| p.runs.iter()).filter_map(|r| match &r.format.object {
-            Some(Object::Picture { width, height, about, .. }) => Some((*width, *height, about.to_string())),
+            Some(Object::Picture { width, height, about, .. }) => {
+                Some((*width, *height, r.format.link.as_ref().map_or(about.to_string(), |to| format!("{about} to {to}"))))
+            }
             _ => None,
         }).collect();
         let texts: Vec<String> = all.doc.paras.iter().map(|p| p.text.replace(OBJECT, "")).collect();
@@ -491,6 +493,12 @@ fn older_shapes_keep_their_text_and_pictures() {
         // In a group, a length isn't one of the page. The picture is as large as it is on a screen.
         let group = format!("<w:pict><v:group style=\"width:90pt;height:90pt\"><{kind} style=\"width:2000;height:900\">{picture}</{kind}></v:group></w:pict>");
         assert_eq!(read(&group), ("here".to_string(), vec![(30.0, 30.0, String::new())], vec![placed]));
+    }
+    let linked = format!("<w:pict><v:shape style=\"width:60pt;height:30pt\" alt=\"A view\" href=\"https://a.org\">{picture}</v:shape></w:pict>");
+    assert_eq!(read(&linked), ("here".to_string(), vec![(60.0, 30.0, "A view to https://a.org".to_string())], vec![]));
+    for (cut, is_told) in [("0f", false), ("0", false), ("6554f", true), (".1", true)] {
+        let told = read(&format!("<w:pict><v:shape style=\"width:60pt;height:30pt\"><v:imagedata r:id=\"one\" croptop=\"{cut}\"/></v:shape></w:pict>")).2;
+        assert_eq!(told, if is_told { vec![placed] } else { vec![] }, "{cut}");
     }
     let within = format!("<w:object><v:shape style=\"width:60pt;height:30pt\">{picture}</v:shape></w:object>");
     assert_eq!(read(&within).1.len(), 1);

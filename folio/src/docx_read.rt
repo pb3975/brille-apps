@@ -1533,6 +1533,9 @@ impl Reader<'_> {
                 if let Some(alt) = part.get("alt").filter(|a| !a.is_empty()) {
                     about = alt.chars().take(400).collect();
                 }
+                if let Some(address) = part.get("href").filter(|a| !a.is_empty()) {
+                    own_link = Some(name(address));
+                }
             }
             match part.name.as_str() {
                 "wp:extent" => {
@@ -1546,7 +1549,9 @@ impl Reader<'_> {
                 }
                 "a:srcRect" => is_placed |= part.attributes.iter().any(|a| a.1 != "0"),
                 "a:blip" | "v:imagedata" => {
-                    is_placed |= ["croptop", "cropbottom", "cropleft", "cropright"].iter().any(|n| part.get(n).map_or(false, |v| v != "0"));
+                    // A cut is a share, or with an f behind it one of 65536 parts.
+                    let is_cut = |v: &str| v.trim_end_matches('f').parse::<f32>() != Ok(0.0);
+                    is_placed |= ["croptop", "cropbottom", "cropleft", "cropright"].iter().any(|n| part.get(n).map_or(false, is_cut));
                     let id = part.get("r:embed").or(part.get("r:id")).or(part.get("r:link"));
                     let found = id.and_then(|i| self.relations.target(i)).filter(|r| !r.3).map(|r| r.2.clone());
                     match found.ok_or(ELSEWHERE).and_then(|path| self.image(&path)) {
