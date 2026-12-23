@@ -34,7 +34,7 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// `None` if this isn't a ZIP file.
+    /// `None` if this isn't a ZIP file, or if its list of files is damaged or longer than any document's.
     pub fn read(data: Vec<u8>) -> Option<Archive> {
         // The list of files is found from the end, before which there may be a comment.
         let last = data.len().checked_sub(22)?;
@@ -56,6 +56,10 @@ impl Archive {
             });
             at += 46 + name + extra + comment;
         }
+        // The list goes on, so without this some files would count as missing.
+        if data.get(at..)?.starts_with(b"PK\x01\x02") {
+            return None;
+        }
         Some(Archive { data, entries })
     }
 
@@ -69,7 +73,9 @@ impl Archive {
     /// person, since it is lost once the document is saved.
     pub fn find(&self, name: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
         let Some(entry) = self.entries.iter().find(|e| e.name == name) else {
-            return Ok(None);
+            // Or its name in the list is damaged.
+            let is_here = self.entries.iter().any(|e| self.own_name(e).map_or(false, |own| own == name));
+            return if is_here { Err(format!("{name} in it is damaged")) } else { Ok(None) };
         };
         if entry.size > most {
             return Err(format!("{name} in it is too large"));
@@ -89,9 +95,19 @@ impl Archive {
         Ok(Some(text.strip_prefix('\u{feff}').map(|t| t.to_string()).unwrap_or(text)))
     }
 
+    /// The name that a file has in its own header. It is the same in the list, unless one of them is damaged.
+    fn own_name(&self, entry: &Entry) -> Option<String> {
+        if !self.data.get(entry.at..)?.starts_with(b"PK\x03\x04") {
+            return None;
+        }
+        let start = entry.at + 30;
+        let name = self.data.get(start..start + short(&self.data, entry.at + 26)?)?;
+        Some(String::from_utf8_lossy(name).into_owned())
+    }
+
     /// A file's contents, only if they are as long as the list says and have its checksum.
     fn unpack(&self, entry: &Entry) -> Option<Vec<u8>> {
-        if !self.data.get(entry.at..)?.starts_with(b"PK\x03\x04") {
+        if self.own_name(entry)? != entry.name {
             return None;
         }
         let start = entry.at + 30 + short(&self.data, entry.at + 26)? + short(&self.data, entry.at + 28)?;
@@ -220,18 +236,24 @@ mod tests {
             let _ = Archive::read(good[..length].to_vec());
         }
     }
+
     #[test]
-    fn a_changed_bit_never_gives_other_contents() {
+    fn a_changed_bit_is_noticed_wherever_it_is() {
+        // One bit makes the name of the second that of the first.
+        let files = [("word/header1.xml", "<v>1250</v>"), ("word/header3.xml", "<v>1251</v>"), ("last", "")];
         let mut builder = Builder::new();
-        builder.add("a", b"<v>1250</v>");
+        for (name, text) in files {
+            builder.add(name, text.as_bytes());
+        }
         let good = builder.finish();
-        // The file is packed right after its header and its name.
-        let packed = 31..good.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
-        for bit in packed.start * 8..packed.end * 8 {
+        for bit in 0..good.len() * 8 {
             let mut bad = good.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
-            let found = Archive::read(bad).unwrap().get("a", 100);
-            assert!(found.is_none() || found == Some(b"<v>1250</v>".to_vec()), "{bit}: {found:?}");
+            let Some(archive) = Archive::read(bad) else { continue };
+            for (name, text) in files {
+                let found = archive.find_text(name, 100);
+                assert!(found.is_err() || found == Ok(Some(text.to_string())), "{name}, {bit}: {found:?}");
+            }
         }
     }
 

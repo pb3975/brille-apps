@@ -219,7 +219,7 @@ pub fn unescape(text: &str) -> String {
     out
 }
 
-/// Text as it goes between tags or in an attribute. What XML can't hold is left out.
+/// Text as it goes between tags or in an attribute. Control characters are left out, and what XML can't hold.
 ///
 /// Line ends and tabs are written as numbers. Others would read a plain one as a space in an attribute, and a carriage
 /// return as a newline anywhere.
