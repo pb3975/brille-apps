@@ -393,6 +393,25 @@ fn files_that_ask_for_it_are_computed() {
     assert_eq!(value("<calcPr/>"), [0.0, 7.0, 0.0].map(Value::Number));
 }
 
+/// Many sheets are filled down with `=A:A*2`, and each cell means the one of its own row.
+#[test]
+fn a_range_in_a_file_can_mean_one_cell() {
+    let rows: String = (1..4).map(|i| format!("<row r='{i}'><c><v>{i}</v></c><c><f>A:A*2</f><v>0</v></c><c><f>IF(all&gt;2,\"y\",\"n\")</f><v>0</v></c></row>")).collect();
+    let book = "<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames><definedName name='all'>A!$A$1:$A$9</definedName></definedNames><calcPr fullCalcOnLoad='1'/></workbook>";
+    let mut doc = with_parts(&[("xl/workbook.xml", book), ("xl/s.xml", &format!("<worksheet><sheetData>{rows}</sheetData></worksheet>"))]).unwrap().doc();
+    for (row, word) in [(0, "n"), (1, "n"), (2, "y")] {
+        assert_eq!((doc.now().value(At::new(row, 1)), doc.now().value(At::new(row, 2))), (&Value::Number((row as f64 + 1.0) * 2.0), &Value::text(word)));
+    }
+    assert_eq!((doc.source_of(doc.id(), At::new(1, 1)).as_str(), doc.source_of(doc.id(), At::new(1, 2)).as_str()), ("=@A:A*2", "=IF(@all>2,\"y\",\"n\")"));
+    // Older programs only know it without a sign. What fills several cells is written as an array, also if it doesn't now.
+    doc.enter(At::new(0, 4), "=IF(A1>5,A1:A3,0)", &[]).unwrap();
+    let sheet = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("<c r=\"B2\"><f>A:A*2</f><v>4</v></c>") && sheet.contains("<f t=\"array\" ref=\"E1\">IF(A1&gt;5,A1:A3,0)</f>"), "{sheet}");
+    let mut back = read(&write(&doc, false).unwrap()).unwrap().doc();
+    back.enter(At::new(0, 0), "6", &[]).unwrap();
+    assert_eq!((back.now().value(At::new(0, 1)), back.now().value(At::new(2, 4))), (&Value::Number(12.0), &Value::Number(3.0)));
+}
+
 #[test]
 fn filters_that_arent_known_show_what_they_did() {
     let rows = "<sheetData><row r='1'/><row r='2' hidden='1'/><row r='3'/><row r='4' hidden='1'/><row r='5' hidden='1'/></sheetData>";
@@ -420,6 +439,12 @@ fn rows_are_as_high_and_as_hidden_as_in_the_file() {
     assert!(sheet.contains("zeroHeight=\"1\"") && sheet.len() < 1500);
     let back = read(&write(&doc, false).unwrap()).unwrap();
     assert_eq!(back.book.sheets[0].rows, doc.now().rows);
+    // One row that shows at the end doesn't make it any longer.
+    let opened = with_sheet("<sheetFormatPr zeroHeight='1'/><sheetData><row r='1048576' ht='30' customHeight='1'/></sheetData>");
+    let doc = opened.doc();
+    let sheet = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(sheet.len() < 1500 && doc.now().rows.hidden_runs() == vec![(0, crate::cell::ROWS - 1)]);
+    assert_eq!(read(&write(&doc, false).unwrap()).unwrap().book.sheets[0].rows, doc.now().rows);
     // Without that, every row is named, however many they are.
     let mut doc = Doc::new();
     doc.set_sizes(false, 5, 400_000, Some(44.0));

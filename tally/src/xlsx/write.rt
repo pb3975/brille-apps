@@ -1,6 +1,7 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
 use super::read::is_linked;
+use super::single::{Ranges, singled, unsingled};
 use super::{FORMATS, LINES, LONGEST, is_local, is_too_long, to_height, to_points, to_width};
 use crate::cell::{Area, At, Error, ROWS, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
@@ -86,6 +87,7 @@ struct Writer<'a> {
     strings_text: String,
     strings_used: usize,
     has_arrays: bool,
+    ranges: Ranges,
 }
 
 fn color(rgb: u32) -> String {
@@ -116,6 +118,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings_text: String::new(),
         strings_used: 0,
         has_arrays: false,
+        ranges: Ranges::of(book),
     };
     // The first two fills are the same in every file.
     w.fills.add("<fill><patternFill patternType=\"none\"/></fill>".to_string());
@@ -190,17 +193,21 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     Ok(zip.finish())
 }
 
-/// The first of the rows that are all hidden down to the sheet's end, if a file is shorter when it says so than when it
-/// names every one of them.
-fn hidden_from(sheet: &Sheet) -> Option<u32> {
-    let mut first = ROWS;
-    for (from, to, _, why) in sheet.rows.runs().into_iter().rev() {
-        if why == 0 || to != first {
-            break;
+/// The rows that show, each with the first and the one after the last, if most don't. Then a file is shorter if it names
+/// these.
+fn shown_rows(sheet: &Sheet) -> Option<Vec<(u32, u32)>> {
+    let mut shown = Vec::new();
+    let mut next = 0;
+    for (from, to) in sheet.rows.hidden_runs() {
+        if from > next {
+            shown.push((next, from));
         }
-        first = from;
+        next = to;
     }
-    Some(first).filter(|first| *first < ROWS / 2)
+    if next < ROWS {
+        shown.push((next, ROWS));
+    }
+    Some(shown).filter(|all| all.iter().map(|run| run.1 - run.0).sum::<u32>() < ROWS / 2)
 }
 
 fn relationships(links: &str) -> String {
@@ -368,7 +375,7 @@ impl<'a> Writer<'a> {
             let _ = write!(out, "<selection{part}/>");
         }
         out.push_str("</sheetView></sheetViews>");
-        let hides = if hidden_from(sheet).is_some() { " zeroHeight=\"1\"" } else { "" };
+        let hides = if shown_rows(sheet).is_some() { " zeroHeight=\"1\"" } else { "" };
         let _ = write!(
             out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
             number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual))
@@ -431,12 +438,14 @@ impl<'a> Writer<'a> {
     }
 
     fn cells_of(&mut self, sheet: &Sheet, out: &mut String) {
-        // Rows that have something about them even if they have no cells. Those that are hidden down to the end are only
-        // named if there is more to say, but then each that shows has to be.
-        let end = hidden_from(sheet).unwrap_or(ROWS);
-        let mut rows: Vec<u32> = if end < ROWS { (0..end).collect() } else { Vec::new() };
+        // Rows that have something about them even if they have no cells. If most are hidden, those that aren't have to be
+        // named, and the others only if there is more to say.
+        let shown = shown_rows(sheet);
+        let mut rows: Vec<u32> = shown.iter().flatten().flat_map(|run| run.0..run.1).collect();
         for (from, to, size, _) in sheet.rows.runs() {
-            rows.extend(from..if size.is_some() { to } else { to.min(end) });
+            if size.is_some() || shown.is_none() {
+                rows.extend(from..to);
+            }
         }
         for (from, to, _) in sheet.row_styles.all() {
             rows.extend(*from..*to);
@@ -491,7 +500,9 @@ impl<'a> Writer<'a> {
             return;
         }
         let formula = cell.formula.as_ref().filter(|f| !f.raw.as_ref().is_some_and(|text| is_linked(text)));
-        let is_array = formula.is_some() && cell.flags & ARRAY != 0;
+        // What could fill several cells is an array for Excel, even if it gives only one value now.
+        let is_range = |name: &Rc<String>| self.ranges.has(name, sheet.id);
+        let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || singled(f, is_range).is_some());
         if is_array {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
@@ -508,7 +519,8 @@ impl<'a> Writer<'a> {
         out.push_str(kind);
         out.push('>');
         if let Some(formula) = formula {
-            let source = escape(&formula.write(at, self.book, true));
+            let plain = if is_array { None } else { unsingled(formula, is_range) };
+            let source = escape(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
             if is_array {
                 let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
                 let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());

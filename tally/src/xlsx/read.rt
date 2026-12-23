@@ -2,6 +2,7 @@
 //! left out.
 
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
+use super::single::{Ranges, singled};
 use super::{FORMATS, LINES, Opened, from_height, from_points, from_width};
 use crate::axis::{FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
@@ -158,6 +159,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         count: 0,
         charts: 0,
         rule_areas: 0,
+        ranges: Ranges::default(),
     };
     let mut paths: Vec<(u32, String)> = Vec::new();
     let mut names: Vec<(String, Option<usize>, String)> = Vec::new();
@@ -270,6 +272,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         found.push(Name { name, sheet, formula: Rc::new(formula) });
     }
     reader.book.names = Rc::new(found);
+    reader.ranges = Ranges::of(&reader.book);
     for (id, path) in &paths {
         let text = file.text(path, MOST).ok_or("A sheet in this file is damaged or too large.")?;
         reader.read_sheet(&file, *id, path, &text)?;
@@ -347,6 +350,7 @@ struct Reader {
     count: usize,
     charts: usize,
     rule_areas: usize,
+    ranges: Ranges,
 }
 
 /// What a sheet says about its rows, which are as good as always in order. Each list has the first of some that are alike
@@ -697,6 +701,7 @@ impl Reader {
         let mut is_filtered = false;
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
+        let mut cols = 0;
         let mut drawing = None;
         let mut has_old_drawing = false;
         let mut pane = "topLeft".to_string();
@@ -756,7 +761,11 @@ impl Reader {
                         sheet.cols.set_usual(from_width(width));
                     }
                 }
-                "col" => self.read_col(place, a),
+                // More of them than there are columns make no sense.
+                "col" if cols < COLUMNS => {
+                    cols += 1;
+                    self.read_col(place, a);
+                }
                 "sheetData" if !is_empty => self.read_cells(place, id, &mut scan, &mut rows)?,
                 "mergeCell" => {
                     if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|m| !m.is_one()) {
@@ -929,7 +938,7 @@ impl Reader {
                     let kind = raw(a, "t").unwrap_or("n");
                     let mut has_value = false;
                     if !is_empty {
-                        has_value = self.read_cell(scan, at, kind, &mut cell, &mut shared, &mut filled);
+                        has_value = self.read_cell(scan, id, at, kind, &mut cell, &mut shared, &mut filled);
                     }
                     let Some(at) = at else {
                         continue;
@@ -997,7 +1006,7 @@ impl Reader {
 
     /// What is in a `c` element. It says whether there is a value.
     fn read_cell(
-        &mut self, scan: &mut Scan, at: Option<At>, kind: &str, cell: &mut Cell, shared: &mut HashMap<u32, Rc<Formula>>, filled: &mut Vec<Area>,
+        &mut self, scan: &mut Scan, sheet: u32, at: Option<At>, kind: &str, cell: &mut Cell, shared: &mut HashMap<u32, Rc<Formula>>, filled: &mut Vec<Area>,
     ) -> bool {
         let mut has_value = false;
         while let Some(part) = scan.next() {
@@ -1062,14 +1071,16 @@ impl Reader {
                         }
                         continue;
                     }
+                    let is_array = raw(a, "t") == Some("array");
                     let formula = Rc::new(match Formula::read(text.trim(), at, &self.book) {
-                        Ok(formula) => formula,
+                        Ok(formula) if is_array => formula,
+                        Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
                         Err(_) => Formula::unread(text.trim()),
                     });
                     if let Some(i) = index.filter(|_| is_shared) {
                         shared.insert(i, formula.clone());
                     }
-                    if raw(a, "t") == Some("array") {
+                    if is_array {
                         cell.flags |= ARRAY;
                         if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|r| r.first() == at && !r.is_one()) {
                             filled.push(area);

@@ -1,0 +1,171 @@
+//! Ranges where a formula needs one value. In files from before a formula could fill other cells, as in most, they stand
+//! for the cell in the formula's own row or column. Newer programs show that as `@A:A`, and so does Tally.
+
+use crate::formula::{Formula, HERE, Op, Two};
+use crate::functions;
+use crate::sheet::Book;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Which names stand for several cells, by their sheets and in capitals. Some files have thousands of names.
+#[derive(Default)]
+pub struct Ranges(HashMap<(u32, String), bool>);
+
+impl Ranges {
+    pub fn of(book: &Book) -> Ranges {
+        Ranges(book.names.iter().map(|n| ((n.sheet, n.name.to_ascii_uppercase()), matches!(n.formula.ops.as_slice(), [Op::Area(..)]))).collect())
+    }
+
+    /// The names of a sheet go before those of all.
+    pub fn has(&self, name: &str, sheet: u32) -> bool {
+        let name = name.to_ascii_uppercase();
+        self.0.get(&(sheet, name.clone())).or(self.0.get(&(HERE, name))).copied().unwrap_or(false)
+    }
+}
+
+/// What a part of a formula has in it, by the places of its steps.
+#[derive(Default)]
+struct Part {
+    /// Those whose range it may be as a whole.
+    ranges: Vec<usize>,
+    /// Those of ranges in it that have to be one value, unless what is around it takes several.
+    singles: Vec<usize>,
+}
+
+impl Part {
+    /// The same where only one value has a place.
+    fn as_one(mut self) -> Part {
+        self.singles.append(&mut self.ranges);
+        self
+    }
+
+    fn join(&mut self, mut other: Part) {
+        self.ranges.append(&mut other.ranges);
+        self.singles.append(&mut other.singles);
+    }
+}
+
+/// Functions that take ranges, but don't make the signs in their arguments go through all cells. `SUMPRODUCT` does.
+const PLAIN: [&str; 9] = ["SUM", "PRODUCT", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "AND", "OR"];
+
+/// A formula as Excel reads it from a cell that has no array. `None` if that is the same. `is_range` says whether a name
+/// stands for several cells.
+pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Option<Formula> {
+    if !formula.ops.iter().any(|op| matches!(op, Op::Area(..) | Op::Name(_))) {
+        return None;
+    }
+    let mut stack: Vec<Part> = Vec::new();
+    for (i, op) in formula.ops.iter().enumerate() {
+        let part = match op {
+            Op::Unless(_) | Op::IfError(..) | Op::Jump(_) | Op::Else | Op::Paren => continue,
+            Op::Area(..) => Part { ranges: vec![i], ..Part::default() },
+            Op::Name(name) if is_range(name) => Part { ranges: vec![i], ..Part::default() },
+            Op::Two(two) => {
+                let right = stack.pop().unwrap_or_default();
+                let mut both = stack.pop().unwrap_or_default();
+                both.join(right);
+                if matches!(two, Two::Range | Two::Common) { Part { ranges: vec![i], ..Part::default() } } else { both.as_one() }
+            }
+            Op::Negative | Op::Positive | Op::Percent => stack.pop().unwrap_or_default().as_one(),
+            Op::Single => Part { ranges: Vec::new(), ..stack.pop().unwrap_or_default() },
+            Op::Spilled => {
+                stack.pop();
+                Part::default()
+            }
+            Op::Call(id, count) => {
+                let function = functions::get(*id);
+                let mut all = Part::default();
+                for (k, part) in stack.split_off(stack.len().saturating_sub(*count as usize)).into_iter().enumerate() {
+                    // These give one of their arguments as it is.
+                    let gives = match function.name {
+                        "IF" | "CHOOSE" => k > 0,
+                        "IFERROR" | "IFNA" => true,
+                        _ => false,
+                    };
+                    if gives {
+                        all.join(part);
+                    } else if function.takes_one(k) {
+                        all.join(part.as_one());
+                    } else if PLAIN.contains(&function.name) {
+                        all.join(Part { ranges: Vec::new(), ..part });
+                    }
+                }
+                all
+            }
+            Op::Unknown(_, count) => {
+                stack.truncate(stack.len().saturating_sub(*count as usize));
+                Part::default()
+            }
+            _ => Part::default(),
+        };
+        stack.push(part);
+    }
+    let mut singles = stack.pop()?.as_one().singles;
+    singles.sort();
+    singles.dedup();
+    if singles.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(formula.ops.len() + singles.len());
+    let mut next = 0;
+    for (i, op) in formula.ops.iter().enumerate() {
+        ops.push(led(op, |to| to + singles.partition_point(|s| *s < to)));
+        if singles.get(next) == Some(&i) {
+            ops.push(Op::Single);
+            next += 1;
+        }
+    }
+    Some(Formula { ops, ..formula.clone() })
+}
+
+/// The same formula without any `@`, if a file has to have it like that. Only new programs know another way to write one.
+pub fn unsingled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Option<Formula> {
+    let singles: Vec<usize> = formula.ops.iter().enumerate().filter(|(_, op)| **op == Op::Single).map(|(i, _)| i).collect();
+    if singles.is_empty() {
+        return None;
+    }
+    let steps = formula.ops.iter().filter(|op| **op != Op::Single);
+    let ops = steps.map(|op| led(op, |to| to - singles.partition_point(|s| *s < to))).collect();
+    let plain = Formula { ops, ..formula.clone() };
+    if singled(&plain, is_range).as_ref() == Some(formula) { Some(plain) } else { None }
+}
+
+/// A step that goes on where its old goal is now.
+fn led<F: Fn(usize) -> usize>(op: &Op, place: F) -> Op {
+    let new = |to: u32| place(to as usize) as u32;
+    match op {
+        Op::Unless(to) => Op::Unless(new(*to)),
+        Op::IfError(to, only_na) => Op::IfError(new(*to), *only_na),
+        Op::Jump(to) => Op::Jump(new(*to)),
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell::At;
+    use crate::sheet::Book;
+
+    #[test]
+    fn ranges_are_single_where_one_value_is_needed() {
+        let book = Book::new();
+        let read = |text: &str| Formula::read(text, At::new(4, 4), &book).unwrap();
+        let is_range = |name: &Rc<String>| name.as_str() == "many";
+        for (in_file, shown) in [
+            ("A:A*2", "@A:A*2"), ("A1:A9", "@A1:A9"), ("-(A:A)%", "-(@A:A)%"), ("many+one", "@many+one"), ("IF(A:A>2,B:B,\"\")", "IF(@A:A>2,@B:B,\"\")"),
+            ("VLOOKUP(A:A,D1:E9,2,FALSE)", "VLOOKUP(@A:A,D1:E9,2,FALSE)"), ("IFERROR(VLOOKUP(A:A,D1:E9,2,0),C:C)", "IFERROR(VLOOKUP(@A:A,D1:E9,2,0),@C:C)"),
+            ("IF(AND(A:A>1,B:B<3),1,2)", "IF(AND(@A:A>1,@B:B<3),1,2)"), ("SUM(A:A,B:B*2)", "SUM(A:A,@B:B*2)"), ("SUM(IF(A:A>1,B:B))", "SUM(IF(@A:A>1,B:B))"),
+            ("A1:C3 B1:B9+1", "@A1:C3 B1:B9+1"), ("INDEX(A:A,MATCH(B:B,C:C,0))", "INDEX(A:A,MATCH(@B:B,C:C,0))"), ("CHOOSE(2,A:A,B:B)&\"x\"", "CHOOSE(2,@A:A,@B:B)&\"x\""),
+        ] {
+            let new = singled(&read(in_file), is_range).unwrap();
+            assert_eq!(new, read(shown), "{in_file}");
+            assert_eq!(unsingled(&new, is_range), Some(read(in_file)), "{in_file}");
+        }
+        for same in ["SUM(A:A)", "SUMPRODUCT(A1:A3*B1:B3)", "LOOKUP(2,1/(A1:A9=1),B1:B9)", "A1+one", "SUM(OFFSET(A1,0,0,3,1))", "ROWS(A:A)*2", "NEWER(A:A)", "@A:A", "COUNTIF(A:A,\">2\")"] {
+            assert_eq!(singled(&read(same), is_range), None, "{same}");
+        }
+        // Somebody wanted this one, and a file has to say so.
+        assert_eq!((unsingled(&read("SUM(@A:A)"), is_range), unsingled(&read("@A:A*B:B"), is_range)), (None, None));
+    }
+}

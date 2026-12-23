@@ -2,6 +2,7 @@
 
 mod read;
 mod scan;
+mod single;
 #[cfg(test)]
 mod tests;
 mod write;
