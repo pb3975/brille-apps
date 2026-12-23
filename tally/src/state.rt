@@ -862,6 +862,18 @@ impl State {
         }
     }
 
+    /// What was copied, as long as it is marked on the sheet. What was cut is only copied once anything has changed, so
+    /// then it isn't marked anymore.
+    pub fn marked_clip(&self) -> Option<&Rc<Clip>> {
+        self.clip.as_ref().filter(|c| self.shows_clip && (!c.is_cut || c.is_moved(&self.doc)))
+    }
+
+    /// After cells went elsewhere: other ones are where the copied ones were, and a chart may have followed its own.
+    pub fn cells_moved(&mut self) {
+        self.shows_clip = false;
+        self.renew_chart_form();
+    }
+
     /// Text came from the clipboard. If it is what was copied here, the cells themselves are pasted.
     pub fn paste(&mut self, text: &str, tx: &mut Tx) {
         let (what, turned) = std::mem::replace(&mut self.paste_as, (Paste::All, false));
@@ -891,7 +903,7 @@ impl State {
         if self.check(result).is_some() && is_moved {
             // What was cut is gone from where it was.
             self.clip = None;
-            self.shows_clip = false;
+            self.cells_moved();
         }
         self.after_sheet_change(from);
         self.fit_again(rows);
@@ -1094,7 +1106,7 @@ impl State {
         match what {
             Do::Undo => self.doc.can_undo().is_some(),
             Do::Redo => self.doc.can_redo().is_some(),
-            Do::PasteAs(..) => self.clip.as_ref().is_some_and(|c| !c.is_cut),
+            Do::PasteAs(..) => self.clip.as_ref().is_some_and(|c| !c.is_moved(&self.doc)),
             Do::FilterClear | Do::FilterAgain => self.doc.now().filter.as_ref().is_some_and(|f| !f.picks.is_empty()),
             Do::DeleteSheet | Do::HideSheet => self.doc.shown_sheets() > 1,
             Do::MoveSheet(by) => {
@@ -1139,8 +1151,7 @@ impl State {
                 if is_done {
                     self.after_sheet_change(from);
                     self.chart = None;
-                    self.shows_clip = false;
-                    self.renew_chart_form();
+                    self.cells_moved();
                     let cursor = self.doc.cursor();
                     self.reveal(cursor);
                 }
@@ -1225,15 +1236,21 @@ impl State {
             Do::Lines(is_rows, comes) => {
                 let runs = self.chosen_lines(is_rows);
                 let result = self.doc.change_runs(is_rows, &runs, comes);
-                self.check(result);
+                if self.check(result).is_some() {
+                    self.cells_moved();
+                }
             }
             Do::Cells(true, is_down) => {
                 let result = self.doc.insert_cells(is_down);
-                self.check(result);
+                if self.check(result).is_some() {
+                    self.cells_moved();
+                }
             }
             Do::Cells(false, is_down) => {
                 let result = self.doc.delete_cells(is_down);
-                self.check(result);
+                if self.check(result).is_some() {
+                    self.cells_moved();
+                }
             }
             Do::AskCells(comes) => {
                 let areas = &self.doc.selection.areas;

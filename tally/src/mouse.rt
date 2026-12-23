@@ -638,7 +638,9 @@ impl State {
                 } else {
                     self.doc.move_cells(id, from, to)
                 };
-                self.check(result);
+                if self.check(result).is_some() {
+                    self.cells_moved();
+                }
             }
             Drag::Chart { has_moved: true, .. } | Drag::ChartSize { has_moved: true, .. } => self.doc.finish(),
             _ => {}

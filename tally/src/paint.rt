@@ -664,7 +664,7 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
         return;
     }
 
-    if let Some(clip) = s.clip.as_ref().filter(|c| s.shows_clip && c.sheet == id) {
+    if let Some(clip) = s.marked_clip().filter(|c| c.sheet == id) {
         if let Some(rect) = place(clip.area) {
             dashes(p, Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel), pane.clip, 2.0, t.accent);
         }

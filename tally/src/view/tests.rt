@@ -1524,6 +1524,44 @@ fn a_key_that_leads_out_of_a_name_ends_it() {
 }
 
 #[test]
+fn the_panel_of_a_chart_follows_its_cells() {
+    let mut app = sheet(TABLE);
+    keys(&mut app, &[Key::F(11)]);
+    let range = |app: &App| if let Some(Panel::Chart(form)) = &app.state.panel { form.range.text().to_string() } else { String::new() };
+    let before = range(&app);
+    let source = |app: &App| app.state.doc.now().charts[0].series[0].values.1;
+    let first = source(&app);
+    run(&mut app, Do::Lines(true, true));
+    assert_eq!((before.as_str(), range(&app).as_str()), ("A1:C5", "A2:C6"));
+    // Enter there leaves the chart with its own cells.
+    assert!(app.click("chart/range"));
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(source(&app), Area { top: first.top + 1, bottom: first.bottom + 1, ..first });
+}
+
+#[test]
+fn what_is_marked_is_what_would_be_pasted() {
+    let mut app = sheet(TABLE);
+    let values = Do::PasteAs(crate::moves::Paste::Values, false);
+    click(&mut app, "B2");
+    key(&mut app, Key::Char('x'), CTRL);
+    assert_eq!((app.state.marked_clip().is_some(), app.state.can(values)), (true, false));
+    // Once something changes, what was cut is only copied.
+    click(&mut app, "E1");
+    key(&mut app, Key::Char('b'), CTRL);
+    assert_eq!((app.state.marked_clip().is_some(), app.state.can(values)), (false, true));
+    click(&mut app, "B2");
+    key(&mut app, Key::Char('c'), CTRL);
+    click(&mut app, "E5");
+    key(&mut app, Key::Char('b'), CTRL);
+    assert_eq!((app.state.marked_clip().is_some(), app.state.can(values)), (true, true));
+    // Other cells are there after a row came in above.
+    click(&mut app, "A1");
+    run(&mut app, Do::Lines(true, true));
+    assert_eq!((app.state.marked_clip().is_some(), app.state.can(values)), (false, true));
+}
+
+#[test]
 fn a_row_dragged_to_nothing_leaves_the_sum() {
     let mut app = sheet("1\n2\n4\n\n=SUBTOTAL(109,A1:A3)");
     let x = app.rect(SHEET_KEY).unwrap().x + 10.0;

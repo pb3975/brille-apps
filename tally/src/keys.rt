@@ -133,12 +133,13 @@ impl State {
                 if self.chart.is_some() { self.run(Do::ChartDelete, tx) } else { self.edit(Some(""), false) }
             }
             Key::Escape => {
-                if self.chart.is_none() && !self.shows_clip && self.find.is_none() && self.panel.is_none() {
+                let has_marks = self.marked_clip().is_some();
+                if self.chart.is_none() && !has_marks && self.find.is_none() && self.panel.is_none() {
                     return false;
                 }
                 if self.chart.is_some() {
                     self.chart = None;
-                } else if self.shows_clip {
+                } else if has_marks {
                     self.shows_clip = false;
                 } else if self.find.is_some() {
                     self.close_find(tx);
