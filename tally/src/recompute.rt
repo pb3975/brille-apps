@@ -302,19 +302,25 @@ impl Engine {
                 found.push((formula.clone(), Place::new(sheet.id, at), result, cell.flags & ARRAY != 0));
             });
         }
+        // This error comes out anyway where nothing is known. It only says that others don't know better.
+        let is_unknown = |result: &Arg| *result == Arg::Value(Value::Error(Error::Name));
+        found.sort_by_key(|f| is_unknown(&f.2));
         for (formula, place, result, is_array) in found {
             let (own, any) = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
-            let has_room = had_room(&result);
-            self.known.insert(own, Some((result.clone(), is_array)));
+            let known = Some((result.clone(), is_array));
+            if !is_unknown(&result) {
+                self.known.insert(own, known.clone());
+            }
             let Some(any) = any else {
                 continue;
             };
             match self.known.get_mut(&any) {
+                None if is_unknown(&result) => {}
                 None => {
-                    self.known.insert(any, Some((result, is_array)));
+                    self.known.insert(any, known);
                 }
                 Some(Some(old)) if !had_room(&old.0) => *old = (result, is_array),
-                Some(other) if has_room && other.as_ref().is_some_and(|old| old.0 != result) => *other = None,
+                Some(other) if had_room(&result) && other.as_ref().is_some_and(|old| old.0 != result) => *other = None,
                 _ => {}
             }
         }

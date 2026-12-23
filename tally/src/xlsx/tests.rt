@@ -469,6 +469,19 @@ fn results_that_cant_be_computed_here_stay_in_their_own_cells() {
     assert_eq!(all(&doc), wanted);
 }
 
+#[test]
+fn an_error_of_a_function_that_isnt_known_stays_the_same_one() {
+    let mut doc = Doc::new();
+    for (row, text) in ["=NEWER(A1:A2)", "=SUM(A2:Nothing)"].into_iter().enumerate() {
+        doc.enter(At::new(row as u32, 0), text, &[]).unwrap();
+    }
+    let mut opened = read(&write(&doc, false).unwrap()).unwrap().doc();
+    opened.recalculate();
+    for doc in [&doc, &opened] {
+        assert_eq!([0, 1].map(|row| doc.now().value(At::new(row, 0)).clone()), [Value::Error(Error::Name), Value::Error(Error::Name)]);
+    }
+}
+
 /// It is how people get the name of a sheet, and Excel sees no circle in it.
 #[test]
 fn the_name_of_a_file_can_be_asked_for_with_the_own_cell() {
