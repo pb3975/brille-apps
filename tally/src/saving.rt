@@ -21,6 +21,8 @@ pub struct Source {
     lost: Vec<&'static str>,
     /// What it has no place for, and may lose.
     agreed: Vec<&'static str>,
+    /// The sheet that it has, if it is text.
+    sheet: u32,
 }
 
 /// Reasons not to save, which a person has to know first.
@@ -70,7 +72,7 @@ impl State {
         if !words.is_empty() {
             self.say(Tone::Warning, &words.join(" "));
         }
-        self.source = Source { form: found.form, stamp: found.stamp, missing: found.missing, lost: found.lost, agreed: Vec::new() };
+        self.source = Source { form: found.form, stamp: found.stamp, missing: found.missing, lost: found.lost, agreed: Vec::new(), sheet: self.doc.id() };
     }
 
     fn form_for(&self, path: &str) -> Option<Form> {
@@ -95,9 +97,12 @@ impl State {
             }
         }
         let mut lost = files::no_place_for(&self.doc, is_text);
-        lost.retain(|what| !is_same || !self.source.agreed.contains(what));
+        // That one sheet is enough doesn't mean that another may take its place.
+        let is_agreed = is_same && (!is_text || self.source.sheet == self.doc.id());
+        lost.retain(|what| !is_agreed || !self.source.agreed.contains(what));
         if !lost.is_empty() && is_text {
-            reasons.push(format!("A text file only has the values of one sheet. It would lose {}.", listed(&lost)));
+            let which = if self.doc.book.sheets.len() > 1 { format!(", here of {}", self.doc.now().name) } else { String::new() };
+            reasons.push(format!("A text file only has the values of one sheet{which}. It would lose {}.", listed(&lost)));
         } else if !lost.is_empty() {
             reasons.push(format!("An Excel file has no place for {}.", listed(&lost)));
         }
@@ -114,7 +119,7 @@ impl State {
             return;
         };
         let agreed = files::no_place_for(&self.doc, form.is_some());
-        self.source = Source { form, stamp, missing: Vec::new(), lost: Vec::new(), agreed };
+        self.source = Source { form, stamp, missing: Vec::new(), lost: Vec::new(), agreed, sheet: self.doc.id() };
         self.path = Some(path.to_string());
         self.doc.set_saved();
         tx.title(&format!("{} - Tally", self.name()));

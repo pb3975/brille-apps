@@ -677,6 +677,29 @@ fn a_text_file_that_would_lose_something_asks() {
 }
 
 #[test]
+fn a_text_file_doesnt_get_another_sheet_without_asking() {
+    let folder = folder("sheets");
+    let path = folder.join("a.csv");
+    std::fs::write(&path, "Tea\n").unwrap();
+    let mut app = open(&path);
+    app.state.doc.add_sheet();
+    app.state.doc.show_sheet(0);
+    app.render();
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.as_ref().is_some_and(|d| d.reasons == ["A text file only has the values of one sheet, here of a. It would lose the other sheets."]));
+    assert!(app.click("doubt/save"));
+    app.render();
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.is_none());
+    // The other sheet would take the place of what is in the file.
+    app.state.doc.show_sheet(1);
+    app.render();
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(app.state.doubts.is_some() && std::fs::read(&path).unwrap() == b"Tea\n");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn a_file_that_changed_in_the_meantime_asks() {
     let folder = folder("changed");
     let path = folder.join("a.csv");

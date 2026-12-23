@@ -45,13 +45,15 @@ impl Known {
 }
 
 /// A workbook with the cells of a text file, and what there was no room for. What looks like a formula stays text, since
-/// anyone can have made the file.
-pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
-    let rows = csv::read(text, between);
+/// anyone can have made the file. It adds to `form` what only the cells say.
+pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>) {
+    let rows = csv::read(text, form.between);
+    form.fit(&rows);
     let mut book = Book::new();
     let mut styles = Styles::new();
     let mut widths: Vec<u32> = Vec::new();
     let mut lost = Vec::new();
+    let mut is_cut = false;
     let mut known = Known::default();
     let sheet = book.sheet(0);
     if let Some(name) = sheet_name(name) {
@@ -69,6 +71,7 @@ pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
                 widths[col] = widths[col].max(text.chars().count().min(60) as u32);
             }
             let (value, pattern) = typed(text, &mut known);
+            is_cut |= matches!(value, Value::Number(_)) && has_too_many_digits(text);
             let at = At::new(row as u32, col as u32);
             sheet.change(at, |cell| cell.value = value);
             if let Some(pattern) = pattern {
@@ -84,6 +87,9 @@ pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
     }
     if rows.iter().any(|row| row.len() > COLUMNS as usize && is_filled(&row[COLUMNS as usize..])) {
         lost.push("the columns after column XFD");
+    }
+    if is_cut {
+        lost.push("some digits of long numbers");
     }
     for (col, width) in widths.iter().enumerate() {
         fit(&mut sheet.cols, col as u32, *width);
@@ -120,10 +126,11 @@ fn typed(text: &str, known: &mut Known) -> (Value, Option<String>) {
         return (typed.value, None);
     };
     let clean = text.trim();
+    let is_bracketed = clean.starts_with('(');
     let usual = match typed.pattern {
         Some(pattern) => pattern,
         // 4.50 and 1.10 aren't the same as 4.5 and 1.1 for every program.
-        None if clean.ends_with('0') && clean.contains('.') => "0",
+        None if is_bracketed || (clean.ends_with('0') && clean.contains('.')) => "0",
         None => return (typed.value, None),
     };
     if known.format(usual).is_date() {
@@ -136,7 +143,12 @@ fn typed(text: &str, known: &mut Known) -> (Value, Option<String>) {
     let pattern = if usual.contains('/') {
         ["# ?/?", "# ?/??", "# ?/???"].iter().map(|p| p.to_string()).find(comes_back)
     } else {
-        Some(with_places(usual, clean)).filter(comes_back)
+        let mut pattern = with_places(usual, clean);
+        // In many countries the sign is after the amount.
+        if let Some(amount) = clean.strip_suffix('€') {
+            pattern = format!("{}{}€", pattern.replace('€', ""), if amount.ends_with(' ') { " " } else { "" });
+        }
+        Some(if is_bracketed { format!("{pattern};({pattern})") } else { pattern }).filter(comes_back)
     };
     (typed.value, pattern)
 }
@@ -161,6 +173,25 @@ fn is_code(text: &str) -> bool {
 /// Whether there are more digits before the point than a number can keep.
 fn has_many_digits(text: &str) -> bool {
     text.split('.').next().unwrap_or("").bytes().filter(|b| b.is_ascii_digit()).count() > DIGITS
+}
+
+/// Whether text has digits after the point that its number has no room for. Those of a number that a program has worked out
+/// mean nothing, but the balance of an account can have so many too.
+fn has_too_many_digits(text: &str) -> bool {
+    if text.len() <= DIGITS {
+        return false;
+    }
+    // Without what is around the amount. A time has other signs inside.
+    let amount = text.split(['e', 'E']).next().unwrap_or("").trim_matches(|c: char| !c.is_ascii_digit() && c != '.').replace(',', "");
+    let Some((whole, part)) = amount.split_once('.') else {
+        return false;
+    };
+    let is_digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if !is_digits(whole) || !is_digits(part) || format!("{whole}{part}").trim_start_matches('0').len() <= DIGITS {
+        return false;
+    }
+    let places = part.len();
+    amount.parse::<f64>().map_or(false, |n| format!("{n:.places$}").trim_start_matches('0') != amount.trim_start_matches('0'))
 }
 
 /// A pattern for amounts with as many digits after the point as the text has.
@@ -245,10 +276,11 @@ fn pattern_like(text: &str) -> Option<String> {
 
 /// A sheet as text, in the form that a file has.
 pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
-    let right = sheet.used().filter(|u| u.right as u64 * (u.bottom as u64 + 1) <= MOST_FILLED).map_or(0, |u| u.right);
+    let used = sheet.used().map_or((0, 0), |u| (u.right, u.bottom));
+    let right = if (used.0 + form.extra) as u64 * (used.1 as u64 + 1) <= MOST_FILLED { used.0 + form.extra } else { 0 };
     let mut known = Known::default();
     let mut dates_known: HashMap<u32, bool> = HashMap::new();
-    let mut put = |quotes_more: bool| {
+    let mut put = |is_even: bool, quotes_more: bool| {
         let mut out = String::new();
         let mut next = 0;
         sheet.rows_with_cells(|row, cells| {
@@ -268,9 +300,9 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
                     out.push(form.between);
                     col += 1;
                 }
-                out.push_str(&csv::quoted(&written(doc, cell, &mut dates_known, &mut known), form.between, quotes_more));
+                out.push_str(&csv::quoted(&written(doc, cell, form, &mut dates_known, &mut known), form.between, quotes_more));
             }
-            while col < right {
+            while col < right && is_even {
                 out.push(form.between);
                 col += 1;
             }
@@ -282,22 +314,34 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
         }
         out
     };
-    // What else could pass for the sign between cells gets quotes only if a reader would take the wrong one without.
-    let out = put(false);
-    if csv::sign(&out).map_or(true, |sign| sign == form.between) { out } else { put(true) }
+    let out = put(form.is_even, false);
+    if form.names_sign {
+        return format!("sep={}{}{out}", form.between, form.ending);
+    }
+    let is_clear = |out: &String| csv::sign(out).map_or(used.0 == 0 || form.is_even, |sign| sign == form.between);
+    if is_clear(&out) {
+        return out;
+    }
+    // A reader would take the wrong sign for that between the cells. So all rows get as many of them, and what else could
+    // pass for it gets quotes.
+    let out = put(true, false);
+    if is_clear(&out) { out } else { put(true, true) }
 }
 
 /// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
-fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>, known: &mut Known) -> String {
+fn written(doc: &Doc, cell: &Cell, form: &Form, dates_known: &mut HashMap<u32, bool>, known: &mut Known) -> String {
     let style = doc.styles.get(cell.style);
     let format = doc.styles.format_of(style);
     let shown = format.value(&cell.value, 40);
-    let Value::Number(n) = &cell.value else {
-        return shown.text;
-    };
-    let n = *n;
     // Only what a formula gave may be rounded, since it can be computed again.
     let is_typed = cell.formula.is_none() && cell.flags & SPILLED == 0;
+    let n = match &cell.value {
+        Value::Number(n) => *n,
+        // A pattern can hide it, as `;;;` does.
+        Value::Text(text) if is_typed && !shown.text.contains(text.as_str()) => return text.to_string(),
+        Value::Bool(is_yes) if is_typed || format.is_general() => return form.bools[if *is_yes { 0 } else { 1 }].to_string(),
+        _ => return shown.text,
+    };
     if format.is_general() {
         let text = if is_typed || shown.text.parse::<f64>() == Ok(n) { shown.text } else { format::full(n) };
         return if (is_typed && text.parse::<f64>() != Ok(n)) || has_many_digits(&text) { exact(n) } else { text };
@@ -370,10 +414,15 @@ mod tests {
         Form::new(between)
     }
 
+    fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
+        super::read(text, &mut form(between), name)
+    }
+
     /// Opens text as a file does, and saves it again.
     fn again(text: &str, between: char) -> String {
-        let (doc, _) = read(text, between, "table");
-        write(&doc, doc.now(), &Form::of(text, between, Letters::Utf8))
+        let mut form = Form::of(text, between, Letters::Utf8);
+        let (doc, _) = super::read(text, &mut form, "table");
+        write(&doc, doc.now(), &form)
     }
 
     fn value(text: &str) -> Value {
@@ -389,9 +438,19 @@ mod tests {
             "=1+1,+5 apples,-\n1e400,'quoted',a;b|c\n",
             "one,2\r\nthree,4",
             "one,2\n\nthree,4\n",
+            // With a sign after the last cell, under a title, as a list, and with spaces.
+            "a,b,\n1,2,\n",
+            "Costs, all of them\n\nTea,3\nCocoa\n",
+            "Tea\nMilk, sugar\nBread\n",
+            "true,1\nfalse,2\n",
+            "True,False\n",
+            "TRUE,FALSE\n",
+            "(5.00),(3),\"(1,234.50)\",($2.50)\n",
         ] {
             assert_eq!(again(text, ','), text);
         }
+        assert_eq!(again("5 €;4.50€;-3 €\n", ';'), "5 €;4.50€;-3 €\n");
+        assert_eq!(again("true,True\n", ','), "TRUE,TRUE\n");
         assert_eq!(again("1,5;2,5\n2,5;3,5\n", ';'), "1,5;2,5\n2,5;3,5\n");
         // Nothing in a text file is a formula, as it could come from anywhere.
         let (doc, _) = read("=1+1,2", ',', "x");
@@ -412,6 +471,25 @@ mod tests {
             assert_eq!(exact(n).parse::<f64>(), Ok(n));
         }
         assert_eq!((exact(1.0e17), exact(2.5e-7)), ("1E+17".to_string(), "2.5E-7".to_string()));
+    }
+
+    #[test]
+    fn digits_that_a_number_has_no_room_for_are_said() {
+        let lost = |text: &str| !read(&format!("\"{text}\""), ',', "x").1.is_empty();
+        for text in ["99999999999999.99", "1.234567890123456789", "$1,234,567,890.123456789", "-0.12345678901234567891", "1.23456789012345678901E+5", ".1234567890123456789"] {
+            assert!(lost(text), "{text}");
+        }
+        for text in ["3.141592653589793", "0.30000000000000004", "0.10000000000000000555", "123456789012345.5", "0.000000000000000000001", "00.1234567890123456789", "2026-12-23 10:00:00.123", "1234567890123456789", "1.5"] {
+            assert!(!lost(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sign_that_is_named_stays_named() {
+        let mut form = Form::of("", ';', Letters::Utf8);
+        form.names_sign = true;
+        let (doc, _) = super::read("a,b;1\n", &mut form, "x");
+        assert_eq!(write(&doc, doc.now(), &form), "sep=;\na,b;1\n");
     }
 
     #[test]
@@ -476,6 +554,17 @@ mod tests {
     }
 
     #[test]
+    fn text_that_a_pattern_hides_is_saved() {
+        let mut doc = Doc::new();
+        for (row, (text, pattern)) in [("secret", ";;;"), ("Tea", "@\" (new)\""), ("Cocoa", "0;0;0;\"text\"")].into_iter().enumerate() {
+            doc.enter(At::new(row as u32, 0), text, &[]).unwrap();
+            doc.select(At::new(row as u32, 0));
+            doc.set_pattern(pattern);
+        }
+        assert_eq!(write(&doc, doc.now(), &form(',')), "secret\nTea (new)\nCocoa\n");
+    }
+
+    #[test]
     fn results_of_formulas_are_saved_as_they_show() {
         let mut doc = Doc::new();
         for (at, text) in [("A1", "2"), ("B1", "=A1/3"), ("C1", "=A1/3"), ("D1", "=\"a,\"&A1"), ("E1", "=DATE(2026,3,5)")] {
@@ -498,10 +587,17 @@ mod tests {
     }
 
     #[test]
-    fn one_long_row_doesnt_make_the_others_long() {
+    fn rows_are_as_long_as_they_were() {
         let text = format!("{}\n{}x\n", "1\n".repeat(20_000).trim_end(), ",".repeat(16_000));
         assert_eq!(again(&text, ','), text);
-        assert_eq!(again("a\n,b\n", ','), "a,\n,b\n");
+        // Rows of different lengths stay so, unless another sign would pass for that between the cells.
+        let mut form = form(',');
+        let (mut doc, _) = super::read("a\n,b\n", &mut form, "x");
+        assert_eq!(write(&doc, doc.now(), &form), "a\n,b\n");
+        doc.enter(At::new(1, 1), "b;c", &[]).unwrap();
+        assert_eq!(write(&doc, doc.now(), &form), "a,\n,b;c\n");
+        doc.enter(At::new(0, 0), "a;b", &[]).unwrap();
+        assert_eq!(write(&doc, doc.now(), &form), "\"a;b\",\n,\"b;c\"\n");
     }
 
     #[test]
