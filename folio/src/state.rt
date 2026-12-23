@@ -308,7 +308,10 @@ pub struct State {
     pub dialog: Dialog,
     after: After,
     pub find: Option<Find>,
-    pub shows_outline: bool,
+    /// Whether the outline shows, once the person said so. Before that, it does if the window has room for it.
+    pub outline: Option<bool>,
+    /// Whether it has.
+    pub is_wide: Cell<bool>,
     pub outline_scroll: f32,
     pub outline_room: Cell<f32>,
     /// The heading that the pointer is on.
@@ -371,7 +374,8 @@ impl State {
             dialog: Dialog::None,
             after: After::Nothing,
             find: None,
-            shows_outline: true,
+            outline: None,
+            is_wide: Cell::new(true),
             outline_scroll: 0.0,
             outline_room: Cell::new(0.0),
             outline_over: None,
@@ -776,7 +780,10 @@ impl State {
                 self.open_bands(tx);
                 goes_back = false;
             }
-            Do::Outline => self.shows_outline = !self.shows_outline,
+            Do::Outline => {
+                let shows = !self.shows_outline();
+                self.outline = if shows == self.is_wide.get() { None } else { Some(shows) };
+            }
             Do::Ruler => self.shows_ruler = !self.shows_ruler,
             Do::Zoom(zoom) => self.zoom_to(zoom, None),
             Do::ZoomStep(is_in) => {
@@ -1778,6 +1785,10 @@ impl State {
     }
 
     // ---- The outline
+
+    pub fn shows_outline(&self) -> bool {
+        self.outline.unwrap_or(self.is_wide.get())
+    }
 
     pub fn scroll_outline(&mut self, dy: f32) -> bool {
         let most = (page::outline_height(self) - self.outline_room.get()).max(0.0);

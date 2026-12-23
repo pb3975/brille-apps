@@ -133,7 +133,7 @@ pub fn long() -> Document {
 
 pub fn letter_scene(s: &mut State) {
     s.show(letter(), None);
-    s.shows_outline = false;
+    s.outline = Some(false);
     s.editor.place(Pos::new(2, 0), false);
 }
 

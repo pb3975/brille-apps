@@ -866,6 +866,27 @@ fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
 }
 
 #[test]
+fn the_outline_comes_in_a_narrow_window_when_it_is_asked_for() {
+    let mut d = Desk::with(&["One"]);
+    let mut shows = |d: &mut Desk, width: f32| {
+        d.r.resize(width, 640.0, 1.0);
+        d.r.frame(0.0);
+        d.r.rect("outline").is_some()
+    };
+    let toggle = |d: &mut Desk| d.key(Key::Char('o'), Mods { ctrl: true, shift: true, alt: false });
+    // By itself it is only there if there is room for it.
+    assert!(shows(&mut d, 1240.0) && !shows(&mut d, 560.0));
+    toggle(&mut d);
+    assert!(shows(&mut d, 560.0) && shows(&mut d, 1240.0));
+    shows(&mut d, 560.0);
+    toggle(&mut d);
+    assert!(!shows(&mut d, 560.0) && shows(&mut d, 1240.0));
+    // Once it was put away it stays away.
+    toggle(&mut d);
+    assert!(!shows(&mut d, 1240.0) && !shows(&mut d, 560.0));
+}
+
+#[test]
 fn all_of_the_page_setup_can_be_read_with_any_paper() {
     let other = (482.0, 680.0);
     for (paper, width, height) in [(A4, 560.0, 400.0), (other, 560.0, 400.0), (other, 1240.0, 860.0), (A4, 400.0, 300.0)] {

@@ -16,9 +16,9 @@ use std::rc::Rc;
 pub fn view(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     page::measure(s, cx);
-    let shows_outline = s.shows_outline && cx.width >= 860.0;
+    s.is_wide.set(cx.width >= 860.0);
     let mut middle = row().grow(1.0);
-    if shows_outline {
+    if s.shows_outline() {
         middle = middle.child(
             col().w(page::OUTLINE).fill(t.surface).child(
                 row().h(36.0).pl(14.0).pr(6.0).items_center()
@@ -142,7 +142,7 @@ fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
             ticked(entry("Correct while typing", "", Do::Smart), s.editor.is_smart),
         ]),
         ("View", vec![
-            ticked(entry("Outline", "Ctrl+Shift+O", Do::Outline), s.shows_outline),
+            ticked(entry("Outline", "Ctrl+Shift+O", Do::Outline), s.shows_outline()),
             ticked(entry("Ruler", "", Do::Ruler), s.shows_ruler),
             line(),
             entry("Zoom in", "Ctrl+Alt++", Do::ZoomStep(true)),
