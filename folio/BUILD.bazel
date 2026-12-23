@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "folio",
+    o3 = True,
+    deps = [
+        "//apps/office",
+        "//crates/brille",
+        "//crates/kit:brille_kit",
+        "//crates/paint:brille_paint",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "test",
+    crate = ":folio",
+)

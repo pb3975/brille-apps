@@ -1,0 +1,1253 @@
+//! Where everything goes: lines, columns, rows and pages. All lengths are in points on paper, so a line breaks at the
+//! same word whatever the zoom is.
+//!
+//! What a paragraph's lines are depends on nothing but the paragraph and the width. So they are kept, and an edit
+//! lays out only the paragraphs that it made. Pages are filled anew each time, which only adds up heights.
+
+use super::doc::{
+    Align, Document, Frame, LINE_BREAK, Level, Marker, OBJECT, Object, Para, Setup, StyleId, DEEPEST_LIST,
+};
+use super::type_;
+use brille::{Color, Font, Fonts, rgb};
+use std::rc::Rc;
+
+/// The color of text that has none of its own.
+pub const INK: Color = rgb(0x1b1d20);
+pub const LINK: Color = rgb(0x1f6fb5);
+
+/// Where a tab goes to if nothing says otherwise.
+const TAB: f32 = 36.0;
+
+/// Room inside a cell, at its sides and at its ends.
+pub const CELL_X: f32 = 6.0;
+pub const CELL_Y: f32 = 3.5;
+/// Below a table.
+const TABLE_AFTER: f32 = 10.0;
+
+/// A place in the text: a paragraph and a byte of it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Pos {
+    pub para: usize,
+    pub at: usize,
+}
+
+impl Pos {
+    pub fn new(para: usize, at: usize) -> Pos {
+        Pos { para, at }
+    }
+}
+
+/// How a run looks, with its paragraph's style.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ink {
+    pub font: Font,
+    pub color: Color,
+    pub highlight: Option<Color>,
+    pub underline: bool,
+    pub strike: bool,
+    /// How far it is above the line's baseline.
+    pub rise: f32,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+pub fn ink(setup: &Setup, para: &Para, run: usize) -> Ink {
+    let style = setup.style(para.style);
+    let format = &para.runs[run].format;
+    let family = type_::family(format.font.as_ref().unwrap_or(&style.font));
+    let head = para.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head);
+    let bold = format.bold.unwrap_or(style.bold || head);
+    let face = type_::face(family, bold, format.italic.unwrap_or(style.italic));
+    let full = format.size.unwrap_or(style.size) as f32 / 2.0;
+    let (size, rise) = match format.level {
+        Level::Base => (full, 0.0),
+        Level::Super => (full * 0.65, full * 0.34),
+        Level::Sub => (full * 0.65, -full * 0.14),
+    };
+    let is_link = format.link.is_some();
+    let (up, down) = type_::reach(family);
+    Ink {
+        font: Font::new(face, size, size),
+        color: format.color.unwrap_or(if is_link { LINK } else { style.color.unwrap_or(INK) }),
+        highlight: format.highlight,
+        underline: format.underline || is_link,
+        strike: format.strike,
+        rise,
+        ascent: up * full,
+        descent: down * full,
+    }
+}
+
+/// Part of a line that is drawn at once: letters of one run, a tab, or an object.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Piece {
+    pub start: usize,
+    pub end: usize,
+    pub run: usize,
+    /// From the left edge of the paragraph's column.
+    pub x: f32,
+    pub width: f32,
+    /// Of an object. For text it is 0.
+    pub height: f32,
+}
+
+/// `end` counts the space or the break that the line ended at.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Line {
+    pub start: usize,
+    pub end: usize,
+    pub pieces: Vec<Piece>,
+    /// From the paragraph's top.
+    pub top: f32,
+    pub height: f32,
+    pub baseline: f32,
+    /// Where text starts if there is none.
+    pub x: f32,
+}
+
+/// A paragraph with its lines.
+pub struct Laid {
+    pub para: Rc<Para>,
+    pub inks: Vec<Ink>,
+    pub lines: Vec<Line>,
+    pub frame: Frame,
+    pub height: f32,
+    pub words: usize,
+    pub chars: usize,
+}
+
+/// A character as the line breaker sees it.
+#[derive(Clone, Copy)]
+struct Glyph {
+    at: usize,
+    c: char,
+    run: usize,
+    advance: f32,
+}
+
+/// Whether a line may end after this character, when another comes next.
+fn may_break(c: char, before: char, next: char) -> bool {
+    match c {
+        ' ' | '\t' => true,
+        '-' | '\u{2010}' => before.is_alphanumeric() && next.is_alphabetic(),
+        '–' | '—' => next != ' ',
+        '/' => before.is_alphabetic() && next.is_alphabetic(),
+        _ => false,
+    }
+}
+
+fn measure(fonts: &Fonts, para: &Para, inks: &[Ink]) -> Vec<Glyph> {
+    let mut glyphs: Vec<Glyph> = Vec::with_capacity(para.text.len());
+    let mut start = 0;
+    for (run, ink) in inks.iter().enumerate() {
+        let end = para.runs[run].end;
+        let face = fonts.face(ink.font);
+        let mut before: Option<u16> = None;
+        for (offset, c) in para.text[start..end].char_indices() {
+            let mut glyph = face.glyph(c);
+            if glyph == 0 && !c.is_control() {
+                glyph = face.glyph('\u{fffd}');
+            }
+            // The room between two letters counts for the first of them, as they go to the next line together.
+            if let (Some(left), Some(last)) = (before, glyphs.last_mut()) {
+                last.advance += face.kern(left, glyph, ink.font.size);
+            }
+            let advance = if c.is_control() || c == OBJECT { 0.0 } else { face.advance(glyph, ink.font.size) };
+            glyphs.push(Glyph { at: start + offset, c, run, advance });
+            before = Some(glyph);
+        }
+        start = end;
+    }
+    glyphs
+}
+
+/// The size that an object has where there is this much room.
+fn object_size(object: &Object, room: f32, tallest: f32) -> (f32, f32) {
+    match object {
+        Object::Rule => (room, 13.0),
+        Object::Picture { width, height, .. } => {
+            let shrink = (room / width.max(1.0)).min(tallest / height.max(1.0)).min(1.0);
+            (width * shrink, height * shrink)
+        }
+    }
+}
+
+pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>) -> Laid {
+    let width = match &para.cell {
+        Some(cell) => cell.table.widths.get(cell.col).copied().unwrap_or(72.0) - CELL_X * 2.0,
+        None => setup.page.inner_width(),
+    };
+    let width = width.max(12.0);
+    let tallest = (setup.page.inner_height() - 24.0).max(24.0);
+    let mut frame = setup.frame(para);
+    // Indents that leave no room are cut, as in a narrow column.
+    frame.left = frame.left.max(0.0).min(width - 12.0);
+    frame.right = frame.right.max(0.0).min(width - 12.0 - frame.left);
+    let inks: Vec<Ink> = (0..para.runs.len()).map(|i| ink(setup, para, i)).collect();
+    let mut glyphs = measure(fonts, para, &inks);
+    let count = glyphs.len();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut from = 0;
+    let mut top = 0.0;
+    loop {
+        let left = if lines.is_empty() { (frame.left + frame.first).max(0.0).min(width - 12.0) } else { frame.left };
+        let room = width - frame.right - left;
+        let (to, is_hard) = fill(&mut glyphs, para, from, room, tallest);
+        let line = build(para, &inks, &glyphs[from..to], &frame, left, room, top, tallest, is_hard || to == count);
+        top += line.height;
+        lines.push(line);
+        from = to;
+        // After a break at the very end there is one more line, for the caret.
+        if from >= count && !is_hard {
+            break;
+        }
+    }
+    let words = para.text.split(|c: char| c.is_whitespace() || c == OBJECT).filter(|w| !w.is_empty()).count();
+    let chars = glyphs.iter().filter(|g| g.c != OBJECT && g.c != LINE_BREAK).count();
+    Laid { para: para.clone(), inks, lines, frame, height: top, words, chars }
+}
+
+/// Finds where a line that starts at a glyph ends, and whether a break ended it. It also gives tabs their widths.
+fn fill(glyphs: &mut Vec<Glyph>, para: &Para, from: usize, room: f32, tallest: f32) -> (usize, bool) {
+    let count = glyphs.len();
+    let mut x = 0.0;
+    let mut rest: Option<usize> = None;
+    let mut i = from;
+    while i < count {
+        let c = glyphs[i].c;
+        if c == LINE_BREAK {
+            return (i + 1, true);
+        }
+        if c == '\t' {
+            glyphs[i].advance = ((x + 1.0) / TAB).floor() * TAB + TAB - x;
+        } else if c == OBJECT {
+            if let Some(object) = &para.runs[glyphs[i].run].format.object {
+                glyphs[i].advance = object_size(object, room, tallest).0;
+            }
+        }
+        let next_x = x + glyphs[i].advance;
+        if c != ' ' && next_x > room + 0.02 && i > from {
+            return (rest.unwrap_or(i), false);
+        }
+        x = next_x;
+        i += 1;
+        if i < count {
+            let before = if i > from + 1 { glyphs[i - 2].c } else { ' ' };
+            let next = glyphs[i].c;
+            if may_break(c, before, next) || c == OBJECT || next == OBJECT {
+                rest = Some(i);
+            }
+        }
+    }
+    (count, false)
+}
+
+fn build(
+    para: &Para,
+    inks: &[Ink],
+    glyphs: &[Glyph],
+    frame: &Frame,
+    left: f32,
+    room: f32,
+    top: f32,
+    tallest: f32,
+    is_last: bool,
+) -> Line {
+    let start = glyphs.first().map_or(para.text.len(), |g| g.at);
+    let end = glyphs.last().map_or(start, |g| g.at + g.c.len_utf8());
+    // Spaces at the end hang over the margin.
+    let mut shown = glyphs.len();
+    while shown > 0 && (glyphs[shown - 1].c == ' ' || glyphs[shown - 1].c == LINE_BREAK) {
+        shown -= 1;
+    }
+    let natural: f32 = glyphs[..shown].iter().map(|g| g.advance).sum();
+    let spaces = glyphs[..shown].iter().filter(|g| g.c == ' ').count();
+    let has_tab = glyphs.iter().any(|g| g.c == '\t');
+    let stretch = if frame.align == Align::Justify && !is_last && !has_tab && spaces > 0 { (room - natural).max(0.0) / spaces as f32 } else { 0.0 };
+    let x = left + match frame.align {
+        Align::Center => ((room - natural) / 2.0).max(0.0),
+        Align::Right => (room - natural).max(0.0),
+        _ => 0.0,
+    };
+
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut at = x;
+    let mut is_open = false;
+    for (i, g) in glyphs.iter().enumerate() {
+        if g.c == LINE_BREAK {
+            break;
+        }
+        let is_alone = g.c == '\t' || g.c == OBJECT;
+        let is_new = !is_open || is_alone || pieces.last().map_or(true, |p| p.run != g.run);
+        if is_new {
+            pieces.push(Piece { start: g.at, end: g.at, run: g.run, x: at, width: 0.0, height: 0.0 });
+        }
+        let advance = g.advance + if g.c == ' ' && i < shown { stretch } else { 0.0 };
+        at += advance;
+        let last = pieces.len() - 1;
+        pieces[last].end = g.at + g.c.len_utf8();
+        pieces[last].width += advance;
+        if g.c == OBJECT {
+            if let Some(object) = &para.runs[g.run].format.object {
+                pieces[last].height = object_size(object, room, tallest).1;
+            }
+        }
+        // Where words move apart, each is drawn by itself.
+        is_open = !is_alone && !(g.c == ' ' && stretch > 0.0);
+    }
+
+    let (mut ascent, mut descent, mut tall) = (0.0f32, 0.0f32, 0.0f32);
+    let mut has_text = false;
+    for piece in &pieces {
+        let ink = &inks[piece.run];
+        if piece.height > 0.0 {
+            tall = tall.max(piece.height);
+        } else {
+            has_text = true;
+            ascent = ascent.max(ink.ascent);
+            descent = descent.max(ink.descent);
+        }
+    }
+    if !has_text {
+        let ink = &inks[para.run_at(start)];
+        ascent = ink.ascent;
+        descent = ink.descent;
+    }
+    let height = (ascent + descent) * frame.line;
+    let above = (height - ascent - descent) / 2.0;
+    // A picture stands on the baseline.
+    let grown = (tall - ascent - above).max(0.0);
+    Line { start, end, pieces, top, height: height + grown, baseline: top + above + ascent + grown, x }
+}
+
+impl Laid {
+    /// The last place in a line, and whether it has to be told from the same place at the start of the next.
+    pub fn line_end(&self, line: usize) -> (usize, bool) {
+        let l = &self.lines[line];
+        let last = self.para.text[l.start..l.end].chars().next_back();
+        if line + 1 == self.lines.len() {
+            return (l.end, false);
+        }
+        match last {
+            Some(' ') => (l.end - 1, false),
+            Some(LINE_BREAK) => (l.end - 1, false),
+            _ => (l.end, true),
+        }
+    }
+
+    /// The line that a place is on. Where a line breaks within a word, `is_end` says to take the one that ends there.
+    pub fn line_at(&self, at: usize, is_end: bool) -> usize {
+        let after = self.lines.partition_point(|l| l.start <= at).max(1) - 1;
+        if is_end && after > 0 && self.lines[after].start == at { after - 1 } else { after }
+    }
+
+    /// How far from the column's left edge a place is on its line.
+    pub fn x_at(&self, fonts: &Fonts, line: usize, at: usize) -> f32 {
+        let line = &self.lines[line];
+        for piece in &line.pieces {
+            if at < piece.end {
+                if at <= piece.start {
+                    return piece.x;
+                }
+                let text = &self.para.text[piece.start..piece.end];
+                return piece.x + fonts.x_at(self.inks[piece.run].font, text, at - piece.start);
+            }
+        }
+        line.pieces.last().map_or(line.x, |p| p.x + p.width)
+    }
+
+    /// The place on a line that is nearest to `x`.
+    pub fn place_at(&self, fonts: &Fonts, line: usize, x: f32) -> (usize, bool) {
+        let (last, is_end) = self.line_end(line);
+        let l = &self.lines[line];
+        let Some(first) = l.pieces.first() else {
+            return (l.start, false);
+        };
+        if x <= first.x {
+            return (l.start, false);
+        }
+        for piece in &l.pieces {
+            if x >= piece.x + piece.width {
+                continue;
+            }
+            let text = &self.para.text[piece.start..piece.end];
+            let offset = if text.starts_with('\t') || text.starts_with(OBJECT) {
+                if x < piece.x + piece.width / 2.0 { 0 } else { text.len() }
+            } else {
+                fonts.index_at(self.inks[piece.run].font, text, x - piece.x)
+            };
+            let at = piece.start + offset;
+            return if at >= last { (last, is_end) } else { (at, false) };
+        }
+        (last, is_end)
+    }
+}
+
+/// Lines of a paragraph that are together on a page. Line `i` has its top at `y` plus its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Item {
+    pub para: usize,
+    pub from: usize,
+    pub to: usize,
+    pub x: f32,
+    pub y: f32,
+    /// Whether it is the head of a table again, on a later page.
+    pub is_echo: bool,
+}
+
+/// A row of a table on a page. One that is taller than a page is on several.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Row {
+    /// The first paragraph of its table.
+    pub table: usize,
+    pub row: usize,
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+    /// Whether nothing of the table is below it on this page.
+    pub is_last: bool,
+    pub is_echo: bool,
+}
+
+/// What is on one page.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Sheet {
+    pub items: Vec<Item>,
+    pub rows: Vec<Row>,
+}
+
+/// A heading, for the outline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Head {
+    pub para: usize,
+    pub level: usize,
+    pub sheet: usize,
+}
+
+/// Where the caret stands on a page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Spot {
+    pub sheet: usize,
+    pub x: f32,
+    pub top: f32,
+    pub height: f32,
+}
+
+pub struct Layout {
+    pub fonts: Rc<Fonts>,
+    setup: Rc<Setup>,
+    pub laid: Vec<Rc<Laid>>,
+    pub sheets: Vec<Sheet>,
+    /// The page of each paragraph's first line, and the item there.
+    homes: Vec<(usize, usize)>,
+    /// What each item of a numbered list counts to. It is 0 for others.
+    pub numbers: Vec<u32>,
+    pub heads: Vec<Head>,
+    pub words: usize,
+    pub chars: usize,
+    /// How many paragraphs the last update laid out, for tests and to see that an edit is cheap.
+    pub fresh: usize,
+}
+
+impl Layout {
+    pub fn new(fonts: &Rc<Fonts>, doc: &Document) -> Layout {
+        let mut layout = Layout {
+            fonts: fonts.clone(),
+            setup: doc.setup.clone(),
+            laid: Vec::new(),
+            sheets: Vec::new(),
+            homes: Vec::new(),
+            numbers: Vec::new(),
+            heads: Vec::new(),
+            words: 0,
+            chars: 0,
+            fresh: 0,
+        };
+        layout.update(doc);
+        layout
+    }
+
+    pub fn setup(&self) -> &Setup {
+        &self.setup
+    }
+
+    /// Follows a document that has changed.
+    pub fn update(&mut self, doc: &Document) {
+        if !Rc::ptr_eq(&self.setup, &doc.setup) {
+            if self.setup.page != doc.setup.page || self.setup.styles != doc.setup.styles {
+                self.laid.clear();
+            }
+            self.setup = doc.setup.clone();
+        }
+        let (old, new) = (&self.laid, &doc.paras);
+        let shorter = old.len().min(new.len());
+        let mut start = 0;
+        while start < shorter && Rc::ptr_eq(&old[start].para, &new[start]) {
+            start += 1;
+        }
+        let mut tail = 0;
+        while tail < shorter - start && Rc::ptr_eq(&old[old.len() - 1 - tail].para, &new[new.len() - 1 - tail]) {
+            tail += 1;
+        }
+        let pairs_up = old.len() == new.len();
+        let mut middle: Vec<Rc<Laid>> = Vec::with_capacity(new.len() - tail - start);
+        let mut fresh = 0;
+        for i in start..new.len() - tail {
+            if pairs_up && Rc::ptr_eq(&old[i].para, &new[i]) {
+                middle.push(old[i].clone());
+            } else {
+                middle.push(Rc::new(lay(&self.fonts, &self.setup, &new[i])));
+                fresh += 1;
+            }
+        }
+        self.fresh = fresh;
+        let end = self.laid.len() - tail;
+        self.laid.splice(start..end, middle);
+        self.words = self.laid.iter().map(|l| l.words).sum();
+        self.chars = self.laid.iter().map(|l| l.chars).sum();
+        self.count_lists();
+        self.fill_pages();
+    }
+
+    /// Gives each item of a numbered list its number. A list counts on past other paragraphs, and each level starts
+    /// over below a new item of the level above.
+    fn count_lists(&mut self) {
+        self.numbers.clear();
+        let mut lists: Vec<(u32, [u32; DEEPEST_LIST as usize + 1])> = Vec::new();
+        for laid in &self.laid {
+            let Some(list) = laid.para.list else {
+                self.numbers.push(0);
+                continue;
+            };
+            let found = lists.iter().rposition(|l| l.0 == list.id);
+            let i = found.unwrap_or_else(|| {
+                lists.push((list.id, [0; DEEPEST_LIST as usize + 1]));
+                lists.len() - 1
+            });
+            let depth = list.depth.min(DEEPEST_LIST) as usize;
+            let counts = &mut lists[i].1;
+            for deeper in depth + 1..DEEPEST_LIST as usize + 1 {
+                counts[deeper] = 0;
+            }
+            if list.marker == Marker::Number {
+                counts[depth] += 1;
+                self.numbers.push(counts[depth]);
+            } else {
+                counts[depth] = 0;
+                self.numbers.push(0);
+            }
+        }
+    }
+
+    // ---- Pages
+
+    fn fill_pages(&mut self) {
+        let mut flow = Flow {
+            laid: &self.laid,
+            setup: &self.setup,
+            top: self.setup.page.top,
+            bottom: self.setup.page.top + self.setup.page.inner_height(),
+            left: self.setup.page.left,
+            sheets: Vec::with_capacity(self.sheets.len() + 1),
+            sheet: Sheet::default(),
+            homes: Vec::with_capacity(self.laid.len()),
+            heads: Vec::new(),
+            y: self.setup.page.top,
+            is_fresh: true,
+        };
+        let mut i = 0;
+        while i < flow.laid.len() {
+            i = if flow.laid[i].para.cell.is_some() { flow.table(i) } else { flow.para(i) };
+        }
+        flow.next_sheet();
+        self.sheets = flow.sheets;
+        self.homes = flow.homes;
+        self.heads = flow.heads;
+    }
+
+    /// The page that has a line of a paragraph, and the item there.
+    pub fn find(&self, para: usize, line: usize) -> (usize, Item) {
+        let (mut sheet, index) = self.homes[para];
+        let mut item = self.sheets[sheet].items[index];
+        while line >= item.to && sheet + 1 < self.sheets.len() {
+            sheet += 1;
+            if let Some(next) = self.sheets[sheet].items.iter().find(|i| i.para == para && !i.is_echo) {
+                item = *next;
+            }
+        }
+        (sheet, item)
+    }
+
+    pub fn spot(&self, pos: Pos, is_end: bool) -> Spot {
+        let laid = &self.laid[pos.para];
+        let i = laid.line_at(pos.at, is_end);
+        let (sheet, item) = self.find(pos.para, i);
+        let line = &laid.lines[i];
+        let ink = &laid.inks[if pos.at == 0 { 0 } else { laid.para.run_at(pos.at - 1) }];
+        let (ascent, descent) = (ink.ascent + ink.rise.max(0.0) * 0.5, ink.descent);
+        Spot {
+            sheet,
+            x: item.x + laid.x_at(&self.fonts, i, pos.at),
+            top: item.y + line.baseline - ascent,
+            height: ascent + descent,
+        }
+    }
+
+    /// The place that is nearest to a point of a page, for a click there.
+    pub fn hit(&self, sheet: usize, x: f32, y: f32) -> (Pos, bool) {
+        let sheet = &self.sheets[sheet.min(self.sheets.len() - 1)];
+        let row = sheet.rows.iter().find(|r| y >= r.y && y < r.y + r.height);
+        let wanted = row.map(|r| (r.table, r.row, self.column_at(r.table, x - r.x)));
+        let mut best: Option<(f32, &Item, usize)> = None;
+        for item in &sheet.items {
+            let laid = &self.laid[item.para];
+            if let Some((table, row, col)) = wanted {
+                let is_in = laid.para.cell.as_ref().map_or(false, |c| c.row == row && c.col == col) && item.para >= table;
+                if !is_in || laid.para.cell.as_ref().map(|c| c.table.id) != self.laid[table].para.cell.as_ref().map(|c| c.table.id) {
+                    continue;
+                }
+            }
+            for i in item.from..item.to {
+                let line = &laid.lines[i];
+                let top = item.y + line.top;
+                let mut away = (top - y).max(y - top - line.height).max(0.0);
+                if wanted.is_none() && laid.para.cell.is_some() {
+                    // Beside a table, the nearest cell of that row.
+                    let left = item.x - CELL_X;
+                    away += (left - x).max(0.0) * 0.001;
+                }
+                if best.map_or(true, |b| away < b.0) {
+                    best = Some((away, item, i));
+                }
+            }
+        }
+        match best {
+            Some((_, item, line)) => {
+                let (at, is_end) = self.laid[item.para].place_at(&self.fonts, line, x - item.x);
+                (Pos::new(item.para, at), is_end)
+            }
+            None => (Pos::default(), false),
+        }
+    }
+
+    /// The column of a table that is this far from its left edge.
+    pub fn column_at(&self, table: usize, x: f32) -> usize {
+        let Some(cell) = &self.laid[table].para.cell else {
+            return 0;
+        };
+        let mut right = 0.0;
+        for (i, width) in cell.table.widths.iter().enumerate() {
+            right += width;
+            if x < right {
+                return i;
+            }
+        }
+        cell.table.widths.len() - 1
+    }
+
+    /// The page that a paragraph starts on.
+    pub fn sheet_of(&self, para: usize) -> usize {
+        self.homes.get(para).map_or(0, |h| h.0)
+    }
+
+    /// What is in front of an item of a list.
+    pub fn marker(&self, para: usize) -> Option<String> {
+        let list = self.laid[para].para.list?;
+        let depth = list.depth as usize;
+        Some(match list.marker {
+            Marker::Bullet => ["•", "◦", "▪"][depth % 3].to_string(),
+            Marker::Number => format!("{}.", count_as(depth, self.numbers[para])),
+        })
+    }
+}
+
+/// A number as the items of a level of a list show it: 1, a or i.
+pub fn count_as(depth: usize, number: u32) -> String {
+    match depth % 3 {
+        0 => number.to_string(),
+        1 => {
+            let mut left = number;
+            let mut letters = Vec::new();
+            while left > 0 {
+                left -= 1;
+                letters.push((b'a' + (left % 26) as u8) as char);
+                left /= 26;
+            }
+            letters.iter().rev().collect()
+        }
+        _ => {
+            let parts = [
+                (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"),
+                (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+            ];
+            let mut left = number.min(3999);
+            let mut roman = String::new();
+            for (value, letters) in parts {
+                while left >= value {
+                    roman.push_str(letters);
+                    left -= value;
+                }
+            }
+            roman
+        }
+    }
+}
+
+/// Fills pages from the top.
+struct Flow<'a> {
+    laid: &'a Vec<Rc<Laid>>,
+    setup: &'a Setup,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    sheets: Vec<Sheet>,
+    sheet: Sheet,
+    homes: Vec<(usize, usize)>,
+    heads: Vec<Head>,
+    y: f32,
+    /// Whether nothing is on the page yet.
+    is_fresh: bool,
+}
+
+/// A place in a cell: the next paragraph and its next line.
+#[derive(Clone, Copy)]
+struct Thread {
+    para: usize,
+    end: usize,
+    line: usize,
+}
+
+impl Flow<'_> {
+    fn next_sheet(&mut self) {
+        self.sheets.push(std::mem::take(&mut self.sheet));
+        self.y = self.top;
+        self.is_fresh = true;
+    }
+
+    fn put(&mut self, para: usize, from: usize, to: usize, x: f32, y: f32) {
+        if from == 0 {
+            self.homes.push((self.sheets.len(), self.sheet.items.len()));
+        }
+        self.sheet.items.push(Item { para, from, to, x, y, is_echo: false });
+        self.is_fresh = false;
+    }
+
+    /// The room above a paragraph that follows another on the same page.
+    fn gap(&self, i: usize) -> f32 {
+        if i == 0 {
+            return self.laid[0].frame.before;
+        }
+        let (above, below) = (&self.laid[i - 1], &self.laid[i]);
+        if above.para.cell.is_some() { TABLE_AFTER + below.frame.before } else { self.setup.gap(&above.para, &below.para) }
+    }
+
+    /// How much of what follows has to be on the same page as the paragraph before it: its first two lines, and if
+    /// it is a heading, what follows that.
+    fn start_height(&self, i: usize, deepest: usize) -> f32 {
+        let Some(laid) = self.laid.get(i) else {
+            return 0.0;
+        };
+        if laid.para.cell.is_some() {
+            return self.row_height(i, self.row_end(i)) + if i > 0 { self.gap_to_table(i) } else { 0.0 };
+        }
+        let lines = &laid.lines;
+        let gap = self.gap(i);
+        if laid.para.style.heading() > 0 && deepest > 0 && !laid.para.text.is_empty() {
+            return gap + laid.height + self.start_height(i + 1, deepest - 1);
+        }
+        let shown = if lines.len() <= 3 { lines.len() } else { 2 };
+        gap + lines[..shown].iter().map(|l| l.height).sum::<f32>()
+    }
+
+    /// Lays a paragraph that is in no table, and gives the next.
+    fn para(&mut self, i: usize) -> usize {
+        let laid = self.laid[i].clone();
+        if laid.para.shape.starts_page && !self.is_fresh {
+            self.next_sheet();
+            self.y += laid.frame.before;
+        } else if i == 0 || !self.is_fresh {
+            self.y += self.gap(i);
+        }
+        let is_heading = laid.para.style.heading() > 0 && !laid.para.text.is_empty();
+        if is_heading && !self.is_fresh {
+            let need = laid.height + self.start_height(i + 1, 3);
+            if self.y + need > self.bottom && need < self.bottom - self.top {
+                self.next_sheet();
+            }
+        }
+        let count = laid.lines.len();
+        let mut from = 0;
+        while from < count {
+            let start = laid.lines[from].top;
+            let room = self.bottom - self.y + 0.01;
+            let mut to = from;
+            while to < count && laid.lines[to].top + laid.lines[to].height - start <= room {
+                to += 1;
+            }
+            // No line stays alone, neither at the foot of a page nor at the head of the next.
+            if to < count {
+                if to + 1 == count && to - from > 1 {
+                    to -= 1;
+                }
+                if from == 0 && to == 1 {
+                    to = 0;
+                }
+                if to <= from {
+                    to = if self.is_fresh { from + 1 } else { from };
+                }
+            }
+            if to > from {
+                self.put(i, from, to, self.left, self.y - start);
+                let last = &laid.lines[to - 1];
+                self.y += last.top + last.height - start;
+            }
+            if to < count {
+                self.next_sheet();
+            }
+            from = to;
+        }
+        if is_heading {
+            let sheet = self.homes[i].0;
+            self.heads.push(Head { para: i, level: laid.para.style.heading(), sheet });
+        }
+        i + 1
+    }
+
+    /// The paragraph after the last of a row that starts here.
+    fn row_end(&self, i: usize) -> usize {
+        let key = |i: usize| self.laid.get(i).and_then(|l| l.para.cell.as_ref()).map(|c| (c.table.id, c.row));
+        let mut end = i + 1;
+        while key(end) == key(i) {
+            end += 1;
+        }
+        end
+    }
+
+    /// The cells of a row, each from its first paragraph to the one after its last.
+    fn cells(&self, from: usize, to: usize) -> Vec<Thread> {
+        let col = |i: usize| self.laid[i].para.cell.as_ref().map_or(0, |c| c.col);
+        let mut cells: Vec<Thread> = Vec::new();
+        for i in from..to {
+            if i > from && col(i) == col(i - 1) {
+                if let Some(last) = cells.last_mut() {
+                    last.end = i + 1;
+                }
+            } else {
+                cells.push(Thread { para: i, end: i + 1, line: 0 });
+            }
+        }
+        cells
+    }
+
+    fn row_height(&self, from: usize, to: usize) -> f32 {
+        let mut tallest = 0.0f32;
+        for cell in self.cells(from, to) {
+            let mut height = 0.0;
+            for i in cell.para..cell.end {
+                height += self.laid[i].height + if i > cell.para { self.setup.gap(&self.laid[i - 1].para, &self.laid[i].para) } else { 0.0 };
+            }
+            tallest = tallest.max(height);
+        }
+        tallest + CELL_Y * 2.0
+    }
+
+    fn gap_to_table(&self, i: usize) -> f32 {
+        self.laid[i - 1].frame.after
+    }
+
+    /// Lays a table, and gives the paragraph after it.
+    fn table(&mut self, first: usize) -> usize {
+        let Some(table) = self.laid[first].para.cell.as_ref().map(|c| c.table.clone()) else {
+            return first + 1;
+        };
+        if first > 0 && !self.is_fresh {
+            self.y += self.gap_to_table(first);
+        }
+        let full = self.bottom - self.top;
+        let head_end = self.row_end(first);
+        let head = if table.has_head { self.row_height(first, head_end) } else { 0.0 };
+        let mut i = first;
+        let mut row = 0;
+        while self.laid.get(i).and_then(|l| l.para.cell.as_ref()).map_or(false, |c| c.table.id == table.id) {
+            let end = self.row_end(i);
+            let height = self.row_height(i, end);
+            // A head stays with the row below it.
+            let mut need = height;
+            if row == 0 && table.has_head && self.laid.get(end).map_or(false, |l| l.para.cell.is_some()) {
+                need += self.row_height(end, self.row_end(end));
+            }
+            let is_huge = height > full;
+            if self.y + need.min(full) > self.bottom + 0.01 && !self.is_fresh && !(is_huge && self.y < self.bottom - 60.0) {
+                self.next_sheet();
+                if table.has_head && row > 0 && head < full / 3.0 {
+                    self.echo(first, head_end, head, &table.widths);
+                }
+            }
+            if self.y + height <= self.bottom + 0.01 {
+                let cells = self.cells(i, end);
+                self.whole_row(&cells, &table.widths);
+                self.sheet.rows.push(Row { table: first, row, x: self.left, y: self.y, height, is_last: false, is_echo: false });
+                self.y += height;
+            } else {
+                self.split_row(first, row, i, end, &table.widths);
+            }
+            i = end;
+            row += 1;
+        }
+        // The last row on each page closes the table there.
+        for sheet in self.sheets.iter_mut().rev().take_while(|s| s.rows.last().map_or(false, |r| r.table == first)) {
+            if let Some(last) = sheet.rows.last_mut() {
+                last.is_last = true;
+            }
+        }
+        if let Some(last) = self.sheet.rows.last_mut() {
+            last.is_last = true;
+        }
+        i
+    }
+
+    fn whole_row(&mut self, cells: &[Thread], widths: &[f32]) {
+        let mut x = self.left;
+        for (cell, width) in cells.iter().zip(widths.iter()) {
+            let mut y = self.y + CELL_Y;
+            for i in cell.para..cell.end {
+                if i > cell.para {
+                    y += self.setup.gap(&self.laid[i - 1].para, &self.laid[i].para);
+                }
+                self.put(i, 0, self.laid[i].lines.len(), x + CELL_X, y);
+                y += self.laid[i].height;
+            }
+            x += width;
+        }
+    }
+
+    /// Draws the head of a table again at the top of a page.
+    fn echo(&mut self, from: usize, to: usize, height: f32, widths: &[f32]) {
+        let mut x = self.left;
+        for (cell, width) in self.cells(from, to).iter().zip(widths.iter()) {
+            let mut y = self.y + CELL_Y;
+            for i in cell.para..cell.end {
+                self.sheet.items.push(Item { para: i, from: 0, to: self.laid[i].lines.len(), x: x + CELL_X, y, is_echo: true });
+                y += self.laid[i].height;
+            }
+            x += width;
+        }
+        self.sheet.rows.push(Row { table: from, row: 0, x: self.left, y: self.y, height, is_last: false, is_echo: true });
+        self.y += height;
+        self.is_fresh = false;
+    }
+
+    /// Lays a row that is taller than a page: each cell goes on where it was, page after page.
+    fn split_row(&mut self, table: usize, row: usize, from: usize, to: usize, widths: &[f32]) {
+        let mut cells = self.cells(from, to);
+        // The paragraphs' order on a page is that of the cells, but `homes` is in the order of the text.
+        let base = self.homes.len();
+        self.homes.resize(base + (to - from), (0, 0));
+        loop {
+            let limit = self.bottom - CELL_Y;
+            let (mut lowest, mut has_moved, mut is_done) = (self.y, false, true);
+            let mut x = self.left;
+            for (cell, width) in cells.iter_mut().zip(widths.iter()) {
+                let mut y = self.y + CELL_Y;
+                while cell.para < cell.end {
+                    let laid = &self.laid[cell.para];
+                    let start = laid.lines[cell.line].top;
+                    let mut end = cell.line;
+                    while end < laid.lines.len() && y + laid.lines[end].top + laid.lines[end].height - start <= limit {
+                        end += 1;
+                    }
+                    if end == cell.line && y <= self.y + CELL_Y + 0.01 && self.is_fresh {
+                        end += 1;
+                    }
+                    if end > cell.line {
+                        if cell.line == 0 {
+                            self.homes[cell.para] = (self.sheets.len(), self.sheet.items.len());
+                        }
+                        self.sheet.items.push(Item { para: cell.para, from: cell.line, to: end, x: x + CELL_X, y: y - start, is_echo: false });
+                        let last = &laid.lines[end - 1];
+                        y += last.top + last.height - start;
+                        has_moved = true;
+                    }
+                    if end < laid.lines.len() {
+                        cell.line = end;
+                        break;
+                    }
+                    cell.para += 1;
+                    cell.line = 0;
+                    if cell.para < cell.end {
+                        y += self.setup.gap(&self.laid[cell.para - 1].para, &self.laid[cell.para].para);
+                    }
+                }
+                is_done &= cell.para >= cell.end;
+                lowest = lowest.max(y);
+                x += width;
+            }
+            if has_moved {
+                let height = lowest + CELL_Y - self.y;
+                self.sheet.rows.push(Row { table, row, x: self.left, y: self.y, height, is_last: false, is_echo: false });
+                self.y += height;
+                self.is_fresh = false;
+            }
+            if is_done {
+                return;
+            }
+            self.next_sheet();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::doc::tests::{Dice, some_format};
+    use super::super::doc::{A4, Format, Grid, Lines, Page, Table, name};
+    use super::*;
+
+    const WORDS: [&str; 10] = ["paper", "ink", "a", "margin", "well-made", "the", "typography", "of", "incomprehensibilities", "page"];
+
+    fn words(dice: &mut Dice, count: usize) -> Para {
+        let mut para = Para::body("");
+        for _ in 0..count {
+            let format = some_format(dice);
+            para.push(WORDS[dice.below(WORDS.len())], format.clone());
+            para.push(" ", format);
+        }
+        para
+    }
+
+    fn setup(width: f32) -> Setup {
+        let mut setup = Setup::default();
+        setup.page = Page { width: width + 144.0, ..Page::new(A4) };
+        setup
+    }
+
+    /// Each line fits, follows the one before, and could not have taken the next word too.
+    #[test]
+    fn lines_hold_all_the_text_and_are_full() {
+        let fonts = type_::load();
+        let mut dice = Dice::new(3);
+        for width in [60.0, 140.0, 300.0, 451.0] {
+            for align in [Align::Left, Align::Justify, Align::Right, Align::Center] {
+                let mut para = words(&mut dice, 60);
+                para.shape.align = Some(align);
+                let laid = lay(&fonts, &setup(width), &Rc::new(para));
+                let mut at = 0;
+                for (i, line) in laid.lines.iter().enumerate() {
+                    assert_eq!(line.start, at);
+                    at = line.end;
+                    let text = laid.para.text[line.start..line.end].trim_end().to_string();
+                    let ink = |l: &Line| l.pieces.iter().map(|p| p.width).sum::<f32>();
+                    if width > 140.0 {
+                        assert!(i + 1 == laid.lines.len() || laid.para.text[..at].ends_with(' ') || laid.para.text[..at].ends_with('-'));
+                    }
+                    let end = laid.x_at(&fonts, i, line.start + text.len());
+                    assert!(end <= width + 0.3, "{width} {align:?} {end} {text}");
+                    if align == Align::Justify && i + 1 < laid.lines.len() && text.contains(' ') {
+                        assert!((end - width).abs() < 0.3, "{end} {width}");
+                    }
+                    if align == Align::Left && width > 140.0 && i + 1 < laid.lines.len() {
+                        let next = laid.lines[i + 1].start;
+                        let rest = &laid.para.text[next..];
+                        let word = rest.find(' ').unwrap_or(0).min(rest.find('-').map_or(usize::MAX, |at| at + 1));
+                        let more = laid.x_at(&fonts, i + 1, next + word);
+                        assert!(ink(line) + more > width - 1.0, "{} {more} {text}", ink(line));
+                    }
+                }
+                assert_eq!(at, laid.para.text.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_and_its_x_agree() {
+        let fonts = type_::load();
+        let mut dice = Dice::new(9);
+        for align in [Align::Left, Align::Justify] {
+            let mut para = words(&mut dice, 50);
+            para.insert(30, "\t", Format::default());
+            para.insert(90, "\n", Format::default());
+            para.shape.align = Some(align);
+            let laid = lay(&fonts, &setup(200.0), &Rc::new(para));
+            for i in 0..laid.lines.len() {
+                let (last, _) = laid.line_end(i);
+                let line = &laid.lines[i];
+                for (offset, _) in laid.para.text[line.start..last].char_indices() {
+                    let at = line.start + offset;
+                    let found = laid.place_at(&fonts, i, laid.x_at(&fonts, i, at));
+                    assert_eq!(found, (at, false), "{align:?} line {i}");
+                    assert_eq!(laid.line_at(at, false), i);
+                }
+                let end = laid.place_at(&fonts, i, 5000.0);
+                assert_eq!(end, laid.line_end(i));
+                assert_eq!(laid.line_at(end.0, end.1), i);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_text_and_breaks_have_lines() {
+        let fonts = type_::load();
+        let count = |text: &str| lay(&fonts, &setup(200.0), &Rc::new(Para::body(text))).lines.len();
+        assert_eq!((count(""), count("a"), count("a\n"), count("\n\n"), count("a\nb")), (1, 1, 2, 3, 2));
+    }
+
+    /// Everything that pages promise, checked the slow way.
+    fn check(layout: &Layout, doc: &Document) {
+        assert_eq!(layout.laid.len(), doc.paras.len());
+        let page = doc.setup.page;
+        let bottom = page.height - page.bottom + 0.1;
+        let mut next: Vec<usize> = vec![0; doc.paras.len()];
+        for (s, sheet) in layout.sheets.iter().enumerate() {
+            assert!(!sheet.items.is_empty());
+            for (k, item) in sheet.items.iter().enumerate() {
+                if item.is_echo {
+                    continue;
+                }
+                let laid = &layout.laid[item.para];
+                assert_eq!(next[item.para], item.from);
+                assert!(item.to > item.from);
+                next[item.para] = item.to;
+                if item.from == 0 {
+                    assert_eq!(layout.homes[item.para], (s, k));
+                }
+                assert_eq!(layout.find(item.para, item.to - 1), (s, *item));
+                let last = &laid.lines[item.to - 1];
+                assert!(item.y + laid.lines[item.from].top >= page.top - 0.1);
+                assert!(item.y + last.top + last.height <= bottom || sheet.items.len() == 1, "page {s}");
+                // Paragraphs don't overlap, but for cells beside each other.
+                if k > 0 && laid.para.cell.is_none() {
+                    let above = &sheet.items[k - 1];
+                    let line = &layout.laid[above.para].lines[above.to - 1];
+                    assert!(above.y + line.top + line.height <= item.y + laid.lines[item.from].top + 0.1);
+                }
+                // Neither the first nor the last line of a longer paragraph is alone.
+                if laid.para.cell.is_none() && laid.lines.len() > 1 {
+                    assert!(item.to - item.from > 1 || sheet.items.len() == 1);
+                }
+            }
+        }
+        for (i, laid) in layout.laid.iter().enumerate() {
+            assert_eq!(next[i], laid.lines.len(), "paragraph {i}");
+        }
+        for head in &layout.heads {
+            // A heading isn't the last thing on its page.
+            let sheet = &layout.sheets[head.sheet];
+            let last = sheet.items.last().unwrap().para;
+            assert!(last > head.para || head.para + 1 == doc.paras.len() || layout.laid[head.para + 1].para.shape.starts_page);
+        }
+    }
+
+    fn some_paras(dice: &mut Dice, count: usize) -> Vec<Para> {
+        let mut paras = Vec::new();
+        for i in 0..count {
+            if dice.below(12) == 0 {
+                let rows = 1 + dice.below(40);
+                let table = Table { id: i as u32 + 1, widths: vec![100.0, 80.0, 200.0], has_head: dice.below(2) == 0, lines: Lines::All };
+                let mut grid = Grid::new(table, rows);
+                for _ in 0..rows {
+                    let (row, col) = (dice.below(rows), dice.below(3));
+                    let size = if dice.below(9) == 0 { 400 } else { 9 };
+                    grid.rows[row][col].push(words(dice, size));
+                }
+                paras.extend(grid.paras());
+                paras.push(Para::body("After"));
+                continue;
+            }
+            let size = dice.below(120);
+            let mut para = words(dice, size);
+            if dice.below(5) == 0 {
+                para = Para::new(StyleId::of_heading(1 + dice.below(3)), "A heading");
+            }
+            para.shape.starts_page = dice.below(30) == 0;
+            paras.push(para);
+        }
+        paras
+    }
+
+    #[test]
+    fn pages_hold_every_line_once_and_in_order() {
+        let fonts = type_::load();
+        for seed in 0..12 {
+            let mut dice = Dice::new(seed);
+            let doc = Document::from(some_paras(&mut dice, 60), Setup::default());
+            doc.check();
+            check(&Layout::new(&fonts, &doc), &doc);
+        }
+    }
+
+    /// What is kept from before an edit is as good as what is made from nothing.
+    #[test]
+    fn an_update_gives_what_a_fresh_layout_does() {
+        let fonts = type_::load();
+        let mut dice = Dice::new(77);
+        let mut doc = Document::from(some_paras(&mut dice, 80), Setup::default());
+        let mut layout = Layout::new(&fonts, &doc);
+        for _ in 0..60 {
+            let at = dice.below(doc.paras.len());
+            if doc.paras[at].cell.is_some() {
+                continue;
+            }
+            match dice.below(3) {
+                0 => {
+                    let mut para = (*doc.paras[at]).clone();
+                    para.insert(0, "typed ", Format::default());
+                    doc.paras[at] = Rc::new(para);
+                }
+                1 => doc.paras.insert(at, Rc::new(words(&mut dice, 30))),
+                _ if doc.paras.len() > at + 1 && doc.paras[at + 1].cell.is_none() => {
+                    doc.paras.remove(at);
+                }
+                _ => {}
+            }
+            layout.update(&doc);
+            assert!(layout.fresh <= 1);
+            let fresh = Layout::new(&fonts, &doc);
+            assert!(layout.sheets == fresh.sheets && layout.numbers == fresh.numbers && layout.heads == fresh.heads);
+            assert_eq!(layout.words, fresh.words);
+        }
+        check(&layout, &doc);
+    }
+
+    #[test]
+    fn a_click_on_a_line_finds_it() {
+        let fonts = type_::load();
+        let mut dice = Dice::new(21);
+        let doc = Document::from(some_paras(&mut dice, 40), Setup::default());
+        let layout = Layout::new(&fonts, &doc);
+        for (i, laid) in layout.laid.iter().enumerate() {
+            for (l, line) in laid.lines.iter().enumerate() {
+                let spot = layout.spot(Pos::new(i, line.start), false);
+                let (sheet, item) = layout.find(i, l);
+                assert_eq!(spot.sheet, sheet);
+                let found = layout.hit(sheet, spot.x + 0.1, item.y + line.top + line.height / 2.0);
+                assert_eq!(found.0, Pos::new(i, line.start));
+            }
+        }
+    }
+
+    #[test]
+    fn lists_count() {
+        use super::super::doc::List;
+        let fonts = type_::load();
+        let item = |id: u32, depth: u8, marker: Marker| Para { list: Some(List { id, marker, depth }), ..Para::body("x") };
+        let paras = vec![
+            item(1, 0, Marker::Number), item(1, 0, Marker::Number), item(1, 1, Marker::Number), item(1, 1, Marker::Number), Para::body("between"),
+            item(1, 0, Marker::Number), item(1, 1, Marker::Number), item(2, 0, Marker::Number), item(3, 0, Marker::Bullet),
+            item(1, 2, Marker::Number),
+        ];
+        let doc = Document::from(paras, Setup::default());
+        let layout = Layout::new(&fonts, &doc);
+        let markers: Vec<String> = (0..10).map(|i| layout.marker(i).unwrap_or_default()).collect();
+        assert_eq!(markers, vec!["1.", "2.", "a.", "b.", "", "3.", "a.", "1.", "•", "i."]);
+        assert_eq!((count_as(1, 28), count_as(2, 1994)), ("ab".to_string(), "mcmxciv".to_string()));
+    }
+
+    #[test]
+    fn a_name_and_its_look() {
+        let setup = Setup::default();
+        let mut para = Para::new(StyleId::Heading1, "Title");
+        para.format(0, 2, |f| f.font = Some(name("Courier New")));
+        let (first, second) = (ink(&setup, &para, 0), ink(&setup, &para, 1));
+        assert_eq!(first.font.face, type_::face(type_::Family::Mono, true, false));
+        assert_eq!(second.font.face, type_::face(type_::Family::Sans, true, false));
+    }
+}

@@ -1,0 +1,941 @@
+//! A document: paragraphs, each of them text with runs that say how it looks.
+//!
+//! The paragraphs of a table are in the same list as all others, and each says which cell it is in. So the caret,
+//! the selection, the search and the history see one list, and only the layout knows of rows and columns.
+//!
+//! A paragraph never changes once it is in a document. An edit puts another in its place, and so the history and the
+//! layout can tell what changed by comparing pointers.
+
+use brille::{Color, Picture, rgb};
+use std::rc::Rc;
+
+pub type Name = Rc<String>;
+
+pub fn name(text: &str) -> Name {
+    Rc::new(text.to_string())
+}
+
+/// Stands for a picture or a line in a paragraph's text. Its run says which.
+pub const OBJECT: char = '\u{fffc}';
+/// Starts a new line in the same paragraph.
+pub const LINE_BREAK: char = '\n';
+
+/// A picture as it was in its file, and as pixels if it could be read.
+pub struct Image {
+    pub bytes: Vec<u8>,
+    /// The ending of its file's name, as in `png`.
+    pub ending: String,
+    pub picture: Option<Picture>,
+}
+
+/// What an `OBJECT` stands for. Lengths are in points.
+#[derive(Clone)]
+pub enum Object {
+    Picture { image: Rc<Image>, width: f32, height: f32, about: Name },
+    /// A line from one margin to the other.
+    Rule,
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Object) -> bool {
+        match (self, other) {
+            (Object::Rule, Object::Rule) => true,
+            (Object::Picture { image, width, height, about }, Object::Picture { image: i, width: w, height: h, about: a }) => {
+                Rc::ptr_eq(image, i) && width == w && height == h && about == a
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Object::Picture { width, height, .. } => write!(f, "Picture({width}x{height})"),
+            Object::Rule => write!(f, "Rule"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Level {
+    #[default]
+    Base,
+    Super,
+    Sub,
+}
+
+/// How a run differs from its paragraph's style.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Format {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: bool,
+    pub strike: bool,
+    pub level: Level,
+    pub font: Option<Name>,
+    /// In half points, as Word counts.
+    pub size: Option<u16>,
+    pub color: Option<Color>,
+    pub highlight: Option<Color>,
+    pub link: Option<Name>,
+    pub object: Option<Object>,
+}
+
+impl Format {
+    /// What the next character takes from this one: everything but the object.
+    pub fn without_object(&self) -> Format {
+        Format { object: None, ..self.clone() }
+    }
+}
+
+/// A run reaches from where the one before ends up to this byte.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Run {
+    pub end: usize,
+    pub format: Format,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StyleId {
+    Body,
+    Title,
+    Subtitle,
+    Heading1,
+    Heading2,
+    Heading3,
+    Quote,
+    Code,
+}
+
+pub const STYLES: [StyleId; 8] = [
+    StyleId::Body, StyleId::Title, StyleId::Subtitle, StyleId::Heading1, StyleId::Heading2, StyleId::Heading3, StyleId::Quote,
+    StyleId::Code,
+];
+
+impl StyleId {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleId::Body => "Body",
+            StyleId::Title => "Title",
+            StyleId::Subtitle => "Subtitle",
+            StyleId::Heading1 => "Heading 1",
+            StyleId::Heading2 => "Heading 2",
+            StyleId::Heading3 => "Heading 3",
+            StyleId::Quote => "Quote",
+            StyleId::Code => "Code",
+        }
+    }
+
+    /// 1 to 3 for a heading, and 0 for what isn't one.
+    pub fn heading(self) -> usize {
+        match self {
+            StyleId::Heading1 => 1,
+            StyleId::Heading2 => 2,
+            StyleId::Heading3 => 3,
+            _ => 0,
+        }
+    }
+
+    pub fn of_heading(level: usize) -> StyleId {
+        match level {
+            1 => StyleId::Heading1,
+            2 => StyleId::Heading2,
+            _ => StyleId::Heading3,
+        }
+    }
+
+    /// The style of the paragraph that Enter starts after one of this style.
+    pub fn next(self) -> StyleId {
+        match self {
+            StyleId::Quote | StyleId::Code => self,
+            _ => StyleId::Body,
+        }
+    }
+}
+
+/// How a paragraph differs from its style. Lengths are in points.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Shape {
+    pub align: Option<Align>,
+    /// How many times its font's own height a line is.
+    pub line: Option<f32>,
+    pub before: Option<f32>,
+    pub after: Option<f32>,
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+    /// How much further in the first line starts than the others. Less than 0 hangs it out.
+    pub first: Option<f32>,
+    pub starts_page: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Marker {
+    Bullet,
+    Number,
+}
+
+/// The items of one list have its number, and are counted together even with other paragraphs between them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct List {
+    pub id: u32,
+    pub marker: Marker,
+    pub depth: u8,
+}
+
+pub const DEEPEST_LIST: u8 = 8;
+
+/// Which lines a table has.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lines {
+    /// Around every cell.
+    All,
+    /// Between rows.
+    Rows,
+    None,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Table {
+    pub id: u32,
+    /// Of each column, in points.
+    pub widths: Vec<f32>,
+    /// Whether the first row names the columns.
+    pub has_head: bool,
+    pub lines: Lines,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Cell {
+    pub table: Rc<Table>,
+    pub row: usize,
+    pub col: usize,
+}
+
+impl Cell {
+    /// Whether two paragraphs are in the same cell of the same table.
+    pub fn is_same(&self, other: &Cell) -> bool {
+        self.table.id == other.table.id && self.row == other.row && self.col == other.col
+    }
+}
+
+/// There is at least one run. The last ends where the text does, and no two neighbors are equal. Only the run of an
+/// empty text is empty: it says how what is typed there will look.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Para {
+    pub text: String,
+    pub runs: Vec<Run>,
+    pub style: StyleId,
+    pub shape: Shape,
+    pub list: Option<List>,
+    pub cell: Option<Cell>,
+}
+
+impl Para {
+    pub fn new(style: StyleId, text: &str) -> Para {
+        Para {
+            text: text.to_string(),
+            runs: vec![Run { end: text.len(), format: Format::default() }],
+            style,
+            shape: Shape::default(),
+            list: None,
+            cell: None,
+        }
+    }
+
+    pub fn body(text: &str) -> Para {
+        Para::new(StyleId::Body, text)
+    }
+
+    /// With no text, but otherwise the same.
+    pub fn emptied(&self, format: Format) -> Para {
+        Para { text: String::new(), runs: vec![Run { end: 0, format }], ..self.clone_rest() }
+    }
+
+    /// Everything but the text.
+    fn clone_rest(&self) -> Para {
+        Para {
+            text: String::new(),
+            runs: Vec::new(),
+            style: self.style,
+            shape: self.shape,
+            list: self.list,
+            cell: self.cell.clone(),
+        }
+    }
+
+    /// The run that has the character at this byte, or the last one.
+    pub fn run_at(&self, at: usize) -> usize {
+        let after = self.runs.partition_point(|r| r.end <= at);
+        after.min(self.runs.len() - 1)
+    }
+
+    /// Where a run starts.
+    pub fn start_of(&self, run: usize) -> usize {
+        if run == 0 { 0 } else { self.runs[run - 1].end }
+    }
+
+    /// How a character that is typed here will look: as the one before it, or at the start as the one after. A link
+    /// doesn't grow at its ends.
+    pub fn format_at(&self, at: usize) -> Format {
+        let i = if at == 0 { 0 } else { self.run_at(at - 1) };
+        let mut format = self.runs[i].format.without_object();
+        if format.link.is_some() {
+            let is_inside = at > self.start_of(i) && at < self.runs[i].end;
+            let goes_on = at > 0 && at < self.text.len() && self.runs[self.run_at(at)].format.link == format.link;
+            if !is_inside && !goes_on {
+                format.link = None;
+            }
+        }
+        format
+    }
+
+    /// Makes `runs` hold what its type says, after the text has changed.
+    fn tidy(&mut self) {
+        let mut tidy: Vec<Run> = Vec::with_capacity(self.runs.len());
+        let mut start = 0;
+        for run in std::mem::take(&mut self.runs) {
+            if run.end <= start && !tidy.is_empty() {
+                continue;
+            }
+            match tidy.last_mut() {
+                Some(last) if last.format == run.format || last.end == 0 => {
+                    if last.end == 0 {
+                        last.format = run.format;
+                    }
+                    last.end = run.end;
+                }
+                _ => tidy.push(run),
+            }
+            start = tidy.last().map_or(0, |r| r.end);
+        }
+        if tidy.is_empty() {
+            tidy.push(Run { end: 0, format: Format::default() });
+        }
+        if self.text.is_empty() {
+            tidy.truncate(1);
+            tidy[0].format.object = None;
+        }
+        self.runs = tidy;
+    }
+
+    /// Adds a run at the end.
+    pub fn push(&mut self, text: &str, format: Format) {
+        if text.is_empty() {
+            return;
+        }
+        self.text.push_str(text);
+        self.runs.push(Run { end: self.text.len(), format });
+        self.tidy();
+    }
+
+    /// The same with a chain, for documents that are written in the source.
+    pub fn with(mut self, text: &str, format: Format) -> Para {
+        self.push(text, format);
+        self
+    }
+
+    /// The text from one byte to another, with everything else that this has.
+    pub fn slice(&self, from: usize, to: usize) -> Para {
+        let mut part = self.clone_rest();
+        part.text = self.text[from..to].to_string();
+        let first = self.run_at(from);
+        for run in &self.runs[first..] {
+            let end = run.end.min(to).max(from) - from;
+            part.runs.push(Run { end, format: run.format.clone() });
+            if run.end >= to {
+                break;
+            }
+        }
+        part.tidy();
+        part
+    }
+
+    /// Adds another's text at the end.
+    pub fn append(&mut self, other: &Para) {
+        if other.text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(&other.text);
+        for run in &other.runs {
+            self.runs.push(Run { end: start + run.end, format: run.format.clone() });
+        }
+        self.tidy();
+    }
+
+    pub fn insert(&mut self, at: usize, text: &str, format: Format) {
+        if text.is_empty() {
+            return;
+        }
+        let i = self.run_at(at);
+        let start = self.start_of(i);
+        self.text.insert_str(at, text);
+        let length = text.len();
+        // Most of what is typed looks as what is before it.
+        let before = if at == start && i > 0 { i - 1 } else { i };
+        if self.runs[before].format == format || self.text.len() == length {
+            self.runs[before].format = format;
+            for run in &mut self.runs[before..] {
+                run.end += length;
+            }
+            self.tidy();
+            return;
+        }
+        for run in &mut self.runs[i..] {
+            run.end += length;
+        }
+        let new = Run { end: at + length, format };
+        if at == start {
+            self.runs.insert(i, new);
+        } else {
+            let old = Run { end: at, format: self.runs[i].format.clone() };
+            self.runs.insert(i, new);
+            self.runs.insert(i, old);
+        }
+        // At the end of the last run, nothing of it is left after the new one, and `tidy` drops it.
+        self.tidy();
+    }
+
+    pub fn remove(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        // What is typed next into an emptied text looks as the first of what went.
+        let first = self.runs[self.run_at(from)].format.without_object();
+        self.text.replace_range(from..to, "");
+        for run in &mut self.runs {
+            run.end = if run.end <= from { run.end } else { run.end.max(to) - (to - from) };
+        }
+        self.tidy();
+        if self.text.is_empty() {
+            self.runs = vec![Run { end: 0, format: first }];
+        }
+    }
+
+    /// Changes how the text from one byte to another looks.
+    pub fn format<F: Fn(&mut Format)>(&mut self, from: usize, to: usize, change: F) {
+        if self.text.is_empty() {
+            change(&mut self.runs[0].format);
+            return;
+        }
+        if from >= to {
+            return;
+        }
+        let mut runs = Vec::with_capacity(self.runs.len() + 2);
+        let mut start = 0;
+        for run in std::mem::take(&mut self.runs) {
+            let end = run.end;
+            let (a, b) = (from.max(start).min(end), to.max(start).min(end));
+            if a > start {
+                runs.push(Run { end: a, format: run.format.clone() });
+            }
+            if b > a {
+                let mut format = run.format.clone();
+                change(&mut format);
+                runs.push(Run { end: b, format });
+            }
+            if end > b.max(a) {
+                runs.push(Run { end, format: run.format });
+            }
+            start = end;
+        }
+        self.runs = runs;
+        self.tidy();
+    }
+
+    /// Whether it is nothing but a line across the page.
+    pub fn is_rule(&self) -> bool {
+        self.runs.len() == 1 && self.text.chars().count() == 1 && self.runs[0].format.object == Some(Object::Rule)
+    }
+
+    /// What a run or a caret must never break. Tests call this.
+    #[cfg(test)]
+    pub fn check(&self) {
+        assert!(!self.runs.is_empty());
+        assert_eq!(self.runs[self.runs.len() - 1].end, self.text.len());
+        let mut start = 0;
+        for (i, run) in self.runs.iter().enumerate() {
+            assert!(self.text.is_char_boundary(run.end));
+            assert!(run.end > start || self.text.is_empty());
+            assert!(i == 0 || self.runs[i - 1].format != run.format, "{:?}", self);
+            if run.format.object.is_some() {
+                assert!(self.text[start..run.end].chars().all(|c| c == OBJECT), "{:?}", self);
+            }
+            start = run.end;
+        }
+    }
+}
+
+/// What a style says of the paragraphs that have it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Style {
+    pub font: Name,
+    pub size: u16,
+    pub bold: bool,
+    pub italic: bool,
+    /// `None` is the ink of the page.
+    pub color: Option<Color>,
+    pub align: Align,
+    pub line: f32,
+    pub before: f32,
+    pub after: f32,
+    pub left: f32,
+    pub right: f32,
+    pub first: f32,
+}
+
+/// A page's size and margins, in points.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Page {
+    pub width: f32,
+    pub height: f32,
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+pub const A4: (f32, f32) = (595.3, 841.9);
+pub const LETTER: (f32, f32) = (612.0, 792.0);
+
+impl Page {
+    pub fn new(size: (f32, f32)) -> Page {
+        Page { width: size.0, height: size.1, left: 72.0, right: 72.0, top: 72.0, bottom: 72.0 }
+    }
+
+    /// How wide the text is.
+    pub fn inner_width(&self) -> f32 {
+        (self.width - self.left - self.right).max(36.0)
+    }
+
+    pub fn inner_height(&self) -> f32 {
+        (self.height - self.top - self.bottom).max(36.0)
+    }
+
+    pub fn is_landscape(&self) -> bool {
+        self.width > self.height
+    }
+
+    /// Pages of any other size are shown and saved as they are.
+    pub fn paper(&self) -> Option<usize> {
+        let (short, long) = (self.width.min(self.height), self.width.max(self.height));
+        [A4, LETTER].iter().position(|(w, h)| (short - w).abs() < 2.0 && (long - h).abs() < 2.0)
+    }
+}
+
+/// The line above or below the text: what is at its left, in its middle and at its right. `{page}`, `{pages}` and
+/// `{title}` stand for what they say.
+pub type Band = [String; 3];
+
+/// What is so for the whole document.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Setup {
+    pub page: Page,
+    /// In the order of `STYLES`.
+    pub styles: Vec<Style>,
+    pub header: Band,
+    pub footer: Band,
+    /// Whether the first page has neither of them.
+    pub is_first_plain: bool,
+}
+
+impl Setup {
+    pub fn style(&self, id: StyleId) -> &Style {
+        &self.styles[id as usize]
+    }
+}
+
+/// How a paragraph is laid out, with nothing left open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Frame {
+    pub align: Align,
+    pub line: f32,
+    pub before: f32,
+    pub after: f32,
+    pub left: f32,
+    pub right: f32,
+    pub first: f32,
+}
+
+/// How much further in each level of a list is, and how far its markers hang out.
+pub const LIST_STEP: f32 = 20.0;
+pub const LIST_HANG: f32 = 16.0;
+
+impl Setup {
+    /// What a paragraph has if its shape says nothing: the style's, but with no room lost in a list or a table.
+    pub fn usual_frame(&self, para: &Para) -> Frame {
+        let style = self.style(para.style);
+        let mut frame = Frame {
+            align: style.align,
+            line: style.line,
+            before: style.before,
+            after: style.after,
+            left: style.left,
+            right: style.right,
+            first: style.first,
+        };
+        if para.cell.is_some() {
+            frame = Frame { before: 0.0, after: 0.0, first: 0.0, ..frame };
+        }
+        if let Some(list) = para.list {
+            frame.left += LIST_STEP * (list.depth as f32 + 1.0);
+            frame.first = 0.0;
+        }
+        frame
+    }
+
+    pub fn frame(&self, para: &Para) -> Frame {
+        let (usual, own) = (self.usual_frame(para), para.shape);
+        Frame {
+            align: own.align.unwrap_or(usual.align),
+            line: own.line.unwrap_or(usual.line),
+            before: own.before.unwrap_or(usual.before),
+            after: own.after.unwrap_or(usual.after),
+            left: own.left.unwrap_or(usual.left),
+            right: own.right.unwrap_or(usual.right),
+            first: own.first.unwrap_or(usual.first),
+        }
+    }
+
+    /// The room between two paragraphs. Items of a list and lines of code stay together.
+    pub fn gap(&self, above: &Para, below: &Para) -> f32 {
+        let is_list = above.list.is_some() && below.list.is_some() && above.style == below.style;
+        let is_code = above.style == StyleId::Code && below.style == StyleId::Code;
+        let (after, before) = (self.frame(above).after, self.frame(below).before);
+        if is_code && above.shape == below.shape {
+            0.0
+        } else if is_list && above.shape.after.is_none() && below.shape.before.is_none() {
+            (after + before).min(2.5)
+        } else {
+            after + before
+        }
+    }
+}
+
+/// Sets of styles to choose from, by name.
+pub const LOOKS: [&str; 3] = ["Classic", "Modern", "Manuscript"];
+
+/// The styles of one of the `LOOKS`.
+pub fn look(which: usize) -> Vec<Style> {
+    use super::type_::{MONO, SANS, SERIF};
+    let base = |font: &str, size: f32, line: f32, before: f32, after: f32| Style {
+        font: name(font),
+        size: (size * 2.0) as u16,
+        bold: false,
+        italic: false,
+        color: None,
+        align: Align::Left,
+        line,
+        before,
+        after,
+        left: 0.0,
+        right: 0.0,
+        first: 0.0,
+    };
+    let bold = |style: Style| Style { bold: true, ..style };
+    let (soft, deep) = (Some(rgb(0x5b6470)), Some(rgb(0x1d4b6b)));
+    let code = Style { left: 9.0, right: 9.0, ..base(MONO, 9.5, 1.25, 0.0, 9.0) };
+    let quote = |font: &str, size: f32| Style {
+        italic: true,
+        color: Some(rgb(0x47505b)),
+        left: 22.0,
+        right: 22.0,
+        ..base(font, size, 1.2, 4.0, 10.0)
+    };
+    match which {
+        1 => vec![
+            base(SANS, 10.5, 1.28, 0.0, 8.0),
+            bold(base(SANS, 28.0, 1.0, 0.0, 6.0)),
+            Style { color: soft, ..base(SANS, 14.0, 1.1, 0.0, 20.0) },
+            bold(base(SANS, 18.0, 1.1, 22.0, 7.0)),
+            bold(base(SANS, 13.5, 1.1, 16.0, 5.0)),
+            Style { color: soft, ..bold(base(SANS, 11.0, 1.1, 12.0, 4.0)) },
+            quote(SANS, 10.5),
+            code,
+        ],
+        2 => vec![
+            Style { first: 28.0, ..base(SERIF, 12.0, 1.9, 0.0, 0.0) },
+            Style { align: Align::Center, ..bold(base(SERIF, 20.0, 1.2, 120.0, 10.0)) },
+            Style { align: Align::Center, ..base(SERIF, 13.0, 1.2, 0.0, 60.0) },
+            Style { align: Align::Center, ..bold(base(SERIF, 15.0, 1.3, 40.0, 20.0)) },
+            bold(base(SERIF, 12.5, 1.3, 20.0, 8.0)),
+            Style { italic: true, ..base(SERIF, 12.0, 1.3, 14.0, 6.0) },
+            quote(SERIF, 12.0),
+            code,
+        ],
+        _ => vec![
+            base(SERIF, 11.0, 1.2, 0.0, 8.0),
+            bold(base(SERIF, 28.0, 0.95, 0.0, 6.0)),
+            Style { color: soft, italic: true, ..base(SERIF, 15.0, 1.0, 0.0, 20.0) },
+            Style { color: deep, ..bold(base(SANS, 17.0, 1.1, 22.0, 7.0)) },
+            Style { color: deep, ..bold(base(SANS, 13.0, 1.1, 16.0, 5.0)) },
+            bold(base(SANS, 10.5, 1.1, 12.0, 4.0)),
+            quote(SERIF, 11.0),
+            code,
+        ],
+    }
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        let empty = || [String::new(), String::new(), String::new()];
+        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false }
+    }
+}
+
+/// There is at least one paragraph, and the last one is in no table.
+#[derive(Clone)]
+pub struct Document {
+    pub paras: Vec<Rc<Para>>,
+    pub setup: Rc<Setup>,
+}
+
+impl Document {
+    pub fn new() -> Document {
+        Document { paras: vec![Rc::new(Para::body(""))], setup: Rc::new(Setup::default()) }
+    }
+
+    /// Makes a document of any paragraphs. It adds what tables need: a paragraph after the last of all, and one
+    /// between two of them.
+    pub fn from(paras: Vec<Para>, setup: Setup) -> Document {
+        let mut all: Vec<Rc<Para>> = Vec::with_capacity(paras.len() + 1);
+        for para in paras {
+            if let (Some(cell), Some(last)) = (&para.cell, all.last().and_then(|p| p.cell.as_ref())) {
+                if cell.table.id != last.table.id {
+                    all.push(Rc::new(Para::body("")));
+                }
+            }
+            all.push(Rc::new(para));
+        }
+        if all.last().map_or(true, |p| p.cell.is_some()) {
+            all.push(Rc::new(Para::body("")));
+        }
+        Document { paras: all, setup: Rc::new(setup) }
+    }
+
+    /// The paragraphs of the table that this one is in: the first, and the one after the last.
+    pub fn table_at(&self, at: usize) -> Option<(usize, usize)> {
+        let id = self.paras.get(at)?.cell.as_ref()?.table.id;
+        let is_in = |p: &Rc<Para>| p.cell.as_ref().map_or(false, |c| c.table.id == id);
+        let (mut from, mut to) = (at, at + 1);
+        while from > 0 && is_in(&self.paras[from - 1]) {
+            from -= 1;
+        }
+        while to < self.paras.len() && is_in(&self.paras[to]) {
+            to += 1;
+        }
+        Some((from, to))
+    }
+
+    /// A number that no table has yet.
+    pub fn new_table_id(&self) -> u32 {
+        self.paras.iter().filter_map(|p| p.cell.as_ref().map(|c| c.table.id)).max().unwrap_or(0) + 1
+    }
+
+    pub fn new_list_id(&self) -> u32 {
+        self.paras.iter().filter_map(|p| p.list.map(|l| l.id)).max().unwrap_or(0) + 1
+    }
+
+    /// The first words, for a file that has no name yet and for `{title}`.
+    pub fn title(&self) -> String {
+        let titled = self.paras.iter().take(400).find(|p| p.style == StyleId::Title && !p.text.trim().is_empty());
+        let first = || self.paras.iter().take(400).find(|p| p.style.heading() == 1 && !p.text.trim().is_empty());
+        titled.or_else(first).map_or(String::new(), |p| plain(&p.text).trim().to_string())
+    }
+
+    #[cfg(test)]
+    pub fn check(&self) {
+        assert!(self.paras.last().unwrap().cell.is_none());
+        let mut before: Option<&Cell> = None;
+        for para in &self.paras {
+            para.check();
+            if let Some(cell) = &para.cell {
+                assert!(cell.col < cell.table.widths.len());
+                // Cells follow each other with none left out.
+                match before.filter(|b| b.table.id == cell.table.id) {
+                    Some(b) => {
+                        let next = if b.col + 1 < b.table.widths.len() { (b.row, b.col + 1) } else { (b.row + 1, 0) };
+                        assert!(cell.is_same(b) || (cell.row, cell.col) == next, "{b:?} {cell:?}");
+                        assert!(b.table == cell.table);
+                    }
+                    None => {
+                        assert_eq!((cell.row, cell.col), (0, 0));
+                        assert!(before.is_none());
+                    }
+                }
+            } else if let Some(b) = before {
+                assert_eq!(b.col + 1, b.table.widths.len());
+            }
+            before = para.cell.as_ref();
+        }
+    }
+}
+
+/// A paragraph's text for places that hold only text: with a space for each break, and with no pictures.
+pub fn plain(text: &str) -> String {
+    text.chars().filter(|c| *c != OBJECT).map(|c| if c == LINE_BREAK || c == '\t' { ' ' } else { c }).collect()
+}
+
+/// A table taken apart: the paragraphs of each cell, by row and column.
+pub struct Grid {
+    pub table: Table,
+    pub rows: Vec<Vec<Vec<Para>>>,
+}
+
+impl Grid {
+    pub fn new(table: Table, rows: usize) -> Grid {
+        let across = table.widths.len();
+        let rows = (0..rows).map(|_| (0..across).map(|_| vec![Para::body("")]).collect()).collect();
+        Grid { table, rows }
+    }
+
+    /// Reads the paragraphs of one table.
+    pub fn read(paras: &[Rc<Para>]) -> Option<Grid> {
+        let table = (*paras.first()?.cell.as_ref()?.table).clone();
+        let mut rows: Vec<Vec<Vec<Para>>> = Vec::new();
+        for para in paras {
+            let cell = para.cell.as_ref()?;
+            while rows.len() <= cell.row {
+                rows.push(vec![Vec::new(); table.widths.len()]);
+            }
+            rows[cell.row].get_mut(cell.col)?.push((**para).clone());
+        }
+        Some(Grid { table, rows })
+    }
+
+    /// The paragraphs again, each with its place. A cell with none gets an empty one.
+    pub fn paras(self) -> Vec<Para> {
+        let table = Rc::new(self.table);
+        let mut paras = Vec::new();
+        for (row, cells) in self.rows.into_iter().enumerate() {
+            for (col, cell) in cells.into_iter().enumerate() {
+                let cell = if cell.is_empty() { vec![Para::body("")] } else { cell };
+                for mut para in cell {
+                    para.cell = Some(Cell { table: table.clone(), row, col });
+                    paras.push(para);
+                }
+            }
+        }
+        paras
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub struct Dice(u32);
+
+    impl Dice {
+        pub fn new(seed: u32) -> Dice {
+            Dice(seed)
+        }
+
+        pub fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.0 >> 9) as usize % limit.max(1)
+        }
+    }
+
+    /// A paragraph as one format for each character, which is as simple as it gets.
+    type Model = Vec<(char, Format)>;
+
+    fn model(para: &Para) -> Model {
+        para.text.char_indices().map(|(at, c)| (c, para.runs[para.run_at(at)].format.clone())).collect()
+    }
+
+    fn byte(para: &Para, chars: usize) -> usize {
+        para.text.char_indices().nth(chars).map_or(para.text.len(), |c| c.0)
+    }
+
+    pub fn some_format(dice: &mut Dice) -> Format {
+        match dice.below(6) {
+            0 => Format { bold: Some(true), ..Format::default() },
+            1 => Format { italic: Some(true), ..Format::default() },
+            2 => Format { link: Some(name("https://example.org")), underline: true, ..Format::default() },
+            3 => Format { size: Some(30), color: Some(rgb(0xff0000)), ..Format::default() },
+            _ => Format::default(),
+        }
+    }
+
+    #[test]
+    fn a_paragraph_does_as_its_model_does() {
+        let mut dice = Dice::new(5);
+        for _ in 0..40 {
+            let mut para = Para::body("");
+            let mut wanted: Model = Vec::new();
+            for _ in 0..60 {
+                let count = wanted.len();
+                let (a, b) = (dice.below(count + 1), dice.below(count + 1));
+                let (from, to) = (a.min(b), a.max(b));
+                let (at, end) = (byte(&para, from), byte(&para, to));
+                match dice.below(5) {
+                    0 | 1 => {
+                        let format = some_format(&mut dice);
+                        let text = ["a", "é b", "→x", "word "][dice.below(4)];
+                        para.insert(at, text, format.clone());
+                        let new: Model = text.chars().map(|c| (c, format.clone())).collect();
+                        wanted.splice(from..from, new);
+                    }
+                    2 if to - from < 6 => {
+                        para.remove(at, end);
+                        wanted.splice(from..to, Vec::new());
+                    }
+                    3 => {
+                        para.format(at, end, |f| f.strike = !f.strike);
+                        for (_, f) in &mut wanted[from..to] {
+                            f.strike = !f.strike;
+                        }
+                    }
+                    _ => {
+                        let mut left = para.slice(0, at);
+                        let right = para.slice(at, para.text.len());
+                        left.check();
+                        right.check();
+                        left.append(&right);
+                        para = left;
+                    }
+                }
+                para.check();
+                assert_eq!(model(&para), wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_typed_looks_as_what_is_before_it() {
+        let bold = Format { bold: Some(true), ..Format::default() };
+        let link = Format { link: Some(name("x")), ..Format::default() };
+        let para = Para::body("a").with("b", bold.clone()).with("cd", link.clone());
+        assert_eq!(para.format_at(0), Format::default());
+        assert_eq!(para.format_at(1), Format::default());
+        assert_eq!(para.format_at(2), bold);
+        assert_eq!(para.format_at(3), link);
+        assert_eq!(para.format_at(4), Format::default());
+        let mut gone = para.slice(1, 2);
+        gone.remove(0, 1);
+        assert_eq!(gone.format_at(0), bold);
+    }
+
+    #[test]
+    fn a_table_comes_apart_and_together() {
+        let table = Table { id: 3, widths: vec![50.0, 60.0], has_head: true, lines: Lines::All };
+        let mut grid = Grid::new(table, 2);
+        grid.rows[1][0] = vec![Para::body("one"), Para::body("two")];
+        let doc = Document::from(grid.paras(), Setup::default());
+        doc.check();
+        assert_eq!(doc.table_at(2), Some((0, 5)));
+        assert_eq!(doc.table_at(5), None);
+        let grid = Grid::read(&doc.paras[0..5]).unwrap();
+        assert_eq!(grid.rows[1][0][1].text, "two");
+    }
+}

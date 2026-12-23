@@ -1,0 +1,12 @@
+//! A word processor.
+
+#![dialect(Rust)]
+
+mod doc;
+mod faces;
+mod layout;
+mod type_;
+
+fn main() -> u8 {
+    0
+}

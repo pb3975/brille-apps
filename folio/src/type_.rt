@@ -1,0 +1,111 @@
+//! The fonts of a document: three families with four faces each, and which of them stands in for a font that isn't here.
+
+use super::faces;
+use brille::Fonts;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Family {
+    Sans,
+    Serif,
+    Mono,
+}
+
+/// The names that the font menu shows, and that are written to a file.
+pub const SANS: &str = "Inter";
+pub const SERIF: &str = "Literata";
+pub const MONO: &str = "JetBrains Mono";
+
+/// The library has four faces of its own, and the document's come after them.
+const FIRST: u8 = 4;
+
+/// Every face that the app uses, for the window and for the pages.
+pub fn load() -> Rc<Fonts> {
+    let mut fonts = Fonts::new();
+    let faces = [
+        faces::SANS, faces::SANS_BOLD, faces::SANS_ITALIC, faces::SANS_BOLD_ITALIC,
+        faces::SERIF, faces::SERIF_BOLD, faces::SERIF_ITALIC, faces::SERIF_BOLD_ITALIC,
+        faces::MONO, faces::MONO_BOLD, faces::MONO_ITALIC, faces::MONO_BOLD_ITALIC,
+    ];
+    for data in faces {
+        fonts.add(data.to_vec());
+    }
+    Rc::new(fonts)
+}
+
+pub fn face(family: Family, bold: bool, italic: bool) -> u8 {
+    let first = match family {
+        Family::Sans => 0,
+        Family::Serif => 4,
+        Family::Mono => 8,
+    };
+    FIRST + first + bold as u8 + if italic { 2 } else { 0 }
+}
+
+/// How far a line reaches above and below its baseline, for a size of 1. The serif's own file asks for much more, to
+/// fit accents on capitals, and then no text would have the length that it has in Word.
+pub fn reach(family: Family) -> (f32, f32) {
+    match family {
+        Family::Sans => (0.97, 0.24),
+        Family::Serif => (0.96, 0.27),
+        Family::Mono => (0.98, 0.27),
+    }
+}
+
+/// Fonts with serifs that documents often name.
+const SERIFS: [&str; 18] = [
+    "literata", "times", "georgia", "garamond", "cambria", "serif", "palatino", "book antiqua", "bookman", "century",
+    "constantia", "caslon", "baskerville", "tinos", "charter", "roman", "didot", "minion",
+];
+const MONOS: [&str; 8] = ["mono", "courier", "consolas", "menlo", "code", "typewriter", "cousine", "terminal"];
+
+/// The family that is nearest to a font, by its name.
+pub fn family(name: &str) -> Family {
+    // These three are most of what is asked.
+    match name {
+        SANS => return Family::Sans,
+        SERIF => return Family::Serif,
+        MONO => return Family::Mono,
+        _ => {}
+    }
+    let name = name.to_lowercase();
+    if name.contains("sans") {
+        return if name.contains("mono") { Family::Mono } else { Family::Sans };
+    }
+    if MONOS.iter().any(|m| name.contains(m)) {
+        Family::Mono
+    } else if SERIFS.iter().any(|s| name.contains(s)) {
+        Family::Serif
+    } else {
+        Family::Sans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_font_has_the_nearest_family() {
+        for (name, wanted) in [
+            ("Inter", Family::Sans), ("Literata", Family::Serif), ("JetBrains Mono", Family::Mono), ("Times New Roman", Family::Serif),
+            ("Calibri", Family::Sans), ("Courier New", Family::Mono), ("Noto Sans", Family::Sans), ("Noto Serif", Family::Serif),
+            ("DejaVu Sans Mono", Family::Mono), ("", Family::Sans),
+        ] {
+            assert_eq!(family(name), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_face_is_a_font_with_letters() {
+        let fonts = load();
+        for family in [Family::Sans, Family::Serif, Family::Mono] {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                let font = brille::Font::new(face(family, bold, italic), 12.0, 16.0);
+                for c in ['a', 'É', '’', '—', 'Ω', 'ж', '•'] {
+                    assert!(fonts.face(font).glyph(c) != 0, "{family:?} {bold} {italic} {c}");
+                }
+            }
+        }
+    }
+}
