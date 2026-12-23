@@ -31,7 +31,7 @@ pub const SAMPLES: [SampleMeta; 18] = [
     SampleMeta { id: "nanotube",    name: "Carbon Nanotube",      category: "Materials",       subtitle: "(6,6) armchair SWCNT" },
     SampleMeta { id: "diamond",     name: "Diamond Cluster",      category: "Materials",       subtitle: "sp3 tetrahedral carbon" },
     SampleMeta { id: "nacl",        name: "NaCl Crystal",         category: "Materials",       subtitle: "4x4x4 rock-salt lattice" },
-    SampleMeta { id: "bench5k",     name: "Helix Bundle (5k)",    category: "Assemblies",      subtitle: "~5,100 atoms · 26 ideal helices" },
+    SampleMeta { id: "bench5k",     name: "Helix Ring (5k)",      category: "Assemblies",      subtitle: "~5,100 atoms · 26 ideal helices" },
 ];
 
 pub const DEFAULT_DNA_SEQ: &str = "CGCGAATTCGCG";
@@ -59,7 +59,7 @@ pub fn build_sample(id: &str, dna_seq: &str) -> Molecule {
         "nanotube" => build_nanotube(),
         "diamond" => build_diamond(),
         "nacl" => build_nacl(),
-        "bench5k" => build_helix_bundle_5k(),
+        "bench5k" => build_helix_ring_5k(),
         "bench50k" => build_helix_shell_50k(),
         _ => build_caffeine(),
     }
@@ -1293,34 +1293,21 @@ fn place_unit(
 }
 
 /// Hexagonal lattice sites, nearest first, every one `spacing` from its neighbors.
-fn hex_sites(n: usize, spacing: f32) -> Vec<(f32, f32)> {
-    let mut out: Vec<(f32, f32)> = Vec::new();
-    let mut ring = 0i32;
-    while out.len() < n {
-        for i in -ring..=ring {
-            for j in -ring..=ring {
-                if i.abs().max(j.abs()).max((i + j).abs()) == ring {
-                    out.push((spacing * (i as f32 + j as f32 * 0.5), spacing * j as f32 * 0.866_025_4));
-                }
-            }
-        }
-        ring += 1;
-    }
-    out.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
-    out.truncate(n);
-    out
-}
-
-/// A bundle of 26 ideal helices (~5,100 atoms), for benchmarking.
-pub fn build_helix_bundle_5k() -> Molecule {
+/// A ring of 26 ideal helices (~5,100 atoms), for benchmarking.
+pub fn build_helix_ring_5k() -> Molecule {
     let unit = helix_unit();
+    let copies = 26usize;
+    // Neighbours stand 19 A apart along the ring, too far to touch.
+    let ring_r = 19.0 * copies as f32 / (2.0 * PI);
     let mut atoms = Vec::with_capacity(5200);
     let mut bonds = Vec::with_capacity(5300);
     let frame = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-    for (k, &(x, y)) in hex_sites(26, 19.0).iter().enumerate() {
-        place_unit(&mut atoms, &mut bonds, &unit, k, Vec3::new(x, y, 0.0), frame);
+    for k in 0..copies {
+        let a = 2.0 * PI * k as f32 / copies as f32;
+        let at = Vec3::new(ring_r * a.cos(), ring_r * a.sin(), 0.0);
+        place_unit(&mut atoms, &mut bonds, &unit, k, at, frame);
     }
-    Molecule::new("Helix Bundle (5k)", "26 ideal alpha helices side by side (~5,100 atoms)", atoms, bonds)
+    Molecule::new("Helix Ring (5k)", "26 ideal alpha helices in a ring (~5,100 atoms)", atoms, bonds)
 }
 
 /// A shell of 254 ideal helices standing on a sphere (~50,000 atoms), for benchmarking.
