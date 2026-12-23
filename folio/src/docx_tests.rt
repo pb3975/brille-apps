@@ -3,7 +3,7 @@
 use super::doc::tests::Dice;
 use super::doc::*;
 use super::docx_read::{DAMAGED, DAMAGED_PICTURES, Opened, read};
-use super::docx_write::write;
+use super::docx_write;
 use super::sample;
 use super::type_;
 use brille::{Picture, Pixmap, rgb};
@@ -50,6 +50,10 @@ fn same(a: &Document, b: &Document, what: &str) {
     for i in 0..a.len().max(b.len()) {
         assert_eq!(a.get(i), b.get(i), "{what}, line {i}");
     }
+}
+
+fn write(doc: &Document) -> Vec<u8> {
+    docx_write::write(doc).unwrap()
 }
 
 fn opened(bytes: Vec<u8>) -> Opened {
@@ -222,7 +226,7 @@ fn file(body: &str, styles: &str, others: &[(&str, &str)]) -> Vec<u8> {
     for (name, text) in others.iter().filter(|o| !o.0.starts_with('@')) {
         zip.add(name, text.as_bytes());
     }
-    zip.finish()
+    zip.finish().unwrap()
 }
 
 fn texts(doc: &Document) -> Vec<&str> {
@@ -612,7 +616,7 @@ fn strange_files_are_read_or_refused() {
             }
             zip.add(name, &bytes);
         }
-        if let Ok(opened) = read(zip.finish()) {
+        if let Ok(opened) = read(zip.finish().unwrap()) {
             opened.doc.check();
             let layout = super::layout::Layout::new(&type_::load_once(), &opened.doc);
             assert!(!layout.sheets.is_empty());

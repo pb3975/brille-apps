@@ -190,7 +190,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
     );
     zip.add("xl/sharedStrings.xml", strings.as_bytes());
-    Ok(zip.finish())
+    zip.finish()
 }
 
 /// The rows that show, each with the first and the one after the last, if most don't. Then a file is shorter if it names

@@ -76,7 +76,7 @@ struct Writer<'a> {
     out: String,
 }
 
-pub fn write(doc: &Document) -> Vec<u8> {
+pub fn write(doc: &Document) -> Result<Vec<u8>, String> {
     let mut writer = Writer { doc, lists: Vec::new(), parts: HashMap::new(), images: Vec::new(), links: Vec::new(), link_places: HashMap::new(), pictures: 0, out: String::new() };
     let body = writer.document();
     let setup = &doc.setup;

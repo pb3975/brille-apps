@@ -204,7 +204,7 @@ fn damaged_files() {
             }
             zip.add(name, &part);
         }
-        if let Ok(opened) = read(&zip.finish()) {
+        if let Ok(opened) = read(&zip.finish().unwrap()) {
             let mut doc = Doc::with(opened.book, opened.styles);
             for place in opened.missing {
                 doc.engine.touch(place);
@@ -229,7 +229,7 @@ fn with_parts(parts: &[(&str, &str)]) -> Result<Opened, String> {
     for (name, text) in usual.iter().filter(|u| !parts.iter().any(|p| p.0.eq_ignore_ascii_case(u.0))).chain(parts) {
         zip.add(name, text.as_bytes());
     }
-    read(&zip.finish())
+    read(&zip.finish().unwrap())
 }
 
 fn with_sheet(sheet: &str) -> Opened {
@@ -288,7 +288,7 @@ fn damage_is_said() {
     zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>");
     zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='c' Type='x/sharedStrings' Target='no.xml'/></Relationships>");
     zip.add("xl/s.xml", sheet.as_bytes());
-    assert!(read(&zip.finish()).is_err());
+    assert!(read(&zip.finish().unwrap()).is_err());
 }
 
 #[test]

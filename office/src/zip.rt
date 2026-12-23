@@ -138,7 +138,7 @@ impl Archive {
 pub struct Builder {
     data: Vec<u8>,
     list: Vec<u8>,
-    count: u16,
+    count: usize,
 }
 
 fn put(out: &mut Vec<u8>, shorts: &[u16]) {
@@ -181,13 +181,18 @@ impl Builder {
         self.count += 1;
     }
 
-    pub fn finish(self) -> Vec<u8> {
+    /// The whole file. It is an error if there is more in it than such a file can count.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        if self.count > 0xffff || self.data.len() > 0xffff_ffff || self.list.len() > 0xffff_ffff {
+            return Err("There is too much in it for one file".to_string());
+        }
+        let count = self.count as u16;
         let (size, at) = (halves(self.list.len()), halves(self.data.len()));
         let mut out = self.data;
         out.extend_from_slice(&self.list);
         out.extend_from_slice(b"PK\x05\x06");
-        put(&mut out, &[0, 0, self.count, self.count, size[0], size[1], at[0], at[1], 0]);
-        out
+        put(&mut out, &[0, 0, count, count, size[0], size[1], at[0], at[1], 0]);
+        Ok(out)
     }
 }
 
@@ -200,7 +205,7 @@ mod tests {
         builder.add("[Content_Types].xml", b"<Types/>");
         builder.add("a/long.txt", "All work and no play. ".repeat(500).as_bytes());
         builder.add("empty", b"");
-        builder.finish()
+        builder.finish().unwrap()
     }
 
     #[test]
@@ -245,7 +250,7 @@ mod tests {
         for (name, text) in files {
             builder.add(name, text.as_bytes());
         }
-        let good = builder.finish();
+        let good = builder.finish().unwrap();
         for bit in 0..good.len() * 8 {
             let mut bad = good.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
@@ -295,6 +300,18 @@ mod tests {
     }
 
     #[test]
+    fn too_many_files_are_an_error() {
+        let with = |count: usize| {
+            let mut builder = Builder::new();
+            for _ in 0..count {
+                builder.add("a", b"");
+            }
+            builder.finish().is_ok()
+        };
+        assert!(with(65_535) && !with(65_536));
+    }
+
+    #[test]
     fn a_stored_file_is_as_long_as_the_list_says() {
         assert_eq!(stored(b"abc", 3).get("a", 3), Some(b"abc".to_vec()));
         assert_eq!(stored(b"abc", 3).get("a", 2), None);
@@ -306,7 +323,7 @@ mod tests {
     fn names_say_that_they_are_utf_8() {
         let mut builder = Builder::new();
         builder.add("bild-é.txt", b"x");
-        let data = builder.finish();
+        let data = builder.finish().unwrap();
         let list = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         assert_eq!((short(&data, 6), short(&data, list + 8)), (Some(0x800), Some(0x800)));
         assert_eq!(Archive::read(data).unwrap().names(), vec!["bild-é.txt"]);

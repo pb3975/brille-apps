@@ -425,7 +425,7 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
             encode(if form.ends_last { &text } else { text.trim_end_matches('\n') }, form)
         }
         Kind::Text => encode(&write_text(doc, form.ends_last), form),
-        Kind::Word => (docx_write::write(doc), form),
+        Kind::Word => (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form),
     };
     write(path, &bytes)?;
     Ok(Saved { form, print: Print::of(&bytes) })
