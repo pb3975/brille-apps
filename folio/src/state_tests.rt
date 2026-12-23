@@ -856,17 +856,12 @@ fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
     for width in (400..1320).step_by(8) {
         d.r.resize(width as f32, 700.0, 1.0);
         d.r.frame(0.0);
-        for key in ["find/close", "find/words", "find/all", "zoom"] {
+        for key in ["find/close", "find/words", "find/all", "zoom", "tool/find"] {
             let rect = d.r.rect(key).unwrap();
             assert!(rect.right() <= width as f32 - 8.0, "{width} {key}: {rect:?}");
         }
-        // It can't be made narrower than this, unless a desktop does it without asking.
-        if width >= 560 {
-            let rect = d.r.rect("tool/find").unwrap();
-            assert!(rect.right() <= width as f32 - 8.0, "{width}: {rect:?}");
-            // No menu has it.
-            assert!(d.r.rect("tool/font").is_some(), "{width}");
-        }
+        // No menu has the font. A window can't be made narrower than this, unless a desktop does it without asking.
+        assert!(d.r.rect("tool/font").is_some() || width < 560, "{width}");
     }
 }
 

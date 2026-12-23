@@ -1632,9 +1632,9 @@ fn tools_and_the_bar_to_search_stay_in_a_narrow_window() {
     for width in (400..1320).step_by(8) {
         app.resize(width as f32, 700.0, 1.0);
         app.render();
-        // It can't be made narrower than 560, unless a desktop does it without asking.
-        let tools: &[&str] = if width >= 560 { &["tool/find", "tool/filter"] } else { &[] };
-        for key in ["find/close", "find/formulas", "find/all", "zoom"].iter().chain(tools) {
+        // No menu has the alignment.
+        let across = if width < 1100 { "tool/across" } else { "tool/right" };
+        for key in ["find/close", "find/formulas", "find/all", "zoom", "tool/find", "tool/sums", across] {
             let rect = app.rect(key).unwrap();
             assert!(rect.right() <= width as f32 - 8.0, "{width} {key}: {rect:?}");
         }

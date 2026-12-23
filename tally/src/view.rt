@@ -395,14 +395,18 @@ fn size_text(half_points: u16) -> String {
 fn tools(s: &State, cx: &Cx) -> El<State> {
     let look = s.look();
     let across = if look.across == Across::Usual { None } else { Some(look.across) };
-    // What a narrow window has no room for is still in the menus.
+    // What a narrow window has no room for is still in the menus. Below what the window asks for as its least width, that
+    // goes for more of them. Colors, borders and alignment aren't in a menu, and so they stay.
     let room = cx.width;
+    let has_most = room >= 560.0;
     let picture = |which: Sign| sign(which, 16.0);
     let mut bar = tool_bar(cx).key("tools")
-        .child(act(s, cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo))
-        .child(act(s, cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo))
-        .child(tool_gap(cx))
-        .child(chooser(s, cx, "tool/pattern", pattern_name(s.doc.pattern_at(s.doc.cursor())), "Number format", if room < 620.0 { 92.0 } else { 112.0 }, Popup::Patterns));
+        .child(act(s, cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo));
+    if has_most {
+        bar = bar.child(act(s, cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo))
+            .child(tool_gap(cx))
+            .child(chooser(s, cx, "tool/pattern", pattern_name(s.doc.pattern_at(s.doc.cursor())), "Number format", if room < 620.0 { 92.0 } else { 112.0 }, Popup::Patterns));
+    }
     if room >= 700.0 {
         bar = bar.child(el().w(4.0))
             .child(act(s, cx, "tool/currency", picture(Sign::Currency), "Currency (Ctrl+Shift+4)", false, Do::Pattern("$#,##0.00")))
@@ -465,7 +469,9 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
     if room >= 760.0 {
         bar = bar.child(act(s, cx, "tool/chart", picture(Sign::Chart(crate::chart::Shape::Column)), "Chart (F11)", false, Do::Chart));
     }
-    bar = bar.child(act(s, cx, "tool/filter", picture(Sign::Filter), "Filter (Ctrl+Shift+L)", s.sheet().filter.is_some(), Do::Filter));
+    if has_most {
+        bar = bar.child(act(s, cx, "tool/filter", picture(Sign::Filter), "Filter (Ctrl+Shift+L)", s.sheet().filter.is_some(), Do::Filter));
+    }
     if room >= 940.0 {
         bar = bar.child(act(s, cx, "tool/rules", picture(Sign::Rules), "Conditional formats", matches!(s.panel, Some(Panel::Rules(_))), Do::Rules));
     }

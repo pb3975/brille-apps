@@ -317,7 +317,7 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
     let size = shown.size.map_or(String::new(), size_text);
     let mut bar = tool_bar(cx).key("tools")
         .child(act(cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo).disabled(!s.editor.can_undo()))
-        .child(act(cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo).disabled(!s.editor.can_redo()))
+        .maybe((room >= 440.0).then(|| act(cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo).disabled(!s.editor.can_redo())))
         .child(tool_gap(cx))
         .child(chooser(s, cx, "tool/style", style, "Style of the paragraph", if room < 600.0 { 98.0 } else { 108.0 }, Popup::Styles));
     if room >= 560.0 {
