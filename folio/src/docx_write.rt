@@ -9,6 +9,7 @@ use super::type_::{self, Family};
 use brille::Color;
 use office::xml::escape;
 use office::zip::Builder;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -50,19 +51,29 @@ pub const HIGHLIGHTS: [(&str, u32); 15] = [
     ("darkYellow", 0x808000), ("darkGray", 0x808080), ("lightGray", 0xc0c0c0), ("black", 0x000000),
 ];
 
+/// The color behind the head of a table.
+pub const HEAD_FILL: &str = "F0F3F6";
+/// How the numbers of a list look in its first three levels. Deeper ones start over.
+pub const NUMBERS: [&str; 3] = ["decimal", "lowerLetter", "lowerRoman"];
+/// What a file can say about itself that is kept, besides its title.
+pub const ABOUT: [&str; 9] = [
+    "dc:creator", "dc:subject", "dc:description", "dc:language", "dc:identifier", "cp:keywords", "cp:category", "cp:contentStatus", "dcterms:created",
+];
+
 struct Writer<'a> {
     doc: &'a Document,
     /// The lists in the order in which they appear, each with the marker of every level.
     lists: Vec<(u32, [Option<Marker>; DEEPEST_LIST as usize + 1])>,
     images: Vec<Rc<Image>>,
     links: Vec<String>,
+    link_places: HashMap<String, usize>,
     /// How many pictures there are so far, as each needs a number of its own.
     pictures: usize,
     out: String,
 }
 
 pub fn write(doc: &Document) -> Vec<u8> {
-    let mut writer = Writer { doc, lists: Vec::new(), images: Vec::new(), links: Vec::new(), pictures: 0, out: String::new() };
+    let mut writer = Writer { doc, lists: Vec::new(), images: Vec::new(), links: Vec::new(), link_places: HashMap::new(), pictures: 0, out: String::new() };
     writer.find_lists();
     let body = writer.document();
     let setup = &doc.setup;
@@ -140,9 +151,14 @@ pub fn write(doc: &Document) -> Vec<u8> {
     }
 
     let title = doc.title();
+    let about: String = setup.about.iter().map(|(name, text)| {
+        let kind = if *name == "dcterms:created" { " xsi:type=\"dcterms:W3CDTF\"" } else { "" };
+        format!("<{name}{kind}>{}</{name}>", clean(text))
+    }).collect();
     let core = format!(
         "{HEAD}<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
-xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title></cp:coreProperties>",
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{about}</cp:coreProperties>",
         clean(&title)
     );
     let app = format!("{HEAD}<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Folio</Application></Properties>");
@@ -397,12 +413,12 @@ impl Writer<'_> {
                     let target = match link.strip_prefix('#') {
                         Some(place) => format!("w:anchor=\"{}\"", clean(place).replace('"', "&quot;")),
                         None => {
-                            let known = self.links.iter().rposition(|l| l.as_str() == link.as_str());
-                            let i = known.unwrap_or_else(|| {
-                                self.links.push(link.to_string());
-                                self.links.len() - 1
+                            let links = &mut self.links;
+                            let i = *self.link_places.entry(link.to_string()).or_insert_with(|| {
+                                links.push(link.to_string());
+                                links.len()
                             });
-                            format!("r:id=\"link{}\"", i + 1)
+                            format!("r:id=\"link{i}\"")
                         }
                     };
                     self.out.push_str(&format!("<w:hyperlink {target} w:history=\"1\">"));
@@ -493,7 +509,7 @@ impl Writer<'_> {
             }
             if at > from {
                 let part = &text[from..at];
-                let keeps = if part.starts_with(' ') || part.ends_with(' ') { " xml:space=\"preserve\"" } else { "" };
+                let keeps = if part.starts_with(char::is_whitespace) || part.ends_with(char::is_whitespace) { " xml:space=\"preserve\"" } else { "" };
                 self.out.push_str(&format!("<w:t{keeps}>{}</w:t>", clean(part)));
             }
             if at < text.len() {
@@ -586,7 +602,7 @@ impl Writer<'_> {
                 let left = twips(LIST_STEP * (depth as f32 + 1.0));
                 let (kind, text, side, hang) = match marker.unwrap_or(usual) {
                     Marker::Bullet => ("bullet", ["•", "◦", "▪"][depth % 3].to_string(), "left", LIST_HANG),
-                    Marker::Number => (["decimal", "lowerLetter", "lowerRoman"][depth % 3], format!("%{}.", depth + 1), "right", 5.0),
+                    Marker::Number => (NUMBERS[depth % 3], format!("%{}.", depth + 1), "right", 5.0),
                 };
                 out.push_str(&format!(
                     "<w:lvl w:ilvl=\"{depth}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{kind}\"/><w:lvlText w:val=\"{text}\"/><w:lvlJc w:val=\"{side}\"/>\
@@ -650,7 +666,7 @@ fn table_style(key: &str, name: &str, borders: &str) -> String {
         "<w:style w:type=\"table\" w:styleId=\"{key}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"TableNormal\"/>\
 <w:tblPr>{}<w:tblCellMar><w:top w:w=\"{2}\" w:type=\"dxa\"/><w:left w:w=\"{1}\" w:type=\"dxa\"/><w:bottom w:w=\"{2}\" w:type=\"dxa\"/>\
 <w:right w:w=\"{1}\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>\
-<w:tblStylePr w:type=\"firstRow\"><w:rPr><w:b/></w:rPr><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F0F3F6\"/></w:tcPr></w:tblStylePr></w:style>",
+<w:tblStylePr w:type=\"firstRow\"><w:rPr><w:b/></w:rPr><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{HEAD_FILL}\"/></w:tcPr></w:tblStylePr></w:style>",
         if borders.is_empty() { String::new() } else { format!("<w:tblBorders>{borders}</w:tblBorders>") },
         twips(CELL_X), twips(CELL_Y)
     )

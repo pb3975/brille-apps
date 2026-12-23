@@ -576,6 +576,10 @@ pub struct Setup {
     pub footer: Band,
     /// Whether the first page has neither of them.
     pub is_first_plain: bool,
+    /// The title that its file has for it, if that isn't what the text itself says.
+    pub title: Option<String>,
+    /// What else its file says about it, such as who wrote it, by the names that a file of Word has for these.
+    pub about: Vec<(&'static str, String)>,
 }
 
 impl Setup {
@@ -728,7 +732,7 @@ pub fn look(which: usize) -> Vec<Style> {
 impl Default for Setup {
     fn default() -> Setup {
         let empty = || [String::new(), String::new(), String::new()];
-        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false }
+        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false, title: None, about: Vec::new() }
     }
 }
 
@@ -787,6 +791,9 @@ impl Document {
 
     /// The first words, for a file that has no name yet and for `{title}`.
     pub fn title(&self) -> String {
+        if let Some(title) = &self.setup.title {
+            return title.clone();
+        }
         let titled = self.paras.iter().take(400).find(|p| p.style == StyleId::Title && !p.text.trim().is_empty());
         let first = || self.paras.iter().take(400).find(|p| p.style.heading() == 1 && !p.text.trim().is_empty());
         titled.or_else(first).map_or(String::new(), |p| plain(&p.text).trim().to_string())

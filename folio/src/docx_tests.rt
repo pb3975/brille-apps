@@ -273,15 +273,169 @@ fn breaks_fields_and_changes() {
     );
     let all = opened(file(&body, STYLED, &[]));
     let doc = &all.doc;
-    assert_eq!(texts(doc), vec!["one", "two", "three", "new ", "linkout", "CAPS", "inner", "\u{fffc}"]);
+    assert_eq!(texts(doc), vec!["one", "two", "three", "new ", "linkout", "caps", "inner", "\u{fffc}"]);
     let pages: Vec<bool> = doc.paras.iter().map(|p| p.shape.starts_page).collect();
     assert_eq!(pages, vec![false, true, true, false, false, false, true, false]);
     let link = |i: usize, r: usize| doc.paras[i].runs[r].format.link.as_ref().map(|l| l.to_string());
     assert_eq!((link(4, 0), link(4, 1), link(6, 0)), (Some("https://a.org".to_string()), None, Some("#x".to_string())));
     assert!(doc.paras[7].is_rule());
-    assert_eq!(all.lost, vec!["changes that were marked", "hidden text", "footnotes"]);
+    assert_eq!(all.lost, vec!["changes that were marked", "hidden text", "the look of capitals", "footnotes"]);
     let page = &doc.setup.page;
     assert!(page.width == 792.0 && page.top == 72.0 && page.left <= 378.0 && page.inner_width() > 30.0);
+}
+
+/// A line of text, with what its paragraph and its run say.
+fn line(para: &str, run: &str, inner: &str) -> String {
+    format!("<w:p><w:pPr>{para}</w:pPr><w:r><w:rPr>{run}</w:rPr>{inner}</w:r></w:p>")
+}
+
+/// A part such as a header, by the id that sections name it with.
+fn part_of(id: &str) -> String {
+    format!("<Relationship Id=\"{id}\" Type=\"x/header\" Target=\"{id}.xml\"/>")
+}
+
+fn band_with(text: &str) -> String {
+    format!("<w:hdr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:hdr>")
+}
+
+#[test]
+fn a_section_has_the_header_of_the_one_before() {
+    let one = "<w:p><w:pPr><w:sectPr><w:headerReference w:type=\"default\" r:id=\"h1\"/><w:footerReference r:id=\"f1\"/></w:sectPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>";
+    let relations: String = ["h1", "f1", "h2"].iter().map(|id| part_of(id)).collect();
+    let (h1, f1, h2) = (band_with("Top"), band_with("End"), band_with("Other"));
+    let parts = [("@", relations.as_str()), ("word/h1.xml", h1.as_str()), ("word/f1.xml", f1.as_str()), ("word/h2.xml", h2.as_str())];
+    let read = |last: &str| {
+        let all = opened(file(&format!("{one}<w:p/><w:sectPr>{last}</w:sectPr>"), "", &parts));
+        (all.doc.setup.header[0].clone(), all.doc.setup.footer[0].clone(), all.lost)
+    };
+    assert_eq!(read(""), ("Top".to_string(), "End".to_string(), Vec::new()));
+    // One that is only named by some sections is told.
+    let other = vec!["other headers and footers of some pages"];
+    assert_eq!(read("<w:headerReference r:id=\"h2\"/>"), ("Other".to_string(), "End".to_string(), other.clone()));
+    assert_eq!(read("<w:headerReference w:type=\"first\" r:id=\"h2\"/><w:titlePg/>"), ("Top".to_string(), "End".to_string(), other));
+    // Other sizes, and more of a section that all pages have or none.
+    let sizes = "<w:pgSz w:w=\"16838\" w:h=\"11906\"/><w:pgMar w:left=\"720\"/><w:cols w:num=\"2\"/><w:pgNumType w:start=\"5\"/>";
+    assert_eq!(read(sizes).2, vec!["columns", "how pages are numbered"]);
+    let two = format!("<w:p><w:pPr><w:sectPr>{sizes}</w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>");
+    let all = opened(file(&two, "", &[]));
+    assert_eq!(all.lost, vec!["other sizes and margins of some pages", "columns", "how pages are numbered"]);
+    assert!(!all.doc.setup.page.is_landscape());
+}
+
+#[test]
+fn a_section_says_itself_whether_it_starts_a_page() {
+    let end = |kind: &str| format!("<w:sectPr><w:type w:val=\"{kind}\"/></w:sectPr>");
+    for (first, second, third) in [("nextPage", "continuous", "nextPage"), ("continuous", "nextPage", "continuous")] {
+        let body = format!(
+            "<w:p><w:pPr>{}</w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr>{}</w:pPr><w:r><w:t>b</w:t></w:r></w:p><w:p><w:r><w:t>c</w:t></w:r></w:p>{}",
+            end(first), end(second), end(third)
+        );
+        let doc = opened(file(&body, "", &[])).doc;
+        let pages: Vec<bool> = doc.paras.iter().map(|p| p.shape.starts_page).collect();
+        assert_eq!(pages, vec![false, second == "nextPage", third == "nextPage"]);
+    }
+    // A break at the end makes an empty page, and the end of a section doesn't.
+    let last = "<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:r><w:br w:type=\"page\"/></w:r></w:p><w:sectPr/>";
+    let doc = opened(file(last, "", &[])).doc;
+    assert_eq!((texts(&doc), doc.paras[1].shape.starts_page), (vec!["a", ""], true));
+    assert_eq!(texts(&opened(file("<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>", "", &[])).doc), vec!["a"]);
+}
+
+#[test]
+fn a_space_that_must_not_break_is_kept_at_the_ends() {
+    let body = "<w:p><w:r><w:t>10</w:t></w:r><w:r><w:t>\n\u{a0}km\u{2009} </w:t></w:r><w:r><w:t>x</w:t></w:r></w:p>";
+    assert_eq!(texts(&opened(file(body, "", &[])).doc), vec!["10\u{a0}km\u{2009}x"]);
+    let mut para = Para::body("10");
+    para.push("\u{a0}km\u{a0}", Format { bold: Some(true), ..Format::default() });
+    assert_eq!(texts(&opened(write(&Document::from(vec![para], Setup::default()))).doc), vec!["10\u{a0}km\u{a0}"]);
+}
+
+#[test]
+fn signs_of_other_fonts_are_what_they_look_like() {
+    let sign = |font: &str, c: &str| format!("<w:sym w:font=\"{font}\" w:char=\"{c}\"/>");
+    let signs = [
+        ("Symbol", "F061"), ("Symbol", "F0B7"), ("Symbol", "F0E5"), ("Symbol", "0057"), ("Symbol", "F07E"), ("Wingdings", "F0E0"),
+        ("Wingdings", "F0FE"), ("Wingdings 2", "F052"), ("MS Gothic", "2610"),
+    ];
+    let inner: String = signs.iter().map(|(font, c)| sign(font, c)).collect();
+    let all = opened(file(&line("", "", &inner), "", &[]));
+    assert_eq!((texts(&all.doc), all.lost), (vec!["α•∑Ω∼→☑☑☐"], Vec::new()));
+    assert_eq!(opened(file(&line("", "", &sign("Webdings", "F021")), "", &[])).lost, vec!["some symbols"]);
+}
+
+/// All that Folio can't show and would not write again. Each of these is told by one name, and nothing else is.
+#[test]
+fn what_is_lost_is_told() {
+    let text = "<w:t>text</w:t>";
+    let table = |own: &str, row: &str, cell: &str| {
+        format!("<w:tbl><w:tblPr>{own}</w:tblPr><w:tr><w:trPr>{row}</w:trPr><w:tc><w:tcPr>{cell}</w:tcPr>{}</w:tc></w:tr></w:tbl>", line("", "", text))
+    };
+    let field = |says: &str| format!("<w:fldChar w:fldCharType=\"begin\"/><w:instrText>{says}</w:instrText><w:fldChar w:fldCharType=\"separate\"/>{text}<w:fldChar w:fldCharType=\"end\"/>");
+    let styles = format!(
+        "{STYLED}<w:style w:type=\"paragraph\" w:styleId=\"h5\"><w:name w:val=\"heading 5\"/></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"box\"><w:name w:val=\"List Box\"/><w:pPr><w:pBdr><w:top w:val=\"single\"/></w:pBdr><w:keepNext/></w:pPr></w:style>\
+<w:style w:type=\"table\" w:styleId=\"bands\"><w:tblStylePr w:type=\"band1Horz\"><w:tcPr><w:shd w:fill=\"DDEEFF\"/></w:tcPr></w:tblStylePr></w:style>"
+    );
+    let cases = [
+        (line("", "<w:smallCaps/>", text), "the look of capitals"),
+        (line("", "<w:u w:val=\"wave\"/>", text), "other kinds of underline and strikethrough"),
+        (line("", "<w:dstrike/>", text), "other kinds of underline and strikethrough"),
+        (line("", "<w:spacing w:val=\"40\"/>", text), "wide letters and other effects"),
+        (line("", "<w:rPrChange/>", text), "changes that were marked"),
+        (format!("<w:p><w:ins><w:r>{text}</w:r></w:ins></w:p>"), "changes that were marked"),
+        (line("<w:tabs><w:tab w:val=\"right\" w:pos=\"900\"/></w:tabs>", "", "<w:tab/>"), "tab stops"),
+        (line("<w:keepLines/>", "", text), "what keeps paragraphs on one page"),
+        (line("<w:bidi/>", "", text), "writing from right to left"),
+        (line("<w:shd w:val=\"clear\" w:fill=\"FFEEDD\"/>", "", text), "borders and colors of paragraphs"),
+        (line("<w:pBdr><w:left w:val=\"single\"/></w:pBdr>", "", text), "borders and colors of paragraphs"),
+        (line("<w:framePr w:dropCap=\"drop\"/>", "", text), "frames around text"),
+        (line("<w:pStyle w:val=\"h5\"/>", "", text), "headings below the third level"),
+        (line("<w:pStyle w:val=\"note\"/>", "", text), "other styles, but for their look"),
+        (line("", "", &field("PAGEREF x")), "fields, but for their text"),
+        ("<w:p><w:bookmarkStart w:name=\"here\"/></w:p>".to_string(), "bookmarks"),
+        (format!("<w:p><w:sdt><w:sdtPr><w:dropDownList/></w:sdtPr><w:sdtContent><w:r>{text}</w:r></w:sdtContent></w:sdt></w:p>"), "form controls, but for their text"),
+        (line("", "", "<w:ruby><w:rt><w:r><w:t>no</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>text</w:t></w:r></w:rubyBase></w:ruby>"), "small text above other text"),
+        (line("", "", &format!("{text}<w:br w:type=\"column\"/>{text}")), "columns"),
+        (table("<w:jc w:val=\"center\"/>", "", ""), "where tables stand"),
+        (table("<w:tblStyle w:val=\"bands\"/>", "", ""), "the look of cells"),
+        (table("", "<w:trHeight w:val=\"900\"/>", ""), "the heights of rows"),
+        (table("", "", "<w:shd w:fill=\"00FF00\"/>"), "the look of cells"),
+        (table("", "", "<w:vAlign w:val=\"center\"/>"), "the look of cells"),
+    ];
+    for (body, told) in cases {
+        let all = opened(file(&body, &styles, &[]));
+        assert_eq!(all.lost, vec![told], "{body}");
+        let text: String = all.doc.paras.iter().map(|p| p.text.as_str()).collect();
+        assert!(told == "tab stops" || told == "bookmarks" || text == "text" || text == "text\ntext", "{text} of {body}");
+    }
+    // What was asked for and taken back isn't lost, and what looks the same here isn't either.
+    let fine = [
+        line("<w:pStyle w:val=\"a\"/><w:keepNext w:val=\"0\"/><w:shd w:val=\"clear\" w:fill=\"auto\"/>", "<w:u w:val=\"single\"/><w:caps w:val=\"0\"/><w:spacing w:val=\"0\"/>", text),
+        line("<w:pStyle w:val=\"h1\"/><w:keepNext/>", "<w:rStyle w:val=\"strong\"/>", &field("HYPERLINK \"https://a.org\"")),
+        table("<w:tblStyle w:val=\"grid\"/>", "<w:trHeight w:val=\"300\"/>", "<w:tcBorders><w:top w:val=\"single\"/><w:left w:val=\"single\"/></w:tcBorders>"),
+        "<w:p><w:bookmarkStart w:name=\"_GoBack\"/></w:p>".to_string(),
+    ];
+    for body in fine {
+        assert_eq!(opened(file(&body, &styles, &[])).lost, Vec::<&str>::new(), "{body}");
+    }
+}
+
+#[test]
+fn what_a_file_says_about_itself_is_kept() {
+    let core = "<cp:coreProperties><dc:title>Real &amp; own</dc:title><dc:creator>Ada</dc:creator><cp:keywords>a, b</cp:keywords>\
+<cp:lastModifiedBy>Bob</cp:lastModifiedBy><dcterms:created xsi:type=\"dcterms:W3CDTF\">2020-01-02T03:04:05Z</dcterms:created></cp:coreProperties>";
+    let outer = "<Relationships><Relationship Id=\"c\" Type=\"x/core-properties\" Target=\"docProps/core.xml\"/></Relationships>";
+    let body = "<w:p><w:pPr><w:pStyle w:val=\"h1\"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p>";
+    let all = opened(file(body, STYLED, &[("docProps/core.xml", core), ("_rels/.rels", outer)]));
+    let about = vec![("dc:creator", "Ada".to_string()), ("cp:keywords", "a, b".to_string()), ("dcterms:created", "2020-01-02T03:04:05Z".to_string())];
+    let again = opened(write(&all.doc));
+    for doc in [&all.doc, &again.doc] {
+        assert_eq!((doc.title().as_str(), &doc.setup.about), ("Real & own", &about));
+    }
+    // A title that is the text's own changes with it.
+    let mut doc = all.doc.clone();
+    Rc::make_mut(&mut doc.setup).title = None;
+    assert_eq!(opened(write(&doc)).doc.setup.title, None);
 }
 
 #[test]
@@ -297,6 +451,22 @@ fn lists_of_word() {
     let list = |id: u32, marker: Marker, depth: u8| Some(List { id, marker, depth });
     // The second counts on from the first, and the third starts over.
     assert_eq!(lists, vec![list(1, Marker::Number, 0), list(1, Marker::Bullet, 1), list(1, Marker::Number, 0), list(3, Marker::Number, 0), None, None]);
+
+    // Where a list starts and how it counts is told, if it isn't as here and an item has it.
+    let told = |level: &str, change: &str, used: u32| {
+        let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\">{level}</w:abstractNum><w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/>{change}</w:num></w:numbering>");
+        opened(file(&item(7, used), STYLED, &[("word/numbering.xml", &numbering), ("@", relation)])).lost
+    };
+    let level = |depth: u32, start: u32, kind: &str, text: &str| {
+        format!("<w:lvl w:ilvl=\"{depth}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{kind}\"/><w:lvlText w:val=\"{text}\"/></w:lvl>")
+    };
+    let other = vec!["other numbers and signs of lists"];
+    assert!(told(&level(0, 1, "decimal", "%1."), "", 0).is_empty() && told(&level(1, 1, "lowerLetter", "%2."), "", 1).is_empty());
+    assert!(told(&level(0, 1, "bullet", "\u{f0b7}"), "", 0).is_empty() && told(&level(1, 1, "upperRoman", "%2)"), "", 0).is_empty());
+    assert_eq!(told(&level(0, 3, "decimal", "%1."), "", 0), other);
+    assert_eq!(told(&level(0, 1, "upperRoman", "%1."), "", 0), other);
+    assert_eq!(told(&level(0, 1, "bullet", "-"), "", 0), other);
+    assert_eq!(told(&level(0, 1, "decimal", "%1."), "<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"4\"/></w:lvlOverride>", 0), other);
 }
 
 #[test]
@@ -391,5 +561,21 @@ fn many_of_one_thing_take_no_longer_than_they_should() {
     let deep = format!("{}{}", "<w:tbl><w:tr><w:tc>".repeat(60), "</w:tc></w:tr></w:tbl>".repeat(60));
     opened(file(&deep, STYLED, &[]));
     assert!(read(file(&"<w:sdt><w:sdtContent>".repeat(200), STYLED, &[])).is_err());
+    // Each style is based on the one before, and each paragraph has another.
+    let style = |i: usize| format!("<w:style w:type=\"paragraph\" w:styleId=\"s{i}\"><w:name w:val=\"s{i}\"/><w:basedOn w:val=\"s{}\"/></w:style>", i.max(1) - 1);
+    let styles: String = (0..20_000).map(|i| style(i)).collect();
+    let body: String = (0..20_000).map(|i| format!("<w:p><w:pPr><w:pStyle w:val=\"s{i}\"/></w:pPr></w:p>")).collect();
+    let before = std::time::Instant::now();
+    opened(file(&body, &styles, &[]));
+    assert!(before.elapsed().as_secs_f32() < 10.0, "{:?}", before.elapsed());
     assert!(start.elapsed().as_secs_f32() < 20.0, "{:?}", start.elapsed());
+}
+
+/// A file of a few thousand bytes can ask for a table with millions of cells.
+#[test]
+fn a_file_that_asks_for_too_much_is_refused() {
+    let row = "<w:tr><w:trPr><w:gridBefore w:val=\"62\"/></w:trPr><w:tc/></w:tr>";
+    let table = |rows: usize| read(file(&format!("<w:tbl>{}</w:tbl>", row.repeat(rows)), "", &[]));
+    assert!(table(50).is_ok());
+    assert_eq!(table(100_000).err(), Some("it has more paragraphs and cells than Folio can hold".to_string()));
 }
