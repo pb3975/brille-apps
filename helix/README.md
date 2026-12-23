@@ -25,7 +25,7 @@ Run tests with `tools/test.sh apps/helix`. Use `--scenes` to list built-in scene
 
 ## What it doesn't do
 
-- Formula and mass count the atoms that are there. Most files of proteins and DNA have no hydrogens, and nor do the built-in ones, so the real mass is higher. The panel then says "without H".
+- Formula and mass count the atoms that are there. Most files of proteins and DNA have no hydrogens, and nor do the built-in ones, so the real mass is higher. The panel then says "no H".
 - An export of 4096x4096 pixels, the largest, needs about 1.6 GB of memory, since it is drawn at twice the size in one piece.
 - In old PDB files that name no elements, a ligand's atom can be misread, such as `HO1` as holmium.
 - Bonds are guessed from distances when a file has none. That works for proteins, metals and salts, but boron cages lose some.

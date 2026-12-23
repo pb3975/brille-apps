@@ -806,7 +806,7 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
 
     // Most structures of proteins and DNA come without the hydrogens that the real ones have.
     let lacks_hydrogen = mol.chains.iter().any(|c| !c.sequence.is_empty()) && mol.atoms.iter().all(|a| a.z != 1);
-    let (formula, mass, share) = if lacks_hydrogen { ("Formula without H", "Mass without H", 1.2) } else { ("Formula", "Mass", 1.45) };
+    let (formula, mass) = if lacks_hydrogen { ("Formula, no H", "Mass, no H") } else { ("Formula", "Mass") };
 
     let mut facts = col()
         .gap(6.0)
@@ -820,7 +820,7 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
         .child(
             row()
                 .gap(6.0)
-                .child(stat(formula, lowered(&mol.formula)).grow(share))
+                .child(stat(formula, lowered(&mol.formula)).grow(1.45))
                 .child(stat(mass, mass_str).grow(1.0)),
         )
         .child(
