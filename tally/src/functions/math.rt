@@ -396,7 +396,7 @@ pub fn round(x: f64, places: i32) -> f64 {
 
 /// A number without what the last bits of a computation left over.
 pub fn tidy(x: f64) -> f64 {
-    sign(x) * Decimal::new(x.abs()).value()
+    if x.is_finite() { sign(x) * Decimal::new(x.abs()).value() } else { x }
 }
 
 /// The next whole number, but the number itself if it is one to 15 digits.

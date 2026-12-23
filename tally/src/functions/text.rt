@@ -168,19 +168,24 @@ pub static ALL: &'static [Function] = &[
     }),
     f("TEXTAFTER", "srssse", 2, 6, "text, delimiter, [which], [any_case], [to_end], [if_not_found]", "What comes after a part of a text.", |m, a| around(m, a, false)),
     f("TEXTBEFORE", "srssse", 2, 6, "text, delimiter, [which], [any_case], [to_end], [if_not_found]", "What comes before a part of a text.", |m, a| around(m, a, true)),
-    f("TEXTJOIN", "ss*r", 3, 252, "delimiter, ignore_empty, text1, …", "Puts texts together, with something between them.", |m, a| {
-        let (between, no_empty) = (m.text(a, 0)?, m.flag_if(a, 1, true)?);
+    f("TEXTJOIN", "rs*r", 3, 252, "delimiter, ignore_empty, text1, …", "Puts texts together, with something between them.", |m, a| {
+        // Several delimiters take turns.
+        let mut between = Vec::new();
+        for value in m.all_values(&a[..1])? {
+            between.push(to_text(&value)?);
+        }
+        let no_empty = m.flag_if(a, 1, true)?;
         let mut result = String::new();
-        let mut is_first = true;
+        let mut count = 0;
         for value in m.all_values(&a[2..])? {
             let part = to_text(&value)?;
             if no_empty && part.is_empty() {
                 continue;
             }
-            if !is_first {
-                result.push_str(&between);
+            if count > 0 {
+                result.push_str(&between[(count - 1) % between.len()]);
             }
-            is_first = false;
+            count += 1;
             result.push_str(&part);
             if result.len() > LONGEST * 4 {
                 return Err(Error::Calc);
@@ -276,7 +281,9 @@ fn around(m: &mut Machine, args: &[Arg], is_before: bool) -> Answer {
     if which == 0 {
         return Err(Error::Value);
     }
-    let mut places = if wanted.iter().all(|w| w.is_empty()) { vec![(0, 0)] } else { places_of(&all, &wanted, any_case) };
+    // An empty text is found at once, wherever the search starts.
+    let is_nothing = wanted.iter().all(|w| w.is_empty());
+    let mut places = if is_nothing { vec![(if which > 0 { 0 } else { all.len() }, 0)] } else { places_of(&all, &wanted, any_case) };
     if to_end {
         places.push((all.len(), 0));
     }

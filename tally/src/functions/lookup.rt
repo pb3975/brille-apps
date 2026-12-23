@@ -15,7 +15,11 @@ pub static ALL: &'static [Function] = &[
             return Err(Error::Value);
         }
         let (row_fixed, col_fixed) = (fixed == 1 || fixed == 2, fixed == 1 || fixed == 3);
-        let sheet = if a.len() > 4 { format!("{}!", quoted(&m.text(a, 4)?)) } else { String::new() };
+        let mut sheet = String::new();
+        if a.len() > 4 {
+            let name = m.text(a, 4)?;
+            sheet = if name.is_empty() { "!".to_string() } else { format!("{}!", quoted(&name)) };
+        }
         let sign = |is_fixed: bool| if is_fixed { "$" } else { "" };
         if is_a1 {
             return text(&format!("{sheet}{}{}{}{row}", sign(col_fixed), column_name(col as u32 - 1), sign(row_fixed)));

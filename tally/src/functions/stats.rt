@@ -508,11 +508,10 @@ fn trend(m: &mut Machine, args: &[Arg]) -> Answer {
     // A line that has to go through 0 has another slope.
     let (x0, y0) = if is_free { (line.x, line.y) } else { (0.0, 0.0) };
     let (xx, xy) = if is_free { (line.xx, line.xy) } else { (line.xx + line.count * line.x * line.x, line.xy + line.count * line.x * line.y) };
-    if xx == 0.0 {
-        return Err(Error::Div0);
-    }
+    // If all x are the same they say nothing, and Excel leaves them out.
+    let slope = if xx == 0.0 { 0.0 } else { xy / xx };
     Ok(m.each_value(if is_given(args, 2) { &args[2] } else { &x }, |value| match to_number(value) {
-        Ok(x) => Value::Number(y0 + xy / xx * (x - x0)),
+        Ok(x) => Value::Number(y0 + slope * (x - x0)),
         Err(error) => Value::Error(error),
     }))
 }
