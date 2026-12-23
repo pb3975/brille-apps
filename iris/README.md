@@ -1,0 +1,36 @@
+# Iris
+
+Pictures made by wiring nodes together. Every change shows at once, computed on the CPU in Rattle, with no `unsafe`.
+
+![A planet made of twenty nodes](iris.png)
+
+```sh
+tools/build.sh --o3 apps/iris
+build/o3/iris
+```
+
+It starts with eight pictures to take apart: marble, a planet, a neon sign, a map, a cloth, stained glass, dunes and a mandala.
+
+## How to use it
+
+- **Add a node** with Space or the right button, and type a part of its name. Or drag a wire to an empty place, and only what fits is offered.
+- **Wire** by dragging from one socket to another. Gray wires carry one level, amber ones a color, and violet ones a number. Pull a wire off its end to let it go, or drop a node onto it to put the node in between.
+- **Settings** of the selected node are on the right. Drag a slider or a number, or click a number to type, also `3/4` or `2*0.3`. A double click sets it back. The small ring beside a setting gives it a socket, so that a Time or a Math node can move it.
+- **The preview** shows the output. Double click a node, or press E, to see that one. The wheel zooms in, down to the pixels and their values.
+- **Time**: P plays a picture that has a Time node.
+- **Files** are short texts that can be read and edited. Export writes a PNG with a longer side of up to 4096 pixels.
+
+F1 lists all keys. L tidies up, F brings everything into view, and Ctrl+Z takes back anything.
+
+## How it works
+
+Pixels are 32-bit floats until they are drawn, and may be below 0 or above 1 on the way, so nothing bands or clips. Each result is kept until something that it depends on changes. Work is cut into bands and split over up to 12 threads, and never holds a frame for longer than about 7 ms: what isn't done by then shows as a draft and is refined in the next frames.
+
+| | |
+|---|---|
+| `nodes`, `graph`, `history`, `file` | What there is, how it is wired, undo, and the text format |
+| `make`, `adjust`, `space`, `filter`, `combine`, `noise` | The nodes' pixels |
+| `evaluate`, `work`, `image`, `pack`, `export` | What to compute, on which threads, and into what |
+| `sheet`, `place`, `tidy`, `preview`, `inspector`, `palette` | What is seen |
+
+`--scenes` lists states to start in, and `--scene whole-first --bench 5` measures a new 512x512 picture of ten nodes in each frame.

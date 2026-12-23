@@ -817,8 +817,11 @@ impl State {
         self.is_playing = false;
         self.is_started = true;
         self.wants_frame = true;
+        // What went wrong before has nothing to do with this one.
+        if self.note.as_ref().is_some_and(|n| matches!(n.tone, Tone::Danger)) {
+            self.note = None;
+        }
     }
-
 
     pub fn open(&mut self, path: &str) {
         let known = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
