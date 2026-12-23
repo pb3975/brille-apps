@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+mod physics;
+mod rules;
+mod table;
+fn main(){}
+#[test]
+fn games(){
+for i in 0..24{
+let mut g=rules::Game::new();
+while !g.over&&g.time<450000{
+g.bot(i*173);
+for b in &g.balls{assert!(b.x>=29.&&b.x<=511.&&b.y>=35.&&b.y<=780.);}
+}
+println!("{} {} {} {}",i,g.time,g.score,g.searches);
+assert!(g.over&&g.score>0&&g.score<2000000&&g.searches==0);
+
+}
+}
