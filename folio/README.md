@@ -1,0 +1,35 @@
+# Folio
+
+A word processor, made with Brille. With Tally, the spreadsheet, it is an office suite.
+
+![A report in Folio](folio.png)
+
+```bash
+tools/build.sh --o3 apps/folio
+build/o3/folio "My report.docx"
+```
+
+- **Pages** are A4 or Letter, upright or on their side, with a header, a footer and page numbers. They break as you type. The ruler moves indents, and the zoom goes from 50% to 200%.
+- **Text** has styles (Title, Subtitle, Heading 1 to 3, Body, Quote, Code), three families with real bold and italic faces, sizes, colors, highlights, links, and raised and lowered letters. Three looks change all styles at once.
+- **Paragraphs** can be justified, spaced, indented and put in nested lists that number themselves.
+- **Tables** get rows and columns from their menu, and wider columns by dragging a line. **Pictures** are PNG files, and their corners resize them.
+- **Around it** are an outline that jumps to headings, find and replace, a word count, and undo for all of it.
+- **Files** are `.docx`, `.md` and `.txt`. When a Word file has something that Folio can't keep, such as footnotes or comments, it says so when it opens it.
+
+## Keys
+
+They are as in Word, and F1 shows them all.
+
+| | |
+|---|---|
+| Bold, italic, underline | Ctrl+B, Ctrl+I, Ctrl+U |
+| Heading 1 to 3, body | Ctrl+Alt+1 to 3, Ctrl+Shift+N |
+| Left, center, right, justified | Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J |
+| Bullets, numbers, deeper | Ctrl+Shift+L, Ctrl+Shift+7, Tab |
+| Page break, link | Ctrl+Enter, Ctrl+K |
+| Find, replace, next | Ctrl+F, Ctrl+H, F3 |
+| Copy the address of a link | Ctrl+click |
+
+`# `, `- `, `1. ` and `> ` at the start of a line make a heading, a list or a quote. Quotes and dashes turn into the right ones, and Ctrl+Z right after takes that back.
+
+The text is set in [Literata](../../fonts/OFL-Literata.txt), [Inter](../../fonts/OFL-Inter.txt) and [JetBrains Mono](../../fonts/OFL-JetBrainsMono.txt), all under the SIL Open Font License. `fonts/build.py` made [faces.rt](src/faces.rt) from their official releases.

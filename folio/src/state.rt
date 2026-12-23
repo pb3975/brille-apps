@@ -551,13 +551,17 @@ impl State {
         } else if caret.bottom() > room.1 - below {
             self.scroll.1 += caret.bottom() - room.1 + below;
         }
-        let side = 24.0;
-        if caret.x < side {
-            self.scroll.0 += caret.x - side;
-        } else if caret.x > room.0 - BAR - side {
-            self.scroll.0 += caret.x - room.0 + BAR + side;
-        }
+        self.reveal_across();
         self.keep_scroll();
+    }
+
+    fn reveal_across(&mut self) {
+        let (x, room, side) = (self.caret_rect(&self.spot()).x, self.room.get().0, 24.0);
+        if x < side {
+            self.scroll.0 += x - side;
+        } else if x > room - BAR - side {
+            self.scroll.0 += x - room + BAR + side;
+        }
     }
 
     /// Puts a place in the upper part of the canvas.
@@ -779,11 +783,20 @@ impl State {
     pub fn zoom_to(&mut self, zoom: f32, at: Option<(f32, f32)>) {
         let caret = self.caret_rect(&self.spot());
         let room = self.room.get();
-        let (x, y) = at.unwrap_or(if caret.y > 0.0 && caret.y < room.1 { (room.0 / 2.0, caret.y) } else { (room.0 / 2.0, room.1 / 3.0) });
+        let shows_caret = caret.y > 0.0 && caret.y < room.1;
+        let (x, y) = at.unwrap_or((room.0 / 2.0, if shows_caret { caret.y } else { room.1 / 3.0 }));
         let (sheet, px, py) = self.on_page(x, y);
         self.zoom = Some(zoom.max(ZOOMS[0]).min(ZOOMS[ZOOMS.len() - 1]));
         let (rect, scale) = (self.page_rect(sheet), self.scale());
         self.scroll_by(rect.x + px * scale - x, rect.y + py * scale - y);
+        if at.is_none() {
+            // A page that is wider than the window shows where its lines start, or else the caret.
+            self.scroll.0 = self.editor.doc.setup.page.left * scale;
+            if shows_caret {
+                self.reveal_across();
+            }
+            self.keep_scroll();
+        }
     }
 
     /// The list closes by itself, and gives the focus back to the page.
