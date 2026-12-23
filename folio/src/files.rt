@@ -127,7 +127,9 @@ impl Print {
 
 /// Whether a file has something else in it than it had. One that is gone has nothing that could be lost.
 pub fn has_changed(path: &str, print: Print) -> bool {
-    read_bytes(path).map_or(false, |bytes| Print::of(&bytes) != print)
+    // Its length alone tells of one that is too large to read by now.
+    let is_other = |length: u64| length != print.length as u64 || read_bytes(path).map_or(false, |bytes| Print::of(&bytes) != print);
+    fs::metadata(path).map_or(false, |found| found.is_file() && is_other(found.len()))
 }
 
 pub struct Opened {
@@ -678,9 +680,17 @@ mod tests {
             keep(&path(file), &doc, Form::default()).unwrap();
             let print = keep(&path(file), &doc, Form::default()).unwrap().print;
             assert!(!has_changed(&path(file), print));
+            assert!(!has_changed(&path("gone"), print) && !has_changed(&path(""), print));
             let Opened { doc: again, lost, .. } = open(&path(file)).unwrap();
             assert!(lost.is_empty() && again.paras[again.paras.len() - 1].text == "Text bold", "{file}");
         }
+        // One that has grown too large to read has changed.
+        let print = Print::of(b"one");
+        fs::write(path("large"), "one").unwrap();
+        assert!(!has_changed(&path("large"), print));
+        fs::File::create(path("large")).unwrap().set_len(MOST_BYTES + 1).unwrap();
+        assert!(has_changed(&path("large"), print) && read_bytes(&path("large")).is_err());
+        fs::remove_file(path("large")).unwrap();
         // The kind is known by what is in a file, too.
         fs::copy(path("a.docx"), path("b")).unwrap();
         assert_eq!(open(&path("b")).unwrap().doc.paras[0].text, "Head");
