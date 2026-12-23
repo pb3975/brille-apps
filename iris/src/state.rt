@@ -849,16 +849,8 @@ impl State {
     }
 
     pub fn open(&mut self, path: &str) {
-        if let Ok(known) = std::fs::metadata(path) {
-            // A device or a pipe may have no end.
-            if !known.is_file() || known.len() > file::MOST_BYTES as u64 {
-                let about = if known.is_file() { "That file is too large to be a picture of Iris" } else { "This isn't a picture of Iris." };
-                self.say(about, Tone::Danger);
-                return;
-            }
-        }
-        let text = std::fs::read(path).map_err(|e| format!("Can't open it: {e}")).map(|b| String::from_utf8_lossy(&b).into_owned());
-        match text.and_then(|text| file::read(&text)) {
+        let bytes = disk::read(path, file::MOST_BYTES).map_err(|e| format!("Can't open it: {e}"));
+        match bytes.and_then(|bytes| file::read(&String::from_utf8_lossy(&bytes))) {
             Ok((graph, shown)) => {
                 let name = file_name(path);
                 self.begin_with(graph, shown, &name, Some(path.to_string()));

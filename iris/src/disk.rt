@@ -1,20 +1,51 @@
-//! Writing files so that nothing is lost when it fails halfway.
+//! Reading files that may do harm, and writing them so that nothing is lost when it fails halfway.
 
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Reads a file that has no more than this many bytes.
+pub fn read(path: &str, most: usize) -> Result<Vec<u8>, String> {
+    // A device or a pipe may have no end, and to open some of them already waits.
+    if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err("this isn't a file".to_string());
+    }
+    // How large it says it is means little. Some files of the system say 0 and have no end either.
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    file.take(most as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > most { Err("it is too large".to_string()) } else { Ok(bytes) }
+}
 
 /// Puts a file in the place of the one that is there. That one stays whole until the new one is.
 pub fn replace(path: &str, bytes: &[u8]) -> io::Result<()> {
     // A link stays one, and the file that it leads to is what changes.
     let whole = fs::canonicalize(path).unwrap_or(PathBuf::from(path));
-    let Ok((beside, file)) = create(whole.parent().unwrap_or(Path::new(""))) else {
+    if let Ok(known) = fs::metadata(&whole) {
+        if !known.is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "this isn't a file"));
+        }
+        // Who may not write to the old file may not put another in its place either.
+        OpenOptions::new().write(true).open(&whole)?;
+    }
+    let (beside, file) = match create(whole.parent().unwrap_or(Path::new(""))) {
         // The folder takes no new file. The old one may still be written to.
-        return fs::write(&whole, bytes);
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return write_over(&whole, bytes),
+        made => made?,
     };
     let result = fill(file, &whole, bytes).and_then(|_| fs::rename(&beside, &whole));
     if result.is_err() {
         let _ = fs::remove_file(&beside);
+    }
+    result
+}
+
+/// Writes into the file that is there, and puts back what it had if there is no room for the new.
+fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let old = fs::read(path);
+    let result = fs::write(path, bytes);
+    if let (true, Ok(old)) = (result.is_err(), old) {
+        let _ = fs::write(path, old);
     }
     result
 }
@@ -24,7 +55,7 @@ fn create(folder: &Path) -> io::Result<(PathBuf, File)> {
     let mut number = 0;
     loop {
         let path = folder.join(format!(".iris-{}-{number}.part", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
             made => return made.map(|file| (path, file)),
         }
@@ -36,7 +67,9 @@ fn fill(mut file: File, old: &Path, bytes: &[u8]) -> io::Result<()> {
         // Before anything is in it, so that nobody can read what the old one kept from them.
         let _ = file.set_permissions(known.permissions());
     }
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    // A full disk may be noticed only now, and the old file goes away next.
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -71,9 +104,30 @@ mod tests {
         assert_eq!(fs::read(path("real/a.iris")).unwrap(), b"newer");
         fs::set_permissions(path("real"), PermissionsExt::from_mode(0o700)).unwrap();
 
+        // A file that is locked against writing isn't replaced.
+        fs::set_permissions(path("real/a.iris"), PermissionsExt::from_mode(0o400)).unwrap();
+        assert!(replace(&path("a.iris"), b"newest").is_err());
+        assert_eq!((fs::read(path("real/a.iris")).unwrap(), mode("real/a.iris")), (b"newer".to_vec(), 0o400));
+
         // What fails leaves nothing behind.
-        assert!(replace(&path("no/such.iris"), b"new").is_err() && replace(&path("real"), b"new").is_err());
+        for name in ["no/such.iris", "real", "/dev/null"] {
+            assert!(replace(&path(name), b"new").is_err(), "{name}");
+        }
         assert_eq!((fs::read_dir(&folder).unwrap().count(), fs::read_dir(path("real")).unwrap().count()), (4, 1));
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_read_only_up_to_its_limit() {
+        let path = std::env::temp_dir().join(format!("iris-read-{}", std::process::id())).to_string_lossy().into_owned();
+        fs::write(&path, "12345").unwrap();
+        assert_eq!((read(&path, 5), read(&path, 4)), (Ok(b"12345".to_vec()), Err("it is too large".to_string())));
+        fs::remove_file(&path).unwrap();
+        assert!(read(&path, 5).is_err());
+        for path in ["/dev/zero", "/"] {
+            assert_eq!(read(path, 5), Err("this isn't a file".to_string()));
+        }
+        // It says that it is empty, and has more than any memory.
+        assert!(read("/proc/self/pagemap", 1 << 20).is_err());
     }
 }

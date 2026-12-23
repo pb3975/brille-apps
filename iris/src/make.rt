@@ -1,5 +1,6 @@
 //! The nodes that make a picture from nothing.
 
+use super::disk;
 use super::evaluate::{Assets, Settings};
 use super::image::{Image, Part, Size, Source, View};
 use super::noise::{Cells, Look, Noise, Shape};
@@ -305,12 +306,7 @@ pub struct Photo {
 
 impl Photo {
     pub fn read(path: &str) -> Result<Photo, String> {
-        let known = std::fs::metadata(path).map_err(|e| format!("can't read it: {e}"))?;
-        // A device or a pipe may have no end.
-        if !known.is_file() || known.len() > 256 << 20 {
-            return Err("this isn't a PNG that Iris can read".to_string());
-        }
-        let file = std::fs::read(path).map_err(|e| format!("can't read it: {e}"))?;
+        let file = disk::read(path, 256 << 20).map_err(|e| format!("can't read it: {e}"))?;
         Photo::decode(&file).ok_or("this isn't a PNG that Iris can read".to_string())
     }
 
