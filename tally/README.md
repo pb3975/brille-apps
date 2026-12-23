@@ -10,7 +10,7 @@ build/o3/tally "My budget.xlsx"
 ```
 
 - **Sheets** have 1,048,576 rows and 16,384 columns, and only what shows is drawn. Rows and columns can be resized, hidden, frozen, inserted and deleted, and formulas follow.
-- **Formulas** have 292 functions, from `SUM` to `XLOOKUP` and `XIRR`, with Excel's results. References have the colors of their boxes on the sheet, and are picked with the pointer or the arrows. Names are completed, and arrays spill. Only what depends on a change is computed again.
+- **Formulas** have 292 functions, from `SUM` to `XLOOKUP` and `XIRR`, and follow what Microsoft's documentation says of them. References have the colors of their boxes on the sheet, and are picked with the pointer or the arrows. Names are completed, and arrays spill. Only what depends on a change is computed again.
 - **Cells** have number formats and your own patterns, bold and italic, sizes, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
 - **Data** can be sorted by several columns, filtered by a list of values, and found and replaced. The fill handle goes on with numbers, dates, days and months.
 - **Charts** are columns, bars, lines, areas, pies and points. They sit on the sheet and follow its cells.
@@ -35,5 +35,14 @@ They are as in Excel, and F1 shows them all.
 | Filter, chart | Ctrl+Shift+L, F11 |
 | Find, replace, go to a cell or a name | Ctrl+F, Ctrl+H, Ctrl+G |
 | The next sheet, the one before | Ctrl+Page Down, Ctrl+Page Up |
+
+## What it doesn't do
+
+- It was checked with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with files made by them, but not in Excel or LibreOffice themselves.
+- Pivot tables, macros, comments and pictures of an `.xlsx` file can't be kept. Tally names what a file has of these when it opens it. A part that is damaged is named too.
+- A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes.
+- `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
+- A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
+- The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
 
 Cells are set in [Inter](../../fonts/OFL-Inter.txt), under the SIL Open Font License, with digits that are all as wide. `fonts.py` made [faces.rt](src/faces.rt) from its official release.
