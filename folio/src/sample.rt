@@ -64,6 +64,14 @@ fn chart(fonts: &Rc<Fonts>) -> Image {
     Image { picture: Some(Picture::new(pixels)), bytes, ending: "png".to_string() }
 }
 
+/// A small picture of one color, for tests.
+#[cfg(test)]
+pub fn picture(width: f32, height: f32) -> Object {
+    let pixels = brille::Pixmap::new(4, 4, rgb(0x336699));
+    let image = Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string() };
+    Object::Picture { image: Rc::new(image), width, height, about: name("a picture") }
+}
+
 /// A report with a table and a picture.
 pub fn report(fonts: &Rc<Fonts>) -> Document {
     let image = Rc::new(chart(fonts));

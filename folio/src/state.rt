@@ -580,6 +580,10 @@ impl State {
         if self.laid_version != self.editor.version() {
             self.laid_version = self.editor.version();
             self.layout.update(&self.editor.doc);
+            // The picture or the table that is held may be gone, or somewhere else.
+            if matches!(self.drag, Drag::Picture { .. } | Drag::Column { .. }) {
+                self.drag = Drag::None;
+            }
             if let Some(find) = &mut self.find {
                 find.update(&self.editor.doc);
             }

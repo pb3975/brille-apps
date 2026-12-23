@@ -2,7 +2,7 @@
 
 use super::doc::{Align, Document, Level, Marker, Object, Para, StyleId, plain_lines};
 use super::layout::Pos;
-use super::state::{After, Dialog, Popup, State};
+use super::state::{After, Dialog, Drag, Popup, State};
 use super::{sample, type_, view};
 use brille::{Env, Key, KeyPress, Mods, Runtime, Tx};
 use std::fs;
@@ -481,6 +481,44 @@ fn a_picture_by_its_corner() {
     assert!((width - 225.5).abs() < 3.0 && (width / height - 451.0 / 186.0).abs() < 0.05, "{width} {height}");
     d.ctrl('z');
     assert_eq!(size(&d), (451.0, 186.0));
+}
+
+/// Undo takes away what the pointer holds, and then letting go of it changes nothing.
+#[test]
+fn what_is_held_may_be_undone() {
+    let mut d = Desk::with(&[""]);
+    d.type_("a");
+    d.key(Key::Enter, PLAIN);
+    d.r.state.editor.insert_object(sample::picture(100.0, 80.0));
+    d.r.state.editor.select(Pos::new(1, 0), Pos::new(1, 3));
+    d.r.state.sync();
+    d.r.touch();
+    d.r.frame(0.0);
+    let canvas = d.r.rect("page").unwrap();
+    let (_, frame) = d.r.state.picture_rect().unwrap();
+    let (x, y) = (canvas.x + frame.right(), canvas.y + frame.bottom());
+    d.r.pointer_down(x, y);
+    d.r.pointer_move(x - 20.0, y - 5.0);
+    assert!(matches!(d.r.state.drag, Drag::Picture { .. }));
+    for _ in 0..3 {
+        d.ctrl('z');
+    }
+    d.r.pointer_up(x - 20.0, y - 5.0);
+    assert_eq!((d.text().as_str(), d.r.state.editor.can_undo()), ("", false));
+
+    // The same with the edge of a column.
+    d.r.state.editor.insert_table(2, 2);
+    d.r.state.sync();
+    let row = d.r.state.layout.sheets[0].rows[0];
+    let (page, scale) = (d.r.state.page_rect(0), d.r.state.scale());
+    let width = d.para(0).cell.as_ref().unwrap().table.widths[0];
+    let (x, y) = (canvas.x + page.x + (row.x + width) * scale, canvas.y + page.y + (row.y + 4.0) * scale);
+    d.r.pointer_down(x, y);
+    d.r.pointer_move(x - 30.0, y);
+    assert!(matches!(d.r.state.drag, Drag::Column { .. }));
+    d.ctrl('z');
+    d.r.pointer_up(x - 30.0, y);
+    assert_eq!((d.text().as_str(), d.r.state.editor.can_undo()), ("", false));
 }
 
 #[test]
