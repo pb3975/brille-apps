@@ -338,6 +338,15 @@ impl State {
         }
     }
 
+    /// Opens or closes the inspector. In a narrow window closing it leaves
+    /// the whole width to the molecule, and doesn't uncover the samples.
+    fn toggle_right(&mut self) {
+        self.show_right = !self.show_right;
+        if self.is_narrow.get() {
+            self.show_left = false;
+        }
+    }
+
     /// Shows the samples panel, for the search key.
     fn reveal_left(&mut self) {
         self.show_left = true;
@@ -556,7 +565,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
         .on_press(|s: &mut State| s.toggle_left());
     let right_toggle = icon_button(cx, if s.show_right { Icon::Right } else { Icon::Left }, "Toggle inspector panel")
         .key("toggle_right")
-        .on_press(|s: &mut State| s.show_right = !s.show_right);
+        .on_press(|s: &mut State| s.toggle_right());
 
     let spin_icon = if s.cam.auto_spin { Icon::Pause } else { Icon::Play };
     let spin_label = if s.cam.auto_spin { "Stop spinning" } else { "Auto-spin" };
@@ -1277,9 +1286,9 @@ fn draw_scale_bar(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
     } else {
         format!("{best_a:.0} \u{00c5}")
     };
-    // A short bar is narrower than its label, so give the text its own room.
+    // A short bar is narrower than its label, so the text has its own room, over the middle of the bar.
     let label_w = bar_w.max(70.0);
-    p.text_in(type_::CAPTION, &label, Rect::new(right - label_w, y - 19.0, label_w, 16.0), Align::Center, col);
+    p.text_in(type_::CAPTION, &label, Rect::new((left + right - label_w) * 0.5, y - 19.0, label_w, 16.0), Align::Center, col);
 }
 
 fn export_dialog_view(exp: &ExportState, cx: &Cx) -> El<State> {
@@ -1592,7 +1601,7 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                 true
             }
             '[' => { s.toggle_left(); true }
-            ']' => { s.show_right = !s.show_right; true }
+            ']' => { s.toggle_right(); true }
             'f' => {
                 let any_open = s.show_left || s.show_right;
                 s.show_left = !any_open;

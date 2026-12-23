@@ -1292,6 +1292,14 @@ fn every_part_is_reachable_in_a_narrow_window() {
     r.click("toggle_right");
     r.render();
     assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_some());
+    // Closing the inspector shows the molecule, and not the panel that was open before.
+    r.click("toggle_right");
+    r.render();
+    assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_none());
+    r.key(KeyPress { key: Key::Char('f'), mods: Mods::NONE });
+    r.key(KeyPress { key: Key::Char(']'), mods: Mods::NONE });
+    r.render();
+    assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_none());
     r.key(KeyPress { key: Key::Char('/'), mods: Mods::NONE });
     r.render();
     assert!(r.rect("left_panel").is_some());
