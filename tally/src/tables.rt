@@ -162,7 +162,11 @@ impl Doc {
             self.finish();
             return Ok(());
         }
-        let area = self.table();
+        let mut area = self.table();
+        if area.rows() == 1 {
+            // Only the names are selected, so it is about all that is below them.
+            area.bottom = area.bottom.max(self.table_at(area.first()).bottom);
+        }
         if self.now().within_used(area).is_none() || area.rows() < 2 {
             return Err("Select a table with names in its first row, and a few rows below.".to_string());
         }

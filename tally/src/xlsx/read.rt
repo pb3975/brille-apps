@@ -6,6 +6,7 @@ use super::{FORMATS, LINES, Opened, from_height, from_points, from_width};
 use crate::axis::{FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
+use crate::doc::Selection;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
@@ -104,6 +105,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     let links = file.links(&start);
 
     let mut reader = Reader {
+        selections: Vec::new(),
         book: Book { sheets: Vec::new(), names: Rc::new(Vec::new()), next_id: 1 },
         styles: Styles::new(),
         strings: Vec::new(),
@@ -186,10 +188,11 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     if reader.book.sheets[sheet].is_hidden {
         sheet = reader.book.sheets.iter().position(|s| !s.is_hidden).unwrap_or(0);
     }
-    Ok(Opened { book: reader.book, styles: reader.styles, sheet, missing: reader.missing, lost: reader.lost })
+    Ok(Opened { book: reader.book, styles: reader.styles, sheet, selections: reader.selections, missing: reader.missing, lost: reader.lost })
 }
 
 struct Reader {
+    selections: Vec<(u32, Selection)>,
     book: Book,
     styles: Styles,
     strings: Vec<Rc<String>>,
@@ -398,6 +401,7 @@ impl Reader {
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
         let mut drawing = None;
+        let mut pane = "topLeft".to_string();
         while let Some(part) = scan.next() {
             let Part::Open(name, a, is_empty) = part else {
                 continue;
@@ -408,7 +412,16 @@ impl Reader {
                     self.book.sheet(place).color = color;
                 }
                 "sheetView" => self.book.sheet(place).shows_grid = flag(a, "showGridLines", true),
+                "selection" => {
+                    // Each part of a frozen sheet has one, and that of the active part counts.
+                    let cursor = raw(a, "activeCell").and_then(Area::read).map(|c| c.first());
+                    if let Some(cursor) = cursor.filter(|_| raw(a, "pane").unwrap_or("topLeft") == pane) {
+                        let areas = raw(a, "sqref").unwrap_or("").split(' ').take(200).filter_map(Area::read).collect();
+                        self.selections.push((id, Selection::read(cursor, areas)));
+                    }
+                }
                 "pane" => {
+                    pane = raw(a, "activePane").unwrap_or("topLeft").to_string();
                     if matches!(raw(a, "state"), Some("frozen" | "frozenSplit")) {
                         let count = |name: &str, most: u32| number(a, name).unwrap_or(0.0).max(0.0).min(most as f64) as u32;
                         self.book.sheet(place).frozen = (count("ySplit", 1000), count("xSplit", 200));

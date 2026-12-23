@@ -306,8 +306,7 @@ impl State {
             }
             Hit::Border => {
                 let area = self.doc.selection.last();
-                let at = self.frame().at(p.x, p.y);
-                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
+                let grab = self.frame().at(p.x, p.y);
                 self.drag = Some(Drag::Move { from: area, grab, to: area.first() });
             }
             Hit::Filter(col) => self.open_filter(col, tx),
@@ -392,8 +391,7 @@ impl State {
         if let Hit::Reference(i) | Hit::ReferenceCorner(i) = hit {
             if let Some(mark) = editor.references().get(i) {
                 let area = mark.written.area();
-                let at = self.frame().at(p.x, p.y);
-                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
+                let grab = self.frame().at(p.x, p.y);
                 self.drag = Some(if matches!(hit, Hit::Reference(_)) {
                     Drag::Reference { i, area, grab }
                 } else {
@@ -491,11 +489,12 @@ impl State {
             }
             Drag::Fill { from, .. } => {
                 // It goes the way in which the pointer is further out.
-                let down = if at.row > from.bottom { at.row - from.bottom } else { from.top.saturating_sub(at.row) };
-                let right = if at.col > from.right { at.col - from.right } else { from.left.saturating_sub(at.col) };
                 let f = self.frame();
                 let rect = f.rect(from);
                 let (far_x, far_y) = ((x - rect.right()).max(rect.x - x).max(0.0), (y - rect.bottom()).max(rect.y - y).max(0.0));
+                // The handle is a little outside itself, so the first points don't count.
+                let down = if far_y < 5.0 { 0 } else if at.row > from.bottom { at.row - from.bottom } else { from.top.saturating_sub(at.row) };
+                let right = if far_x < 5.0 { 0 } else if at.col > from.right { at.col - from.right } else { from.left.saturating_sub(at.col) };
                 let to = if down == 0 && right == 0 {
                     from
                 } else if far_y >= far_x && down > 0 || right == 0 {

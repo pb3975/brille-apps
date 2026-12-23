@@ -289,7 +289,8 @@ fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
         }
         // Text from a cell further left can reach into view.
         if line.first().is_some_and(|s| s.is_blank() && s.merge.is_none()) && !pane.is_fixed.1 {
-            let from = if sheet.frozen.1 > 0 { sheet.frozen.1 } else { 0 };
+            // Frozen columns are neighbors only as long as nothing is scrolled away between.
+            let from = if b.f.x > 0.0 { sheet.frozen.1 } else { 0 };
             let first = cols[0].0;
             let near = (from.max(first.saturating_sub(60))..first).rev().find(|c| sheet.cell(At::new(*row, *c)).is_some_and(|k| !k.is_blank()));
             if let Some(col) = near {
@@ -341,18 +342,20 @@ fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
                 let button = filter_button(Rect::new(*x, *y, *w, *h), b.f.zoom);
                 let is_over = b.s.hover == Hit::Filter(own);
                 let is_used = filter.pick(own).is_some();
-                funnel(p, b, button, is_over, is_used);
+                let style = b.s.doc.styles.get(sheet.style(At::new(filter.area.top, *col)));
+                let ground = style.fill.map_or(b.ground, |c| looks::fill(c, b.t));
+                funnel(p, b, button, ink(style.color, ground, b.t).fade(0.75), is_over, is_used);
             }
         }
     }
 }
 
-fn funnel(p: &mut Painter, b: &Brush, rect: Rect, is_over: bool, is_used: bool) {
+fn funnel(p: &mut Painter, b: &Brush, rect: Rect, ink: Color, is_over: bool, is_used: bool) {
     let t = b.t;
-    let (fill, color) = if is_used { (t.accent, t.on_accent) } else { (if is_over { t.control_hover } else { t.surface }, t.muted) };
-    p.round(rect, 4.0, fill);
-    if !is_used {
-        p.border(rect, 4.0, 1.0, t.border_strong);
+    // It is quiet on the color of the cell until it filters something or the pointer is over it.
+    let color = if is_used { t.accent } else if is_over { t.text } else { ink };
+    if is_used || is_over {
+        p.round(rect, 4.0, if is_over { t.control_hover } else { t.surface });
     }
     let (cx, cy, k) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, rect.w / 17.0);
     if is_used {
@@ -583,7 +586,19 @@ fn near(rect: Rect, clip: Rect) -> Rect {
 /// A line around cells, on the quiet lines and a pixel to both sides of them.
 fn frame_around(p: &mut Painter, b: &Brush, rect: Rect, clip: Rect, width: f32, color: Color) {
     let own = Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel);
-    p.border(near(own.grow((width - b.pixel) / 2.0), clip), 0.0, width, color);
+    p.border(near(inside(own.grow((width - b.pixel) / 2.0), clip), clip), 0.0, width, color);
+}
+
+/// Moves the left and top lines of a frame into view if they are just outside, as they are for the first row and column.
+fn inside(rect: Rect, clip: Rect) -> Rect {
+    let (mut x, mut y) = (rect.x, rect.y);
+    if x < clip.x && x > clip.x - 3.0 {
+        x = clip.x;
+    }
+    if y < clip.y && y > clip.y - 3.0 {
+        y = clip.y;
+    }
+    Rect::new(x, y, rect.right() - x, rect.bottom() - y)
 }
 
 fn dashes(p: &mut Painter, rect: Rect, clip: Rect, width: f32, color: Color) {
@@ -619,7 +634,7 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
     if let Some(find) = &s.find {
         for at in find.found.iter().filter(|at| shown.has(**at)).take(3000) {
             let rect = f.rect_in(pane, Area::one(*at));
-            p.rect(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), t.warning.fade(0.28));
+            p.rect(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), if t.is_dark { t.warning.fade(0.34) } else { rgb(0xffd84d).fade(0.5) });
         }
     }
 
@@ -670,6 +685,11 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
             wash(p, near(rect, pane.clip), f.rect_in(pane, cursor), t.accent.fade(if t.is_dark { 0.16 } else { 0.10 }));
         }
         if !quiet {
+            // A thin line inside keeps the frame apart from a cell of nearly the same color.
+            let inner = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0 - b.pixel, rect.h - 2.0 - b.pixel);
+            if !is_many && inner.w > 4.0 && inner.h > 4.0 && f.sheet.style(area.first()) != 0 {
+                frame_around(p, b, inner, pane.clip, 1.0, b.ground);
+            }
             frame_around(p, b, rect, pane.clip, if is_many { 1.0 } else { 2.0 }, t.accent);
         }
     }
@@ -731,7 +751,7 @@ fn editor(p: &mut Painter, b: &Brush, field: &Field) {
     let rect = Rect::new(field.rect.x - b.pixel, field.rect.y - b.pixel, field.rect.w + b.pixel, field.rect.h + b.pixel);
     p.glow(rect.offset(0.0, 2.0), 2.0, 12.0, t.shadow);
     p.rect(rect, if t.is_dark { t.raised } else { t.surface });
-    p.border(rect.grow(1.0), 1.0, 2.0, t.accent);
+    p.border(inside(rect.grow(1.0), b.f.body()), 1.0, 2.0, t.accent);
     typed(p, editor, &field.lines, field.font, (field.x, field.y), t, b.s.caret_shows && !editor.in_bar);
 }
 
@@ -823,7 +843,9 @@ fn heads(p: &mut Painter, b: &Brush, panes: &[Pane]) {
                         let color = if own == 0 && is_filtered && f.sheet.filter.as_ref().is_some_and(|k| k.area.top < *row && *row <= k.area.bottom) { t.accent } else { color };
                         p.text_in(small, &(row + 1).to_string(), Rect::new(0.0, *y, f.head - 1.0, *h - 1.0), Align::Center, color);
                     }
-                    if f.sheet.rows.last_shown(row.saturating_sub(1)).map_or(*row > 0, |k| k + 1 < *row) {
+                    // What a filter hides is said by the color of the numbers.
+                    let is_hidden = *row > 0 && f.sheet.rows.hidden(row - 1) & crate::axis::HIDDEN != 0;
+                    if is_hidden {
                         gap(p, t, Rect::new(6.0, *y - 1.5, f.head - 12.0, 3.0));
                     }
                 }

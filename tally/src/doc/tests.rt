@@ -416,3 +416,25 @@ fn undoing_gives_back_what_was_there() {
         }
     }
 }
+
+#[test]
+fn heavy_steps_are_forgotten_but_never_the_last() {
+    let mut doc = Doc::new();
+    let all = Area { top: 0, left: 1, bottom: 199_999, right: 1 };
+    doc.enter(At::new(0, 1), "=$A$1", &[all]).unwrap();
+    for i in 0..40 {
+        let steps = doc.steps();
+        doc.enter(At::new(0, 0), &format!("{i}"), &[]).unwrap();
+        doc.enter(At::new(0, 2), &format!("{i}"), &[]).unwrap();
+        doc.join(steps);
+        assert_eq!(doc.steps(), steps + 1);
+    }
+    let mut count = 0;
+    while doc.undo() {
+        count += 1;
+        assert_eq!(doc.now().value(At::new(777, 1)), doc.now().value(At::new(0, 2)));
+    }
+    assert!(count >= 20 && count < 40, "{count}");
+    while doc.redo() {}
+    assert_eq!(doc.now().value(At::new(199_999, 1)), &Value::Number(39.0));
+}

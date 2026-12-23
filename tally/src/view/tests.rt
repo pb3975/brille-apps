@@ -1,0 +1,769 @@
+//! The whole window, used as a person does: with keys, the pointer and the clipboard.
+
+use super::*;
+use crate::cell::{Area, At, Value};
+use crate::samples;
+use crate::state::After;
+use crate::type_::load_once;
+use brille::{Button, Env, Mods, Runtime};
+
+type App = Runtime<State>;
+
+const SHIFT: Mods = Mods::SHIFT;
+const CTRL: Mods = Mods::CTRL;
+const ALT: Mods = Mods { shift: false, ctrl: false, alt: true };
+const BOTH: Mods = Mods { shift: true, ctrl: true, alt: false };
+
+fn with(doc: Doc) -> App {
+    let fonts = load_once();
+    let mut doc = doc;
+    doc.clock = || 46_000.25;
+    let state = State::new(&fonts, doc);
+    let mut app = Runtime::with_fonts(state, view, (1280.0, 800.0), Env { is_dark: false, scale: 1.0 }, fonts);
+    app.on_frame(State::step);
+    app.render();
+    app
+}
+
+/// A sheet with this text, from its first cell on.
+fn sheet(text: &str) -> App {
+    let mut doc = Doc::new();
+    if !text.is_empty() {
+        doc.paste_text(text).unwrap();
+        doc.select(At::default());
+    }
+    with(doc)
+}
+
+fn at(name: &str) -> At {
+    Area::read(name).unwrap().first()
+}
+
+fn key(app: &mut App, key: Key, mods: Mods) {
+    app.key(KeyPress { key, mods });
+    // The size of the sheet and the like come from the last layout, as they do in a window.
+    app.render();
+}
+
+fn keys(app: &mut App, all: &[Key]) {
+    for one in all {
+        key(app, *one, Mods::NONE);
+    }
+}
+
+fn write(app: &mut App, text: &str) {
+    app.type_text(text);
+    app.render();
+}
+
+/// What is in a cell, as it would be typed.
+fn source(app: &App, name: &str) -> String {
+    app.state.doc.source_of(app.state.doc.id(), at(name))
+}
+
+/// What a cell shows.
+fn shown(app: &App, name: &str) -> String {
+    let doc = &app.state.doc;
+    let cell = at(name);
+    doc.styles.format_of(doc.style_at(cell)).value(doc.now().value(cell), 40).text
+}
+
+fn selected(app: &App) -> String {
+    let names: Vec<String> = app.state.doc.selection.areas.iter().map(|a| a.name()).collect();
+    names.join(" ")
+}
+
+fn cursor(app: &App) -> String {
+    app.state.doc.cursor().name()
+}
+
+/// A place in a cell in the window: 0.5 is its middle.
+fn place(app: &mut App, name: &str, x: f32, y: f32) -> (f32, f32) {
+    app.finish_motion();
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let rect = app.state.frame().rect(Area::one(at(name)));
+    (sheet.x + rect.x + rect.w * x, sheet.y + rect.y + rect.h * y)
+}
+
+fn middle(app: &mut App, name: &str) -> (f32, f32) {
+    place(app, name, 0.5, 0.5)
+}
+
+fn press(app: &mut App, (x, y): (f32, f32)) {
+    app.pointer_move(x, y);
+    app.pointer_down(x, y);
+    app.pointer_up(x, y);
+    app.render();
+}
+
+fn click(app: &mut App, name: &str) {
+    // Long after the last one, so that it is no double click.
+    app.frame(1.0);
+    let place = middle(app, name);
+    press(app, place);
+}
+
+fn click_with(app: &mut App, name: &str, mods: Mods) {
+    app.set_mods(mods);
+    click(app, name);
+    app.set_mods(Mods::NONE);
+}
+
+fn drag(app: &mut App, from: (f32, f32), to: (f32, f32)) {
+    app.frame(1.0);
+    app.pointer_move(from.0, from.1);
+    app.pointer_down(from.0, from.1);
+    for i in 1..9 {
+        let part = i as f32 / 8.0;
+        app.pointer_move(from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+    }
+    app.pointer_up(to.0, to.1);
+    app.render();
+}
+
+fn drag_cells(app: &mut App, from: &str, to: &str) {
+    let (from, to) = (middle(app, from), middle(app, to));
+    drag(app, from, to);
+}
+
+/// The small square at the corner of the selection.
+fn handle(app: &mut App) -> (f32, f32) {
+    app.finish_motion();
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let rect = app.state.frame().rect(app.state.doc.selection.last());
+    (sheet.x + rect.right(), sheet.y + rect.bottom())
+}
+
+const TABLE: &str = "Item\tPieces\tPrice\nTea\t3\t4.5\nCocoa\t10\t6\nCoffee\t7\t8.25\nMilk\t2\t1.5";
+
+#[test]
+fn keys_move_and_select() {
+    let mut app = sheet(TABLE);
+    keys(&mut app, &[Key::Down, Key::Right]);
+    assert_eq!(cursor(&app), "B2");
+    key(&mut app, Key::Down, CTRL);
+    assert_eq!(cursor(&app), "B5");
+    key(&mut app, Key::Down, CTRL);
+    assert_eq!(cursor(&app), "B1048576");
+    key(&mut app, Key::Up, CTRL);
+    assert_eq!(cursor(&app), "B5");
+    key(&mut app, Key::Up, BOTH);
+    assert_eq!((selected(&app), cursor(&app)), ("B1:B5".to_string(), "B5".to_string()));
+    key(&mut app, Key::Right, SHIFT);
+    assert_eq!(selected(&app), "B1:C5");
+    key(&mut app, Key::Home, CTRL);
+    assert_eq!(selected(&app), "A1");
+    key(&mut app, Key::End, CTRL);
+    assert_eq!(cursor(&app), "C5");
+    keys(&mut app, &[Key::Home]);
+    assert_eq!(cursor(&app), "A5");
+    key(&mut app, Key::Right, CTRL);
+    key(&mut app, Key::Right, CTRL);
+    assert_eq!(cursor(&app), "XFD5");
+    key(&mut app, Key::Home, CTRL);
+    keys(&mut app, &[Key::PageDown]);
+    let row = app.state.doc.cursor().row;
+    assert!(row > 20 && row < 40, "{row}");
+    keys(&mut app, &[Key::PageUp]);
+    assert_eq!(cursor(&app), "A1");
+    key(&mut app, Key::PageDown, ALT);
+    assert!(app.state.doc.cursor().col > 8);
+    // Whole columns and rows, the table, and everything.
+    key(&mut app, Key::Home, CTRL);
+    keys(&mut app, &[Key::Right]);
+    key(&mut app, Key::Char(' '), CTRL);
+    assert_eq!(selected(&app), "B:B");
+    keys(&mut app, &[Key::Down]);
+    key(&mut app, Key::Char(' '), SHIFT);
+    assert_eq!(selected(&app), "2:2");
+    keys(&mut app, &[Key::Left]);
+    key(&mut app, Key::Char('a'), CTRL);
+    assert_eq!(selected(&app), "A1:C5");
+    key(&mut app, Key::Char('a'), CTRL);
+    assert_eq!(app.state.doc.selection.last(), Area::ALL);
+}
+
+#[test]
+fn typing_fills_cells_and_goes_on() {
+    let mut app = sheet("");
+    for (text, after) in [("Month", Key::Tab), ("In", Key::Tab), ("Out", Key::Enter), ("Jan", Key::Tab), ("12.5%", Key::Tab), ("3/4/2027", Key::Enter)] {
+        write(&mut app, text);
+        keys(&mut app, &[after]);
+    }
+    // Enter goes back to where the row started.
+    assert_eq!(cursor(&app), "A3");
+    assert_eq!((source(&app, "C1"), shown(&app, "B2")), ("Out".to_string(), "12.50%".to_string()));
+    assert!(matches!(app.state.doc.now().value(at("C2")), Value::Number(n) if *n > 46_000.0));
+    // Escape gives up, F2 goes on with what is there, and an arrow ends what was started with a letter.
+    write(&mut app, "wrong");
+    keys(&mut app, &[Key::Escape]);
+    assert_eq!(source(&app, "A3"), "");
+    keys(&mut app, &[Key::Up, Key::F(2)]);
+    write(&mut app, "uary");
+    keys(&mut app, &[Key::Left, Key::Left, Key::Backspace, Key::Enter]);
+    assert_eq!(source(&app, "A2"), "Janury");
+    write(&mut app, "Feb");
+    keys(&mut app, &[Key::Right]);
+    assert_eq!((source(&app, "A3"), cursor(&app)), ("Feb".to_string(), "B3".to_string()));
+    // Shift with Enter and Tab goes back.
+    write(&mut app, "x");
+    key(&mut app, Key::Enter, SHIFT);
+    assert_eq!(cursor(&app), "B2");
+    key(&mut app, Key::Tab, SHIFT);
+    assert_eq!(cursor(&app), "A2");
+    // A new line, and one for all selected cells.
+    write(&mut app, "one");
+    key(&mut app, Key::Enter, ALT);
+    write(&mut app, "two");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(source(&app, "A2"), "one\ntwo");
+    key(&mut app, Key::Right, SHIFT);
+    key(&mut app, Key::Down, SHIFT);
+    write(&mut app, "=ROW()*10+COLUMN()");
+    key(&mut app, Key::Enter, CTRL);
+    assert_eq!((shown(&app, "A3"), shown(&app, "B4"), selected(&app)), ("31".to_string(), "42".to_string(), "A3:B4".to_string()));
+    keys(&mut app, &[Key::Delete]);
+    assert_eq!((source(&app, "A3"), source(&app, "B4")), (String::new(), String::new()));
+    keys(&mut app, &[Key::Backspace]);
+    assert!(app.state.editor.is_some());
+}
+
+#[test]
+fn enter_and_tab_stay_in_the_selection() {
+    let mut app = sheet("");
+    drag_cells(&mut app, "B2", "C3");
+    for text in ["1", "2", "3", "4"] {
+        write(&mut app, text);
+        keys(&mut app, &[Key::Enter]);
+    }
+    assert_eq!((selected(&app), cursor(&app)), ("B2:C3".to_string(), "B2".to_string()));
+    assert_eq!([source(&app, "B2"), source(&app, "B3"), source(&app, "C2"), source(&app, "C3")], ["1", "2", "3", "4"].map(|t| t.to_string()));
+    keys(&mut app, &[Key::Tab, Key::Tab]);
+    assert_eq!(cursor(&app), "B3");
+}
+
+#[test]
+fn arrows_and_the_pointer_pick_references() {
+    let mut app = sheet(TABLE);
+    click(&mut app, "D2");
+    write(&mut app, "=");
+    keys(&mut app, &[Key::Left]);
+    write(&mut app, "*");
+    keys(&mut app, &[Key::Left, Key::Left]);
+    assert_eq!(app.state.editor.as_ref().unwrap().text, "=C2*B2");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!((source(&app, "D2"), shown(&app, "D2")), ("=C2*B2".to_string(), "13.5".to_string()));
+    // A range with Shift, and Ctrl to the end of the data.
+    write(&mut app, "=SUM(");
+    keys(&mut app, &[Key::Left]);
+    key(&mut app, Key::Up, CTRL);
+    keys(&mut app, &[Key::Down]);
+    key(&mut app, Key::Down, BOTH);
+    assert_eq!(app.state.editor.as_ref().unwrap().text, "=SUM(C2:C5");
+    // F4 goes through the ways to fix it.
+    let mut ways = Vec::new();
+    for _ in 0..4 {
+        keys(&mut app, &[Key::F(4)]);
+        ways.push(app.state.editor.as_ref().unwrap().text.clone());
+    }
+    assert_eq!(ways, ["=SUM($C$2:$C$5", "=SUM(C$2:C$5", "=SUM($C2:$C5", "=SUM(C2:C5"]);
+    // The bracket at the end is added.
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!((source(&app, "D3"), shown(&app, "D3")), ("=SUM(C2:C5)".to_string(), "20.25".to_string()));
+    // By clicking and dragging, with more ranges after a comma.
+    write(&mut app, "=SUM(");
+    drag_cells(&mut app, "B2", "B4");
+    write(&mut app, ",");
+    click(&mut app, "C5");
+    click_with(&mut app, "C2", CTRL);
+    assert_eq!(app.state.editor.as_ref().unwrap().text, "=SUM(B2:B4,C5,C2");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(shown(&app, "D4"), "26");
+    // A click after a finished formula ends it.
+    write(&mut app, "=B2");
+    click(&mut app, "A1");
+    assert_eq!((source(&app, "D5"), cursor(&app)), ("=B2".to_string(), "A1".to_string()));
+}
+
+#[test]
+fn references_on_other_sheets_are_picked_too() {
+    let mut app = sheet("5\n6");
+    key(&mut app, Key::F(11), SHIFT);
+    assert_eq!(app.state.doc.book.sheets.len(), 2);
+    let own = app.state.doc.sheet;
+    write(&mut app, "=SUM(");
+    let other = 1 - own;
+    assert!(app.click(&format!("tab/{other}")));
+    app.render();
+    drag_cells(&mut app, "A1", "A2");
+    assert_eq!(app.state.editor.as_ref().unwrap().text, "=SUM(Sheet1!A1:A2");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!((app.state.doc.sheet, source(&app, "A1"), shown(&app, "A1")), (own, "=SUM(Sheet1!A1:A2)".to_string(), "11".to_string()));
+}
+
+#[test]
+fn functions_are_offered() {
+    let mut app = sheet("1\n2\n3");
+    click(&mut app, "B1");
+    write(&mut app, "=av");
+    assert!(app.find("offers").is_some());
+    let offers: Vec<String> = app.state.offers().iter().map(|o| o.name.clone()).collect();
+    assert!(offers.contains(&"AVERAGE".to_string()), "{offers:?}");
+    while app.state.offers()[app.state.editor.as_ref().unwrap().choice].name != "AVERAGE" {
+        keys(&mut app, &[Key::Down]);
+    }
+    keys(&mut app, &[Key::Tab]);
+    assert_eq!(app.state.editor.as_ref().unwrap().text, "=AVERAGE(");
+    assert!(app.find("hint").is_some() && app.find("offers").is_none());
+    drag_cells(&mut app, "A1", "A3");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(shown(&app, "B1"), "2");
+    // Escape closes the list first, and Enter takes what was typed and not what is offered.
+    write(&mut app, "=SU");
+    keys(&mut app, &[Key::Escape]);
+    assert!(app.find("offers").is_none() && app.state.editor.is_some());
+    keys(&mut app, &[Key::Escape]);
+    assert!(app.state.editor.is_none());
+}
+
+#[test]
+fn a_formula_that_cannot_be_read_stays_open() {
+    let mut app = sheet("");
+    write(&mut app, "=1+*2");
+    keys(&mut app, &[Key::Enter]);
+    assert!(app.state.editor.is_some() && app.state.note.is_some());
+    keys(&mut app, &[Key::Escape]);
+    assert_eq!(source(&app, "A1"), "");
+}
+
+#[test]
+fn the_pointer_selects_cells_rows_and_columns() {
+    let mut app = sheet(TABLE);
+    drag_cells(&mut app, "B2", "C4");
+    assert_eq!(selected(&app), "B2:C4");
+    assert_eq!(app.state.totals().sum, 3.0 + 10.0 + 7.0 + 4.5 + 6.0 + 8.25);
+    // Backwards, and with Shift from where it started.
+    drag_cells(&mut app, "C5", "A3");
+    assert_eq!((selected(&app), cursor(&app)), ("A3:C5".to_string(), "C5".to_string()));
+    click_with(&mut app, "B4", SHIFT);
+    assert_eq!(selected(&app), "B4:C5");
+    click_with(&mut app, "A1", CTRL);
+    assert_eq!((selected(&app), cursor(&app)), ("B4:C5 A1".to_string(), "A1".to_string()));
+    // Columns by their letters, and rows by their numbers.
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let (b, c) = (middle(&mut app, "B1").0, middle(&mut app, "C1").0);
+    drag(&mut app, (b, sheet.y + 10.0), (c, sheet.y + 10.0));
+    assert_eq!(selected(&app), "B:C");
+    let (y2, y3) = (middle(&mut app, "A2").1, middle(&mut app, "A3").1);
+    drag(&mut app, (sheet.x + 12.0, y2), (sheet.x + 12.0, y3));
+    assert_eq!(selected(&app), "2:3");
+    app.frame(1.0);
+    press(&mut app, (sheet.x + 8.0, sheet.y + 8.0));
+    assert_eq!(app.state.doc.selection.last(), Area::ALL);
+    // A double click types in the cell.
+    click(&mut app, "A2");
+    let place = middle(&mut app, "A2");
+    press(&mut app, place);
+    assert_eq!(app.state.editor.as_ref().map(|e| e.text.clone()), Some("Tea".to_string()));
+}
+
+#[test]
+fn the_handle_goes_on_with_a_series() {
+    let mut app = sheet("1\tMon\t=A1*2\n3\tTue");
+    drag_cells(&mut app, "A1", "B2");
+    let (from, to) = (handle(&mut app), middle(&mut app, "B5"));
+    drag(&mut app, from, to);
+    assert_eq!((source(&app, "A5"), source(&app, "B5"), selected(&app)), ("9".to_string(), "Fri".to_string(), "A1:B5".to_string()));
+    click(&mut app, "C1");
+    // A double click fills as far as the neighbor goes.
+    app.frame(1.0);
+    let place = handle(&mut app);
+    press(&mut app, place);
+    press(&mut app, place);
+    assert_eq!((source(&app, "C5"), shown(&app, "C5"), source(&app, "C6")), ("=A5*2".to_string(), "18".to_string(), String::new()));
+    key(&mut app, Key::Char('z'), CTRL);
+    assert_eq!(source(&app, "C5"), "");
+}
+
+#[test]
+fn cells_are_moved_by_their_border() {
+    let mut app = sheet("1\t=A1+1");
+    click(&mut app, "A1");
+    let (from, to) = (place(&mut app, "A1", 0.3, 1.0), middle(&mut app, "C4"));
+    drag(&mut app, from, to);
+    assert_eq!((source(&app, "A1"), source(&app, "C4"), source(&app, "B1")), (String::new(), "1".to_string(), "=C4+1".to_string()));
+}
+
+#[test]
+fn columns_and_rows_change_their_size() {
+    let mut app = sheet("A text that is far too long for its column\n1");
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let edge = place(&mut app, "A1", 1.0, 0.5).0;
+    drag(&mut app, (edge, sheet.y + 12.0), (edge + 40.0, sheet.y + 12.0));
+    assert_eq!(app.state.doc.now().cols.size(0), 120.0);
+    let edge = place(&mut app, "A1", 1.0, 0.5).0;
+    app.frame(1.0);
+    press(&mut app, (edge, sheet.y + 12.0));
+    press(&mut app, (edge, sheet.y + 12.0));
+    let fit = app.state.doc.now().cols.size(0);
+    assert!(fit > 200.0 && fit < 330.0, "{fit}");
+    let edge = place(&mut app, "A2", 0.5, 1.0).1;
+    drag(&mut app, (sheet.x + 10.0, edge), (sheet.x + 10.0, edge + 18.0));
+    assert_eq!(app.state.doc.now().rows.size(1), 40.0);
+    key(&mut app, Key::Char('z'), CTRL);
+    key(&mut app, Key::Char('z'), CTRL);
+    key(&mut app, Key::Char('z'), CTRL);
+    assert_eq!((app.state.doc.now().cols.size(0), app.state.doc.now().rows.size(1)), (80.0, 22.0));
+}
+
+fn paste_back(app: &mut App) {
+    // What was copied comes back from the clipboard, as the window does it.
+    let text = app.take_copied();
+    key(app, Key::Char('v'), CTRL);
+    if let Some(text) = text {
+        app.paste(&text);
+        app.render();
+    }
+}
+
+#[test]
+fn cells_are_copied_cut_and_pasted() {
+    let mut app = sheet("2\t=A1*10\n3");
+    click(&mut app, "B1");
+    key(&mut app, Key::Char('c'), CTRL);
+    click(&mut app, "B2");
+    paste_back(&mut app);
+    assert_eq!((source(&app, "B2"), shown(&app, "B2")), ("=A2*10".to_string(), "30".to_string()));
+    // Only the values.
+    click(&mut app, "B1");
+    key(&mut app, Key::Char('c'), CTRL);
+    let text = app.take_copied().unwrap();
+    assert_eq!(text, "20");
+    click(&mut app, "D1");
+    key(&mut app, Key::Char('v'), BOTH);
+    app.paste(&text);
+    assert_eq!(source(&app, "D1"), "20");
+    // What is cut moves, and references go with it.
+    click(&mut app, "A1");
+    key(&mut app, Key::Char('x'), CTRL);
+    click(&mut app, "C5");
+    paste_back(&mut app);
+    assert_eq!((source(&app, "A1"), source(&app, "C5"), source(&app, "B1")), (String::new(), "2".to_string(), "=C5*10".to_string()));
+    // From another app, and to one.
+    click(&mut app, "E1");
+    app.paste("Tea\t4.50\n\"two\nlines\"\t1,200\n");
+    assert_eq!((source(&app, "F1"), source(&app, "E2"), source(&app, "F2"), selected(&app)),
+        ("4.5".to_string(), "two\nlines".to_string(), "1200".to_string(), "E1:F2".to_string()));
+    key(&mut app, Key::Char('c'), CTRL);
+    assert_eq!(app.take_copied().unwrap(), "Tea\t4.5\n\"two\nlines\"\t1,200");
+}
+
+#[test]
+fn everything_is_undone_and_redone() {
+    let mut app = sheet(TABLE);
+    let before = app.state.doc.source_of(app.state.doc.id(), at("B2"));
+    click(&mut app, "B2");
+    write(&mut app, "99");
+    keys(&mut app, &[Key::Enter]);
+    drag_cells(&mut app, "A1", "C1");
+    key(&mut app, Key::Char('b'), CTRL);
+    assert!(app.state.look().bold);
+    app.click("tool/filter");
+    assert!(app.state.sheet().filter.is_some());
+    for _ in 0..3 {
+        key(&mut app, Key::Char('z'), CTRL);
+    }
+    assert_eq!(source(&app, "B2"), before);
+    assert!(app.state.sheet().filter.is_none() && !app.state.doc.style_at(at("A1")).bold);
+    for _ in 0..3 {
+        key(&mut app, Key::Char('y'), CTRL);
+    }
+    assert!(app.state.sheet().filter.is_some() && app.state.doc.style_at(at("A1")).bold);
+    assert_eq!(source(&app, "B2"), "99");
+}
+
+#[test]
+fn a_filter_hides_rows() {
+    let mut app = sheet("Kind\tPieces\nTea\t1\nMilk\t2\nTea\t3\nJam\t4");
+    key(&mut app, Key::Char('l'), BOTH);
+    key(&mut app, Key::Down, ALT);
+    assert_eq!(app.focused().as_deref(), Some("filter/query"));
+    // Jam, Milk and Tea, in this order.
+    assert!(app.click("filter/1"));
+    assert!(app.click("filter/apply"));
+    app.render();
+    assert_eq!(app.state.doc.filtered(), Some((3, 4)));
+    assert!(!app.state.doc.now().rows.is_shown(2));
+    assert!(app.find_text("3 of 4 rows").is_some());
+    // The search leaves only what it finds.
+    key(&mut app, Key::Down, ALT);
+    write(&mut app, "tea");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(app.state.doc.filtered(), Some((2, 4)));
+    // Moving skips what is hidden.
+    keys(&mut app, &[Key::Down, Key::Down]);
+    assert_eq!(cursor(&app), "A4");
+    keys(&mut app, &[Key::Up]);
+    key(&mut app, Key::Up, CTRL);
+    key(&mut app, Key::Down, ALT);
+    assert!(app.click("filter/clear"));
+    assert_eq!(app.state.doc.filtered(), None);
+}
+
+#[test]
+fn text_is_found_and_replaced() {
+    let mut app = sheet("green tea\tTea\nblack tea\tmilk\n=\"tea \"&1\tx");
+    key(&mut app, Key::Char('h'), CTRL);
+    assert_eq!(app.focused().as_deref(), Some("find/query"));
+    write(&mut app, "tea");
+    assert!(app.find_text("1 of 4").is_some(), "{}", app.tree());
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(cursor(&app), "B1");
+    assert!(app.click("find/case"));
+    app.render();
+    assert_eq!(app.state.find.as_ref().unwrap().found.len(), 3);
+    assert!(app.click("find/with"));
+    write(&mut app, "coffee");
+    assert!(app.click("find/all"));
+    assert_eq!((source(&app, "A1"), source(&app, "B1"), source(&app, "A2")), ("green coffee".to_string(), "Tea".to_string(), "black coffee".to_string()));
+    keys(&mut app, &[Key::Escape]);
+    assert!(app.state.find.is_none());
+    keys(&mut app, &[Key::Down]);
+    assert!(app.focused().as_deref() == Some(SHEET_KEY));
+}
+
+#[test]
+fn menus_and_the_menu_at_the_pointer_work() {
+    let mut app = sheet(TABLE);
+    // Insert, rows above.
+    click(&mut app, "A2");
+    assert!(app.click("menu/3"));
+    assert!(app.click("menu/3/0"));
+    assert_eq!((source(&app, "A2"), source(&app, "A3")), (String::new(), "Tea".to_string()));
+    // A right click outside of the selection selects first.
+    let (x, y) = middle(&mut app, "B4");
+    app.button_down(Button::Right, x, y);
+    app.button_up(Button::Right, x, y);
+    app.render();
+    assert_eq!(cursor(&app), "B4");
+    let items = context_entries(&app.state);
+    let clear = items.iter().position(|e| e.1 == Do::Clear).unwrap();
+    assert!(app.click(&format!("context/{clear}")), "{}", app.tree());
+    assert_eq!(source(&app, "B4"), "");
+    // Every entry that can be used does something, and none panics.
+    let count: Vec<usize> = menus(&app.state).iter().map(|m| m.1.len()).collect();
+    for (m, count) in count.into_iter().enumerate() {
+        for i in 0..count {
+            let mut app = with(samples::cafe());
+            click(&mut app, "C7");
+            let (item, what) = menus(&app.state)[m].1.remove(i);
+            if item.is_off || what == Do::Nothing {
+                continue;
+            }
+            app.click(&format!("menu/{m}"));
+            app.click(&format!("menu/{m}/{i}"));
+            app.finish_motion();
+            app.render();
+            assert!(app.state.menu.is_none(), "{what:?}");
+        }
+    }
+}
+
+#[test]
+fn unsaved_work_is_asked_about() {
+    let mut app = sheet("");
+    assert!(app.may_close(|s, tx| s.leave(After::Quit, tx)));
+    write(&mut app, "1");
+    // What is being typed counts too.
+    assert!(!app.may_close(|s, tx| s.leave(After::Quit, tx)));
+    app.render();
+    assert!(app.click("unsaved/cancel"));
+    assert_eq!(source(&app, "A1"), "1");
+    assert!(!app.may_close(|s, tx| s.leave(After::Quit, tx)));
+    app.render();
+    assert!(app.click("unsaved/discard"));
+    assert!(app.quits());
+}
+
+#[test]
+fn a_file_is_saved_and_opened() {
+    let folder = std::env::temp_dir().join(format!("tally-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("a book.xlsx").to_string_lossy().to_string();
+    let mut app = sheet(TABLE);
+    click(&mut app, "B2");
+    key(&mut app, Key::Char('b'), CTRL);
+    app.state.path = Some(path.clone());
+    key(&mut app, Key::Char('s'), CTRL);
+    assert!(!app.state.doc.is_unsaved(), "{:?}", app.state.note);
+    assert_eq!(app.take_title().as_deref(), Some("a book.xlsx - Tally"));
+    let mut other = sheet("");
+    other.state.open_path(&path);
+    other.touch();
+    other.render();
+    assert_eq!((source(&other, "A3"), cursor(&other)), ("Cocoa".to_string(), "B2".to_string()));
+    assert!(other.state.doc.style_at(at("B2")).bold && !other.state.doc.is_unsaved());
+    // What isn't a workbook says so, and leaves what was there.
+    std::fs::write(folder.join("bad.xlsx"), "nothing").unwrap();
+    other.state.open_path(&folder.join("bad.xlsx").to_string_lossy());
+    assert!(other.state.note.is_some());
+    assert_eq!(source(&other, "A3"), "Cocoa");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn sheets_have_tabs() {
+    let mut app = sheet("1");
+    assert!(app.click("tab/add"));
+    write(&mut app, "2");
+    keys(&mut app, &[Key::Enter]);
+    // A double click on the tab gives it another name.
+    let (x, y) = app.find("tab/1").unwrap();
+    app.frame(1.0);
+    press(&mut app, (x, y));
+    press(&mut app, (x, y));
+    assert_eq!(app.focused().as_deref(), Some("rename"), "{}", app.tree());
+    write(&mut app, "Costs");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(app.state.doc.now().name, "Costs");
+    write(&mut app, "=Sheet1!A1");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(shown(&app, "A2"), "1");
+    key(&mut app, Key::PageUp, CTRL);
+    assert_eq!(app.state.doc.now().name, "Sheet1");
+    // Dragged to the right, it changes places.
+    let (x, y) = app.find("tab/0").unwrap();
+    drag(&mut app, (x, y), (x + 90.0, y));
+    let names: Vec<&str> = app.state.doc.book.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Costs", "Sheet1"]);
+    let mut tx = Tx::new();
+    app.state.run(Do::DeleteSheet, &mut tx);
+    assert_eq!((app.state.doc.book.sheets.len(), shown(&app, "A2")), (1, "#REF!".to_string()));
+    key(&mut app, Key::Char('z'), CTRL);
+    app.state.show_sheet(0);
+    assert_eq!(shown(&app, "A2"), "1");
+}
+
+#[test]
+fn a_chart_is_made_moved_and_deleted() {
+    let mut app = sheet(TABLE);
+    keys(&mut app, &[Key::F(11)]);
+    assert_eq!((app.state.doc.now().charts.len(), app.state.chart), (1, Some(0)));
+    assert!(app.click("chart/line"));
+    assert_eq!(app.state.doc.now().charts[0].shape, crate::chart::Shape::Line);
+    app.finish_motion();
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let rect = app.state.chart_rect(&app.state.frame(), 0).unwrap();
+    let from = (sheet.x + rect.x + 30.0, sheet.y + rect.y + 12.0);
+    drag(&mut app, from, (from.0 + 25.0, from.1 + 60.0));
+    let moved = app.state.chart_rect(&app.state.frame(), 0).unwrap();
+    assert_eq!((moved.x - rect.x, moved.y - rect.y, moved.w), (25.0, 60.0, rect.w));
+    let corner = (sheet.x + moved.right(), sheet.y + moved.bottom());
+    drag(&mut app, corner, (corner.0 - 100.0, corner.1 - 50.0));
+    let sized = app.state.chart_rect(&app.state.frame(), 0).unwrap();
+    assert_eq!((sized.w, sized.h), (rect.w - 100.0, rect.h - 50.0));
+    // It follows the cells.
+    let before = app.state.plot(0).unwrap();
+    click(&mut app, "B2");
+    write(&mut app, "500");
+    keys(&mut app, &[Key::Enter]);
+    assert!(app.state.plot(0).unwrap().series[0].values != before.series[0].values);
+    press(&mut app, (from.0 + 25.0, from.1 + 60.0));
+    keys(&mut app, &[Key::Delete]);
+    assert_eq!((app.state.doc.now().charts.len(), source(&app, "B3")), (0, "10".to_string()));
+}
+
+#[test]
+fn dialogs_change_the_sheet() {
+    let mut app = sheet(TABLE);
+    // The number format.
+    drag_cells(&mut app, "C2", "C5");
+    key(&mut app, Key::Char('1'), CTRL);
+    assert!(app.click("format/kind/2"));
+    assert!(app.click("dialog/ok"));
+    assert_eq!(shown(&app, "C2"), "$4.50");
+    // Sorting by the second column, from the most to the least.
+    click(&mut app, "B3");
+    let mut tx = Tx::new();
+    app.state.run(Do::SortForm, &mut tx);
+    app.touch();
+    app.render();
+    assert!(app.click("sort/0/way/1"));
+    assert!(app.click("dialog/ok"));
+    let order: Vec<String> = ["A1", "A2", "A3", "A4", "A5"].iter().map(|n| source(&app, n)).collect();
+    assert_eq!(order, ["Item", "Cocoa", "Coffee", "Tea", "Milk"]);
+    // A name for a cell, from the box beside the formula bar, and its use.
+    click(&mut app, "C2");
+    key(&mut app, Key::Char('g'), CTRL);
+    write(&mut app, "Best");
+    keys(&mut app, &[Key::Enter]);
+    click(&mut app, "E1");
+    write(&mut app, "=Best*2");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(shown(&app, "E1"), "12");
+    key(&mut app, Key::Char('g'), CTRL);
+    write(&mut app, "b2:c3");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(selected(&app), "B2:C3");
+    // The width.
+    app.state.run(Do::Size(false), &mut tx);
+    app.touch();
+    app.render();
+    write(&mut app, "140");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!((app.state.doc.now().cols.size(1), app.state.doc.now().cols.size(2)), (140.0, 140.0));
+    // Inserting cells asks how the others make room.
+    click(&mut app, "A2");
+    key(&mut app, Key::Char('+'), BOTH);
+    assert!(app.click("cells/across"));
+    assert_eq!((source(&app, "A2"), source(&app, "B2")), (String::new(), "Cocoa".to_string()));
+}
+
+#[test]
+fn a_rule_is_added() {
+    let mut app = sheet("1\n2\n3\n4");
+    drag_cells(&mut app, "A1", "A4");
+    let mut tx = Tx::new();
+    app.state.run(Do::Rules, &mut tx);
+    app.touch();
+    app.render();
+    assert!(app.click("rule/kind"));
+    assert!(app.click("rule/kind/2") || app.click("Greater than"), "{}", app.tree());
+    app.render();
+    assert!(app.click("rule/a"), "{}", app.tree());
+    write(&mut app, "2");
+    assert!(app.click("rule/add"));
+    let filled = |app: &App, name: &str| app.state.caches.borrow_mut().looks.at(&app.state.doc, at(name)).and_then(|a| a.look.fill);
+    assert_eq!((filled(&app, "A2"), filled(&app, "A3").is_some()), (None, true));
+    assert!(app.click("rules/0/delete"));
+    assert_eq!(filled(&app, "A3"), None);
+}
+
+#[test]
+fn the_view_scrolls_and_zooms() {
+    let mut app = sheet(TABLE);
+    let (x, y) = middle(&mut app, "C10");
+    app.pointer_move(x, y);
+    app.wheel_by(0.0, 220.0);
+    app.finish_motion();
+    app.render();
+    assert_eq!(app.state.scroll, (0.0, 220.0));
+    app.set_mods(CTRL);
+    app.wheel_by(0.0, -100.0);
+    app.set_mods(Mods::NONE);
+    app.render();
+    assert!(app.state.zoom > 1.1);
+    // Frozen rows stay, and what is typed is always in view.
+    app.state.set_zoom(1.0);
+    app.state.doc.freeze(1, 1);
+    key(&mut app, Key::Home, CTRL);
+    assert_eq!(cursor(&app), "B2");
+    key(&mut app, Key::Down, CTRL);
+    key(&mut app, Key::Down, CTRL);
+    app.finish_motion();
+    assert_eq!(cursor(&app), "B1048576");
+    let f = app.state.frame();
+    let panes = f.panes();
+    assert!(panes.iter().any(|p| p.is_fixed.0 && p.rows[0].0 == 0));
+    assert!(panes.iter().any(|p| !p.is_fixed.0 && p.rows.iter().any(|r| r.0 == 1_048_575)));
+}

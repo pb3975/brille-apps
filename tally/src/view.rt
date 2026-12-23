@@ -189,7 +189,7 @@ fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
             line(),
             entry("Clear formats", "", Do::ClearLooks),
         ]),
-        ("Rows", vec![
+        ("Cells", vec![
             entry("Row height\u{2026}", "", Do::Size(true)),
             entry("Fit row height", "", Do::Fit(true)),
             entry("Hide rows", "Ctrl+9", Do::Hide(true, true)),
@@ -926,7 +926,7 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
             tab = tab.border(1.0, t.border_strong).child(el().key("tab/now").inset(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0));
         }
         if let Some(color) = sheet.color {
-            tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(crate::looks::fill(color, &t)));
+            tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(rgb(color)));
         } else if is_now {
             tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(t.accent));
         }
@@ -993,14 +993,14 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         Some(_) => "Enter",
         None => "Ready",
     };
-    let mut bar = status_bar(cx).gap(14.0).child(row().w(34.0).child(text(mode)));
+    let mut bar = status_bar(cx).gap(14.0).child(row().w(34.0).child(text(mode).font(ui::CAPTION)));
     if let Some((shown, all)) = s.doc.filtered() {
-        bar = bar.child(text(&format!("{} of {} rows", grouped_count(shown as u64), grouped_count(all as u64))).color(t.accent));
+        bar = bar.child(text(&format!("{} of {} rows", grouped_count(shown as u64), grouped_count(all as u64))).font(ui::CAPTION).color(t.accent));
     }
     if let Some(circle) = s.doc.engine.circle {
         let name = circle.at().name();
         let sheet = if circle.sheet() == s.doc.id() { String::new() } else { s.doc.book.by_id(circle.sheet()).map_or(String::new(), |k| format!("{}!", k.name)) };
-        bar = bar.child(text(&format!("Circle at {sheet}{name}")).color(t.warning));
+        bar = bar.child(text(&format!("Circle at {sheet}{name}")).font(ui::CAPTION).color(t.warning));
     }
     bar = bar.child(spacer());
     let totals = s.totals();
@@ -1019,7 +1019,7 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         }
         if cx.width >= 560.0 {
             bar = bar.children(facts.into_iter().map(|(name, value)| {
-                row().gap(5.0).child(text(name)).child(text(&value).font(Font::new(type_::PLAIN, 11.5, 16.0)).color(t.text))
+                row().gap(5.0).items_center().child(text(name).font(ui::CAPTION)).child(text(&value).font(Font::new(type_::PLAIN, 11.5, 16.0)).color(t.text))
             }));
         }
     }
@@ -1036,9 +1036,12 @@ fn status(s: &State, cx: &Cx) -> El<State> {
     bar.child(row().key("zoom").role("button").label("Zoom").help("Zoom").expanded(is_open).h(20.0).w(44.0).center().radius(radius::SMALL)
         .fill(t.control.fade(0.0)).hover_fill(t.control)
         .on_press(|s: &mut State| toggle_popup(s, Popup::Zoom))
-        .child(text(&format!("{:.0}%", s.zoom * 100.0))))
+        .child(text(&format!("{:.0}%", s.zoom * 100.0)).font(ui::CAPTION)))
 }
 
 fn grouped_count(count: u64) -> String {
     format::Format::read("#,##0").number(count as f64, 40).text
 }
+
+#[cfg(test)]
+mod tests;

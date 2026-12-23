@@ -55,7 +55,9 @@ impl State {
             self.run(what, tx);
             return true;
         }
-        let stays = matches!(press.key, Key::Tab | Key::Enter | Key::LeftShift | Key::RightShift);
+        // What is typed goes on with the row, and so Enter still goes back to where it started.
+        let stays = matches!(press.key, Key::Tab | Key::Enter | Key::LeftShift | Key::RightShift | Key::Backspace | Key::F(2))
+            || matches!(press.key, Key::Char(_)) && !ctrl && !alt;
         if !stays {
             self.tab_from = None;
         }
@@ -203,8 +205,10 @@ impl State {
         let is_many = selection.areas.len() > 1 || (!area.is_one() && self.doc.now().merge_at(area.first()) != Some(area));
         if !is_many {
             let from = self.doc.cursor();
-            if cols != 0 && self.tab_from.is_none() {
+            if cols > 0 && self.tab_from.is_none() {
                 self.tab_from = Some(from.col);
+            } else if cols < 0 && self.tab_from.is_some_and(|c| c >= from.col) {
+                self.tab_from = None;
             }
             let mut to = self.stepped(from, rows, cols);
             if rows != 0 {
@@ -269,6 +273,8 @@ impl State {
         };
         let has_offers = offers > 0;
         match press.key {
+            // The list goes first, and then what was typed.
+            Key::Escape if has_offers => editor.hides_list = true,
             Key::Escape => self.cancel_edit(),
             Key::Enter if alt => editor.insert("\n"),
             Key::Enter if ctrl => {

@@ -9,6 +9,7 @@ mod write;
 pub use read::read;
 pub use write::write;
 
+use crate::doc::{Doc, Selection};
 use crate::sheet::Book;
 use crate::style::{Line, Styles};
 
@@ -18,10 +19,28 @@ pub struct Opened {
     pub styles: Styles,
     /// The sheet that shows first.
     pub sheet: usize,
+    /// What is selected on the sheets that say so.
+    pub selections: Vec<(u32, Selection)>,
     /// Formulas whose results the file didn't have.
     pub missing: Vec<crate::cell::Place>,
     /// Things that Tally doesn't know, and that would be gone after saving.
     pub lost: Vec<&'static str>,
+}
+
+impl Opened {
+    /// The workbook with everything computed.
+    pub fn doc(self) -> Doc {
+        let mut doc = Doc::with(self.book, self.styles);
+        for place in self.missing {
+            doc.engine.touch(place);
+        }
+        doc.sheet = self.sheet;
+        for (id, selection) in self.selections {
+            doc.select_on(id, selection);
+        }
+        doc.finish();
+        doc
+    }
 }
 
 /// Number formats that have a number of their own in files.

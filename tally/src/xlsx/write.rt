@@ -3,7 +3,7 @@
 use super::{FORMATS, LINES, to_height, to_points, to_width};
 use crate::cell::{Area, At, Error, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
-use crate::doc::fixed;
+use crate::doc::{Doc, fixed};
 use crate::filter::{Filter, Pick};
 use crate::formula::{HERE, quoted};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
@@ -55,6 +55,7 @@ impl Parts {
 }
 
 struct Writer<'a> {
+    doc: &'a Doc,
     book: &'a Book,
     styles: &'a Styles,
     /// The file's number for each of our styles.
@@ -80,8 +81,10 @@ fn number(n: f64) -> String {
     if n != 0.0 && !(1.0e-5..1.0e17).contains(&n.abs()) { format!("{n:e}") } else { format!("{n}") }
 }
 
-pub fn write(book: &Book, styles: &Styles, shown: usize) -> Vec<u8> {
+pub fn write(doc: &Doc) -> Vec<u8> {
+    let (book, styles, shown) = (&doc.book, &doc.styles, doc.sheet);
     let mut w = Writer {
+        doc,
         book,
         styles,
         looks: HashMap::new(),
@@ -305,21 +308,28 @@ impl<'a> Writer<'a> {
         if !sheet.shows_grid {
             out.push_str(" showGridLines=\"0\"");
         }
+        out.push('>');
         let (rows, cols) = sheet.frozen;
-        if rows > 0 || cols > 0 {
-            let part = match (rows > 0, cols > 0) {
-                (true, true) => "bottomRight",
-                (true, false) => "bottomLeft",
-                _ => "topRight",
-            };
+        let part = match (rows > 0, cols > 0) {
+            (true, true) => " pane=\"bottomRight\"",
+            (true, false) => " pane=\"bottomLeft\"",
+            (false, true) => " pane=\"topRight\"",
+            (false, false) => "",
+        };
+        if !part.is_empty() {
             let split = |name: &str, n: u32| if n > 0 { format!(" {name}=\"{n}\"") } else { String::new() };
             let _ = write!(
-                out, "><pane{}{} topLeftCell=\"{}\" activePane=\"{part}\" state=\"frozen\"/><selection pane=\"{part}\"/></sheetView></sheetViews>",
-                split("xSplit", cols), split("ySplit", rows), At::new(rows, cols).name()
+                out, "<pane{}{} topLeftCell=\"{}\" activePane{} state=\"frozen\"/>",
+                split("xSplit", cols), split("ySplit", rows), At::new(rows, cols).name(), &part[5..]
             );
-        } else {
-            out.push_str("/></sheetViews>");
         }
+        if let Some(selection) = self.doc.selection_on(sheet.id) {
+            let areas: Vec<String> = selection.areas.iter().map(|a| a.name()).collect();
+            let _ = write!(out, "<selection{part} activeCell=\"{}\" sqref=\"{}\"/>", selection.cursor.name(), areas.join(" "));
+        } else if !part.is_empty() {
+            let _ = write!(out, "<selection{part}/>");
+        }
+        out.push_str("</sheetView></sheetViews>");
         let _ = write!(out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"/>", number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual)));
         self.columns(sheet, &mut out);
         out.push_str("<sheetData>");

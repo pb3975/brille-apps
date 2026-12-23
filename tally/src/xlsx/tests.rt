@@ -140,21 +140,28 @@ fn assert_same(a: &Doc, b: &Opened) {
 #[test]
 fn what_is_saved_comes_back() {
     let doc = full();
-    let bytes = write(&doc.book, &doc.styles, doc.sheet);
+    let bytes = write(&doc);
     let opened = read(&bytes).unwrap();
     assert_same(&doc, &opened);
     assert_eq!((opened.sheet, opened.lost.len(), opened.missing.len()), (1, 0, 0));
     // And once more, since what was read may be written in another way.
-    let again = write(&opened.book, &opened.styles, opened.sheet);
+    let again = write(&opened.doc());
     assert_same(&doc, &read(&again).unwrap());
     assert!(again == bytes);
+    // With what was selected.
+    let mut doc = full();
+    doc.show_sheet(0);
+    doc.freeze(2, 0);
+    doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9")], cursor: At::new(8, 2), tip: At::new(2, 3) };
+    let back = read(&write(&doc)).unwrap().doc();
+    assert_eq!((back.sheet, back.selection.clone()), (0, doc.selection.clone()));
 }
 
 /// Every kind of damage has to give an error or a workbook, and never a panic.
 #[test]
 fn damaged_files() {
     let doc = full();
-    let bytes = write(&doc.book, &doc.styles, 0);
+    let bytes = write(&doc);
     let mut seed: u32 = 77;
     let mut next = |below: usize| {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

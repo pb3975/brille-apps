@@ -11,7 +11,7 @@ use brille::tok::{radius, type_ as ui};
 use brille::{Act, Cx, El, Pointer, TextEdit, Tx, col, el, rgb, row, spacer, text};
 use brille_kit::{Icon, button, checkbox, icon, icon_button, input, labeled, primary, quiet, select};
 
-const WIDTH: f32 = 268.0;
+pub const WIDTH: f32 = 268.0;
 /// How many values the list of a filter shows at most. The search finds the others.
 const VALUES: usize = 300;
 
@@ -71,7 +71,7 @@ fn chart(s: &State, cx: &Cx, form: &ChartForm) -> El<State> {
         .child(col().gap(6.0).role("radiogroup").children(shapes))
         .child(labeled(cx, "Title", input(cx, "chart/title", &form.title, chart_title).on_change(State::apply_chart_title), None, None))
         .child(labeled(cx, "Cells", input(cx, "chart/range", &form.range, chart_range).on_submit(|s: &mut State, _: &mut Tx| s.apply_chart_range()),
-            Some("Press Enter to take other cells."), form.error.as_deref()))
+            Some("Enter takes other cells."), form.error.as_deref()))
         .maybe(can_stack.then(|| checkbox(cx, "chart/stacked", "Stack the series", chart.is_stacked, move |s: &mut State, is_on| change(s, &|c| c.is_stacked = is_on))))
         .child(checkbox(cx, "chart/legend", "Show the names", chart.has_legend, move |s: &mut State, is_on| change(s, &|c| c.has_legend = is_on)))
         .child(button(cx, "Delete chart").key("chart/delete").on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::ChartDelete, tx)))
@@ -220,11 +220,13 @@ fn is_found(value: &str, wanted: &str) -> bool {
     wanted.is_empty() || value.to_lowercase().contains(wanted)
 }
 
-/// The box of a check box, without words.
-fn tick(cx: &Cx, is_on: bool) -> El<State> {
+/// The box of a check box, without words. A dash says that some of what it stands for are on.
+fn tick(cx: &Cx, is_on: bool, is_part: bool) -> El<State> {
     let t = cx.theme;
+    let mark = if is_on { Some(Icon::Check) } else if is_part { Some(Icon::Minus) } else { None };
+    let is_on = mark.is_some();
     row().size(16.0, 16.0).center().radius(4.0).fill(if is_on { t.accent } else { t.sunken }).border(1.5, if is_on { t.accent } else { t.border_strong })
-        .color(t.on_accent).maybe(is_on.then(|| icon(Icon::Check, 12.0)))
+        .color(t.on_accent).maybe(mark.map(|m| icon(m, 12.0)))
 }
 
 pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
@@ -242,10 +244,10 @@ pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
             })
             .child(row().color(t.muted).child(sign(which, 15.0))).child(text(words).font(ui::SMALL))
     };
-    let line = |key: &str, words: &str, count: Option<u32>, is_on: bool| {
+    let line = |key: &str, words: &str, count: Option<u32>, is_on: bool, is_part: bool| {
         row().key(key).role("checkbox").label(words).checked(is_on).h(26.0).px(7.0).gap(9.0).items_center().radius(radius::SMALL)
             .fill(t.control.fade(0.0)).hover_fill(t.control)
-            .child(tick(cx, is_on))
+            .child(tick(cx, is_on, is_part))
             .child(text(if words.is_empty() { "(Empty)" } else { words }).font(ui::SMALL).color(if words.is_empty() { t.muted } else { t.text }).truncate().grow(1.0))
             .maybe(count.map(|n| text(&Format::read("#,##0").number(n as f64, 20).text).font(ui::CAPTION).color(t.faint)))
     };
@@ -255,7 +257,7 @@ pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
         list = list.child(text("No such values").font(ui::SMALL).color(t.faint).p(8.0));
     } else {
         let words = if wanted.is_empty() { "All" } else { "All that were found" };
-        list = list.child(line("filter/all", words, None, all_on).on_press(move |s: &mut State| {
+        list = list.child(line("filter/all", words, None, all_on, any_on).on_press(move |s: &mut State| {
             let wanted = filter_query(s).text().to_lowercase();
             keep(s, &|_, v| if is_found(&v.0, &wanted) { v.2 = !all_on });
         }));
@@ -263,7 +265,7 @@ pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
     for i in found.iter().take(VALUES).copied() {
         let (value, count, is_on) = &form.values[i];
         // A second click means only this one.
-        list = list.child(line(&format!("filter/{i}"), value, Some(*count), *is_on).on_pointer(move |s: &mut State, p: Pointer, _: &mut Tx| {
+        list = list.child(line(&format!("filter/{i}"), value, Some(*count), *is_on, false).on_pointer(move |s: &mut State, p: Pointer, _: &mut Tx| {
             if p.act == Act::Down {
                 let only = p.clicks == 2;
                 keep(s, &|k, v| if only { v.2 = k == i } else if k == i { v.2 = !v.2 });
@@ -292,6 +294,6 @@ pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
         }));
 
     Some(face.w(248.0).p(8.0).gap(6.0)
-        .child(col().child(sorter("filter/up", Sign::Down, "Sort from A to Z", false)).child(sorter("filter/down", Sign::Up, "Sort from Z to A", true)))
+        .child(col().child(sorter("filter/up", Sign::Up, "Sort from A to Z", false)).child(sorter("filter/down", Sign::Down, "Sort from Z to A", true)))
         .child(search).child(list).child(actions))
 }

@@ -118,12 +118,14 @@ fn lines(sign: Sign) -> Vec<Vec<Point>> {
                 (10.8, 8.8), (11.4, 10.1), (11.0, 11.5), (9.8, 12.5), (8.0, 12.8), (6.2, 12.5), (5.0, 11.7), (4.4, 10.5)]),
             line(&[(8.0, 1.6), (8.0, 14.4)]),
         ],
-        Sign::Rules => vec![square(), line(&[(2.2, 6.0), (13.8, 6.0)]), line(&[(2.2, 9.9), (13.8, 9.9)]), line(&[(4.4, 8.0), (10.0, 8.0)]), line(&[(4.4, 4.1), (7.4, 4.1)]), line(&[(4.4, 11.8), (11.8, 11.8)])],
-        Sign::Freeze => vec![square(), line(&[(2.2, 6.0), (13.8, 6.0)]), line(&[(6.0, 2.2), (6.0, 13.8)]), line(&[(3.2, 4.4), (4.4, 3.2)]), line(&[(9.6, 4.6), (10.8, 3.4)]), line(&[(3.4, 10.8), (4.6, 9.6)])],
+        Sign::Rules => vec![square(), line(&[(5.0, 5.4), (8.0, 5.4)]), line(&[(5.0, 8.0), (11.0, 8.0)]), line(&[(5.0, 10.6), (9.4, 10.6)])],
+        Sign::Freeze => vec![
+            square(), line(&[(2.2, 6.2), (13.8, 6.2)]), line(&[(6.2, 2.2), (6.2, 13.8)]),
+        ],
         Sign::Down | Sign::Up => {
-            let is_down = sign == Sign::Down;
-            let arrow = if is_down { line(&[(9.8, 10.8), (12.0, 13.0), (14.2, 10.8)]) } else { line(&[(9.8, 5.2), (12.0, 3.0), (14.2, 5.2)]) };
-            let sizes = if is_down { [8.0, 6.0, 4.0, 2.4] } else { [2.4, 4.0, 6.0, 8.0] };
+            // From the least to the most, or the other way. The arrow says how to read them.
+            let arrow = line(&[(9.8, 10.8), (12.0, 13.0), (14.2, 10.8)]);
+            let sizes = if sign == Sign::Down { [8.0, 6.0, 4.0, 2.4] } else { [2.4, 4.0, 6.0, 8.0] };
             let mut all: Vec<Vec<Point>> = sizes.iter().enumerate().map(|(i, w)| line(&[(1.8, 3.2 + i as f32 * 3.2), (1.8 + w * 0.8, 3.2 + i as f32 * 3.2)])).collect();
             all.push(line(&[(12.0, 3.2), (12.0, 12.8)]));
             all.push(arrow);

@@ -108,6 +108,9 @@ pub fn pattern_name(pattern: &str) -> &'static str {
     if let Some((name, _)) = PATTERNS.iter().find(|p| p.1 == pattern) {
         return name;
     }
+    if let Some((name, _)) = KINDS.iter().find(|k| k.1.contains(&pattern)) {
+        return name;
+    }
     let format = Format::read(pattern);
     if format.is_percent() {
         return "Percent";
@@ -259,37 +262,51 @@ impl RuleForm {
 // ---- Charts
 
 /// A chart of a table: its first row has the names of the series if it has text, and its first column the labels.
-pub fn chart_of(doc: &Doc, area: Area) -> Option<Chart> {
+pub fn chart_of(doc: &Doc, areas: &[Area]) -> Option<Chart> {
     let sheet = doc.now();
     let id = doc.id();
-    let area = sheet.within_used(area)?;
+    let areas: Vec<Area> = areas.iter().filter_map(|a| sheet.within_used(*a)).collect();
+    let area = *areas.first()?;
+    // Several areas are parts of one table: some of its rows, or some of its columns.
+    let are_rows = areas.len() > 1 && areas.iter().all(|a| (a.left, a.right) == (area.left, area.right));
+    let are_columns = areas.len() > 1 && !are_rows;
+    if are_columns && !areas.iter().all(|a| (a.top, a.bottom) == (area.top, area.bottom)) {
+        return None;
+    }
+    let (mut rows, mut cols): (Vec<u32>, Vec<u32>) = ((area.top..area.bottom + 1).collect(), (area.left..area.right + 1).collect());
+    for other in &areas[1..] {
+        if are_rows { rows.extend(other.top..other.bottom + 1) } else { cols.extend(other.left..other.right + 1) }
+    }
+    for lines in [&mut rows, &mut cols] {
+        lines.sort();
+        lines.dedup();
+    }
     let value = |row: u32, col: u32| sheet.value(At::new(row, col));
     let is_number = |row: u32, col: u32| matches!(value(row, col), Value::Number(_));
     let is_date = |row: u32, col: u32| doc.styles.format_of(doc.styles.get(sheet.style(At::new(row, col)))).is_date();
-    let has_names = area.rows() > 1 && (area.left..area.right + 1).any(|c| matches!(value(area.top, c), Value::Text(_)))
-        && (area.left + (area.cols() > 1) as u32..area.right + 1).all(|c| !is_number(area.top, c) || is_date(area.top, c));
-    let first = area.top + has_names as u32;
-    let has_labels = area.cols() > 1 && (!is_number(first, area.left) || is_date(first, area.left));
-    let left = area.left + has_labels as u32;
-    if first > area.bottom || left > area.right {
-        return None;
-    }
+    let has_names = rows.len() > 1 && cols.iter().any(|c| matches!(value(rows[0], *c), Value::Text(_)))
+        && cols[(cols.len() > 1) as usize..].iter().all(|c| !is_number(rows[0], *c) || is_date(rows[0], *c));
+    let some_rows = &rows[has_names as usize..];
+    let first = *some_rows.first()?;
+    let has_labels = cols.len() > 1 && (!is_number(first, cols[0]) || is_date(first, cols[0]));
+    let some_cols = &cols[has_labels as usize..];
+    let (left, right, bottom) = (*some_cols.first()?, *some_cols.last()?, *some_rows.last()?);
     // The longer side is the axis.
-    let by_rows = area.right + 1 - left > area.bottom + 1 - first && area.bottom + 1 - first <= 8;
+    let by_rows = are_rows || (!are_columns && some_cols.len() > some_rows.len() && some_rows.len() <= 8);
     let mut series = Vec::new();
     if by_rows {
-        for row in first..area.bottom + 1 {
+        for row in some_rows {
             series.push(Series {
-                name: has_labels.then_some((id, Area::one(At::new(row, area.left)))),
-                values: (id, Area { top: row, bottom: row, left, right: area.right }),
+                name: has_labels.then_some((id, Area::one(At::new(*row, cols[0])))),
+                values: (id, Area { top: *row, bottom: *row, left, right }),
             });
         }
     } else {
-        for col in left..area.right + 1 {
-            if (first..(area.bottom + 1).min(first + 50)).any(|r| is_number(r, col)) {
+        for col in some_cols {
+            if some_rows.iter().take(50).any(|r| is_number(*r, *col)) {
                 series.push(Series {
-                    name: has_names.then_some((id, Area::one(At::new(area.top, col)))),
-                    values: (id, Area { top: first, bottom: area.bottom, left: col, right: col }),
+                    name: has_names.then_some((id, Area::one(At::new(rows[0], *col)))),
+                    values: (id, Area { top: first, bottom, left: *col, right: *col }),
                 });
             }
         }
@@ -298,17 +315,17 @@ pub fn chart_of(doc: &Doc, area: Area) -> Option<Chart> {
         return None;
     }
     let labels = if by_rows {
-        has_names.then_some((id, Area { top: area.top, bottom: area.top, left, right: area.right }))
+        has_names.then_some((id, Area { top: rows[0], bottom: rows[0], left, right }))
     } else {
-        has_labels.then_some((id, Area { top: first, bottom: area.bottom, left: area.left, right: area.left }))
+        has_labels.then_some((id, Area { top: first, bottom, left: cols[0], right: cols[0] }))
     };
     let title = match &series[..] {
         [one] => one.name.map_or(String::new(), |n| crate::eval::to_text(sheet.value(n.1.first())).map_or(String::new(), |t| t.to_string())),
         _ => String::new(),
     };
-    let is_dated = has_labels && is_date(first, area.left);
+    let is_dated = has_labels && is_date(first, cols[0]);
     Some(Chart {
-        shape: if is_dated && area.rows() > 14 { Shape::Line } else { Shape::Column },
+        shape: if is_dated && rows.len() > 14 { Shape::Line } else { Shape::Column },
         title,
         labels,
         series,
@@ -322,23 +339,41 @@ pub fn chart_of(doc: &Doc, area: Area) -> Option<Chart> {
     })
 }
 
-/// All the cells of a chart, as one range.
+/// The cells of a chart as a person would select them, with commas between areas.
 fn range_of(chart: &Chart, doc: &Doc) -> String {
-    let mut all: Option<(u32, Area)> = None;
-    let mut add = |cells: &(u32, Area)| all = Some(all.map_or(*cells, |a| (a.0, a.1.with(cells.1))));
-    chart.labels.iter().for_each(&mut add);
-    for series in &chart.series {
-        add(&series.values);
-        series.name.iter().for_each(&mut add);
-    }
-    let Some((sheet, area)) = all else {
+    let Some(sheet) = chart.series.first().map(|s| s.values.0) else {
         return String::new();
     };
-    if sheet == doc.id() {
-        return area.name();
+    let own = |cells: &(u32, Area)| Some(cells.1).filter(|_| cells.0 == sheet);
+    let mut areas: Vec<Area> = Vec::new();
+    if let Some(mut labels) = chart.labels.as_ref().and_then(own) {
+        // The names of the series are in the corner's row or column.
+        if let Some(name) = chart.series.iter().find_map(|s| s.name.as_ref().and_then(own)) {
+            let corner = if labels.rows() == 1 { At::new(labels.top, name.left) } else { At::new(name.top, labels.left) };
+            labels = labels.with(Area::one(corner));
+        }
+        areas.push(labels);
     }
-    let name = doc.book.by_id(sheet).map_or(String::new(), |s| s.name.clone());
-    format!("{}!{}", crate::formula::quoted(&name), area.name())
+    for series in &chart.series {
+        let values = series.values.1;
+        areas.push(series.name.as_ref().and_then(own).map_or(values, |name| values.with(name)));
+    }
+    // Neighbors are one area.
+    let mut joined: Vec<Area> = Vec::new();
+    for area in areas {
+        match joined.last_mut() {
+            Some(last) if (last.left, last.right, last.bottom + 1) == (area.left, area.right, area.top) => last.bottom = area.bottom,
+            Some(last) if (last.top, last.bottom, last.right + 1) == (area.top, area.bottom, area.left) => last.right = area.right,
+            _ => joined.push(area),
+        }
+    }
+    let prefix = if sheet == doc.id() {
+        String::new()
+    } else {
+        doc.book.by_id(sheet).map_or(String::new(), |s| format!("{}!", crate::formula::quoted(&s.name)))
+    };
+    let names: Vec<String> = joined.iter().map(|a| format!("{prefix}{}", a.name())).collect();
+    names.join(", ")
 }
 
 impl State {
@@ -589,8 +624,9 @@ impl State {
     // ---- Charts
 
     pub fn add_chart(&mut self) {
-        let area = self.doc.table();
-        let Some(mut chart) = chart_of(&self.doc, area) else {
+        let areas = if self.doc.selection.areas.len() > 1 { self.doc.selection.areas.clone() } else { vec![self.doc.table()] };
+        let area = areas.iter().fold(areas[0], |all, a| all.with(*a));
+        let Some(mut chart) = chart_of(&self.doc, &areas) else {
             self.say(Tone::Warning, "Select cells with numbers for the chart first.");
             return;
         };
@@ -625,6 +661,14 @@ impl State {
             return;
         };
         let (title, range) = (TextEdit::new(&chart.title), TextEdit::new(&range_of(chart, &self.doc)));
+        // The panel takes room from the sheet, but the chart should stay in view.
+        let (f, taken) = (self.frame(), if self.panel.is_none() { crate::panels::WIDTH + 1.0 } else { 0.0 });
+        if let Some(rect) = self.chart_rect(&f, i) {
+            let beyond = rect.right() + 14.0 - (f.w - crate::frame::BAR - taken);
+            let by = beyond.min(rect.x - f.head - f.fixed_w - 14.0).max(0.0);
+            let (x, y) = (self.to.0 + (by / f.zoom) as f64, self.to.1);
+            self.scroll_to(x, y);
+        }
         self.panel = Some(Panel::Chart(ChartForm { i, title, range, error: None }));
     }
 
@@ -647,8 +691,11 @@ impl State {
             return;
         };
         let (i, text) = (form.i, form.range.text().trim().trim_start_matches('=').to_string());
-        let area = Written::read(&text).filter(|w| w.sheet.as_ref().map_or(true, |s| s.eq_ignore_ascii_case(&self.doc.now().name))).map(|w| w.area());
-        let new = area.and_then(|area| chart_of(&self.doc, area));
+        let own = self.doc.now().name.clone();
+        let areas: Option<Vec<Area>> = text.split(',').map(|part| {
+            Written::read(part.trim()).filter(|w| w.sheet.as_ref().map_or(true, |s| s.eq_ignore_ascii_case(&own))).map(|w| w.area())
+        }).collect();
+        let new = areas.and_then(|areas| chart_of(&self.doc, &areas));
         let error = match new {
             Some(new) => {
                 self.change_chart("Cells of a chart", i, |chart| {
@@ -674,16 +721,26 @@ mod tests {
         let mut doc = Doc::new();
         doc.paste_text("Month\tIn\tOut\nJan\t10\t4\nFeb\t20\t5\nMar\t30\t6").unwrap();
         let id = doc.id();
-        let chart = chart_of(&doc, Area::read("A1:C4").unwrap()).unwrap();
+        let chart = chart_of(&doc, &[Area::read("A1:C4").unwrap()]).unwrap();
         assert_eq!(chart.labels, Some((id, Area::read("A2:A4").unwrap())));
         assert_eq!(chart.series.len(), 2);
         assert_eq!(chart.series[1], Series { name: Some((id, Area::read("C1").unwrap())), values: (id, Area::read("C2:C4").unwrap()) });
         assert_eq!(range_of(&chart, &doc), "A1:C4");
         // Only numbers, with no names.
-        let chart = chart_of(&doc, Area::read("B2:B4").unwrap()).unwrap();
+        let chart = chart_of(&doc, &[Area::read("B2:B4").unwrap()]).unwrap();
         assert_eq!((chart.labels, chart.series.len(), chart.series[0].name), (None, 1, None));
-        assert!(chart_of(&doc, Area::read("A1:A4").unwrap()).is_none());
-        assert!(chart_of(&doc, Area::read("H1:J4").unwrap()).is_none());
+        // Some of the columns, and some of the rows.
+        let some = [Area::read("A1:A4").unwrap(), Area::read("C1:C4").unwrap()];
+        let chart = chart_of(&doc, &some).unwrap();
+        assert_eq!((chart.series.len(), chart.series[0].values), (1, (id, Area::read("C2:C4").unwrap())));
+        assert_eq!(range_of(&chart, &doc), "A1:A4, C1:C4");
+        let some = [Area::read("A1:C1").unwrap(), Area::read("A3:C3").unwrap()];
+        let chart = chart_of(&doc, &some).unwrap();
+        assert_eq!((chart.labels, chart.series[0].values), (Some((id, Area::read("B1:C1").unwrap())), (id, Area::read("B3:C3").unwrap())));
+        assert_eq!(range_of(&chart, &doc), "A1:C1, A3:C3");
+        assert!(chart_of(&doc, &[Area::read("A1:A4").unwrap(), Area::read("C1:C3").unwrap()]).is_none());
+        assert!(chart_of(&doc, &[Area::read("A1:A4").unwrap()]).is_none());
+        assert!(chart_of(&doc, &[Area::read("H1:J4").unwrap()]).is_none());
     }
 
     #[test]

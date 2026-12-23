@@ -48,14 +48,9 @@ pub fn open(path: &str) -> Result<(Doc, Vec<&'static str>), String> {
     let bytes = std::fs::read(path).map_err(problem)?;
     let is_zip = bytes.starts_with(b"PK");
     if is_zip || matches!(ending(path).as_str(), "xlsx" | "xlsm" | "xls") {
-        let opened = xlsx::read(&bytes)?;
-        let mut doc = Doc::with(opened.book, opened.styles);
-        for place in opened.missing {
-            doc.engine.touch(place);
-        }
-        doc.sheet = opened.sheet;
-        doc.finish();
-        return Ok((doc, opened.lost));
+        let mut opened = xlsx::read(&bytes)?;
+        let lost = std::mem::take(&mut opened.lost);
+        return Ok((opened.doc(), lost));
     }
     if bytes.contains(&0) && !bytes.starts_with(&[0xff, 0xfe]) && !bytes.starts_with(&[0xfe, 0xff]) {
         return Err("This isn't a file with a table in it.".to_string());
@@ -114,7 +109,7 @@ pub fn save(doc: &Doc, path: &str) -> Result<(), String> {
     let contents = match ending(path).as_str() {
         "csv" => as_text(doc, doc.now(), ',').into_bytes(),
         "tsv" | "txt" => as_text(doc, doc.now(), '\t').into_bytes(),
-        _ => xlsx::write(&doc.book, &doc.styles, doc.sheet),
+        _ => xlsx::write(&doc),
     };
     // Written next to the old file first, so that a full disk can't take both.
     let part = format!("{path}.part");

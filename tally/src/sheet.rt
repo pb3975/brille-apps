@@ -654,6 +654,26 @@ impl Sheet {
         self.used().map_or(true, |used| used.bottom as u64 + (rows as u64) < ROWS as u64 && used.right as u64 + (cols as u64) < COLUMNS as u64)
     }
 
+    /// How many cells of an older sheet are in blocks that this one doesn't share with it.
+    pub fn not_shared(&self, old: &Sheet) -> u64 {
+        let mut count = 0;
+        for (col, column) in old.columns.iter().enumerate() {
+            let own = self.columns.get(col);
+            if own.is_some_and(|c| Rc::ptr_eq(c, column)) {
+                continue;
+            }
+            for (i, (block, cells)) in column.blocks.iter().enumerate() {
+                // They are nearly always at the same place.
+                let is_shared = own.is_some_and(|c| {
+                    let same = c.blocks.get(i).filter(|b| b.0 == *block).or_else(|| c.find(*block).ok().map(|k| &c.blocks[k]));
+                    same.is_some_and(|b| Rc::ptr_eq(&b.1, cells))
+                });
+                count += if is_shared { 0 } else { cells.cells.len() as u64 };
+            }
+        }
+        count
+    }
+
     /// Calls `f` for each cell that isn't the same in both, without looking at blocks that are shared.
     pub fn differences<F: FnMut(At)>(&self, other: &Sheet, mut f: F) {
         for col in 0..self.columns.len().max(other.columns.len()) {

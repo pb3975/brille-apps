@@ -20,6 +20,8 @@ mod tests;
 
 /// How many steps can be undone.
 const STEPS: usize = 200;
+/// How many old cells the steps may keep together. The last step always stays.
+const OLD_CELLS: u64 = 6_000_000;
 
 /// Cells that a change with one by one may touch, so that nothing takes forever.
 pub const MOST_CELLS: u64 = 5_000_000;
@@ -43,6 +45,18 @@ impl Selection {
         Selection { areas: vec![area], cursor: area.first(), tip: area.last() }
     }
 
+    /// As a file has it: the areas in any order, and the cell with the cursor.
+    pub fn read(cursor: At, mut areas: Vec<Area>) -> Selection {
+        let own = areas.iter().position(|a| a.has(cursor));
+        let last = own.map_or(Area::one(cursor), |i| areas.remove(i));
+        if own.is_none() {
+            areas.clear();
+        }
+        areas.push(last);
+        let tip = At::new(if cursor.row == last.top { last.bottom } else { last.top }, if cursor.col == last.left { last.right } else { last.left });
+        Selection { areas, cursor, tip }
+    }
+
     pub fn last(&self) -> Area {
         self.areas.last().copied().unwrap_or(Area::one(self.cursor))
     }
@@ -61,6 +75,8 @@ struct Step {
     state: u64,
     /// Whether rows, columns, sheets or names came or went, so that every formula may be another.
     is_deep: bool,
+    /// How many cells it keeps that the workbook after it has no use for.
+    weight: u64,
 }
 
 pub struct Doc {
@@ -69,6 +85,8 @@ pub struct Doc {
     pub engine: Engine,
     past: Vec<Step>,
     future: Vec<Step>,
+    /// How many steps were forgotten.
+    forgotten: usize,
     /// The place of the sheet that shows.
     pub sheet: usize,
     pub selection: Selection,
@@ -97,6 +115,7 @@ impl Doc {
             engine,
             past: Vec::new(),
             future: Vec::new(),
+            forgotten: 0,
             sheet: 0,
             selection: Selection::one(At::default()),
             others: HashMap::new(),
@@ -126,7 +145,7 @@ impl Doc {
     pub fn begin(&mut self, what: &'static str) {
         self.past.push(self.step(what, false));
         if self.past.len() > STEPS {
-            self.past.remove(0);
+            self.forget(1);
         }
         self.future.clear();
         self.state = self.next_state;
@@ -134,13 +153,36 @@ impl Doc {
     }
 
     fn step(&self, what: &'static str, is_deep: bool) -> Step {
-        Step { book: self.book.clone(), sheet: self.sheet, selection: self.selection.clone(), what, state: self.state, is_deep }
+        Step { book: self.book.clone(), sheet: self.sheet, selection: self.selection.clone(), what, state: self.state, is_deep, weight: 0 }
+    }
+
+    fn forget(&mut self, count: usize) {
+        self.past.drain(..count);
+        self.forgotten += count;
+    }
+
+    /// Forgets the oldest steps if all of them together keep too much.
+    fn weigh(&mut self) {
+        if let Some(step) = self.past.last_mut() {
+            step.weight = step.book.sheets.iter().map(|old| match self.book.by_id(old.id) {
+                Some(new) => new.not_shared(old),
+                None => old.not_shared(&Sheet::new(old.id, "")),
+            }).sum();
+        }
+        let mut all: u64 = self.past.iter().map(|s| s.weight).sum();
+        let mut count = 0;
+        while all > OLD_CELLS && count + 1 < self.past.len() {
+            all -= self.past[count].weight;
+            count += 1;
+        }
+        self.forget(count);
     }
 
     /// Computes what depends on the change.
     pub fn finish(&mut self) {
         self.engine.run(&mut self.book, (self.clock)());
         self.version += 1;
+        self.weigh();
     }
 
     /// The same after a change that every formula may depend on.
@@ -151,6 +193,7 @@ impl Doc {
         self.engine.read(&self.book);
         self.engine.run_all(&mut self.book, (self.clock)());
         self.version += 1;
+        self.weigh();
     }
 
     /// Computes everything again.
@@ -159,13 +202,14 @@ impl Doc {
         self.version += 1;
     }
 
-    /// How many steps there are to undo, for `join`.
+    /// How many steps there were so far, for `join`.
     pub fn steps(&self) -> usize {
-        self.past.len()
+        self.forgotten + self.past.len()
     }
 
     /// Makes one step of all changes since there were this many.
     pub fn join(&mut self, steps: usize) {
+        let steps = steps.saturating_sub(self.forgotten);
         if self.past.len() > steps + 1 {
             let is_deep = self.past[steps..].iter().any(|s| s.is_deep);
             self.past.truncate(steps + 1);
@@ -245,6 +289,15 @@ impl Doc {
     fn keep_selection(&mut self) {
         let id = self.id();
         self.others.insert(id, self.selection.clone());
+    }
+
+    /// What is selected on any sheet.
+    pub fn selection_on(&self, id: u32) -> Option<&Selection> {
+        if id == self.id() { Some(&self.selection) } else { self.others.get(&id) }
+    }
+
+    pub fn select_on(&mut self, id: u32, selection: Selection) {
+        if id == self.id() { self.selection = selection } else { self.others.insert(id, selection); }
     }
 
     pub fn show_sheet(&mut self, i: usize) {
