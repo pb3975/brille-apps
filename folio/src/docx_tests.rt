@@ -453,6 +453,50 @@ fn a_picture_that_was_not_found_becomes_a_link() {
     assert_eq!((again.paras[0].text.as_str(), links), ("a The view b https://a.org/b.png", vec!["view.jpg", "https://a.org/b.png"]));
 }
 
+/// Files that were made long ago have their pictures and boxes in shapes of another kind.
+#[test]
+fn older_shapes_keep_their_text_and_pictures() {
+    let read = |shape: &str| {
+        let relation = "<Relationship Id=\"one\" Type=\"x/image\" Target=\"one.png\"/>";
+        let body = format!("<w:p><w:r><w:t>here</w:t></w:r><w:r>{shape}</w:r></w:p>");
+        // `file` only takes text, so the picture is added to what it gives.
+        let mut zip = Builder::new();
+        let archive = Archive::read(file(&body, STYLED, &[("@", relation)])).unwrap();
+        for name in archive.names() {
+            zip.add(name, &archive.get(name, 1 << 24).unwrap());
+        }
+        zip.add("word/one.png", &image(40).bytes);
+        let all = opened(zip.finish().unwrap());
+        let pictures: Vec<(f32, f32, String)> = all.doc.paras.iter().flat_map(|p| p.runs.iter()).filter_map(|r| match &r.format.object {
+            Some(Object::Picture { width, height, about, .. }) => Some((*width, *height, about.to_string())),
+            _ => None,
+        }).collect();
+        let texts: Vec<String> = all.doc.paras.iter().map(|p| p.text.replace(OBJECT, "")).collect();
+        (texts.join("|"), pictures, all.lost)
+    };
+    let picture = "<v:imagedata r:id=\"one\"/>";
+    let placed = "how pictures are placed, cut and turned";
+    let text = "<v:textbox><w:txbxContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:txbxContent></v:textbox>";
+    for kind in ["v:shape", "v:rect"] {
+        assert_eq!(
+            read(&format!("<w:pict><{kind} style=\"width:100pt;height:50pt\">{text}</{kind}></w:pict>")),
+            ("here|Inside".to_string(), vec![], vec!["text boxes, but for their text"]),
+        );
+        assert_eq!(
+            read(&format!("<w:pict><{kind} style=\"width:60pt;height:40\" alt=\"A view\">{picture}</{kind}></w:pict>")),
+            ("here".to_string(), vec![(60.0, 30.0, "A view".to_string())], vec![]),
+        );
+        let floating = format!("<w:pict><{kind} style=\"position:absolute;width:60pt;height:30pt\">{picture}</{kind}></w:pict>");
+        assert_eq!(read(&floating), ("here".to_string(), vec![(60.0, 30.0, String::new())], vec![placed]));
+        // In a group, a length isn't one of the page. The picture is as large as it is on a screen.
+        let group = format!("<w:pict><v:group style=\"width:90pt;height:90pt\"><{kind} style=\"width:2000;height:900\">{picture}</{kind}></v:group></w:pict>");
+        assert_eq!(read(&group), ("here".to_string(), vec![(30.0, 30.0, String::new())], vec![placed]));
+    }
+    let within = format!("<w:object><v:shape style=\"width:60pt;height:30pt\">{picture}</v:shape></w:object>");
+    assert_eq!(read(&within).1.len(), 1);
+    assert_eq!(read("<w:pict><v:shape style=\"width:9pt;height:9pt\"/></w:pict>").2, vec!["drawings"]);
+}
+
 #[test]
 fn what_a_file_says_about_itself_is_kept() {
     let core = "<cp:coreProperties><dc:title>Real &amp; own</dc:title><dc:creator>Ada</dc:creator><cp:keywords>a, b</cp:keywords>\
@@ -574,7 +618,8 @@ fn a_part_that_is_damaged_is_told() {
     let body = "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:drawing><a:blip r:embed=\"image\"/></w:drawing></w:r></w:p>\
         <w:sectPr><w:headerReference w:type=\"default\" r:id=\"header\"/></w:sectPr>";
     let whole = file(body, STYLED, &others);
-    assert_eq!(opened(whole.clone()).lost, vec!["pictures that aren't PNG, which are kept but not shown"]);
+    let all = opened(whole.clone());
+    assert_eq!((all.lost, all.has_unshown), (Vec::new(), true));
     let damaged = |name: &str| {
         let mut bytes = whole.clone();
         let at = bytes.windows(name.len()).position(|w| w == name.as_bytes()).unwrap();

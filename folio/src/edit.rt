@@ -35,6 +35,8 @@ struct Step {
 enum Group {
     None,
     Typing,
+    /// A quote was typed and then curled, in two steps. They become one when the typing goes on.
+    Quote,
     Erasing,
 }
 
@@ -733,12 +735,14 @@ impl Editor {
         let had_selection = self.has_selection();
         let before = if had_selection { None } else { self.here().text[..self.caret.at].chars().next_back() };
         let is_code = self.is_code();
-        let shown = if self.is_smart && !is_code { curl(c, before) } else { c };
         // Each word can be undone by itself.
         let starts_word = c != ' ' && before == Some(' ');
+        if self.group == Group::Quote {
+            self.join_steps();
+        }
         let group = self.group;
         self.begin();
-        self.write(&shown.to_string());
+        self.write(&c.to_string());
         if had_selection || starts_word {
             self.group = Group::None;
         } else {
@@ -746,7 +750,23 @@ impl Editor {
         }
         self.commit(Group::Typing);
         if self.is_smart && !is_code {
-            self.correct(c);
+            self.correct(c, before);
+        }
+    }
+
+    /// Makes one step of the last two, so that a word with an apostrophe in it is undone at once, as others are.
+    fn join_steps(&mut self) {
+        let Some(last) = self.past.pop() else {
+            return;
+        };
+        match (self.past.last_mut(), &last.splices[..]) {
+            (Some(Step { splices, to, versions, .. }), [curled]) if splices.len() == 1 && splices[0].at == curled.at && splices[0].after.len() == 1 => {
+                splices[0].after = curled.after.clone();
+                *to = last.to;
+                versions.1 = last.versions.1;
+                self.group = Group::Typing;
+            }
+            _ => self.past.push(last),
         }
     }
 
@@ -758,10 +778,12 @@ impl Editor {
     }
 
     /// Replaces what was just typed by what was meant, as a change of its own, so that undo gives back what was typed.
-    fn correct(&mut self, typed: char) {
+    /// `before` is the character that it came after.
+    fn correct(&mut self, typed: char, before: Option<char>) {
         let text = self.here().text[..self.caret.at].to_string();
-        let turn = |from: &str, to: &'static str| if text.ends_with(from) { Some((from.len(), to)) } else { None };
+        let turn = |from: &str, to: &str| if text.ends_with(from) { Some((from.len(), to.to_string())) } else { None };
         let found = match typed {
+            '"' | '\'' => Some((1, curl(typed, before).to_string())),
             '-' if text.trim_matches('-').is_empty() => None,
             '-' => turn("–-", "—").or(turn("--", "–")),
             '>' => turn("->", "→").or(turn("–>", "→")),
@@ -778,12 +800,12 @@ impl Editor {
             let mut para = self.here().clone();
             let format = para.format_at(self.caret.at);
             para.remove(at, self.caret.at);
-            para.insert(at, to, format);
+            para.insert(at, &to, format);
             self.begin();
             self.put(self.caret.para, para);
             self.caret.at = at + to.len();
             self.anchor = self.caret;
-            self.commit(Group::None);
+            self.commit(if typed == '"' || typed == '\'' { Group::Quote } else { Group::None });
         }
     }
 
@@ -1989,6 +2011,47 @@ mod tests {
         typed(&mut e, "---\nx");
         assert!(e.para(0).is_rule());
         assert_eq!(e.para(1).text, "x");
+    }
+
+    #[test]
+    fn undo_makes_a_quote_straight_again() {
+        for text in ["a 5\"", "say '", "it'", "\"", "a--"] {
+            let mut e = editor(&[""]);
+            typed(&mut e, text);
+            let made = texts(&e);
+            assert_ne!(made, vec![text]);
+            e.undo();
+            assert_eq!(texts(&e), vec![text]);
+            e.redo();
+            assert_eq!(texts(&e), made);
+        }
+        // It stays so while the typing goes on.
+        let mut e = editor(&[""]);
+        typed(&mut e, "a 5\"");
+        e.undo();
+        typed(&mut e, " pipe");
+        assert_eq!(texts(&e), vec!["a 5\" pipe"]);
+        // A word with quotes in it is still undone at once when more was typed.
+        let mut e = editor(&[""]);
+        typed(&mut e, "say \"don't\" now");
+        for left in ["say “don’t” ", "say ", ""] {
+            e.undo();
+            assert_eq!(texts(&e), vec![left]);
+        }
+        assert!(e.is_saved() && !e.can_undo());
+        e.redo();
+        e.redo();
+        assert_eq!(texts(&e), vec!["say “don’t” "]);
+        // A quote in place of what is selected.
+        let mut e = editor(&["one two"]);
+        e.place(Pos::new(0, 4), false);
+        e.place(Pos::new(0, 7), true);
+        typed(&mut e, "'x");
+        e.undo();
+        e.undo();
+        assert_eq!(texts(&e), vec!["one '"]);
+        e.undo();
+        assert_eq!(texts(&e), vec!["one two"]);
     }
 
     #[test]

@@ -171,10 +171,11 @@ const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ("Letters", &[
         ("Bold, italic, underline", "Ctrl+B I U"), ("Strikethrough", "Ctrl+Shift+X"), ("Superscript, subscript", "Ctrl+Shift+=, Ctrl+="),
         ("Larger, smaller", "Ctrl+] ["), ("Change case", "Shift+F3"), ("Clear formatting", "Ctrl+Space"), ("Link", "Ctrl+K"),
+        ("Copy the address of a link", "Ctrl+click"), ("No-break space", "Ctrl+Shift+Space"),
     ]),
     ("Paragraphs", &[
         ("Heading 1 to 3", "Ctrl+Alt+1 2 3"), ("Body", "Ctrl+Shift+N"), ("Left, center, right, justified", "Ctrl+L E R J"),
-        ("Bullets, numbers", "Ctrl+Shift+L 7"), ("Indent more, less", "Ctrl+M, Shift"), ("Line spacing", "Ctrl+1 5 2"),
+        ("Bullets, numbers", "Ctrl+Shift+L 7"), ("Indent more, less", "Ctrl+M, Shift"), ("Line spacing", "Ctrl+1 5 2"), ("Space before a paragraph", "Ctrl+0"),
         ("Page break", "Ctrl+Enter"), ("New line, same paragraph", "Shift+Enter"),
     ]),
     ("As you type", &[
@@ -183,9 +184,13 @@ const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ]),
     ("Going around", &[
         ("By words, by paragraphs", "Ctrl+\u{2190} \u{2191}"), ("Start and end of the document", "Ctrl+Home End"), ("Previous, next page", "Ctrl+PgUp PgDn"),
-        ("Find, replace", "Ctrl+F H"), ("Next, previous match", "F3, Ctrl+Shift+G"), ("Next cell of a table", "Tab"),
+        ("Find, replace", "Ctrl+F H"), ("Next, previous match", "F3, Ctrl+Shift+G"), ("Next, previous cell of a table", "Tab, Shift+Tab"),
+        ("Outline", "Ctrl+Shift+O"),
     ]),
-    ("Files", &[("New, open, save", "Ctrl+N O S"), ("Save as", "F12"), ("Undo, redo", "Ctrl+Z Y"), ("Zoom", "Ctrl+wheel"), ("Scroll sideways", "Shift+wheel")]),
+    ("Files", &[
+        ("New, open, save", "Ctrl+N O S"), ("Save as", "F12, Ctrl+Shift+S"), ("Quit", "Ctrl+Q"), ("Undo, redo", "Ctrl+Z Y"),
+        ("Cut, copy, paste, select all", "Ctrl+X C V A"), ("Zoom", "Ctrl+wheel, Ctrl+Alt++ -"), ("Scroll sideways", "Shift+wheel"),
+    ]),
 ];
 
 fn all_keys(cx: &Cx) -> El<State> {

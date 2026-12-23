@@ -1,12 +1,13 @@
 //! Tests of the whole window, with the keys, the pointer and the clicks that a person would use.
 
-use super::doc::{Align, Document, Level, Marker, Object, Para, StyleId, plain_lines};
+use super::doc::{Align, Document, Format, Image, Level, Marker, OBJECT, Object, Para, StyleId, name, plain_lines};
 use super::files::{self, Form, Kind};
 use super::layout::Pos;
 use super::state::{After, Dialog, Drag, Popup, State};
 use super::{sample, type_, view};
 use brille::{Env, Key, KeyPress, Mods, Runtime, Tx};
 use std::fs;
+use std::rc::Rc;
 
 /// The window with a document in it.
 struct Desk {
@@ -611,6 +612,20 @@ fn what_another_program_wrote_is_asked_for() {
     d.ctrl('s');
     assert!(matches!(d.r.state.dialog, Dialog::None) && read("mine.txt") == "my own very xone\n");
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_picture_that_is_kept_is_not_told_as_lost() {
+    let path = std::env::temp_dir().join(format!("folio-kept-{}.docx", std::process::id())).to_string_lossy().to_string();
+    let image = Image { bytes: b"no picture that Folio reads".to_vec(), ending: "jpg".to_string(), picture: None, from: None };
+    let picture = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, about: name("") };
+    let mut para = Para::body("");
+    para.insert(0, &OBJECT.to_string(), Format { object: Some(picture), ..Format::default() });
+    files::save(&path, &Document::from(vec![para], Default::default()), Kind::Word, Form::default()).unwrap();
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path);
+    assert_eq!(d.note(), "Pictures that aren't PNG are kept, but not shown.");
+    fs::remove_file(&path).unwrap();
 }
 
 #[test]

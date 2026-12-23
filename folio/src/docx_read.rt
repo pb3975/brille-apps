@@ -43,10 +43,12 @@ const CELLS: &str = "the look of cells";
 const BAND_PICTURES: &str = "pictures and tables in headers and footers";
 const BAND_LOOK: &str = "the look of headers and footers";
 
-/// A document, and what was in its file that Folio can't show.
+/// A document, and what was in its file that a save would lose.
 pub struct Opened {
     pub doc: Document,
     pub lost: Vec<&'static str>,
+    /// Whether it has pictures that Folio keeps, but can't show.
+    pub has_unshown: bool,
 }
 
 // ---- What a paragraph and a run may say
@@ -717,6 +719,7 @@ struct Reader<'a> {
     setup: Setup,
     images: HashMap<String, Result<Rc<Image>, &'static str>>,
     lost: Vec<&'static str>,
+    has_unshown: bool,
     paras: Vec<Para>,
     /// How many paragraphs and cells there were so far.
     made: usize,
@@ -768,6 +771,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         setup: Setup::default(),
         images: HashMap::new(),
         lost,
+        has_unshown: false,
         paras: Vec::new(),
         made: 0,
         flows: Vec::new(),
@@ -812,12 +816,12 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     if outer.of_kind("custom-properties").is_some() {
         reader.lose("properties of its own");
     }
-    let Reader { paras, setup, lost, .. } = reader;
+    let Reader { paras, setup, lost, has_unshown, .. } = reader;
     let mut doc = Document::from(paras, setup);
     if let Some(about) = about {
         set_about(&mut doc, &about);
     }
-    Ok(Opened { doc, lost })
+    Ok(Opened { doc, lost, has_unshown })
 }
 
 /// Keeps what a file says about itself: who wrote it, what it is about, and its title if that isn't the text's own.
@@ -1512,7 +1516,24 @@ impl Reader<'_> {
         let mut own_link: Option<Name> = None;
         // Whether it is somewhere else than in the text, or only a part of it is shown, or it is turned.
         let mut is_placed = false;
+        let mut is_grouped = false;
         while let Some(part) = open.pop() {
+            // The shapes of older files say this in a style. Within a group, lengths are in a unit of the group.
+            if part.name.starts_with("v:") {
+                let get = |name: &str| {
+                    part.get("style")?.split(';').find_map(|s| s.trim().strip_prefix(name)?.strip_prefix(':').map(|v| v.trim().to_string()))
+                };
+                let points = |text: String| length(Some(&text).map(|t| t.as_str())).map(|v| if text.ends_with(|c: char| c.is_ascii_digit()) { v * 15.0 } else { v });
+                is_grouped |= part.name == "v:group";
+                is_placed |= is_grouped || get("position").map_or(false, |p| p == "absolute") || get("flip").is_some()
+                    || get("rotation").map_or(false, |r| r != "0");
+                if !is_grouped {
+                    size = get("width").and_then(points).zip(get("height").and_then(points)).or(size);
+                }
+                if let Some(alt) = part.get("alt").filter(|a| !a.is_empty()) {
+                    about = alt.chars().take(400).collect();
+                }
+            }
             match part.name.as_str() {
                 "wp:extent" => {
                     let side = |name: &str| part.get(name).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v / 12700.0);
@@ -1524,14 +1545,8 @@ impl Reader<'_> {
                     own_link = target.filter(|t| t.3 && !t.2.is_empty()).map(|t| name(&t.2));
                 }
                 "a:srcRect" => is_placed |= part.attributes.iter().any(|a| a.1 != "0"),
-                "v:shape" => {
-                    let get = |name: &str| {
-                        part.get("style")?.split(';').find_map(|s| s.trim().strip_prefix(name)?.strip_prefix(':').map(|v| v.trim().to_string()))
-                    };
-                    let points = |text: String| length(Some(&text).map(|t| t.as_str())).map(|v| if text.ends_with(|c: char| c.is_ascii_digit()) { v * 15.0 } else { v });
-                    size = size.or(get("width").and_then(points).zip(get("height").and_then(points)));
-                }
                 "a:blip" | "v:imagedata" => {
+                    is_placed |= ["croptop", "cropbottom", "cropleft", "cropright"].iter().any(|n| part.get(n).map_or(false, |v| v != "0"));
                     let id = part.get("r:embed").or(part.get("r:id")).or(part.get("r:link"));
                     let found = id.and_then(|i| self.relations.target(i)).filter(|r| !r.3).map(|r| r.2.clone());
                     match found.ok_or(ELSEWHERE).and_then(|path| self.image(&path)) {
@@ -1614,9 +1629,7 @@ impl Reader<'_> {
         let own = image.picture.as_ref().map_or((160.0, 120.0), |p| (p.size().0 as f32 * 0.75, p.size().1 as f32 * 0.75));
         let (width, height) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0).unwrap_or(own);
         let round = |v: f32| (within(v, 2.0, 4000.0) * 100.0).round() / 100.0;
-        if image.picture.is_none() {
-            self.lose("pictures that aren't PNG, which are kept but not shown");
-        }
+        self.has_unshown |= image.picture.is_none();
         let object = Object::Picture { image, width: round(width), height: round(height), about: name(about) };
         let format = Format { object: Some(object), link: link.cloned(), ..Format::default() };
         draft.text.push(OBJECT);

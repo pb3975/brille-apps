@@ -619,7 +619,7 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
         .child(row().w(74.0).justify(brille::Justify::Center).child(
             text(&count).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
         ))
-        .child(tool(cx, "find/before", icon(Icon::Up, 15.0), "Previous (Shift+F3)", false).disabled(none)
+        .child(tool(cx, "find/before", icon(Icon::Up, 15.0), "Previous (Ctrl+Shift+G)", false).disabled(none)
             .on_press(|s: &mut State| s.go_to_found(true)))
         .child(tool(cx, "find/next", icon(Icon::Down, 15.0), "Next (F3)", false).disabled(none).on_press(|s: &mut State| s.go_to_found(false)))
         .child(tool(cx, "find/case", text("Aa").font(ui::LABEL), "Match the case", find.by_case).checked(find.by_case).on_press(|s: &mut State| {

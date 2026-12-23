@@ -18,7 +18,7 @@ build/o3/folio "My report.docx"
 
 ## Keys
 
-They are as in Word, and F1 shows them all.
+They are as in Word, and F1 lists them.
 
 | | |
 |---|---|

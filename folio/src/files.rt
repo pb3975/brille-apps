@@ -136,6 +136,8 @@ pub struct Opened {
     pub doc: Document,
     /// What in the file can't be shown, and would be gone after a save.
     pub lost: Vec<&'static str>,
+    /// Whether it has pictures that are kept, but can't be shown.
+    pub has_unshown: bool,
     /// It stays this when it is saved, whatever its name says or becomes of the file until then.
     pub kind: Kind,
     pub form: Form,
@@ -148,7 +150,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
     let is_word = is_word(&bytes);
     let word = |bytes: Vec<u8>| {
         let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
-        Ok(Opened { doc: opened.doc, lost: opened.lost, kind: Kind::Word, form: Form::default(), print })
+        Ok(Opened { doc: opened.doc, lost: opened.lost, has_unshown: opened.has_unshown, kind: Kind::Word, form: Form::default(), print })
     };
     match ending(path).as_str() {
         "md" | "markdown" if !is_word => {
@@ -168,7 +170,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
                 lost.push(UNSEEN);
             }
             lost.extend(more);
-            Ok(Opened { doc, lost, kind: Kind::Markdown, form, print })
+            Ok(Opened { doc, lost, has_unshown: false, kind: Kind::Markdown, form, print })
         }
         "docx" | "docm" | "dotx" | "dotm" => word(bytes),
         _ if is_word => word(bytes),
@@ -182,7 +184,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
             if !is_whole {
                 lost.push(UNSEEN);
             }
-            Ok(Opened { doc, lost, kind: Kind::Text, form, print })
+            Ok(Opened { doc, lost, has_unshown: false, kind: Kind::Text, form, print })
         }
     }
 }

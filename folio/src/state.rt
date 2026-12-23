@@ -416,16 +416,20 @@ impl State {
 
     pub fn open_path(&mut self, path: &str) {
         match files::open(path) {
-            Ok(Opened { doc, lost, kind, form, print }) => {
+            Ok(Opened { doc, lost, has_unshown, kind, form, print }) => {
                 // A template and a document with programs in it become a new document.
                 let is_own = !matches!(files::ending(path).as_str(), "dotx" | "docm" | "dotm");
                 self.show(doc, is_own.then(|| path.to_string()));
                 self.kind = kind;
                 self.form = form;
                 self.print = Some(print);
+                let unshown = "Pictures that aren't PNG are kept, but not shown.";
                 if !lost.is_empty() {
-                    self.say(Tone::Warning, &format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; ")));
+                    let told = format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; "));
+                    self.say(Tone::Warning, &if has_unshown { format!("{told} {unshown}") } else { told });
                     self.note_left = self.note_left.max(24);
+                } else if has_unshown {
+                    self.say(Tone::Neutral, unshown);
                 }
             }
             Err(message) => self.say(Tone::Danger, &message),
