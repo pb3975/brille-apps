@@ -84,12 +84,12 @@ const SIDES: [usize; 4] = [512, 1024, 2048, 4096];
 fn export(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     let size = s.export_size();
-    let selected = SIDES.iter().position(|side| *side == s.export_side).unwrap_or(9);
     let names: Vec<String> = SIDES.iter().map(|s| s.to_string()).collect();
     let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
     let typed = read_side(s.export_field.text());
+    let selected = SIDES.iter().position(|side| Some(*side) == typed).unwrap_or(SIDES.len());
     let sides = row().gap(8.0).items_center()
-        .child(segments(cx, "export/side", &names, selected.min(SIDES.len()), |s: &mut State, i| {
+        .child(segments(cx, "export/side", &names, selected, |s: &mut State, i| {
             s.export_side = SIDES[i.min(3)];
             s.export_field.set(&s.export_side.to_string());
         }))

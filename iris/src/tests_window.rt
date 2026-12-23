@@ -791,3 +791,23 @@ fn nodes_turn_off_and_on_again() {
     assert_eq!((off(&r), r.state.are_off()), (0, false));
     assert_eq!(r.state.history.undoes().map(|n| n.to_string()), before);
 }
+
+#[test]
+fn only_the_size_that_is_set_is_marked() {
+    let mut r = few();
+    key(&mut r, Key::Char('e'), Mods::CTRL);
+    run(&mut r, 0.3);
+    let marked = |r: &mut Runtime<State>| r.tree().lines().filter(|l| l.contains("#export/side/") && l.contains(" checked")).count();
+    assert!(r.rect("export/side/thumb").is_some() && marked(&mut r) == 1);
+    for text in ["1000", "5", "", "nonsense"] {
+        r.click("export/other");
+        key(&mut r, Key::Char('a'), Mods::CTRL);
+        key(&mut r, Key::Backspace, Mods::NONE);
+        r.type_text(text);
+        run(&mut r, 0.3);
+        assert!(r.rect("export/side/thumb").is_none() && marked(&mut r) == 0, "{text}");
+    }
+    r.click("export/side/1");
+    run(&mut r, 0.3);
+    assert!(r.rect("export/side/thumb").is_some() && marked(&mut r) == 1 && r.state.export_side == 1024);
+}

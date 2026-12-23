@@ -355,7 +355,7 @@ fn factor(text: &[char], at: &mut usize, depth: u32) -> Option<f32> {
     }
 }
 
-/// One of a few names, side by side.
+/// One of a few names, side by side. None is selected if `selected` is their count.
 pub fn segments<F: Fn(&mut State, usize) + 'static>(cx: &Cx, key: &str, options: &[&str], selected: usize, set: F) -> El<State> {
     let t = cx.theme;
     let set: Rc<dyn Fn(&mut State, usize)> = Rc::new(set);
@@ -364,10 +364,12 @@ pub fn segments<F: Fn(&mut State, usize) + 'static>(cx: &Cx, key: &str, options:
     if selected > 0 {
         layer = layer.child(el().grow(selected as f32));
     }
-    layer = layer.child(
-        el().key(&format!("{key}/thumb")).radius(radius::SMALL - 1.0).fill(if t.is_dark { t.control_hover } else { t.surface })
-            .shadow(1.0, 2.0, t.shadow.fade(0.5)).grow(1.0).motion(motion::SNAPPY),
-    );
+    if selected < count {
+        layer = layer.child(
+            el().key(&format!("{key}/thumb")).radius(radius::SMALL - 1.0).fill(if t.is_dark { t.control_hover } else { t.surface })
+                .shadow(1.0, 2.0, t.shadow.fade(0.5)).grow(1.0).motion(motion::SNAPPY),
+        );
+    }
     if selected + 1 < count {
         layer = layer.child(el().grow((count - 1 - selected) as f32));
     }
@@ -376,7 +378,8 @@ pub fn segments<F: Fn(&mut State, usize) + 'static>(cx: &Cx, key: &str, options:
         .on_key(move |s: &mut State, press: KeyPress, _: &mut Tx| {
             let to = match press.key {
                 Key::Left | Key::Up => (selected + count - 1) % count,
-                Key::Right | Key::Down => (selected + 1) % count,
+                Key::Right | Key::Down if selected + 1 < count => selected + 1,
+                Key::Right | Key::Down => 0,
                 _ => return false,
             };
             by_key(s, to);
