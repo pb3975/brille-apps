@@ -174,7 +174,8 @@ fn read_tag(text: &str) -> Result<(Node, bool, &str), String> {
     }
 }
 
-fn unescape(text: &str) -> String {
+/// Text without what `escape` does to it, for those who read tags themselves.
+pub fn unescape(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
     }
