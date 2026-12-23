@@ -241,6 +241,12 @@ impl Bands {
         self.join();
     }
 
+    /// All at once, in order.
+    pub fn set_all(&mut self, bands: Vec<(u32, u32, u32)>) {
+        self.0 = bands;
+        self.join();
+    }
+
     fn join(&mut self) {
         let mut kept: Vec<(u32, u32, u32)> = Vec::with_capacity(self.0.len());
         for band in &self.0 {
@@ -302,6 +308,19 @@ pub struct Sheet {
     pub shows_grid: bool,
     /// The color of its tab.
     pub color: Option<u32>,
+}
+
+/// How long a sheet's name can be, as Excel counts: an emoji is two.
+pub const LONGEST_NAME: usize = 31;
+
+/// As much of a name's start as fits.
+pub fn shortened(name: &str, most: usize) -> &str {
+    let mut count = 0;
+    let end = name.char_indices().find(|(_, c)| {
+        count += c.len_utf16();
+        count > most
+    });
+    &name[..end.map_or(name.len(), |e| e.0)]
 }
 
 /// The usual sizes, in points of the screen.
@@ -790,10 +809,13 @@ impl Book {
         id
     }
 
-    /// A name that no sheet has, such as `Sheet3`.
+    /// A name that no sheet has, such as `Sheet3`. A long stem gets shorter, so that the number fits.
     pub fn free_name(&self, stem: &str) -> String {
+        let own = stem.trim_end();
+        let gap = &stem[own.len()..];
         for i in 1..100_000 {
-            let name = format!("{stem}{i}");
+            let number = format!("{gap}{i}");
+            let name = format!("{}{number}", shortened(own, LONGEST_NAME.saturating_sub(number.len())));
             if self.sheet_named(&name).is_none() {
                 return name;
             }

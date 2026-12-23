@@ -20,7 +20,7 @@ pub const OFFERS: usize = 9;
 impl State {
     /// Every key that nothing else uses. `in_field` says that one of the window's fields has the focus.
     pub fn window_key(&mut self, press: KeyPress, in_field: bool, tx: &mut Tx) -> bool {
-        if self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() {
+        if self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() {
             return false;
         }
         if self.context.is_some() || self.menu.is_some() || self.popup.is_some() {

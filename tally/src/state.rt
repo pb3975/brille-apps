@@ -11,6 +11,7 @@ use crate::looks::Looks;
 use crate::mouse::{Drag, Hit};
 use crate::moves::{Clip, Paste};
 use crate::plot;
+use crate::saving::{Doubts, Source};
 use crate::sheet::Sheet;
 use crate::style::{Across, Down, Edge, Line, SIZE, Style};
 use crate::tables::Query;
@@ -184,7 +185,9 @@ pub struct State {
     pub filter: Option<FilterForm>,
     pub picker: Option<(FilePicker, bool)>,
     pub asks: Option<After>,
-    after: After,
+    pub after: After,
+    pub source: Source,
+    pub doubts: Option<Doubts>,
     pub find: Option<Find>,
     pub note: Option<(Tone, String)>,
     note_left: f32,
@@ -241,6 +244,8 @@ impl State {
             picker: None,
             asks: None,
             after: After::Nothing,
+            source: Source::default(),
+            doubts: None,
             find: None,
             note: None,
             note_left: 0.0,
@@ -281,7 +286,8 @@ impl State {
 
     pub fn say(&mut self, tone: Tone, text: &str) {
         self.note = Some((tone, text.to_string()));
-        self.note_left = 5.0;
+        // As long as it takes to read it.
+        self.note_left = 5.0_f32.max(text.len() as f32 * 0.07);
     }
 
     /// Says what went wrong, if anything did.
@@ -776,18 +782,6 @@ impl State {
         }
     }
 
-    pub fn open_path(&mut self, path: &str) {
-        match files::open(path) {
-            Ok((doc, lost)) => {
-                self.put(doc, Some(path.to_string()));
-                if !lost.is_empty() {
-                    self.say(Tone::Warning, &format!("Tally can't keep some of this file: {}.", lost.join(", ")));
-                }
-            }
-            Err(problem) => self.say(Tone::Danger, &problem),
-        }
-    }
-
     pub fn save(&mut self, then: After, tx: &mut Tx) {
         if self.editor.is_some() && !self.commit(false) {
             return;
@@ -806,23 +800,6 @@ impl State {
         let path = self.path.clone().unwrap_or("Untitled.xlsx".to_string());
         self.after = then;
         self.picker = Some((FilePicker::save(&path, files::ENDINGS), true));
-    }
-
-    fn save_to(&mut self, path: &str, then: After, tx: &mut Tx) {
-        match files::save(&self.doc, path) {
-            Ok(()) => {
-                self.path = Some(path.to_string());
-                self.doc.set_saved();
-                tx.title(&format!("{} - Tally", self.name()));
-                if files::is_text(path) && self.doc.book.sheets.len() > 1 {
-                    self.say(Tone::Warning, "A text file has room for one sheet, so only this one was saved.");
-                } else {
-                    self.say(Tone::Success, &format!("Saved {}", self.name()));
-                }
-                self.go_on(then, tx);
-            }
-            Err(problem) => self.say(Tone::Danger, &problem),
-        }
     }
 
     /// The file dialog was answered.
@@ -1305,7 +1282,7 @@ impl State {
             }
         }
         // A dialog's first field takes the focus by itself, but not if it is asked for the sheet.
-        let has_field = self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.in_name_box || self.tab_name.is_some();
+        let has_field = self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() || self.in_name_box || self.tab_name.is_some();
         if !has_field && !matches!(what, Do::Find | Do::Replace) {
             tx.focus(SHEET_KEY);
         }

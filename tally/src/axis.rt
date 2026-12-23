@@ -244,6 +244,11 @@ impl Axis {
         self.change(from, to, |_, hidden| (size, hidden));
     }
 
+    /// Gives many their sizes at once, each with the first and the one after the last, in order. None may have one yet.
+    pub fn set_sizes(&mut self, sizes: &[(u32, u32, f32)]) {
+        self.put(sizes.iter().map(|s| Run { from: s.0, to: s.1.min(self.count), size: Some(s.2.max(0.0).min(2000.0)), hidden: 0, start: 0.0 }).collect());
+    }
+
     pub fn hide(&mut self, from: u32, to: u32, why: u8, hides: bool) {
         self.change(from, to, |size, hidden| (size, if hides { hidden | why } else { hidden & !why }));
     }

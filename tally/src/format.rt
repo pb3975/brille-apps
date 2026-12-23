@@ -844,6 +844,16 @@ impl Format {
         self.sections.first().is_some_and(|s| s.kind == Kind::Date)
     }
 
+    /// Whether it shows a day, a month or a year, and not only a time.
+    pub fn is_day(&self) -> bool {
+        self.sections.first().is_some_and(|s| s.parts.iter().any(|p| matches!(p, Part::Day(_) | Part::Month(_) | Part::Year(_))))
+    }
+
+    /// Whether it shows how long something took, which may be more than a day.
+    pub fn is_length(&self) -> bool {
+        self.sections.first().is_some_and(|s| s.parts.iter().any(|p| matches!(p, Part::AllHours(_) | Part::AllMinutes(_) | Part::AllSeconds(_))))
+    }
+
     /// Whether it shows a number as the text that was typed.
     pub fn is_text(&self) -> bool {
         self.sections.len() == 1 && self.sections[0].parts == vec![Part::At]

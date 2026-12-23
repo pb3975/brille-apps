@@ -1,0 +1,513 @@
+//! Sheets as text files: which text is a number or a date, and how a cell is written.
+//!
+//! Other programs read these files too, so what was in one has to come back when it is saved. Text is a number only if
+//! no digit is lost by that, and a date only if it is written again just as it was.
+
+use crate::axis::Axis;
+use crate::cell::{At, Value, COLUMNS, ROWS};
+use crate::csv::{self, Form};
+use crate::dates;
+use crate::doc::Doc;
+use crate::format::{self, Format};
+use crate::input;
+use crate::sheet::{Book, Cell, LONGEST_NAME, SPILLED, Sheet, shortened};
+use crate::style::Styles;
+use std::collections::HashMap;
+
+/// More digits than these don't fit in a number.
+const DIGITS: usize = 15;
+
+/// The most signs that are only there to make all rows as long as the longest. Most programs do without them.
+const MOST_FILLED: u64 = 100_000_000;
+
+/// Half of a thousandth of a second, as a part of a day. Times are written no more exactly than that.
+const INSTANT: f64 = 0.0005 / 86_400.0;
+
+/// A workbook with the cells of a text file, and what there was no room for. What looks like a formula stays text, since
+/// anyone can have made the file.
+pub fn read(text: &str, between: char, name: &str) -> (Doc, Vec<&'static str>) {
+    let rows = csv::read(text, between);
+    let mut book = Book::new();
+    let mut styles = Styles::new();
+    let mut widths: Vec<u32> = Vec::new();
+    let mut lost = Vec::new();
+    let sheet = book.sheet(0);
+    if let Some(name) = sheet_name(name) {
+        sheet.name = name;
+    }
+    for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
+        for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
+            if text.is_empty() {
+                continue;
+            }
+            if widths.len() <= col {
+                widths.resize(col + 1, 0);
+            }
+            if row < 1000 {
+                widths[col] = widths[col].max(text.chars().count().min(60) as u32);
+            }
+            let (value, pattern) = typed(text);
+            let at = At::new(row as u32, col as u32);
+            sheet.change(at, |cell| cell.value = value);
+            if let Some(pattern) = pattern {
+                let format = styles.format(&pattern);
+                let style = styles.changed(0, |s| s.format = format);
+                sheet.change(at, |cell| cell.style = style);
+            }
+        }
+    }
+    let is_filled = |cells: &[String]| cells.iter().any(|c| !c.is_empty());
+    if rows.iter().skip(ROWS as usize).any(|row| is_filled(row)) {
+        lost.push("the rows after row 1,048,576");
+    }
+    if rows.iter().any(|row| row.len() > COLUMNS as usize && is_filled(&row[COLUMNS as usize..])) {
+        lost.push("the columns after column XFD");
+    }
+    for (col, width) in widths.iter().enumerate() {
+        fit(&mut sheet.cols, col as u32, *width);
+    }
+    (Doc::with(book, styles), lost)
+}
+
+/// A sheet's name from that of a file, if there is anything in it that a sheet's name may have.
+fn sheet_name(name: &str) -> Option<String> {
+    let known: String = name.trim().chars().filter(|c| !c.is_control() && !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']' | '\'')).collect();
+    let short = shortened(known.trim(), LONGEST_NAME).trim_end();
+    // Excel keeps this name for itself.
+    if short.is_empty() || short.eq_ignore_ascii_case("history") { None } else { Some(short.to_string()) }
+}
+
+/// About as wide as so many characters need.
+fn fit(cols: &mut Axis, col: u32, characters: u32) {
+    let width = (characters as f32 * 7.6 + 16.0).round();
+    if width > cols.usual {
+        cols.set_size(col, col + 1, Some(width));
+    }
+}
+
+// ---- Which text is what
+
+/// The value of a cell's text, and the pattern that shows it as it was written.
+fn typed(text: &str) -> (Value, Option<String>) {
+    // An apostrophe is a sign for "text" only when it is typed.
+    if text.starts_with('\'') || is_code(text) {
+        return (Value::text(text), None);
+    }
+    let typed = input::read(text);
+    let Value::Number(n) = typed.value else {
+        return (typed.value, None);
+    };
+    let clean = text.trim();
+    let usual = match typed.pattern {
+        Some(pattern) => pattern,
+        // 4.50 and 1.10 aren't the same as 4.5 and 1.1 for every program.
+        None if clean.ends_with('0') && clean.contains('.') => "0",
+        None => return (typed.value, None),
+    };
+    if Format::read(usual).is_date() {
+        return match pattern_of_date(clean, usual, n) {
+            Some(pattern) => (typed.value, Some(pattern)),
+            None => (Value::text(text), None),
+        };
+    }
+    let comes_back = |pattern: &String| input::to_number(&Format::read(pattern).number(n, 40).text) == Some(n);
+    let pattern = if usual.contains('/') {
+        ["# ?/?", "# ?/??", "# ?/???"].iter().map(|p| p.to_string()).find(comes_back)
+    } else {
+        Some(with_places(usual, clean)).filter(comes_back)
+    };
+    (typed.value, pattern)
+}
+
+/// Digits that aren't an amount: `007`, a telephone number, `12E5` as a name for something, or more digits than a number
+/// can keep.
+fn is_code(text: &str) -> bool {
+    let text = text.trim();
+    let body = text.trim_start_matches(['+', '-', '$', '€', '£', '¥', '(']).trim_end_matches([')', '%']);
+    let is_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if let Some((before, after)) = body.split_once(['e', 'E']) {
+        // Programs that mean a number write a point or a sign, as in 1.2E5 and 1E+05.
+        return is_digits(before) && is_digits(after);
+    }
+    if !body.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'.') {
+        return false;
+    }
+    let whole = body.split('.').next().unwrap_or("");
+    (whole.len() > 1 && whole.starts_with('0')) || has_many_digits(body) || (text.starts_with('+') && is_digits(body) && body.len() > 6)
+}
+
+/// Whether there are more digits before the point than a number can keep.
+fn has_many_digits(text: &str) -> bool {
+    text.split('.').next().unwrap_or("").bytes().filter(|b| b.is_ascii_digit()).count() > DIGITS
+}
+
+/// A pattern for amounts with as many digits after the point as the text has.
+fn with_places(usual: &str, text: &str) -> String {
+    let places = text.split_once('.').map_or(0, |(_, after)| after.bytes().take_while(|b| b.is_ascii_digit()).count());
+    let whole = usual.replace(".00", "");
+    if places == 0 { whole } else { whole.replacen('0', &format!("0.{}", "0".repeat(places.min(DIGITS))), 1) }
+}
+
+/// The pattern that shows a day or a time exactly as the text has it. `None` if none does, or if the text doesn't say the
+/// year, as `3-4` and `Dec 5` don't.
+fn pattern_of_date(text: &str, usual: &str, n: f64) -> Option<String> {
+    let has_long_number = text.split(|c: char| !c.is_ascii_digit()).any(|part| part.len() == 4);
+    if usual == "d-mmm" || (usual == "mmm-yy" && !(has_long_number && text.contains(|c: char| c.is_alphabetic()))) {
+        return None;
+    }
+    let shows = |pattern: &String| Format::read(pattern).number(n, 40).text.eq_ignore_ascii_case(text);
+    Some(usual.to_string()).filter(shows).or_else(|| pattern_like(text).filter(shows))
+}
+
+/// Takes a day or a time apart for its pattern, as in `dd mmm yyyy` for `05 Mar 2026`. Whether that is right has to be
+/// checked.
+fn pattern_like(text: &str) -> Option<String> {
+    let is_one = |names: &[&str], word: &str| names.iter().any(|n| n.eq_ignore_ascii_case(word) || (word.len() == 3 && n[..3].eq_ignore_ascii_case(word)));
+    let has_month = text.split(|c: char| !c.is_ascii_alphabetic()).any(|word| is_one(&dates::MONTHS, word));
+    let is_year_first = text.bytes().take_while(|b| b.is_ascii_digit()).count() == 4;
+    let order = match (is_year_first, has_month) {
+        (true, true) => "yd",
+        (true, false) => "ymd",
+        (false, true) => "dy",
+        (false, false) => "mdy",
+    };
+    // The time starts with the number before the first colon.
+    let time = text.find(':').map(|at| text[..at].rfind(|c: char| !c.is_ascii_digit()).map_or(0, |before| before + 1));
+    let mut out = String::new();
+    let mut numbers = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let c = rest.chars().next()?;
+        let in_time = time.is_some_and(|start| at >= start);
+        if time == Some(at) {
+            numbers = 0;
+        }
+        let mut size = 1;
+        if c.is_ascii_digit() {
+            size = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let digits = &rest[..size];
+            let short = |sign: char| sign.to_string().repeat(if size == 2 && c == '0' { 2 } else { 1 });
+            out.push_str(&match (in_time, numbers, order.chars().nth(numbers)) {
+                (true, 0, _) if digits.parse::<u32>().map_or(true, |hour| hour > 23) => "[h]".to_string(),
+                (true, 0, _) => short('h'),
+                (true, 1, _) => "mm".to_string(),
+                (true, 2, _) => "ss".to_string(),
+                (true, 3, _) if size < 4 => "0".repeat(size),
+                (false, _, _) if size == 4 => "yyyy".to_string(),
+                (false, _, Some('y')) => "yy".to_string(),
+                (false, _, Some(sign)) => short(sign),
+                _ => return None,
+            });
+            numbers += 1;
+        } else if c.is_ascii_alphabetic() {
+            size = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            out.push_str(match &rest[..size] {
+                "T" if !in_time => "\"T\"",
+                word if in_time && size == 2 => if word.eq_ignore_ascii_case("am") || word.eq_ignore_ascii_case("pm") { "AM/PM" } else { return None },
+                word if is_one(&dates::MONTHS, word) => if size == 3 { "mmm" } else { "mmmm" },
+                word if is_one(&dates::DAYS, word) => if size == 3 { "ddd" } else { "dddd" },
+                _ => return None,
+            });
+        } else if matches!(c, ' ' | ',' | '-' | '/' | ':' | '.') {
+            out.push(c);
+        } else {
+            return None;
+        }
+        at += size;
+    }
+    Some(out)
+}
+
+// ---- Writing
+
+/// A sheet as text, in the form that a file has.
+pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
+    let right = sheet.used().filter(|u| u.right as u64 * (u.bottom as u64 + 1) <= MOST_FILLED).map_or(0, |u| u.right);
+    let mut dates_known: HashMap<u32, bool> = HashMap::new();
+    let mut put = |quotes_more: bool| {
+        let mut out = String::new();
+        let mut next = 0;
+        sheet.rows_with_cells(|row, cells| {
+            if cells.iter().all(|c| c.1.is_blank()) {
+                return;
+            }
+            while next < row {
+                for _ in 0..if form.fills_empty { right } else { 0 } {
+                    out.push(form.between);
+                }
+                out.push_str(form.ending);
+                next += 1;
+            }
+            let mut col = 0;
+            for (own, cell) in cells {
+                while col < *own {
+                    out.push(form.between);
+                    col += 1;
+                }
+                out.push_str(&csv::quoted(&written(doc, cell, &mut dates_known), form.between, quotes_more));
+            }
+            while col < right {
+                out.push(form.between);
+                col += 1;
+            }
+            out.push_str(form.ending);
+            next = row + 1;
+        });
+        if !form.has_last_ending && out.ends_with(form.ending) {
+            out.truncate(out.len() - form.ending.len());
+        }
+        out
+    };
+    // What else could pass for the sign between cells gets quotes only if a reader would take the wrong one without.
+    let out = put(false);
+    if csv::sign(&out).map_or(true, |sign| sign == form.between) { out } else { put(true) }
+}
+
+/// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
+fn written(doc: &Doc, cell: &Cell, dates_known: &mut HashMap<u32, bool>) -> String {
+    let style = doc.styles.get(cell.style);
+    let format = doc.styles.format_of(style);
+    let shown = format.value(&cell.value, 40);
+    let Value::Number(n) = &cell.value else {
+        return shown.text;
+    };
+    let n = *n;
+    // Only what a formula gave may be rounded, since it can be computed again.
+    let is_typed = cell.formula.is_none() && cell.flags & SPILLED == 0;
+    if format.is_general() {
+        let text = if is_typed || shown.text.parse::<f64>() == Ok(n) { shown.text } else { format::full(n) };
+        return if (is_typed && text.parse::<f64>() != Ok(n)) || has_many_digits(&text) { exact(n) } else { text };
+    }
+    if format.is_date() {
+        let is_known = *dates_known.entry(style.format).or_insert_with(|| is_read_again(format));
+        let is_same = |text: &str| matches!(typed(text).0, Value::Number(m) if (m - n).abs() < INSTANT);
+        if is_known && !shown.is_too_long && (!is_typed || is_same(&shown.text)) {
+            return shown.text;
+        }
+        let text = moment(n, format);
+        return if is_same(&text) { text } else { exact(n) };
+    }
+    // A row of so many digits would be taken for text.
+    let is_unfit = shown.is_too_long || has_many_digits(&shown.text) || (is_typed && !has_all_digits(&shown.text, n));
+    if is_unfit { exact(n) } else { shown.text.trim().to_string() }
+}
+
+/// Whether what a pattern shows is read again as the same day or time. Not so for `dd/mm/yyyy`, `mmm yy` and `mm:ss`.
+fn is_read_again(format: &Format) -> bool {
+    // It has a day after the 12th, a year that two digits are enough for, and a minute that can't be an hour.
+    let day = if format.is_day() { dates::serial(1999, 10, 23).unwrap_or(0.0) } else { 0.0 };
+    let probe = day + (5.0 * 60.0 + 37.0) / 1440.0;
+    match typed(&format.number(probe, 40).text).0 {
+        Value::Number(n) if format.is_day() => n.floor() == day || dates::date(n) == (1999, 10, 1),
+        Value::Number(n) => (n - probe).abs() < INSTANT,
+        _ => false,
+    }
+}
+
+/// A day, a time or both, as no program can misunderstand it.
+fn moment(n: f64, format: &Format) -> String {
+    let instants = (n * 86_400_000.0).round();
+    let (is_second, is_day) = (instants % 1000.0 == 0.0, instants % 86_400_000.0 == 0.0);
+    let pattern = match (n < 1.0 || format.is_length(), is_day, is_second) {
+        (true, _, true) => "[h]:mm:ss",
+        (true, _, false) => "[h]:mm:ss.000",
+        (false, true, _) => "yyyy-mm-dd",
+        (false, false, true) => "yyyy-mm-dd hh:mm:ss",
+        (false, false, false) => "yyyy-mm-dd hh:mm:ss.000",
+    };
+    Format::read(pattern).number(n, 40).text
+}
+
+/// Whether text with a number in it, such as `$1,200.50` or `3 kg`, says all of the number.
+fn has_all_digits(text: &str, n: f64) -> bool {
+    if input::to_number(text) == Some(n) {
+        return true;
+    }
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    digits.parse::<f64>() == Ok(n.abs()) && (n >= 0.0 || text.contains(['-', '(']))
+}
+
+/// The shortest text that gives this number and no other.
+pub fn exact(n: f64) -> String {
+    if n == 0.0 || (1.0e-5..1.0e17).contains(&n.abs()) {
+        return format!("{n}");
+    }
+    let text = format!("{n:E}");
+    if text.contains("E-") { text } else { text.replace('E', "E+") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell::Area;
+    use crate::csv::Letters;
+
+    fn form(between: char) -> Form {
+        Form::new(between)
+    }
+
+    /// Opens text as a file does, and saves it again.
+    fn again(text: &str, between: char) -> String {
+        let (doc, _) = read(text, between, "table");
+        write(&doc, doc.now(), &Form::of(text, between, Letters::Utf8))
+    }
+
+    fn value(text: &str) -> Value {
+        typed(text).0
+    }
+
+    #[test]
+    fn text_files_come_back_as_they_were() {
+        for text in [
+            "Name,Pieces,Price\nTea,3,4.50\nCocoa,10,6.00\n",
+            "2026-12-23,06:30,2026-12-23 06:30\n,,\n$5.00,12.5%,TRUE\n",
+            "\"a, b\",\"say \"\"hi\"\"\",\"two\nlines\"\nx,,\n",
+            "=1+1,+5 apples,-\n1e400,'quoted',a;b|c\n",
+            "one,2\r\nthree,4",
+            "one,2\n\nthree,4\n",
+        ] {
+            assert_eq!(again(text, ','), text);
+        }
+        assert_eq!(again("1,5;2,5\n2,5;3,5\n", ';'), "1,5;2,5\n2,5;3,5\n");
+        // Nothing in a text file is a formula, as it could come from anywhere.
+        let (doc, _) = read("=1+1,2", ',', "x");
+        assert!(doc.now().formula(At::default()).is_none());
+        assert_eq!(doc.now().value(At::default()), &Value::text("=1+1"));
+    }
+
+    /// What a cell shows is often less than what it has.
+    #[test]
+    fn no_digit_of_a_number_is_lost() {
+        for text in [
+            "123456789012", "3.141592653589793", "0.30000000000000004", "12.345%", "$1.234", "-0.5", "1234567.891", "\"1,234,567.5\"", "1.5E+300",
+            "10:00:00.123", "2026-12-23 10:00:00.123", "0.00001234", "2.50%", "5 1/2", "3/17", "4.50",
+        ] {
+            assert_eq!(again(text, ','), text);
+        }
+        for n in [1.0 / 3.0, 1.0e16, 2.0_f64.powi(60), 1.0e17, -1.0e-7, 5.0e-324, f64::MAX, 0.0] {
+            assert_eq!(exact(n).parse::<f64>(), Ok(n));
+        }
+        assert_eq!((exact(1.0e17), exact(2.5e-7)), ("1E+17".to_string(), "2.5E-7".to_string()));
+    }
+
+    #[test]
+    fn digits_that_arent_an_amount_stay_text() {
+        for text in ["007", "00501", "+14155550123", "12345678901234567890", "9007199254740993", "0,123", "1E10", "12E5", "-01", "$007"] {
+            assert_eq!(value(text), Value::text(text));
+        }
+        for (text, n) in [("7", 7.0), ("0", 0.0), ("0.50", 0.5), ("-3", -3.0), ("1.2E5", 120_000.0), ("1E+05", 100_000.0), ("+5", 5.0), ("1,500", 1500.0), ("999999999999999", 999_999_999_999_999.0)] {
+            assert_eq!(value(text), Value::Number(n), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_what_says_its_year_is_a_day() {
+        for text in ["3-4", "1/2", "Dec 5", "MAR-1", "5-2020", "Dec-26", "3:2", "1.2.3", "192.168.1.1"] {
+            assert_eq!((value(text), again(text, ',').as_str()), (Value::text(text), text));
+        }
+        let day = |y: i64, m: i64, d: i64| Value::Number(dates::serial(y, m, d).unwrap());
+        for (text, wanted) in [
+            ("2026-12-23", day(2026, 12, 23)), ("12/13/2026", day(2026, 12, 13)), ("23-Dec-1926", day(1926, 12, 23)), ("5 March 2026", day(2026, 3, 5)),
+            ("03/05/2026", day(2026, 3, 5)), ("\"March 5, 2026\"", day(2026, 3, 5)), ("2026-1-5", day(2026, 1, 5)),
+            ("10-11-12", day(2012, 10, 11)),
+        ] {
+            assert_eq!((value(text.trim_matches('"')), again(text, ',').as_str()), (wanted, text));
+        }
+        for text in ["06:30", "6:30", "3:30 PM", "30:00:00", "2026-01-05T10:00:00"] {
+            assert!(matches!(value(text), Value::Number(_)) && again(text, ',') == text, "{text}");
+        }
+    }
+
+    /// Whatever look a cell has, its number is there when the file is opened again.
+    #[test]
+    fn looks_dont_change_what_is_saved() {
+        let patterns = [
+            "General", "0", "0.00", "#,##0.00", "0%", "$#,##0.00", "0.0E+0", "# ?/?", "yyyy-mm-dd", "dd/mm/yyyy", "m/d/yy", "mmm yy", "d-mmm", "h:mm", "mm:ss",
+            "[h]:mm:ss", "dddd", "0.00\" kg\"", "\"hidden\"", ";;;", "#,##0,\"k\"", "@", "yyyy-mm-dd hh:mm",
+        ];
+        let numbers = [0.0, 1.0, -1.0, 12.3456789, 45_000.0, 45_000.25, 45_000.123456, 0.75, 1234567.891, 0.1 + 0.2, 1.0e20, -45_000.5, 3.0e6];
+        let mut doc = Doc::new();
+        for (row, pattern) in patterns.iter().enumerate() {
+            let format = doc.styles.format(pattern);
+            let style = doc.styles.changed(0, |s| s.format = format);
+            for (col, n) in numbers.iter().enumerate() {
+                let cell = Cell { value: Value::Number(*n), ..Cell::new(style) };
+                doc.book.sheet(0).put(At::new(row as u32, col as u32), cell);
+            }
+        }
+        let text = write(&doc, doc.now(), &form(','));
+        let (back, _) = read(&text, ',', "x");
+        for (row, pattern) in patterns.iter().enumerate() {
+            for (col, n) in numbers.iter().enumerate() {
+                let found = back.now().value(At::new(row as u32, col as u32)).clone();
+                let is_same = match &found {
+                    // Days and times are exact to less than a thousandth of a second.
+                    Value::Number(m) => (m - n).abs() <= if pattern.contains(['y', 'd', 'h', 's']) { INSTANT } else { 0.0 },
+                    // With its unit it is text, but no digit is missing.
+                    found => *found == Value::text(&format!("{n:.2} kg")) || *found == Value::text("0k"),
+                };
+                assert!(is_same, "{pattern} {n} {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn results_of_formulas_are_saved_as_they_show() {
+        let mut doc = Doc::new();
+        for (at, text) in [("A1", "2"), ("B1", "=A1/3"), ("C1", "=A1/3"), ("D1", "=\"a,\"&A1"), ("E1", "=DATE(2026,3,5)")] {
+            doc.enter(Area::read(at).unwrap().first(), text, &[]).unwrap();
+        }
+        doc.select(At::new(0, 2));
+        doc.set_pattern("0.00");
+        assert_eq!(write(&doc, doc.now(), &form(',')), "2,0.666666666666667,0.67,\"a,2\",2026-03-05\n");
+    }
+
+    #[test]
+    fn what_there_is_no_room_for_is_said() {
+        let text = format!("a{}\n", ",".repeat(COLUMNS as usize));
+        assert!(read(&text, ',', "x").1.is_empty());
+        let (doc, lost) = read(&format!("{}b\n", text.trim_end()), ',', "x");
+        assert_eq!((lost, doc.now().used()), (vec!["the columns after column XFD"], Some(Area::one(At::default()))));
+        let rows = "1\n".repeat(ROWS as usize);
+        assert!(read(&rows, ',', "x").1.is_empty());
+        assert_eq!(read(&format!("{rows}2\n"), ',', "x").1, vec!["the rows after row 1,048,576"]);
+    }
+
+    #[test]
+    fn one_long_row_doesnt_make_the_others_long() {
+        let text = format!("{}\n{}x\n", "1\n".repeat(20_000).trim_end(), ",".repeat(16_000));
+        assert_eq!(again(&text, ','), text);
+        assert_eq!(again("a\n,b\n", ','), "a,\n,b\n");
+    }
+
+    #[test]
+    fn a_sheet_gets_a_name_that_it_may_have() {
+        assert_eq!(sheet_name("Costs [2026]/a").as_deref(), Some("Costs 2026a"));
+        assert_eq!((sheet_name("history"), sheet_name("'*?'"), sheet_name("")), (None, None, None));
+        // Excel counts letters like these twice.
+        let long = sheet_name(&"\u{1f600}".repeat(40)).unwrap();
+        assert_eq!((long.encode_utf16().count(), sheet_name(&"x".repeat(40)).unwrap().len()), (30, 31));
+    }
+
+    #[test]
+    fn any_text_opens_and_comes_back() {
+        let mut seed: u32 = 99;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 5) as usize % below
+        };
+        let bits = [
+            "a", "\"", ",", "\n", "\r\n", "1", ".5", "\t", ";", "\u{e9}", " ", "=", "-", "/", ":", "%", "\u{1f600}", "\"\"", "2026-01-31", "e9", "0", "12",
+            "Dec", "$", "(", ")", "T", "pm",
+        ];
+        for _ in 0..1500 {
+            let text: String = (0..next(40)).map(|_| bits[next(bits.len())]).collect();
+            let (doc, _) = read(&text, ',', "t");
+            let saved = write(&doc, doc.now(), &form(','));
+            let (other, _) = read(&saved, ',', "t");
+            let list = |doc: &Doc| doc.now().list(Area::ALL).into_iter().filter(|c| !c.1.is_blank()).map(|(at, c)| (at, c.value.clone())).collect::<Vec<(At, Value)>>();
+            assert_eq!(list(&doc), list(&other), "{text:?} {saved:?}");
+        }
+    }
+}

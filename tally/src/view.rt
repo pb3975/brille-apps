@@ -53,8 +53,25 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
         .maybe(typing_help(s, cx))
         .maybe(popup(s, cx))
         .maybe(s.context.map(|at| context(s, cx, at)))
-        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, note, None)))
+        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, &in_lines(cx, note), None)))
         .maybe(dialogs::dialog_of(s, cx))
+}
+
+/// A note is one line, unless there is too much to say.
+fn in_lines(cx: &Cx, note: &str) -> String {
+    let room = (cx.width - 96.0).min(640.0);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in note.split(' ') {
+        let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if line.is_empty() || cx.text_width(ui::LABEL, &longer) <= room {
+            line = longer;
+        } else {
+            lines.push(std::mem::replace(&mut line, word.to_string()));
+        }
+    }
+    lines.push(line);
+    lines.join("\n")
 }
 
 fn sheet(s: &State, cx: &Cx) -> El<State> {

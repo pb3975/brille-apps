@@ -1,0 +1,138 @@
+//! Opening and saving in the window, and what has to be asked before a file is replaced.
+
+use crate::csv::Form;
+use crate::files::{self, Stamp};
+use crate::state::{After, State};
+use brille::Tx;
+use brille_kit::{FilePicker, Tone};
+
+/// How many things a note about a file names.
+const MOST_NAMED: usize = 8;
+
+/// What is known about the file that the workbook is from.
+#[derive(Default)]
+pub struct Source {
+    /// How it is written, if it is text.
+    form: Option<Form>,
+    /// What it was like when it was last opened or saved here.
+    stamp: Option<Stamp>,
+    /// Cells of it that couldn't be opened.
+    missing: Vec<&'static str>,
+    /// What it has no place for, and may lose.
+    agreed: Vec<&'static str>,
+}
+
+/// Reasons not to save, which a person has to know first.
+pub struct Doubts {
+    path: String,
+    then: After,
+    /// Each a sentence.
+    pub reasons: Vec<String>,
+    /// Whether an Excel file would keep more.
+    is_text: bool,
+}
+
+impl Doubts {
+    pub fn name(&self) -> &str {
+        files::file_name(&self.path)
+    }
+}
+
+/// Things in a sentence, as in `this, that and more`.
+fn listed(things: &[&str]) -> String {
+    match things {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+impl State {
+    pub fn open_path(&mut self, path: &str) {
+        let Some(found) = self.check(files::open(path)) else {
+            return;
+        };
+        self.put(found.doc, Some(path.to_string()));
+        let mut words = Vec::new();
+        if !found.missing.is_empty() {
+            words.push(format!("Only a part of this file could be opened, without {}.", listed(&found.missing)));
+        }
+        if !found.lost.is_empty() {
+            // The first few say enough about what kind of file it is.
+            let more = found.lost.len().saturating_sub(MOST_NAMED);
+            let named = if more > 1 { &found.lost[..MOST_NAMED] } else { &found.lost[..] };
+            let rest = if more > 1 { format!(" and {more} more things") } else { String::new() };
+            words.push(format!("Tally can't keep some of this file: {}{rest}.", named.join(", ")));
+        }
+        if found.has_unknown {
+            words.push("Some of its formulas can't be computed here.".to_string());
+        }
+        if !words.is_empty() {
+            self.say(Tone::Warning, &words.join(" "));
+        }
+        self.source = Source { form: found.form, stamp: found.stamp, missing: found.missing, agreed: Vec::new() };
+    }
+
+    fn form_for(&self, path: &str) -> Option<Form> {
+        files::form_for(path, self.path.as_deref().zip(self.source.form))
+    }
+
+    /// Saves as this file, or asks first if that would lose something.
+    pub fn save_to(&mut self, path: &str, then: After, tx: &mut Tx) {
+        let is_same = self.path.as_deref() == Some(path);
+        let is_text = self.form_for(path).is_some();
+        let mut reasons = Vec::new();
+        if is_same {
+            let now = files::stamp(path);
+            if now.is_some() && self.source.stamp.is_some() && now != self.source.stamp {
+                reasons.push("Another program has changed this file since it was opened here. Those changes would be lost.".to_string());
+            }
+            if !self.source.missing.is_empty() {
+                reasons.push(format!("Only a part of this file could be opened. It would lose {}.", listed(&self.source.missing)));
+            }
+        }
+        let mut lost = files::no_place_for(&self.doc, is_text);
+        lost.retain(|what| !is_same || !self.source.agreed.contains(what));
+        if !lost.is_empty() && is_text {
+            reasons.push(format!("A text file only has the values of one sheet. It would lose {}.", listed(&lost)));
+        } else if !lost.is_empty() {
+            reasons.push(format!("An Excel file has no place for {}.", listed(&lost)));
+        }
+        if reasons.is_empty() {
+            self.replace_file(path, then, tx);
+        } else {
+            self.doubts = Some(Doubts { path: path.to_string(), then, reasons, is_text });
+        }
+    }
+
+    fn replace_file(&mut self, path: &str, then: After, tx: &mut Tx) {
+        let form = self.form_for(path);
+        let Some(stamp) = self.check(files::save(&self.doc, path, form.as_ref())) else {
+            return;
+        };
+        let agreed = files::no_place_for(&self.doc, form.is_some());
+        self.source = Source { form, stamp, missing: Vec::new(), agreed };
+        self.path = Some(path.to_string());
+        self.doc.set_saved();
+        tx.title(&format!("{} - Tally", self.name()));
+        self.say(Tone::Success, &format!("Saved {}", self.name()));
+        self.go_on(then, tx);
+    }
+
+    /// Saves in spite of the doubts.
+    pub fn save_anyway(&mut self, tx: &mut Tx) {
+        if let Some(doubts) = self.doubts.take() {
+            self.replace_file(&doubts.path, doubts.then, tx);
+        }
+    }
+
+    /// Asks for another name instead, with an ending that keeps everything.
+    pub fn save_elsewhere(&mut self) {
+        if let Some(doubts) = self.doubts.take() {
+            let folder = &doubts.path[..doubts.path.len() - files::file_name(&doubts.path).len()];
+            let path = if doubts.is_text { format!("{folder}{}.xlsx", files::stem(&doubts.path)) } else { doubts.path.clone() };
+            self.after = doubts.then;
+            self.picker = Some((FilePicker::save(&path, files::ENDINGS), true));
+        }
+    }
+}

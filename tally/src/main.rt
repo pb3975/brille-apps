@@ -27,10 +27,12 @@ mod mouse;
 mod moves;
 mod paint;
 mod panels;
+mod plain;
 mod plot;
 mod recompute;
 mod rules;
 mod samples;
+mod saving;
 mod series;
 mod sheet;
 mod state;
@@ -45,14 +47,21 @@ use state::{After, State};
 
 /// `--convert FROM TO` makes one file of another, without a window.
 fn convert(from: &str, to: &str) -> u8 {
-    let result = files::open(from).and_then(|(doc, lost)| {
-        for what in lost {
+    let result = files::open(from).and_then(|found| {
+        let form = files::form_for(to, found.form.map(|form| (from, form)));
+        for what in found.missing {
+            eprintln!("tally: {what} couldn't be opened");
+        }
+        if found.has_unknown {
+            eprintln!("tally: some formulas can't be computed");
+        }
+        for what in found.lost.into_iter().chain(files::no_place_for(&found.doc, form.is_some())) {
             eprintln!("tally: {what} can't be kept");
         }
-        files::save(&doc, to)
+        files::save(&found.doc, to, form.as_ref())
     });
     match result {
-        Ok(()) => 0,
+        Ok(_) => 0,
         Err(problem) => {
             eprintln!("tally: {problem}");
             1

@@ -21,20 +21,53 @@ use std::rc::Rc;
 const MOST: usize = 600 << 20;
 const MOST_SMALL: usize = 64 << 20;
 
+/// The most that all parts may unpack to. A small file can name the same large part for each of its sheets.
+const MOST_IN_ALL: usize = 2 << 30;
+
 /// How many cells a file may have in all.
 const MOST_CELLS: usize = 20_000_000;
 
+const MOST_SHEETS: usize = 1000;
+const MOST_CHARTS: usize = 10_000;
+const MOST_MERGES: usize = 100_000;
+const MOST_RULES: usize = 10_000;
+/// The areas of all rules together, as each of them can name the same ones.
+const MOST_RULE_AREAS: usize = 1_000_000;
+
 struct File {
     archive: Archive,
+    /// The names of all parts by the same in small letters, since the parts that name them may write them differently.
+    names: HashMap<String, String>,
+    /// How much may still be unpacked.
+    left: std::cell::Cell<usize>,
+    /// Whether a part is there that can't be read.
+    is_damaged: std::cell::Cell<bool>,
 }
 
 impl File {
+    fn new(archive: Archive) -> File {
+        let mut names = HashMap::new();
+        for name in archive.names() {
+            names.entry(name.to_ascii_lowercase()).or_insert(name.to_string());
+        }
+        File { archive, names, left: std::cell::Cell::new(MOST_IN_ALL), is_damaged: std::cell::Cell::new(false) }
+    }
+
+    /// A part's text. `None` if it isn't there, or if it is damaged or too large.
+    fn text(&self, path: &str, most: usize) -> Option<String> {
+        let name = self.names.get(&path.to_ascii_lowercase())?;
+        let text = self.archive.text(name, most.min(self.left.get()));
+        self.is_damaged.set(self.is_damaged.get() || text.is_none());
+        self.left.set(self.left.get().saturating_sub(text.as_ref().map_or(0, |t| t.len())));
+        text
+    }
+
     /// What a part refers to: numbers with the kind and the path of another part.
     fn links(&self, path: &str) -> HashMap<String, (String, String)> {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         let own = if folder.is_empty() { format!("_rels/{name}.rels") } else { format!("{folder}/_rels/{name}.rels") };
         let mut links = HashMap::new();
-        let text = self.archive.text(&own, MOST_SMALL).unwrap_or_default();
+        let text = self.text(&own, MOST_SMALL).unwrap_or_default();
         let mut scan = Scan::new(&text);
         while let Some(part) = scan.next() {
             if let Part::Open("Relationship", a, _) = part {
@@ -55,9 +88,12 @@ impl File {
     }
 
     fn tree(&self, path: &str) -> Option<Node> {
-        let mut node = parse(&self.archive.text(path, MOST_SMALL)?).ok()?;
-        plain_names(&mut node);
-        Some(node)
+        let mut node = parse(&self.text(path, MOST_SMALL)?).ok();
+        match &mut node {
+            Some(node) => plain_names(node),
+            None => self.is_damaged.set(true),
+        }
+        node
     }
 }
 
@@ -99,9 +135,9 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         return Err("This file has a password, or it is from before Excel 2007. Tally can't open either.".to_string());
     }
     let archive = Archive::read(bytes.to_vec()).ok_or("This isn't an Excel file, or it is damaged.")?;
-    let file = File { archive };
+    let file = File::new(archive);
     let start = file.linked(&file.links(""), "officeDocument").unwrap_or("xl/workbook.xml".to_string());
-    let text = file.archive.text(&start, MOST_SMALL).ok_or("This isn't an Excel file, or it is damaged.")?;
+    let text = file.text(&start, MOST_SMALL).ok_or("This isn't an Excel file, or it is damaged.")?;
     let links = file.links(&start);
 
     let mut reader = Reader {
@@ -109,31 +145,53 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         book: Book { sheets: Vec::new(), names: Rc::new(Vec::new()), next_id: 1 },
         styles: Styles::new(),
         strings: Vec::new(),
-        looks: vec![0],
+        looks: vec![FileLook { style: 0, flaws: Vec::new(), is_used: false }],
         rule_looks: Vec::new(),
         colors: usual_colors(),
+        indexed: INDEXED.to_vec(),
         missing: Vec::new(),
         lost: Vec::new(),
+        damaged: Vec::new(),
+        has_unknown: false,
         is_1904: false,
+        computes_all: false,
         count: 0,
+        charts: 0,
+        rule_areas: 0,
     };
     let mut paths: Vec<(u32, String)> = Vec::new();
     let mut names: Vec<(String, Option<usize>, String)> = Vec::new();
     let mut shown = 0;
+    // Which of ours each of the file's sheets is. Those that aren't kept count too where the file gives a number.
+    let mut places: Vec<Option<usize>> = Vec::new();
     let mut scan = Scan::new(&text);
     while let Some(part) = scan.next() {
         match part {
             Part::Open("workbookPr", a, _) => reader.is_1904 = flag(a, "date1904", false),
             Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
+            Part::Open("calcPr", a, _) => {
+                reader.computes_all = flag(a, "fullCalcOnLoad", false);
+                if flag(a, "iterate", false) || raw(a, "calcMode") == Some("manual") || !flag(a, "fullPrecision", true) {
+                    reader.lose("settings for computing");
+                }
+            }
+            // Some programs write it without anything that it protects.
+            Part::Open("workbookProtection", a, _) => {
+                if flag(a, "lockStructure", false) || flag(a, "lockWindows", false) {
+                    reader.lose("protection");
+                }
+            }
             Part::Open("sheet", a, _) => {
+                places.push(None);
                 let Some((kind, path)) = attribute(a, "r:id").or(attribute(a, "id")).and_then(|id| links.get(&id).cloned()) else {
                     continue;
                 };
                 if kind != "worksheet" {
-                    reader.lose("chart sheets");
+                    reader.lose(if kind == "chartsheet" { "chart sheets" } else { "sheets with macros or dialogs" });
                     continue;
                 }
-                if paths.len() >= 1000 {
+                if paths.len() >= MOST_SHEETS {
+                    reader.damage("the sheets after the first 1,000");
                     continue;
                 }
                 let name = attribute(a, "name").filter(|n| !n.is_empty() && reader.book.sheet_named(n).is_none());
@@ -141,6 +199,12 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                 let id = reader.book.add_sheet(&name);
                 let last = reader.book.sheets.len() - 1;
                 reader.book.sheet(last).is_hidden = raw(a, "state").is_some_and(|s| s != "visible");
+                if raw(a, "state") == Some("veryHidden") {
+                    reader.lose("locks on hidden sheets");
+                }
+                if let Some(place) = places.last_mut() {
+                    *place = Some(paths.len());
+                }
                 paths.push((id, path));
             }
             Part::Open("definedName", a, false) => {
@@ -156,39 +220,100 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     if let Some(theme) = file.linked(&links, "theme") {
         reader.theme(&file, &theme);
     }
-    if let Some(styles) = file.linked(&links, "styles").and_then(|p| file.tree(&p)) {
-        reader.read_styles(&styles);
+    if let Some(path) = file.linked(&links, "styles") {
+        match file.tree(&path) {
+            Some(styles) => reader.read_styles(&styles),
+            None => reader.damage("the looks of its cells"),
+        }
     }
-    if let Some(strings) = file.linked(&links, "sharedStrings").and_then(|p| file.archive.text(&p, MOST)) {
+    if let Some(path) = file.linked(&links, "sharedStrings") {
+        // Without them nearly every cell with text would be empty.
+        let strings = file.text(&path, MOST).ok_or("The text in this file is damaged or too large.")?;
         reader.read_strings(&strings);
     }
-    if links.values().any(|l| l.0 == "vbaProject") {
-        reader.lose("macros");
+    for (kind, what) in [("vbaProject", "macros"), ("externalLink", "links to other files"), ("connections", "connections to data")] {
+        if links.values().any(|l| l.0 == kind) {
+            reader.lose(what);
+        }
     }
+    reader.properties(&file);
     let mut found: Vec<Name> = Vec::new();
     for (name, sheet, text) in names {
         // Those of Excel itself are about printing and filters.
-        if name.starts_with("_xlnm.") || name.starts_with("_xleta.") {
+        if let Some(own) = name.strip_prefix("_xlnm.") {
+            if own.starts_with("Print_") {
+                reader.lose("print settings");
+            }
             continue;
         }
-        let sheet = sheet.and_then(|i| paths.get(i)).map_or(HERE, |p| p.0);
-        if let Ok(formula) = Formula::read(&text, At::default(), &reader.book) {
-            found.push(Name { name, sheet, formula: Rc::new(formula) });
+        if name.starts_with("_xleta.") || name.starts_with("_xlpm.") {
+            continue;
         }
+        let sheet = match sheet {
+            None => HERE,
+            // A name of a sheet that isn't kept goes with it.
+            Some(i) => match places.get(i).copied().flatten() {
+                Some(place) => paths[place].0,
+                None => continue,
+            },
+        };
+        let formula = match Formula::read(&text, At::default(), &reader.book) {
+            Ok(formula) => formula,
+            Err(_) if is_linked(&text) => {
+                reader.lose("names for tables and other files");
+                continue;
+            }
+            // Such as several areas at once.
+            Err(_) => Formula::unread_name(&text),
+        };
+        reader.has_unknown |= formula.is_unread() || formula.has_unknown();
+        found.push(Name { name, sheet, formula: Rc::new(formula) });
     }
     reader.book.names = Rc::new(found);
     for (id, path) in &paths {
-        let text = file.archive.text(path, MOST).ok_or("A sheet in this file is damaged or too large.")?;
+        let text = file.text(path, MOST).ok_or("A sheet in this file is damaged or too large.")?;
         reader.read_sheet(&file, *id, path, &text)?;
     }
     if reader.book.sheets.iter().all(|s| s.is_hidden) {
         reader.book.sheet(0).is_hidden = false;
     }
-    let mut sheet = shown.min(reader.book.sheets.len() - 1);
+    let mut sheet = places.get(shown).copied().flatten().unwrap_or(0);
     if reader.book.sheets[sheet].is_hidden {
         sheet = reader.book.sheets.iter().position(|s| !s.is_hidden).unwrap_or(0);
     }
-    Ok(Opened { book: reader.book, styles: reader.styles, sheet, selections: reader.selections, missing: reader.missing, lost: reader.lost })
+    if file.is_damaged.get() && reader.damaged.is_empty() {
+        reader.damage("some parts that are damaged");
+    }
+    for look in std::mem::take(&mut reader.looks) {
+        for flaw in look.flaws.into_iter().filter(|_| look.is_used) {
+            reader.lose(flaw);
+        }
+    }
+    Ok(Opened {
+        book: reader.book,
+        styles: reader.styles,
+        sheet,
+        selections: reader.selections,
+        missing: reader.missing,
+        lost: reader.lost,
+        damaged: reader.damaged,
+        has_unknown: reader.has_unknown,
+    })
+}
+
+/// Whether a formula has brackets outside its texts, as names of tables and of other files do. Without the table or the
+/// link, Excel calls a file with such a formula damaged.
+pub fn is_linked(formula: &str) -> bool {
+    formula.split('"').step_by(2).any(|part| part.contains('['))
+}
+
+/// One of the looks that cells of a file have.
+struct FileLook {
+    /// Ours that comes closest.
+    style: u32,
+    /// What ours hasn't got.
+    flaws: Vec<&'static str>,
+    is_used: bool,
 }
 
 struct Reader {
@@ -196,15 +321,71 @@ struct Reader {
     book: Book,
     styles: Styles,
     strings: Vec<Rc<String>>,
-    /// Which of our styles each of the file's is.
-    looks: Vec<u32>,
-    rule_looks: Vec<Look>,
+    looks: Vec<FileLook>,
+    /// Those of conditional formats, and whether all of each is known.
+    rule_looks: Vec<(Look, bool)>,
     /// The theme's colors, as numbers in files count them.
     colors: Vec<u32>,
+    indexed: Vec<u32>,
     missing: Vec<Place>,
     lost: Vec<&'static str>,
+    damaged: Vec<&'static str>,
+    has_unknown: bool,
     is_1904: bool,
+    /// Whether the program that wrote the file left it to others to compute it.
+    computes_all: bool,
     count: usize,
+    charts: usize,
+    rule_areas: usize,
+}
+
+/// What a sheet says about its rows, which are as good as always in order. Each list has the first of some that are alike
+/// and the one after the last.
+#[derive(Default)]
+struct FileRows {
+    shown: Vec<(u32, u32, ())>,
+    hidden: Vec<(u32, u32, ())>,
+    sizes: Vec<(u32, u32, f32)>,
+    styles: Vec<(u32, u32, u32)>,
+    /// Whether rows that aren't there are hidden.
+    hides_others: bool,
+}
+
+/// Adds a row to a list of those that are alike.
+fn add_row<T: PartialEq>(list: &mut Vec<(u32, u32, T)>, row: u32, what: T) {
+    match list.last_mut() {
+        Some(last) if last.1 == row && last.2 == what => last.1 += 1,
+        _ => list.push((row, row + 1, what)),
+    }
+}
+
+/// The same in order, without those that are there twice.
+fn in_order<T: Copy>(mut list: Vec<(u32, u32, T)>) -> Vec<(u32, u32, T)> {
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut end = 0;
+    list.retain(|run| {
+        let is_new = run.0 >= end;
+        end = end.max(run.1);
+        is_new
+    });
+    list
+}
+
+impl FileRows {
+    /// All that don't show, in order.
+    fn hidden(self) -> Vec<(u32, u32)> {
+        if !self.hides_others {
+            return in_order(self.hidden).into_iter().map(|run| (run.0, run.1)).collect();
+        }
+        let mut hidden = Vec::new();
+        let mut next = 0;
+        for (from, to, _) in in_order(self.shown) {
+            hidden.push((next, from));
+            next = to;
+        }
+        hidden.push((next, ROWS));
+        hidden
+    }
 }
 
 /// Those of Office since 2013: background, text, both again, and six accents, then links.
@@ -212,7 +393,7 @@ fn usual_colors() -> Vec<u32> {
     vec![0xffffff, 0x000000, 0xe7e6e6, 0x44546a, 0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47, 0x0563c1, 0x954f72]
 }
 
-/// The 64 colors of old files.
+/// The 64 colors of old files, which may bring others.
 const INDEXED: [u32; 64] = [
     0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff, 0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff,
     0xffff00, 0xff00ff, 0x00ffff, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xc0c0c0, 0x808080, 0x9999ff, 0x993366,
@@ -221,14 +402,17 @@ const INDEXED: [u32; 64] = [
     0xff9900, 0xff6600, 0x666699, 0x969696, 0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
 ];
 
-/// Makes a color lighter or darker by a part from -1 to 1.
+/// Makes a color lighter or darker by a part from -1 to 1. As in Excel, it keeps its hue and its saturation.
 fn tinted(color: u32, tint: f64) -> u32 {
-    let mix = |shift: u32| {
-        let part = (color >> shift & 255) as f64;
-        let new = if tint < 0.0 { part * (1.0 + tint) } else { part + (255.0 - part) * tint };
-        (new.round().max(0.0).min(255.0) as u32) << shift
-    };
-    mix(16) | mix(8) | mix(0)
+    let part = |shift: u32| (color >> shift & 255) as f64 / 255.0;
+    let (r, g, b) = (part(16), part(8), part(0));
+    let light = (r.max(g).max(b) + r.min(g).min(b)) / 2.0;
+    let new = (if tint < 0.0 { light * (1.0 + tint) } else { light * (1.0 - tint) + tint }).max(0.0).min(1.0);
+    // How far the parts may be from the middle, which is less for what is nearly black or white.
+    let room = |light: f64| 1.0 - (2.0 * light - 1.0).abs();
+    let scale = if room(light) > 0.0 { room(new) / room(light) } else { 0.0 };
+    let mix = |value: f64, shift: u32| (((new + (value - light) * scale) * 255.0).round().max(0.0).min(255.0) as u32) << shift;
+    mix(r, 16) | mix(g, 8) | mix(b, 0)
 }
 
 fn hex(text: &str) -> Option<u32> {
@@ -243,13 +427,29 @@ impl Reader {
         }
     }
 
+    fn damage(&mut self, what: &'static str) {
+        if !self.damaged.contains(&what) {
+            self.damaged.push(what);
+        }
+    }
+
+    /// What people write about a file. Who made it and when isn't worth a warning.
+    fn properties(&mut self, file: &File) {
+        let links = file.links("");
+        let core = file.linked(&links, "core-properties").and_then(|p| file.tree(&p));
+        let is_said = |name: &str| core.as_ref().and_then(|c| c.child(name)).is_some_and(|n| !n.text().trim().is_empty());
+        if ["title", "subject", "keywords", "description", "category"].iter().any(|name| is_said(name)) || links.values().any(|l| l.0 == "custom-properties") {
+            self.lose("properties of the file");
+        }
+    }
+
     fn color(&self, rgb: Option<&str>, theme: Option<&str>, indexed: Option<&str>, tint: Option<&str>) -> Option<u32> {
         let base = if let Some(rgb) = rgb {
             hex(rgb)?
         } else if let Some(theme) = theme {
             *self.colors.get(theme.parse::<usize>().ok()?)?
         } else {
-            *INDEXED.get(indexed?.parse::<usize>().ok()?)?
+            *self.indexed.get(indexed?.parse::<usize>().ok()?)?
         };
         let tint = tint.and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
         Some(if tint == 0.0 { base } else { tinted(base, tint) })
@@ -288,12 +488,27 @@ impl Reader {
                 formats.insert(id, code.to_string());
             }
         }
-        let mut fonts: Vec<Style> = Vec::new();
-        for node in tree.child("fonts").map_or(Vec::new(), |n| n.all("font")) {
+        for (i, node) in tree.find(&["colors", "indexedColors"]).map_or(Vec::new(), |n| n.all("rgbColor")).into_iter().enumerate() {
+            if let (Some(own), Some(color)) = (self.indexed.get_mut(i), node.get("rgb").and_then(hex)) {
+                *own = color;
+            }
+        }
+        let place = |node: &Node, name: &str| node.get(name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let listed = |list: &str, name: &str| tree.child(list).map_or(Vec::new(), |n| n.all(name));
+        let own_looks = listed("cellXfs", "xf");
+        let own_fonts = listed("fonts", "font");
+        let font_name = |node: &Node| node.child("name").and_then(|n| n.get("val")).map(|n| n.to_string());
+        // The first look is that of cells without one, so its font is the workbook's.
+        let usual_font = own_fonts.get(own_looks.first().map_or(0, |look| place(look, "fontId"))).and_then(|node| font_name(node));
+        if let Some(name) = usual_font {
+            self.styles.font = name;
+        }
+        let mut fonts: Vec<(Style, Vec<&'static str>)> = Vec::new();
+        for node in own_fonts {
             let is_on = |name: &str| node.child(name).is_some_and(|n| !matches!(n.get("val"), Some("0" | "false" | "none")));
             // The color of plain text is that of the window, and not black.
             let color = node.child("color").filter(|c| c.get("theme") != Some("1") || c.get("tint").is_some());
-            fonts.push(Style {
+            let style = Style {
                 bold: is_on("b"),
                 italic: is_on("i"),
                 underline: is_on("u"),
@@ -301,55 +516,108 @@ impl Reader {
                 size: node.child("sz").and_then(|n| n.get("val")).and_then(|v| v.parse::<f64>().ok()).map_or(crate::style::SIZE, from_points),
                 color: self.color_of(color).filter(|c| *c != 0),
                 ..Style::default()
-            });
+            };
+            let mut flaws = Vec::new();
+            if font_name(node).is_some_and(|name| name != self.styles.font) {
+                flaws.push("fonts");
+            }
+            if node.child("vertAlign").is_some_and(|n| n.get("val") != Some("baseline")) {
+                flaws.push("raised and lowered text");
+            }
+            if style.underline && node.child("u").is_some_and(|n| !matches!(n.get("val"), None | Some("single"))) {
+                flaws.push("double underlines");
+            }
+            fonts.push((style, flaws));
         }
-        let mut fills: Vec<Option<u32>> = Vec::new();
-        for node in tree.child("fills").map_or(Vec::new(), |n| n.all("fill")) {
+        let mut fills: Vec<(Option<u32>, bool)> = Vec::new();
+        for node in listed("fills", "fill") {
             let pattern = node.child("patternFill");
-            let is_filled = pattern.is_some_and(|p| !matches!(p.get("patternType"), None | Some("none")));
+            let kind = pattern.and_then(|p| p.get("patternType")).unwrap_or("none");
             let color = pattern.and_then(|p| self.color_of(p.child("fgColor")).or(self.color_of(p.child("bgColor"))));
             let gradient = node.find(&["gradientFill", "stop", "color"]);
-            fills.push(if is_filled { color } else { self.color_of(gradient) });
+            fills.push((if kind != "none" { color } else { self.color_of(gradient) }, gradient.is_some() || !matches!(kind, "none" | "solid")));
         }
-        let mut borders: Vec<[Edge; 4]> = Vec::new();
-        for node in tree.child("borders").map_or(Vec::new(), |n| n.all("border")) {
-            let edge = |names: [&str; 2]| {
+        let mut borders: Vec<([Edge; 4], Vec<&'static str>)> = Vec::new();
+        for node in listed("borders", "border") {
+            let mut flaws = Vec::new();
+            let mut edge = |names: [&str; 2]| {
                 let side = names.iter().find_map(|n| node.child(n));
-                let line = side.and_then(|s| s.get("style")).and_then(|s| LINES.iter().find(|l| l.0 == s)).map_or(Line::None, |l| l.1);
+                let kind = side.and_then(|s| s.get("style")).unwrap_or("none");
+                let line = LINES.iter().find(|l| l.0 == kind).map_or(Line::None, |l| l.1);
+                // The first with this line is the one that is written.
+                if line != Line::None && LINES.iter().find(|l| l.1 == line).is_some_and(|l| l.0 != kind) {
+                    flaws.push("some kinds of lines around cells");
+                }
                 Edge { line, color: if line == Line::None { None } else { self.color_of(side.and_then(|s| s.child("color"))).filter(|c| *c != 0) } }
             };
-            borders.push([edge(["left", "start"]), edge(["top", "top"]), edge(["right", "end"]), edge(["bottom", "bottom"])]);
+            let edges = [edge(["left", "start"]), edge(["top", "top"]), edge(["right", "end"]), edge(["bottom", "bottom"])];
+            if node.child("diagonal").is_some_and(|n| !matches!(n.get("style"), None | Some("none"))) {
+                flaws.push("diagonal lines");
+            }
+            borders.push((edges, flaws));
         }
-        let place = |node: &Node, name: &str| node.get(name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        // Named looks that somebody made, by their places.
+        let named: Vec<usize> = listed("cellStyles", "cellStyle").into_iter().filter(|n| n.get("builtinId").is_none()).map(|n| place(n, "xfId")).collect();
         let mut looks = Vec::new();
-        for node in tree.child("cellXfs").map_or(Vec::new(), |n| n.all("xf")) {
-            let mut style = fonts.get(place(node, "fontId")).copied().unwrap_or_default();
-            style.fill = fills.get(place(node, "fillId")).copied().flatten();
-            style.edges = borders.get(place(node, "borderId")).copied().unwrap_or_default();
-            if let Some(pattern) = formats.get(&(place(node, "numFmtId") as u32)) {
-                style.format = self.styles.format(pattern);
+        for node in own_looks {
+            let mut flaws = Vec::new();
+            let mut style = Style::default();
+            if let Some((own, own_flaws)) = fonts.get(place(node, "fontId")) {
+                style = *own;
+                flaws.extend(own_flaws);
+            }
+            if let Some((fill, is_patterned)) = fills.get(place(node, "fillId")) {
+                style.fill = *fill;
+                if *is_patterned {
+                    flaws.push("patterns and gradients");
+                }
+            }
+            if let Some((edges, own_flaws)) = borders.get(place(node, "borderId")) {
+                style.edges = *edges;
+                flaws.extend(own_flaws);
+            }
+            match formats.get(&(place(node, "numFmtId") as u32)) {
+                Some(pattern) => style.format = self.styles.format(pattern),
+                None => flaws.push("some number formats"),
             }
             if let Some(own) = node.child("alignment") {
-                style.across = match own.get("horizontal") {
+                let (across, down) = (own.get("horizontal"), own.get("vertical"));
+                style.across = match across {
                     Some("left" | "fill" | "justify" | "distributed") => Across::Left,
                     Some("center" | "centerContinuous") => Across::Center,
                     Some("right") => Across::Right,
                     _ => Across::Usual,
                 };
-                style.down = match own.get("vertical") {
+                style.down = match down {
                     Some("top") => Down::Top,
                     Some("center" | "justify" | "distributed") => Down::Middle,
                     _ => Down::Bottom,
                 };
                 style.wrap = matches!(own.get("wrapText"), Some("1" | "true"));
                 style.indent = place(own, "indent").min(100) as u8;
+                if matches!(across, Some("fill" | "justify" | "distributed" | "centerContinuous")) || matches!(down, Some("justify" | "distributed")) {
+                    flaws.push("some alignments");
+                }
+                if place(own, "textRotation") != 0 {
+                    flaws.push("turned text");
+                }
+                if matches!(own.get("shrinkToFit"), Some("1" | "true")) {
+                    flaws.push("text that shrinks to fit");
+                }
             }
-            looks.push(self.styles.add(style));
+            let lock = node.child("protection");
+            if lock.is_some_and(|n| matches!(n.get("locked"), Some("0" | "false")) || matches!(n.get("hidden"), Some("1" | "true"))) {
+                flaws.push("protection");
+            }
+            if named.contains(&place(node, "xfId")) {
+                flaws.push("names of cell styles");
+            }
+            looks.push(FileLook { style: self.styles.add(style), flaws, is_used: false });
         }
         if !looks.is_empty() {
             self.looks = looks;
         }
-        for node in tree.child("dxfs").map_or(Vec::new(), |n| n.all("dxf")) {
+        for node in listed("dxfs", "dxf") {
             let mut look = Look::default();
             if let Some(font) = node.child("font") {
                 let is_on = |name: &str| font.child(name).map(|n| !matches!(n.get("val"), Some("0" | "false" | "none")));
@@ -357,12 +625,26 @@ impl Reader {
             }
             let fill = node.find(&["fill", "patternFill"]);
             look.fill = fill.and_then(|f| self.color_of(f.child("bgColor")).or(self.color_of(f.child("fgColor"))));
-            self.rule_looks.push(look);
+            let has_lines = node.child("border").is_some_and(|b| b.nodes().iter().any(|side| !matches!(side.get("style"), None | Some("none"))));
+            let has_pattern = fill.is_some_and(|f| !matches!(f.get("patternType"), None | Some("none" | "solid"))) || node.find(&["fill", "gradientFill"]).is_some();
+            self.rule_looks.push((look, !has_lines && !has_pattern && node.child("numFmt").is_none()));
         }
     }
 
-    fn look(&self, attributes: &str, name: &str) -> u32 {
-        whole(attributes, name).and_then(|i| self.looks.get(i as usize)).copied().unwrap_or(0)
+    fn look(&mut self, attributes: &str, name: &str) -> u32 {
+        match whole(attributes, name).and_then(|i| self.looks.get_mut(i as usize)) {
+            Some(look) => {
+                look.is_used = true;
+                look.style
+            }
+            None => 0,
+        }
+    }
+
+    /// Whether a look shows a day, and not only a time or how long something took.
+    fn is_day(&self, style: u32) -> bool {
+        let format = self.styles.format_of(self.styles.get(style));
+        format.is_day() && !format.is_length()
     }
 
     fn read_strings(&mut self, text: &str) {
@@ -377,7 +659,11 @@ impl Reader {
                         self.strings.push(Rc::new(String::new()));
                     }
                 }
-                Part::Open("rPh", _, false) => is_sound = true,
+                Part::Open("rPr", _, false) => self.lose("looks of single words in cells"),
+                Part::Open("rPh", _, false) => {
+                    is_sound = true;
+                    self.lose("signs for how words sound");
+                }
                 Part::Close("rPh") => is_sound = false,
                 Part::Open("t", _, false) => {
                     let text = scan.text("t");
@@ -396,22 +682,45 @@ impl Reader {
     fn read_sheet(&mut self, file: &File, id: u32, path: &str, text: &str) -> Result<(), String> {
         let place = self.book.position(id).unwrap_or(0);
         let mut scan = Scan::new(text);
-        let mut hidden_rows: Vec<u32> = Vec::new();
+        let mut rows = FileRows::default();
         let mut filter: Option<Filter> = None;
+        let mut is_filtered = false;
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
         let mut drawing = None;
+        let mut has_old_drawing = false;
         let mut pane = "topLeft".to_string();
+        // What newer programs add is at the end, in a part of its own.
+        let mut is_extra = false;
+        let mut is_whole = false;
         while let Some(part) = scan.next() {
-            let Part::Open(name, a, is_empty) = part else {
-                continue;
+            let (name, a, is_empty) = match part {
+                Part::Open(name, a, is_empty) => (name, a, is_empty),
+                Part::Close("extLst") => {
+                    is_extra = false;
+                    continue;
+                }
+                Part::Close("worksheet") => {
+                    is_whole = true;
+                    break;
+                }
+                _ => continue,
             };
             match name {
+                "worksheet" => is_whole = is_empty,
                 "tabColor" => {
                     let color = self.color_in(a);
                     self.book.sheet(place).color = color;
                 }
-                "sheetView" => self.book.sheet(place).shows_grid = flag(a, "showGridLines", true),
+                "sheetView" => {
+                    self.book.sheet(place).shows_grid = flag(a, "showGridLines", true);
+                    if flag(a, "rightToLeft", false) {
+                        self.lose("the order from right to left");
+                    }
+                    if flag(a, "showFormulas", false) || !flag(a, "showZeros", true) || !flag(a, "showRowColHeaders", true) {
+                        self.lose("hidden zeros and headings");
+                    }
+                }
                 "selection" => {
                     // Each part of a frozen sheet has one, and that of the active part counts.
                     let cursor = raw(a, "activeCell").and_then(Area::read).map(|c| c.first());
@@ -428,6 +737,7 @@ impl Reader {
                     }
                 }
                 "sheetFormatPr" => {
+                    rows.hides_others = flag(a, "zeroHeight", false);
                     let sheet = self.book.sheet(place);
                     if let Some(height) = number(a, "defaultRowHeight").filter(|h| *h > 1.0) {
                         sheet.rows.set_usual(from_height(height));
@@ -437,33 +747,63 @@ impl Reader {
                     }
                 }
                 "col" => self.read_col(place, a),
-                "sheetData" if !is_empty => self.read_cells(place, id, &mut scan, &mut hidden_rows)?,
+                "sheetData" if !is_empty => self.read_cells(place, id, &mut scan, &mut rows)?,
                 "mergeCell" => {
-                    if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|m| !m.is_one() && merges.len() < 100_000) {
-                        merges.push(area);
+                    if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|m| !m.is_one()) {
+                        if merges.len() < MOST_MERGES {
+                            merges.push(area);
+                        } else {
+                            self.lose("some merged cells");
+                        }
                     }
                 }
                 "autoFilter" => {
                     if let Some(area) = raw(a, "ref").and_then(Area::read) {
                         let mut own = Filter::new(area);
-                        if !is_empty {
-                            read_filter(&mut scan, &mut own);
+                        if !is_empty && !read_filter(&mut scan, &mut own) {
+                            is_filtered = true;
+                            self.lose("filters by dates, colors and ranks");
                         }
+                        is_filtered |= !own.picks.is_empty();
                         filter = Some(own);
                     }
                 }
+                "conditionalFormatting" if is_extra => self.read_extra_rules(&mut scan, is_empty),
                 "conditionalFormatting" if !is_empty => {
                     let areas: Vec<Area> = raw(a, "sqref").unwrap_or("").split_whitespace().filter_map(Area::read).collect();
                     self.read_rules(&mut scan, areas, &mut rules);
                 }
+                "extLst" => is_extra = !is_empty,
                 "drawing" => drawing = attribute(a, "r:id").or(attribute(a, "id")),
-                "legacyDrawing" => self.lose("comments"),
+                "legacyDrawing" => has_old_drawing = true,
                 "hyperlink" => self.lose("links"),
                 "dataValidation" => self.lose("data validation"),
-                "tablePart" => self.lose("table styles"),
-                "picture" => self.lose("pictures"),
+                "tablePart" => self.lose("tables"),
+                "picture" | "legacyDrawingHF" => self.lose("pictures"),
+                "sheetProtection" if flag(a, "sheet", false) => self.lose("protection"),
+                "protectedRange" => self.lose("protection"),
+                "scenario" => self.lose("scenarios"),
+                "sparklineGroup" => self.lose("sparklines"),
+                "slicer" | "timelineRef" => self.lose("slicers"),
+                "control" => self.lose("buttons and other controls"),
+                "oleObject" => self.lose("embedded files"),
+                "brk" => self.lose("print settings"),
+                "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader" | "firstFooter" if !is_empty => {
+                    if !scan.text(name).trim().is_empty() {
+                        self.lose("print settings");
+                    }
+                }
+                "printOptions" | "pageSetUpPr" | "pageSetup" => {
+                    let is_set = ["headings", "gridLines", "horizontalCentered", "verticalCentered", "fitToPage", "blackAndWhite"].iter().any(|n| flag(a, n, false));
+                    if is_set || raw(a, "orientation") == Some("landscape") || whole(a, "scale").is_some_and(|s| s != 100) {
+                        self.lose("print settings");
+                    }
+                }
                 _ => {}
             }
+        }
+        if !is_whole {
+            self.damage("the end of a sheet");
         }
         // Merged cells that overlap make no sense. The first ones win.
         let mut kept: Vec<Area> = Vec::new();
@@ -475,33 +815,31 @@ impl Reader {
         }
         rules.sort_by(|a, b| a.0.cmp(&b.0));
         let links = file.links(path);
-        if links.values().any(|l| l.0 == "pivotTable") {
-            self.lose("pivot tables");
+        let has = |kind: &str| links.values().any(|l| l.0 == kind);
+        let has_comments = has("comments") || has("threadedComment");
+        for (is_there, what) in [
+            (has("pivotTable"), "pivot tables"), (has("queryTable"), "connections to data"), (has_comments, "comments"),
+            (has_old_drawing && !has_comments, "buttons and other controls"),
+        ] {
+            if is_there {
+                self.lose(what);
+            }
         }
         let charts = match drawing.and_then(|d| links.get(&d).cloned()) {
             Some((_, path)) => self.read_drawing(file, &path, id),
             None => Vec::new(),
         };
         let sheet = self.book.sheet(place);
+        sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
+        sheet.row_styles.set_all(in_order(std::mem::take(&mut rows.styles)));
         sheet.merges = Rc::new(kept);
         sheet.rules = Rc::new(rules.into_iter().map(|r| r.1).collect());
         sheet.charts = Rc::new(charts);
         // Files don't say why a row is hidden, but within a filter that is used it is because of that.
-        let mut i = 0;
-        while i < hidden_rows.len() {
-            let from = hidden_rows[i];
-            let mut to = from + 1;
-            i += 1;
-            while i < hidden_rows.len() && hidden_rows[i] == to {
-                to += 1;
-                i += 1;
-            }
-            let within = filter.as_ref().filter(|f| !f.picks.is_empty()).map(|f| f.area);
-            match within {
-                Some(area) if from > area.top && to <= area.bottom + 1 => sheet.rows.hide(from, to, FILTERED, true),
-                _ => sheet.rows.hide(from, to, HIDDEN, true),
-            }
-        }
+        let (first, end) = filter.as_ref().filter(|_| is_filtered).map_or((ROWS, ROWS), |f| (f.area.top + 1, f.area.bottom + 1));
+        let (filtered, others): (Vec<u32>, Vec<u32>) = rows.hidden().into_iter().flat_map(|run| run.0..run.1).partition(|row| *row >= first && *row < end);
+        sheet.rows.hide_only(0, ROWS, HIDDEN, &others);
+        sheet.rows.hide_only(0, ROWS, FILTERED, &filtered);
         sheet.filter = filter.map(Rc::new);
         Ok(())
     }
@@ -528,13 +866,17 @@ impl Reader {
         if style != 0 {
             sheet.col_styles.set(from, to, Some(style));
         }
+        if whole(a, "outlineLevel").is_some_and(|level| level > 0) {
+            self.lose("groups of rows and columns");
+        }
     }
 
-    fn read_cells(&mut self, place: usize, id: u32, scan: &mut Scan, hidden: &mut Vec<u32>) -> Result<(), String> {
+    fn read_cells(&mut self, place: usize, id: u32, scan: &mut Scan, rows: &mut FileRows) -> Result<(), String> {
         // Formulas that others share, with the cell that has them.
         let mut shared: HashMap<u32, Rc<Formula>> = HashMap::new();
         let mut filled: Vec<Area> = Vec::new();
         let mut row = 0u32;
+        let mut row_style = 0;
         let mut next_row = 0u32;
         let mut next_col = 0u32;
         while let Some(part) = scan.next() {
@@ -544,22 +886,25 @@ impl Reader {
                     row = whole(a, "r").map_or(next_row, |r| r.saturating_sub(1));
                     next_row = row.saturating_add(1);
                     next_col = 0;
+                    row_style = 0;
                     if row >= ROWS {
                         continue;
                     }
-                    if flag(a, "hidden", false) {
-                        hidden.push(row);
+                    add_row(if flag(a, "hidden", false) { &mut rows.hidden } else { &mut rows.shown }, row, ());
+                    if whole(a, "outlineLevel").is_some_and(|level| level > 0) {
+                        self.lose("groups of rows and columns");
                     }
-                    let style = if flag(a, "customFormat", false) { self.look(a, "s") } else { 0 };
-                    let height = number(a, "ht").filter(|_| flag(a, "customHeight", false)).map(from_height);
-                    if style != 0 || height.is_some() {
-                        let sheet = self.book.sheet(place);
-                        if style != 0 {
-                            sheet.row_styles.set(row, row + 1, Some(style));
-                        }
-                        if height.is_some() {
-                            sheet.rows.set_size(row, row + 1, height);
-                        }
+                    if flag(a, "customFormat", false) {
+                        row_style = self.look(a, "s");
+                    }
+                    if row_style != 0 {
+                        add_row(&mut rows.styles, row, row_style);
+                    }
+                    // Excel makes a row as high as its text needs, which has to be kept too, as Tally doesn't do that by itself.
+                    let usual = self.book.sheets[place].rows.usual;
+                    let height = number(a, "ht").map(from_height).filter(|h| flag(a, "customHeight", false) || *h != usual);
+                    if let Some(height) = height {
+                        add_row(&mut rows.sizes, row, height);
                     }
                 }
                 Part::Open("c", a, is_empty) => {
@@ -582,11 +927,15 @@ impl Reader {
                     if self.count > MOST_CELLS {
                         return Err("This file has more cells than Tally can open.".to_string());
                     }
-                    if cell.formula.is_some() && !has_value {
+                    if cell.formula.is_none() && raw(a, "vm").is_some() {
+                        self.lose("pictures and linked data in cells");
+                    }
+                    let is_old = cell.formula.as_ref().is_some_and(|f| !has_value || (self.computes_all && self.can_compute(f, id)));
+                    if is_old {
                         self.missing.push(Place::new(id, at));
                     }
                     let sheet = self.book.sheet(place);
-                    if cell.is_blank() && cell.style == sheet.usual_style(at) {
+                    if cell.is_blank() && cell.style == if row_style != 0 { row_style } else { sheet.usual_style(at) } {
                         continue;
                     }
                     sheet.put(at, cell);
@@ -598,12 +947,20 @@ impl Reader {
         Ok(())
     }
 
+    /// Whether a formula has nothing in it that can't be read or isn't there. Others keep the results that the file has.
+    fn can_compute(&self, formula: &Formula, sheet: u32) -> bool {
+        let is_there = |name: &Rc<String>| self.book.name(name, sheet).is_some_and(|n| !n.formula.is_unread());
+        !formula.is_unread() && !formula.has_unknown() && formula.names().iter().all(is_there)
+    }
+
     /// Cells that an array formula in another one fills.
     fn mark_filled(&mut self, place: usize, id: u32, filled: Vec<Area>) {
         let sheet = self.book.sheet(place);
         let mut spills: Vec<Area> = Vec::new();
         for area in filled {
-            let is_fine = area.count() <= 4_000_000 && spills.len() < 10_000 && !spills.iter().any(|s| s.meets(area));
+            // These cells take as much room as those that the file has.
+            let count = area.count() as usize;
+            let is_fine = count <= 4_000_000 && self.count + count <= MOST_CELLS && spills.len() < 10_000 && !spills.iter().any(|s| s.meets(area));
             let mut is_free = true;
             if is_fine {
                 sheet.each(area, |at, cell| is_free &= at == area.first() || cell.formula.is_none());
@@ -612,6 +969,7 @@ impl Reader {
                 self.missing.push(Place::new(id, area.first()));
                 continue;
             }
+            self.count += count;
             for at in crate::recompute::cells(area).skip(1) {
                 sheet.change(at, |cell| {
                     if cell.value.is_empty() {
@@ -638,7 +996,13 @@ impl Reader {
                     let text = scan.text("v");
                     has_value = true;
                     cell.value = match kind {
-                        "s" => text.trim().parse::<usize>().ok().and_then(|i| self.strings.get(i)).map_or(Value::Empty, |t| Value::Text(t.clone())),
+                        "s" => match text.trim().parse::<usize>().ok().and_then(|i| self.strings.get(i)) {
+                            Some(text) => Value::Text(text.clone()),
+                            None => {
+                                self.damage("some text");
+                                Value::Empty
+                            }
+                        },
                         "str" => Value::string(plain(&text)),
                         "b" => Value::Bool(text.trim() == "1" || text.trim() == "true"),
                         "e" => Value::Error(Error::named(text.trim()).unwrap_or(Error::Value)),
@@ -657,6 +1021,7 @@ impl Reader {
                     while let Some(part) = scan.next() {
                         match part {
                             Part::Open("t", _, false) => text.push_str(&scan.text("t")),
+                            Part::Open("rPr", _, false) => self.lose("looks of single words in cells"),
                             Part::Close("is") => break,
                             _ => {}
                         }
@@ -671,14 +1036,19 @@ impl Reader {
                     };
                     let index = whole(a, "si");
                     let is_shared = raw(a, "t") == Some("shared");
-                    if text.trim().is_empty() {
-                        // It is the same as in another cell, some way from there.
-                        if let Some(formula) = index.filter(|_| is_shared).and_then(|i| shared.get(&i)) {
-                            cell.formula = Some(Formula::copied_to(formula, at));
-                        }
+                    if raw(a, "t") == Some("dataTable") {
+                        self.lose("what-if tables");
                         continue;
                     }
-                    if raw(a, "t") == Some("dataTable") {
+                    if text.trim().is_empty() {
+                        // It is the same as in another cell, some way from there.
+                        match index.filter(|_| is_shared).and_then(|i| shared.get(&i)) {
+                            // Without reading it, nobody knows what it is some way from there.
+                            Some(formula) if formula.is_unread() => self.lose("some formulas"),
+                            Some(formula) => cell.formula = Some(Formula::copied_to(formula, at)),
+                            None if is_shared => self.damage("some formulas"),
+                            None => {}
+                        }
                         continue;
                     }
                     let formula = Rc::new(match Formula::read(text.trim(), at, &self.book) {
@@ -699,8 +1069,9 @@ impl Reader {
                 _ => {}
             }
         }
-        let is_date = self.is_1904 && self.styles.format_of(self.styles.get(cell.style)).is_date();
-        if let (Value::Number(n), true) = (&cell.value, is_date) {
+        // Days are counted from another one there, but not how long something took, and not what is written as a date.
+        let is_day = self.is_1904 && kind != "d" && self.is_day(cell.style);
+        if let (Value::Number(n), true) = (&cell.value, is_day) {
             cell.value = Value::Number(n + 1462.0);
         }
         // Results that say that something was in the way may be out of date.
@@ -710,13 +1081,32 @@ impl Reader {
             if !has_value {
                 cell.value = Value::Error(Error::Name);
             }
-            self.lose("some formulas (they keep their last results)");
+            self.has_unknown = true;
+            if cell.formula.as_ref().and_then(|f| f.raw.as_ref()).is_some_and(|text| is_linked(text)) {
+                self.lose("formulas that use tables or other files");
+            }
             return true;
         }
+        self.has_unknown |= cell.formula.as_ref().is_some_and(|f| f.has_unknown());
         has_value && !is_unsure
     }
 
     // ---- Conditional formats
+
+    /// Rules that older programs don't know. A bar is in the other list too, as much of it as they do know.
+    fn read_extra_rules(&mut self, scan: &mut Scan, is_empty: bool) {
+        while !is_empty {
+            match scan.next() {
+                None | Some(Part::Close("conditionalFormatting")) => return,
+                Some(Part::Open("cfRule", a, _)) => self.lose(match raw(a, "type") {
+                    Some("dataBar") => "details of bars in cells",
+                    Some("iconSet") => "icon sets",
+                    _ => "some conditional formats",
+                }),
+                _ => {}
+            }
+        }
+    }
 
     fn read_rules(&mut self, scan: &mut Scan, areas: Vec<Area>, rules: &mut Vec<(u32, Rule)>) {
         let host = areas.first().map_or(At::default(), |a| a.first());
@@ -724,6 +1114,8 @@ impl Reader {
             match part {
                 Part::Close("conditionalFormatting") => return,
                 Part::Open("cfRule", a, is_empty) => {
+                    // A formula can say where a color starts, which there is no place for.
+                    let mut is_known = true;
                     let mut stops: Vec<Stop> = Vec::new();
                     let mut colors: Vec<u32> = Vec::new();
                     let mut formulas: Vec<String> = Vec::new();
@@ -731,20 +1123,32 @@ impl Reader {
                         match scan.next() {
                             None | Some(Part::Close("cfRule")) => break,
                             Some(Part::Open("cfvo", b, _)) => stops.push(match (raw(b, "type"), number(b, "val")) {
+                                (Some("min" | "autoMin"), _) => Stop::Least,
                                 (Some("max" | "autoMax"), _) => Stop::Most,
                                 (Some("num"), Some(n)) => Stop::Number(n),
                                 (Some("percent"), Some(n)) => Stop::Percent(n),
                                 (Some("percentile"), Some(n)) => Stop::Percentile(n),
-                                _ => Stop::Least,
+                                _ => {
+                                    is_known = false;
+                                    Stop::Least
+                                }
                             }),
+                            Some(Part::Open("dataBar", b, _)) if !flag(b, "showValue", true) => self.lose("details of bars in cells"),
                             Some(Part::Open("color", b, _)) => colors.push(self.color_in(b).unwrap_or(0x5b9bd5)),
                             Some(Part::Open("formula", _, false)) => formulas.push(scan.text("formula")),
                             _ => {}
                         }
                     }
-                    let look = whole(a, "dxfId").and_then(|i| self.rule_looks.get(i as usize)).copied().unwrap_or_default();
+                    let (look, is_whole_look) = whole(a, "dxfId").and_then(|i| self.rule_looks.get(i as usize)).copied().unwrap_or((Look::default(), true));
+                    if !is_whole_look {
+                        self.lose("lines and number formats of conditional formats");
+                    }
                     let formula = |i: usize| formulas.get(i).and_then(|t| Formula::read(t, host, &self.book).ok()).map(Rc::new);
-                    let words = |kind: Words| Some(Test::Text(kind, attribute(a, "text")?));
+                    // The text can also be that of a cell, and then only the formula says so.
+                    let words = |kind: Words| match attribute(a, "text") {
+                        Some(text) => Some(Test::Text(kind, text)),
+                        None => formula(0).map(Test::Formula),
+                    };
                     let test = match raw(a, "type").unwrap_or("") {
                         "colorScale" if stops.len() >= 2 && stops.len() == colors.len() => Some(Test::Scale(stops.iter().copied().zip(colors).take(3).collect())),
                         "dataBar" if stops.len() >= 2 && !colors.is_empty() => Some(Test::Bar { color: colors[0], low: stops[0], high: stops[1] }),
@@ -771,11 +1175,16 @@ impl Reader {
                         "uniqueValues" => Some(Test::Repeated { unique: true }),
                         _ => formula(0).map(Test::Formula),
                     };
-                    if raw(a, "type") == Some("iconSet") {
-                        self.lose("icon sets");
+                    if raw(a, "type") == Some("aboveAverage") && (whole(a, "stdDev").is_some_and(|n| n > 0) || flag(a, "equalAverage", false)) {
+                        is_known = false;
                     }
-                    if let Some(test) = test.filter(|_| !areas.is_empty() && rules.len() < 10_000) {
-                        rules.push((whole(a, "priority").unwrap_or(u32::MAX), Rule { areas: areas.clone(), test, look, stops: flag(a, "stopIfTrue", false) }));
+                    let is_fine = is_known && !areas.is_empty() && rules.len() < MOST_RULES && self.rule_areas + areas.len() <= MOST_RULE_AREAS;
+                    match test.filter(|_| is_fine) {
+                        Some(test) => {
+                            self.rule_areas += areas.len();
+                            rules.push((whole(a, "priority").unwrap_or(u32::MAX), Rule { areas: areas.clone(), test, look, stops: flag(a, "stopIfTrue", false) }));
+                        }
+                        None => self.lose(if raw(a, "type") == Some("iconSet") { "icon sets" } else { "some conditional formats" }),
                     }
                 }
                 _ => {}
@@ -824,29 +1233,29 @@ impl Reader {
             };
             let link = anchor.find(&["graphicFrame", "graphic", "graphicData", "chart"]).and_then(|n| n.get("r:id").or(n.get("id"))).and_then(|id| links.get(id));
             let Some((_, path)) = link else {
-                if anchor.child("pic").is_some() {
-                    self.lose("pictures");
-                } else if anchor.child("sp").is_some() || anchor.child("grpSp").is_some() {
-                    self.lose("drawings");
+                if let Some(what) = drawn(anchor) {
+                    self.lose(what);
                 }
                 continue;
             };
-            if charts.len() >= 1000 {
-                continue;
-            }
-            let found = file.tree(path).and_then(|tree| self.read_chart(&tree, id));
+            let found = if self.charts < MOST_CHARTS { file.tree(path).and_then(|tree| self.read_chart(&tree, id)) } else { None };
             match found {
-                Some(chart) => charts.push(Chart { at, dx, dy, w: w.max(120.0).min(4000.0), h: h.max(80.0).min(4000.0), ..chart }),
+                Some(chart) => {
+                    self.charts += 1;
+                    charts.push(Chart { at, dx, dy, w: w.max(120.0).min(4000.0), h: h.max(80.0).min(4000.0), ..chart });
+                }
                 None => self.lose("some charts"),
             }
         }
         charts
     }
 
-    fn read_chart(&self, tree: &Node, id: u32) -> Option<Chart> {
+    fn read_chart(&mut self, tree: &Node, id: u32) -> Option<Chart> {
         let chart = tree.child("chart")?;
         let plot = chart.child("plotArea")?;
         let mut found: Option<Chart> = None;
+        // Whether there is more to it than Tally keeps.
+        let mut has_more = has_details(plot);
         for group in plot.nodes() {
             let value = |name: &str| group.child(name).and_then(|n| n.get("val")).unwrap_or("");
             let shape = match group.name.as_str() {
@@ -855,9 +1264,14 @@ impl Reader {
                 "areaChart" | "area3DChart" => Shape::Area,
                 "pieChart" | "pie3DChart" | "doughnutChart" | "ofPieChart" => Shape::Pie,
                 "scatterChart" | "bubbleChart" => Shape::Scatter,
-                _ => continue,
+                other => {
+                    has_more |= other.ends_with("Chart");
+                    continue;
+                }
             };
             let is_stacked = value("grouping").contains("tacked");
+            has_more |= found.is_some() || value("grouping") == "percentStacked" || (is_stacked && shape == Shape::Line);
+            has_more |= !matches!(group.name.as_str(), "barChart" | "lineChart" | "areaChart" | "pieChart" | "scatterChart");
             let own = found.get_or_insert(Chart {
                 shape,
                 title: String::new(),
@@ -878,26 +1292,89 @@ impl Reader {
                     self.cells(&inner.text(), id)
                 };
                 let Some(values) = source(["val", "yVal"]) else {
+                    has_more = true;
                     continue;
                 };
-                own.series.push(Series { name: source(["tx", "tx"]), values });
-                own.labels = own.labels.or(source(["cat", "xVal"]));
+                let name = source(["tx", "tx"]);
+                let labels = source(["cat", "xVal"]);
+                // Names and labels can be there as text, without cells that have them.
+                has_more |= (name.is_none() && series.child("tx").is_some()) || (labels.is_none() && (series.child("cat").is_some() || series.child("xVal").is_some()));
+                has_more |= own.labels.is_some() && labels.is_some() && own.labels != labels;
+                own.series.push(Series { name, values });
+                own.labels = own.labels.or(labels);
             }
         }
         let mut found = found.filter(|c| !c.series.is_empty())?;
         if let Some(title) = chart.child("title") {
-            let mut text = String::new();
-            let mut open = vec![title];
-            while let Some(node) = open.pop() {
-                if node.name == "t" {
-                    text.insert_str(0, &node.text());
+            found.title = match title.find(&["tx", "rich"]) {
+                Some(rich) => rich.all("p").iter().map(|p| words_of(p)).filter(|line| !line.is_empty()).collect::<Vec<String>>().join(" "),
+                None => {
+                    // It is that of a cell, or the name of the only series.
+                    has_more = true;
+                    title.find(&["tx", "strRef", "strCache", "pt", "v"]).map_or(String::new(), |v| v.text())
                 }
-                open.extend(node.nodes());
-            }
-            found.title = text;
+            };
+        }
+        if has_more {
+            self.lose("details of charts");
         }
         Some(found)
     }
+}
+
+/// The text of a paragraph.
+fn words_of(paragraph: &Node) -> String {
+    let runs = paragraph.nodes().into_iter().filter(|n| matches!(n.name.as_str(), "r" | "fld" | "br"));
+    runs.map(|run| if run.name == "br" { " ".to_string() } else { run.child("t").map_or(String::new(), |t| t.text()) }).collect()
+}
+
+/// Whether a chart has something that people add to it: other colors, trend lines, numbers at its points, names of axes, or
+/// axes with their own ends.
+fn has_details(plot: &Node) -> bool {
+    let mut open = vec![plot];
+    let mut axes = 0;
+    while let Some(node) = open.pop() {
+        let is_on = |name: &str| node.child(name).is_some_and(|n| !matches!(n.get("val"), Some("0" | "false")));
+        match node.name.as_str() {
+            "trendline" | "errBars" | "upDownBars" | "hiLowLines" | "dropLines" | "dTable" => return true,
+            "dLbls" if ["showVal", "showCatName", "showSerName", "showPercent"].iter().any(|n| is_on(n)) => return true,
+            "scaling" if ["min", "max", "logBase"].iter().any(|n| node.child(n).is_some()) => return true,
+            "catAx" | "valAx" | "dateAx" | "serAx" => {
+                axes += 1;
+                if node.child("title").is_some() || axes > 2 {
+                    return true;
+                }
+            }
+            "ser" | "dPt" if node.child("spPr").is_some_and(|look| has_own_color(look)) => return true,
+            _ => {}
+        }
+        open.extend(node.nodes());
+    }
+    false
+}
+
+fn has_own_color(look: &Node) -> bool {
+    look.find(&["solidFill", "srgbClr"]).or(look.find(&["ln", "solidFill", "srgbClr"])).is_some() || look.child("gradFill").is_some() || look.child("pattFill").is_some()
+}
+
+/// What something on a sheet is that isn't a chart Tally knows.
+fn drawn(anchor: &Node) -> Option<&'static str> {
+    let mut open = vec![anchor];
+    let mut found = None;
+    while let Some(node) = open.pop() {
+        match node.name.as_str() {
+            "pic" => return Some("pictures"),
+            "graphicData" => {
+                let kind = node.get("uri").unwrap_or("");
+                return Some(if kind.ends_with("slicer") || kind.ends_with("timeslicer") { "slicers" } else if kind.contains("chart") { "some charts" } else { "drawings" });
+            }
+            "sp" | "grpSp" | "cxnSp" | "contentPart" | "graphicFrame" => found = Some("drawings"),
+            _ => {}
+        }
+        // What is there for older programs comes after what it stands for.
+        open.extend(node.nodes().into_iter().filter(|n| n.name != "Fallback"));
+    }
+    found
 }
 
 /// Characters that XML can't hold are written as `_x000D_`.
@@ -926,17 +1403,22 @@ fn plain(text: &str) -> String {
     out.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn read_filter(scan: &mut Scan, filter: &mut Filter) {
+/// Reads what shows. It says whether that is all: rows can also be picked by dates, colors and ranks.
+fn read_filter(scan: &mut Scan, filter: &mut Filter) -> bool {
+    let mut is_all = true;
+    let mut is_known = true;
     let mut col = 0;
     let mut pick: Option<Pick> = None;
     while let Some(part) = scan.next() {
         match part {
-            Part::Close("autoFilter") => return,
+            Part::Close("autoFilter") => return is_all,
             Part::Open("filterColumn", a, _) => {
                 col = whole(a, "colId").unwrap_or(0);
                 pick = None;
+                is_known = true;
             }
             Part::Open("filters", a, _) => pick = Some(Pick::Values { keep: Vec::new(), blanks: flag(a, "blank", false) }),
+            Part::Open("dateGroupItem" | "top10" | "dynamicFilter" | "colorFilter" | "iconFilter", _, _) => is_known = false,
             Part::Open("filter", a, _) => {
                 if let (Some(Pick::Values { keep, .. }), Some(value)) = (&mut pick, raw(a, "val").map(unescape)) {
                     keep.push(value);
@@ -957,11 +1439,14 @@ fn read_filter(scan: &mut Scan, filter: &mut Filter) {
                 }
             }
             Part::Close("filterColumn") => {
-                if pick.is_some() && col < filter.area.cols() {
+                // A part of a condition would hide other rows than all of it.
+                is_all &= is_known;
+                if is_known && pick.is_some() && col < filter.area.cols() {
                     filter.set(col, pick.take());
                 }
             }
             _ => {}
         }
     }
+    is_all
 }

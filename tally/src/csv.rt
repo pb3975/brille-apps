@@ -1,5 +1,48 @@
 //! Text with a cell for each part: `.csv` files, and what other apps put on the clipboard.
 
+/// How a file writes its characters.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Letters {
+    Utf8,
+    /// With the mark in front by which Excel knows it.
+    Utf8Marked,
+    Utf16Little,
+    Utf16Big,
+    Windows,
+}
+
+/// How a text file is written, so that it can be saved in the same way.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Form {
+    pub between: char,
+    pub letters: Letters,
+    /// The end of a line, and whether the last one has it too.
+    pub ending: &'static str,
+    pub has_last_ending: bool,
+    /// Whether an empty row still has the signs between its cells.
+    pub fills_empty: bool,
+}
+
+impl Form {
+    /// That of a new file.
+    pub fn new(between: char) -> Form {
+        Form { between, letters: Letters::Utf8, ending: "\n", has_last_ending: true, fills_empty: false }
+    }
+
+    pub fn of(text: &str, between: char, letters: Letters) -> Form {
+        let feeds = text.matches('\n').count();
+        let ending = if feeds == 0 && text.contains('\r') {
+            "\r"
+        } else if text.matches("\r\n").count() * 2 > feeds {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let fills_empty = text.lines().any(|line| !line.is_empty() && line.chars().all(|c| c == between));
+        Form { between, letters, ending, has_last_ending: text.is_empty() || text.ends_with(['\n', '\r']), fills_empty }
+    }
+}
+
 /// Reads rows of cells. A cell in quotes may hold the sign between cells, new lines, and quotes that are doubled.
 pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
@@ -46,55 +89,106 @@ pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
     rows
 }
 
-/// The sign between the cells of a file: the one that most lines have equally often.
-pub fn sign(text: &str) -> char {
-    let mut best = (',', 0);
-    for sign in [',', ';', '\t', '|'] {
-        let mut counts = Vec::new();
+/// The sign between the cells of a file: the one that most lines have equally often. `None` if there is none.
+pub fn sign(text: &str) -> Option<char> {
+    let mut best = (None, 0);
+    // Commas are the last, as many countries write 1,5 between semicolons.
+    for sign in ['\t', ';', '|', ','] {
+        let mut counts: Vec<usize> = Vec::new();
         let mut is_quoted = false;
         let mut count = 0;
+        let mut last = '\n';
         for c in text.chars().take(20_000) {
             if c == '"' {
                 is_quoted = !is_quoted;
-            } else if c == '\n' && !is_quoted {
+            } else if (c == '\n' && last != '\r' || c == '\r') && !is_quoted {
                 counts.push(count);
                 count = 0;
             } else if c == sign && !is_quoted {
                 count += 1;
             }
+            last = c;
         }
         if counts.is_empty() {
             counts.push(count);
         }
-        let usual = counts[0];
-        let same = counts.iter().filter(|c| **c == usual).count();
-        let score = if usual == 0 { 0 } else { same * 10 / counts.len() * 100 + usual.min(99) };
+        // There may be a title above the table, so the first line doesn't decide.
+        let mut sorted = counts.clone();
+        sorted.retain(|c| *c > 0);
+        sorted.sort();
+        let most = sorted.chunk_by(|a, b| a == b).map(|same| same.len()).max().unwrap_or(0);
+        let score = most * 10 / counts.len() + (most > 0) as usize;
         if score > best.1 {
-            best = (sign, score);
+            best = (Some(sign), score);
         }
     }
     best.0
 }
 
-/// A cell as a file needs it. Quotes are also around what could pass for the sign between the cells.
-pub fn quoted(text: &str, between: char) -> String {
-    if text.contains([between, '"', '\n', '\r', ',', ';', '\t', '|']) || text.starts_with(' ') || text.ends_with(' ') {
+/// A cell as a file needs it. With `more`, quotes are also around what could pass for the sign between the cells.
+pub fn quoted(text: &str, between: char, more: bool) -> String {
+    let is_risky = text.contains([between, '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ');
+    if is_risky || (more && text.contains([',', ';', '\t', '|'])) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_string()
     }
 }
 
-/// Bytes as text: UTF-8 or UTF-16 if they say so, and otherwise as Windows writes it.
-pub fn decode(bytes: &[u8]) -> String {
+/// Bytes as text: UTF-8 or UTF-16 if they say so, and otherwise as Windows writes it. It also says whether some of them
+/// make no sense.
+pub fn decode(bytes: &[u8]) -> (String, Letters, bool) {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let is_little = bytes[0] == 0xff;
         let units: Vec<u16> = bytes[2..].chunks(2).filter(|p| p.len() == 2).map(|p| if is_little { p[0] as u16 | (p[1] as u16) << 8 } else { p[1] as u16 | (p[0] as u16) << 8 }).collect();
-        return String::from_utf16_lossy(&units);
+        let text = String::from_utf16_lossy(&units);
+        let is_damaged = bytes.len() % 2 != 0 || String::from_utf16(&units).is_err();
+        return (text, if is_little { Letters::Utf16Little } else { Letters::Utf16Big }, is_damaged);
     }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => bytes.iter().map(|b| crate::functions::windows(*b)).collect(),
+    let (plain, letters) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+        Some(plain) => (plain, Letters::Utf8Marked),
+        None => (bytes, Letters::Utf8),
+    };
+    // Letters that aren't ASCII, and bytes that can't be any. One bad byte doesn't make a file one of Windows.
+    let (mut good, mut bad) = (0, 0);
+    let mut rest = plain;
+    loop {
+        let (sound, after) = match std::str::from_utf8(rest) {
+            Ok(_) => (rest, None),
+            Err(e) => (&rest[..e.valid_up_to()], Some(e.valid_up_to() + e.error_len().unwrap_or(rest.len() - e.valid_up_to()))),
+        };
+        good += sound.iter().filter(|b| **b >= 0xc0).count();
+        let Some(after) = after else {
+            break;
+        };
+        bad += 1;
+        rest = &rest[after..];
+    }
+    if bad > good && letters == Letters::Utf8 {
+        return (bytes.iter().map(|b| crate::functions::windows(*b)).collect(), Letters::Windows, false);
+    }
+    (String::from_utf8_lossy(plain).into_owned(), letters, bad > 0)
+}
+
+/// Text as the bytes of a file.
+pub fn encode(text: &str, letters: Letters) -> Vec<u8> {
+    match letters {
+        Letters::Utf8 => text.as_bytes().to_vec(),
+        Letters::Utf8Marked => [b"\xef\xbb\xbf", text.as_bytes()].concat(),
+        Letters::Utf16Little => [0xfeff].into_iter().chain(text.encode_utf16()).flat_map(|unit| unit.to_le_bytes()).collect(),
+        Letters::Utf16Big => [0xfeff].into_iter().chain(text.encode_utf16()).flat_map(|unit| unit.to_be_bytes()).collect(),
+        Letters::Windows => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for c in text.chars() {
+                let own = if c.is_ascii() { Some(c as u8) } else { (128..=255).find(|b| crate::functions::windows(*b) == c) };
+                // A letter that Windows' own list doesn't have needs all of Unicode, and a mark that says so.
+                let Some(own) = own else {
+                    return encode(text, Letters::Utf8Marked);
+                };
+                bytes.push(own);
+            }
+            bytes
+        }
     }
 }
 
@@ -110,18 +204,53 @@ mod tests {
         assert_eq!(read("a\n", ','), vec![vec!["a"]]);
         assert_eq!(read("5\" pipe\tb", '\t'), vec![vec!["5\" pipe", "b"]]);
         assert_eq!(read("\"open", ','), vec![vec!["open"]]);
-        assert_eq!(quoted("a,b", ','), "\"a,b\"");
-        assert_eq!(quoted("say \"hi\"", ','), "\"say \"\"hi\"\"\"");
+        assert_eq!(quoted("a,b", ',', false), "\"a,b\"");
+        assert_eq!((quoted("1,5", ';', false), quoted("1,5", ';', true)), ("1,5".to_string(), "\"1,5\"".to_string()));
+        assert_eq!(quoted("say \"hi\"", ',', false), "\"say \"\"hi\"\"\"");
     }
 
     #[test]
-    fn signs_and_bytes() {
-        assert_eq!(sign("a;b;c\n1,5;2;3\n"), ';');
-        assert_eq!(sign("a,b\n\"x;y;z\",2\n"), ',');
-        assert_eq!(sign("a\tb\n1\t2\n"), '\t');
-        assert_eq!(sign("plain"), ',');
-        assert_eq!(decode(&[0xff, 0xfe, b'h', 0, b'i', 0]), "hi");
-        assert_eq!(decode(b"caf\xe9 \x80"), "café €");
-        assert_eq!(decode("žluť".as_bytes()), "žluť");
+    fn the_sign_between_cells_is_found() {
+        assert_eq!(sign("a;b;c\n1,5;2;3\n"), Some(';'));
+        assert_eq!(sign("a,b\n\"x;y;z\",2\n"), Some(','));
+        assert_eq!(sign("a\tb\n1\t2\n"), Some('\t'));
+        assert_eq!((sign("plain"), sign("")), (None, None));
+        // Under a title, with decimal commas, and with old ends of lines.
+        assert_eq!(sign("Report 2026\na;b\n1,5;2\n2,5;3\n"), Some(';'));
+        assert_eq!(sign("Report, all of 2026\n\na\tb\n1,5\t2\n2,5\t3\n"), Some('\t'));
+        assert_eq!(sign("1,5;2,5\r\n2,5;3,5\r\n"), Some(';'));
+        assert_eq!(sign("a,b\r1,2;\r3,4"), Some(','));
+        // Fewer cells in some lines.
+        assert_eq!(sign("a,b,c\n1,2,3\n1,2\n4,5,6; and more\n"), Some(','));
+    }
+
+    #[test]
+    fn bytes_come_back_as_they_were() {
+        let mut texts: Vec<Vec<u8>> = vec![b"".to_vec(), b"plain".to_vec(), "žluť".as_bytes().to_vec(), b"\xef\xbb\xbf\xc3\xa9".to_vec(), b"caf\xe9 \x80".to_vec()];
+        texts.push(vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0, 0xde]);
+        texts.push(vec![0xfe, 0xff, 0, b'h', 0, 0xe9]);
+        for bytes in texts {
+            let (text, letters, is_damaged) = decode(&bytes);
+            assert_eq!((encode(&text, letters), is_damaged), (bytes, false), "{text}");
+        }
+        assert_eq!(decode(b"caf\xe9 \x80").0, "café €");
+        assert_eq!(decode(&[0xff, 0xfe, b'h', 0, b'i', 0]).0, "hi");
+        // What Windows' letters don't have is written with a mark.
+        assert_eq!(encode("é Ł", Letters::Windows), "\u{feff}é Ł".as_bytes());
+        // One bad byte is damage, and doesn't change what all the others mean.
+        let (text, letters, is_damaged) = decode(b"Z\xc3\xbcrich, bad\xff");
+        assert_eq!((text.as_str(), letters, is_damaged), ("Zürich, bad\u{fffd}", Letters::Utf8, true));
+        assert!(decode(&[0xff, 0xfe, 0, 0xd8, 0]).2);
+    }
+
+    #[test]
+    fn a_file_has_a_form() {
+        let form = |text: &str| {
+            let form = Form::of(text, ',', Letters::Utf8);
+            (form.ending, form.has_last_ending)
+        };
+        assert_eq!((form("a\r\nb\r\n"), form("a\nb"), form("a\rb\r")), (("\r\n", true), ("\n", false), ("\r", true)));
+        assert_eq!((form("a\nb\n\"c\r\nd\"\n"), form("")), (("\n", true), ("\n", true)));
+        assert!(Form::of("a,b\n,\n", ',', Letters::Utf8).fills_empty && !Form::of("a,b\n\n", ',', Letters::Utf8).fills_empty);
     }
 }

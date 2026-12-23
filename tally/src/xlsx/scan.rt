@@ -8,6 +8,8 @@ pub enum Part<'a> {
     Open(&'a str, &'a str, bool),
     Close(&'a str),
     Text(&'a str),
+    /// Text from a CDATA section, where nothing is escaped.
+    Plain(&'a str),
 }
 
 pub struct Scan<'a> {
@@ -41,10 +43,13 @@ impl<'a> Scan<'a> {
                 self.at += end + 3;
                 return Some(Part::Close(local(after[..end].trim_end())));
             }
+            if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                let end = after.find("]]>")?;
+                self.at += end + 12;
+                return Some(Part::Plain(&after[..end]));
+            }
             let skipped = if rest.starts_with("<!--") {
                 Some("-->")
-            } else if rest.starts_with("<![CDATA[") {
-                Some("]]>")
             } else if rest.starts_with("<?") || rest.starts_with("<!") {
                 Some(">")
             } else {
@@ -86,6 +91,7 @@ impl<'a> Scan<'a> {
         while let Some(part) = self.next() {
             match part {
                 Part::Text(text) => out.push_str(&unescape(text)),
+                Part::Plain(text) => out.push_str(text),
                 Part::Open(other, _, false) if other == name => depth += 1,
                 Part::Close(other) if other == name => {
                     if depth == 0 {
@@ -100,7 +106,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// An attribute as it is written. A prefix in the file doesn't matter if the name has none.
+/// An attribute as it is written.
 pub fn raw<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = attributes;
     loop {
@@ -109,7 +115,7 @@ pub fn raw<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
         let after = rest[equals + 1..].trim_start();
         let quote = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
         let end = after[1..].find(quote)? + 1;
-        if own == name || (!name.contains(':') && !own.contains(':') && own == name) {
+        if own == name {
             return Some(&after[1..end]);
         }
         rest = &after[end + 1..];
@@ -136,6 +142,13 @@ pub fn flag(attributes: &str, name: &str, usual: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_in_cdata_is_text() {
+        assert_eq!(Scan::new("one<![CDATA[ & <b>&amp; ]]>&amp;</t>").text("t"), "one & <b>&amp; &");
+        assert_eq!(Scan::new("<![CDATA[one]]><![CDATA[two]]>").next(), Some(Part::Plain("one")));
+        assert_eq!(Scan::new("<![CDATA[one]]").next(), None);
+    }
 
     #[test]
     fn parts_of_a_file() {

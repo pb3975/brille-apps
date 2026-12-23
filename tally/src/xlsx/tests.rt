@@ -140,12 +140,12 @@ fn assert_same(a: &Doc, b: &Opened) {
 #[test]
 fn what_is_saved_comes_back() {
     let doc = full();
-    let bytes = write(&doc);
+    let bytes = write(&doc, false).unwrap();
     let opened = read(&bytes).unwrap();
     assert_same(&doc, &opened);
     assert_eq!((opened.sheet, opened.lost.len(), opened.missing.len()), (1, 0, 0));
     // And once more, since what was read may be written in another way.
-    let again = write(&opened.doc());
+    let again = write(&opened.doc(), false).unwrap();
     assert_same(&doc, &read(&again).unwrap());
     assert!(again == bytes);
     // With what was selected.
@@ -153,7 +153,7 @@ fn what_is_saved_comes_back() {
     doc.show_sheet(0);
     doc.freeze(2, 0);
     doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9")], cursor: At::new(8, 2), tip: At::new(2, 3) };
-    let back = read(&write(&doc)).unwrap().doc();
+    let back = read(&write(&doc, false).unwrap()).unwrap().doc();
     assert_eq!((back.sheet, back.selection.clone()), (0, doc.selection.clone()));
 }
 
@@ -161,7 +161,7 @@ fn what_is_saved_comes_back() {
 #[test]
 fn damaged_files() {
     let doc = full();
-    let bytes = write(&doc);
+    let bytes = write(&doc, false).unwrap();
     let mut seed: u32 = 77;
     let mut next = |below: usize| {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -214,12 +214,36 @@ fn damaged_files() {
     }
 }
 
-fn with_sheet(sheet: &str) -> Opened {
+/// A file with these parts, where `xl/s.xml` is its only sheet.
+fn with_parts(parts: &[(&str, &str)]) -> Result<Opened, String> {
     let mut zip = office::zip::Builder::new();
-    zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>");
-    zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='/xl/s.xml'/></Relationships>");
-    zip.add("xl/s.xml", format!("<worksheet>{sheet}</worksheet>").as_bytes());
-    read(&zip.finish()).unwrap()
+    let usual = [
+        ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<Relationships><Relationship Id='a' Type='x/worksheet' Target='/xl/s.xml'/><Relationship Id='b' Type='x/styles' Target='styles.xml'/>\
+            <Relationship Id='c' Type='x/sharedStrings' Target='strings.xml'/></Relationships>",
+        ),
+        ("xl/s.xml", "<worksheet/>"), ("xl/styles.xml", "<styleSheet/>"), ("xl/strings.xml", "<sst/>"),
+    ];
+    for (name, text) in usual.iter().filter(|u| !parts.iter().any(|p| p.0.eq_ignore_ascii_case(u.0))).chain(parts) {
+        zip.add(name, text.as_bytes());
+    }
+    read(&zip.finish())
+}
+
+fn with_sheet(sheet: &str) -> Opened {
+    with_parts(&[("xl/s.xml", &format!("<worksheet>{sheet}</worksheet>"))]).unwrap()
+}
+
+/// One part of a workbook that was saved.
+fn part(doc: &Doc, name: &str) -> String {
+    office::zip::Archive::read(write(doc, false).unwrap()).unwrap().text(name, 1 << 28).unwrap()
+}
+
+/// What a file without anything special has lost, and what is damaged in it.
+fn flaws(opened: &Opened) -> (Vec<&'static str>, Vec<&'static str>) {
+    (opened.lost.clone(), opened.damaged.clone())
 }
 
 #[test]
@@ -243,4 +267,254 @@ fn odd_sheets() {
     doc.finish();
     let value = |name: &str| doc.now().value(read_at(name).unwrap()).clone();
     assert_eq!((value("A4"), value("A5"), value("A6")), (Value::Number(2.0), Value::Number(8.0), Value::Number(1.0)));
+}
+
+#[test]
+fn damage_is_said() {
+    let sheet = "<worksheet><sheetData><row r='1'><c t='s'><v>0</v></c></row></sheetData></worksheet>";
+    let strings = "<sst><si><t>x<![CDATA[&y]]></t></si></sst>";
+    let opened = with_parts(&[("xl/s.xml", sheet), ("xl/strings.xml", strings)]).unwrap();
+    assert_eq!((opened.book.sheets[0].value(At::default()), flaws(&opened)), (&Value::text("x&y"), (vec![], vec![])));
+    // Names of parts differ in their capitals now and then.
+    let opened = with_parts(&[("xl/s.xml", sheet), ("xl/Strings.xml", strings)]).unwrap();
+    assert_eq!(opened.book.sheets[0].value(At::default()), &Value::text("x&y"));
+    let opened = with_parts(&[("xl/s.xml", sheet)]).unwrap();
+    assert_eq!(opened.damaged, vec!["some text"]);
+    let opened = with_parts(&[("xl/s.xml", "<worksheet><sheetData><row r='1'><c><v>1</v></c></row><row r='2'><c><v>")]).unwrap();
+    assert_eq!((opened.book.sheets[0].value(At::default()), opened.damaged), (&Value::Number(1.0), vec!["the end of a sheet"]));
+    assert_eq!(with_parts(&[("xl/styles.xml", "<styleSheet><fonts>")]).unwrap().damaged, vec!["the looks of its cells"]);
+    // Text that can't be read at all is no reason to show a sheet full of holes.
+    let mut zip = office::zip::Builder::new();
+    zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>");
+    zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='c' Type='x/sharedStrings' Target='no.xml'/></Relationships>");
+    zip.add("xl/s.xml", sheet.as_bytes());
+    assert!(read(&zip.finish()).is_err());
+}
+
+#[test]
+fn what_is_lost_is_said() {
+    for (sheet, lost) in [
+        ("<sheetProtection sheet='1'/>", "protection"), ("<pageSetup orientation='landscape'/>", "print settings"), ("<rowBreaks><brk id='3'/></rowBreaks>", "print settings"),
+        ("<headerFooter><oddHeader>&amp;A</oddHeader></headerFooter>", "print settings"), ("<sheetViews><sheetView rightToLeft='1'/></sheetViews>", "the order from right to left"),
+        ("<sheetData><row r='1' outlineLevel='1'/></sheetData>", "groups of rows and columns"), ("<cols><col min='1' max='2' outlineLevel='2'/></cols>", "groups of rows and columns"),
+        ("<sheetData><row><c t='inlineStr'><is><r><rPr><b/></rPr><t>a</t></r></is></c></row></sheetData>", "looks of single words in cells"),
+        ("<sheetData><row><c t='e' vm='1'><v>#VALUE!</v></c></row></sheetData>", "pictures and linked data in cells"),
+        ("<sheetData><row><c><f t='dataTable' ref='A1:A2' r1='B1'/><v>1</v></c></row></sheetData>", "what-if tables"), ("<scenarios><scenario name='a'/></scenarios>", "scenarios"),
+        ("<extLst><ext><x14:sparklineGroups><x14:sparklineGroup/></x14:sparklineGroups></ext></extLst>", "sparklines"), ("<legacyDrawing r:id='x'/>", "buttons and other controls"),
+        ("<extLst><ext><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type='dataBar'/></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>", "details of bars in cells"),
+        ("<conditionalFormatting sqref='A1:A3'><cfRule type='colorScale'><colorScale><cfvo type='formula' val='A1'/><cfvo type='max'/><color rgb='FF000000'/><color rgb='FFFFFFFF'/></colorScale></cfRule></conditionalFormatting>", "some conditional formats"),
+        ("<conditionalFormatting sqref='A1:A3'><cfRule type='aboveAverage' stdDev='1'/></conditionalFormatting>", "some conditional formats"),
+    ] {
+        assert_eq!(flaws(&with_sheet(sheet)), (vec![lost], vec![]), "{sheet}");
+    }
+    // Many programs write these, though they say nothing.
+    let usual = with_sheet(
+        "<sheetPr><outlinePr summaryBelow='1'/><pageSetUpPr/></sheetPr><sheetViews><sheetView showGridLines='1' zoomScale='90'/></sheetViews><sheetData><row r='1' outlineLevel='0'><c><v>1</v></c></row></sheetData>\
+        <sheetProtection sheet='0' objects='0'/><printOptions headings='false' gridLines='false'/><pageSetup paperSize='9' scale='100' orientation='portrait'/><headerFooter><oddHeader></oddHeader><oddFooter/></headerFooter>",
+    );
+    assert_eq!(flaws(&usual), (vec![], vec![]));
+}
+
+#[test]
+fn looks_that_there_is_no_place_for_are_said_if_they_are_used() {
+    let styles = "<styleSheet><fonts><font><name val='Aptos'/></font><font><name val='Courier'/><u val='double'/><vertAlign val='superscript'/></font></fonts>\
+        <fills><fill><patternFill/></fill><fill><patternFill patternType='darkGrid'><fgColor rgb='FFFF0000'/></patternFill></fill></fills>\
+        <borders><border/><border><left style='hair'/><diagonal style='thin'/></border></borders>\
+        <cellXfs><xf/><xf fontId='1'/><xf fillId='1' borderId='1' numFmtId='30'><alignment textRotation='45' shrinkToFit='1' horizontal='fill'/></xf></cellXfs></styleSheet>";
+    let open = |look: &str| with_parts(&[("xl/styles.xml", styles), ("xl/s.xml", &format!("<worksheet><sheetData><row><c s='{look}'><v>1</v></c></row></sheetData></worksheet>"))]).unwrap();
+    assert_eq!(flaws(&open("0")).0.len(), 0);
+    assert_eq!(open("1").lost, vec!["fonts", "raised and lowered text", "double underlines"]);
+    assert_eq!(open("2").lost, vec!["patterns and gradients", "some kinds of lines around cells", "diagonal lines", "some number formats", "some alignments", "turned text", "text that shrinks to fit"]);
+    // The usual font has a name that stays.
+    assert!(part(&open("0").doc(), "xl/styles.xml").contains("<name val=\"Aptos\"/>"));
+}
+
+#[test]
+fn days_since_1904_are_moved_but_times_arent() {
+    let formats = ["0", "14", "20", "46", "22"].map(|n| format!("<xf numFmtId='{n}'/>")).concat();
+    let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c s='1'><v>1</v></c><c s='2'><v>0.5</v></c><c s='3'><v>1.5</v></c><c s='4'><v>2.5</v></c>\
+        <c s='1' t='d'><v>2020-05-05</v></c></row></sheetData></worksheet>";
+    let opened = with_parts(&[
+        ("xl/workbook.xml", "<workbook><workbookPr date1904='1'/><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
+        ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
+    ]).unwrap();
+    let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
+    assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+}
+
+#[test]
+fn sheets_that_arent_kept_count_in_the_file() {
+    let opened = with_parts(&[
+        (
+            "xl/workbook.xml",
+            "<workbook><bookViews><workbookView activeTab='2'/></bookViews><sheets><sheet name='Chart' r:id='z'/><sheet name='A' r:id='a'/><sheet name='B' r:id='b'/></sheets>\
+            <definedNames><definedName name='rate' localSheetId='1'>A!$A$1</definedName><definedName name='rate' localSheetId='2'>B!$A$1</definedName>\
+            <definedName name='gone' localSheetId='0'>A!$A$1</definedName><definedName name='both'>A!$A$1,B!$A$1</definedName></definedNames></workbook>",
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<Relationships><Relationship Id='z' Type='x/chartsheet' Target='c.xml'/><Relationship Id='a' Type='x/worksheet' Target='s.xml'/>\
+            <Relationship Id='b' Type='x/worksheet' Target='t.xml'/></Relationships>",
+        ),
+        ("xl/t.xml", "<worksheet><sheetData><row><c><v>2</v></c><c><f>rate</f></c></row></sheetData></worksheet>"),
+    ]).unwrap();
+    assert_eq!((opened.sheet, opened.lost.clone(), opened.has_unknown), (1, vec!["chart sheets"], true));
+    let doc = opened.doc();
+    assert_eq!(doc.now().value(At::new(0, 1)), &Value::Number(2.0));
+    let names = "<definedName name=\"rate\" localSheetId=\"0\">A!$A$1</definedName><definedName name=\"rate\" localSheetId=\"1\">B!$A$1</definedName><definedName name=\"both\">A!$A$1,B!$A$1</definedName>";
+    assert!(part(&doc, "xl/workbook.xml").contains(names));
+}
+
+#[test]
+fn formulas_that_cant_be_read_are_saved_only_if_what_they_use_is() {
+    let opened = with_sheet(
+        "<sheetData><row><c><f>Table1[Price]*2</f><v>4</v></c><c t='str'><f>\"[\"&amp;SUM((A1,A1))</f><v>x</v></c><c><f>_xlfn._xlws.NEWER(1)</f><v>3</v></c>\
+        <c><f t='array' ref='D1:D2'>[1]S!A1:A2</f><v>1</v></c></row><row r='2'><c r='D2'><v>2</v></c></row></sheetData><tableParts><tablePart r:id='x'/></tableParts>",
+    );
+    assert_eq!((opened.lost.clone(), opened.has_unknown), (vec!["formulas that use tables or other files", "tables"], true));
+    let sheet = part(&opened.doc(), "xl/worksheets/sheet1.xml");
+    for cell in [
+        "<c r=\"A1\"><v>4</v></c>", "<c r=\"B1\" t=\"str\"><f>&quot;[&quot;&amp;SUM((A1,A1))</f><v>x</v></c>", "<c r=\"C1\"><f>_xlfn._xlws.NEWER(1)</f><v>3</v></c>",
+        "<c r=\"D1\"><v>1</v></c>", "<c r=\"D2\"><v>2</v></c>",
+    ] {
+        assert!(sheet.contains(cell), "{cell} {sheet}");
+    }
+}
+
+#[test]
+fn files_that_ask_for_it_are_computed() {
+    let cells = "<worksheet><sheetData><row><c><v>5</v></c><c><f>A1*2</f><v>0</v></c><c><f>NEWER(A1)</f><v>7</v></c><c><f>C1+B1</f><v>0</v></c></row></sheetData></worksheet>";
+    let value = |book: &str| {
+        let doc = with_parts(&[("xl/s.xml", cells), ("xl/workbook.xml", &format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets>{book}</workbook>"))]).unwrap().doc();
+        [1, 2, 3].map(|col| doc.now().value(At::new(0, col)).clone())
+    };
+    // Some programs that write files can't compute, and put a zero everywhere.
+    assert_eq!(value("<calcPr fullCalcOnLoad='1'/>"), [10.0, 7.0, 17.0].map(Value::Number));
+    assert_eq!(value("<calcPr/>"), [0.0, 7.0, 0.0].map(Value::Number));
+}
+
+#[test]
+fn filters_that_arent_known_show_what_they_did() {
+    let rows = "<sheetData><row r='1'/><row r='2' hidden='1'/><row r='3'/><row r='4' hidden='1'/><row r='5' hidden='1'/></sheetData>";
+    for pick in ["<filters><dateGroupItem year='2025'/><filter val='x'/></filters>", "<top10 val='2'/>", "<dynamicFilter type='today'/>", "<colorFilter dxfId='0'/>", "<iconFilter/>"] {
+        let opened = with_sheet(&format!("{rows}<autoFilter ref='A1:B4'><filterColumn colId='1'>{pick}</filterColumn></autoFilter>"));
+        assert_eq!(opened.lost, vec!["filters by dates, colors and ranks"]);
+        let mut doc = opened.doc();
+        assert!(doc.now().filter.as_ref().is_some_and(|f| f.picks.is_empty()));
+        // Taking the filter away shows its rows again, but not the one that somebody hid below it.
+        doc.toggle_filter().unwrap();
+        assert_eq!(doc.now().rows.hidden_runs(), vec![(4, 5)], "{pick}");
+    }
+}
+
+#[test]
+fn rows_are_as_high_and_as_hidden_as_in_the_file() {
+    let opened = with_sheet(
+        "<sheetFormatPr defaultRowHeight='15' zeroHeight='1'/><sheetData><row r='1' ht='60'/><row r='2' ht='15'/><row r='4' hidden='1'/><row r='3'/><row r='7' ht='30' customHeight='1'/></sheetData>",
+    );
+    let rows = &opened.book.sheets[0].rows;
+    assert_eq!((rows.size(0), rows.has_own_size(1), rows.size(6)), (88.0, false, 44.0));
+    assert_eq!(rows.hidden_runs(), vec![(3, 6), (7, crate::cell::ROWS)]);
+    let doc = opened.doc();
+    let sheet = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("zeroHeight=\"1\"") && sheet.len() < 1500);
+    let back = read(&write(&doc, false).unwrap()).unwrap();
+    assert_eq!(back.book.sheets[0].rows, doc.now().rows);
+    // Without that, every row is named, however many they are.
+    let mut doc = Doc::new();
+    doc.set_sizes(false, 5, 400_000, Some(44.0));
+    doc.selection = Selection::area(area("700000:1048576"));
+    doc.hide(true, true);
+    let back = read(&write(&doc, false).unwrap()).unwrap();
+    assert_eq!(back.book.sheets[0].rows, doc.now().rows);
+}
+
+#[test]
+fn text_that_a_cell_cant_have_is_written_so_that_excel_opens_it() {
+    let mut doc = Doc::new();
+    let odd = "a\u{1}b\u{fffe}c\u{ffff}_x0041_";
+    doc.book.sheet(0).change(At::new(0, 0), |c| c.value = Value::text(odd));
+    doc.book.sheet(0).change(At::new(1, 0), |c| c.value = Value::text(&"\u{1f600}".repeat(20_000)));
+    let strings = part(&doc, "xl/sharedStrings.xml");
+    assert!(strings.contains("<t>a_x0001_b_xFFFE_c_xFFFF__x005F_x0041_</t>"));
+    let back = read(&write(&doc, false).unwrap()).unwrap();
+    let sheet = &back.book.sheets[0];
+    assert_eq!(sheet.value(At::new(0, 0)), &Value::text(odd));
+    // Excel counts these letters twice, and has room for an uneven number.
+    assert_eq!(sheet.value(At::new(1, 0)), &Value::text(&"\u{1f600}".repeat(16_383)));
+}
+
+#[test]
+fn colors_are_lighter_and_darker_as_in_excel() {
+    let sheet = "<worksheet><sheetPr><tabColor theme='4' tint='-0.2499'/></sheetPr></worksheet>";
+    let theme = "<a:theme><a:themeElements><a:clrScheme><a:accent1><a:srgbClr val='4F81BD'/></a:accent1></a:clrScheme></a:themeElements></a:theme>";
+    let links = "<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='t' Type='x/theme' Target='t.xml'/></Relationships>";
+    let opened = with_parts(&[("xl/s.xml", sheet), ("xl/t.xml", theme), ("xl/_rels/workbook.xml.rels", links)]).unwrap();
+    assert_eq!(opened.book.sheets[0].color, Some(0x376092));
+}
+
+#[test]
+fn numbers_of_formats_have_patterns() {
+    let formats = ["5", "8", "38", "41", "44"].map(|n| format!("<xf numFmtId='{n}'/>")).concat();
+    let cells: String = (0..5).map(|i| format!("<c s='{i}'><v>-1234.5</v></c>")).collect();
+    let doc = with_parts(&[("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>"))]).unwrap().doc();
+    let shown: Vec<String> = (0..5).map(|col| doc.styles.format_of(doc.style_at(At::new(0, col))).value(&Value::Number(-1234.5), 40).text.trim().to_string()).collect();
+    assert_eq!(shown, ["($1,235)", "($1,234.50)", "(1,235)", "(1,235)", "$(1,234.50)"].map(|t| t.to_string()).to_vec());
+    // They mean another currency elsewhere, so they are written out.
+    let styles = part(&doc, "xl/styles.xml");
+    assert!(styles.contains("numFmts count=\"5\"") && !styles.contains("numFmtId=\"44\""));
+}
+
+#[test]
+fn charts_say_what_they_lose() {
+    let chart = |inner: &str| {
+        let whole = format!("<c:chartSpace><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t> size_x4</a:t></a:r></a:p><a:p><a:r><a:t>2026</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea>{inner}</c:plotArea></c:chart></c:chartSpace>");
+        with_parts(&[
+            ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+            ("xl/d.xml", "<wsDr><oneCellAnchor><graphicFrame><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame></oneCellAnchor></wsDr>"),
+            ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"), ("xl/c.xml", &whole),
+        ]).unwrap()
+    };
+    let series = |more: &str| format!("<c:ser>{more}<c:val><c:numRef><c:f>A!$A$1:$A$3</c:f></c:numRef></c:val></c:ser>");
+    let opened = chart(&format!("<c:barChart><c:grouping val='stacked'/>{}</c:barChart><c:catAx/><c:valAx/>", series("<c:spPr><a:solidFill><a:schemeClr val='accent1'/></a:solidFill></c:spPr>")));
+    assert_eq!(flaws(&opened), (vec![], vec![]));
+    let doc = opened.doc();
+    assert_eq!(doc.now().charts[0].title, " size_x4 2026");
+    assert!(part(&doc, "xl/charts/chart1.xml").contains("<a:t> size_x4 2026</a:t>"));
+    for inner in [
+        format!("<c:barChart><c:grouping val='percentStacked'/>{}</c:barChart>", series("")), format!("<c:doughnutChart>{}</c:doughnutChart>", series("")),
+        format!("<c:lineChart>{}</c:lineChart><c:valAx><c:title/></c:valAx>", series("")), format!("<c:lineChart>{}</c:lineChart>", series("<c:trendline/>")),
+        format!("<c:lineChart>{}</c:lineChart>", series("<c:tx><c:v>a name</c:v></c:tx>")), format!("<c:lineChart>{0}</c:lineChart><c:barChart>{0}</c:barChart>", series("")),
+        format!("<c:barChart>{}</c:barChart>", series("<c:spPr><a:solidFill><a:srgbClr val='FF0000'/></a:solidFill></c:spPr>")),
+    ] {
+        assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
+    }
+    assert_eq!(chart("<c:radarChart/>").lost, vec!["some charts"]);
+}
+
+#[test]
+fn a_file_that_may_have_macros_says_so() {
+    let kinds = |has_macros: bool| office::zip::Archive::read(write(&Doc::new(), has_macros).unwrap()).unwrap().text("[Content_Types].xml", 1 << 20).unwrap();
+    assert!(kinds(true).contains("vnd.ms-excel.sheet.macroEnabled.main+xml") && !kinds(false).contains("macroEnabled"));
+}
+
+/// A small file can name one part again and again, or fill cells that it hasn't got.
+#[test]
+fn small_files_dont_become_large() {
+    let arrays: String = (0..60).map(|i| format!("<row r='{0}'><c r='A{0}'><f t='array' ref='A{0}:XFD{1}'>1</f><v>1</v></c></row>", i * 200 + 1, i * 200 + 200)).collect();
+    let opened = with_sheet(&format!("<sheetData>{arrays}</sheetData>"));
+    assert_eq!((opened.book.sheets[0].spills.len(), opened.missing.len()), (6, 54));
+    let anchor = "<oneCellAnchor><graphicFrame><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame></oneCellAnchor>";
+    let opened = with_parts(&[
+        ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+        ("xl/d.xml", &format!("<wsDr>{}</wsDr>", anchor.repeat(10_001))), ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"),
+        ("xl/c.xml", "<chartSpace><chart><plotArea><barChart><ser><val><numRef><f>A!A1:A2</f></numRef></val></ser></barChart></plotArea></chart></chartSpace>"),
+    ]).unwrap();
+    assert_eq!((opened.book.sheets[0].charts.len(), opened.lost.clone()), (10_000, vec!["some charts"]));
+    let mut doc = opened.doc();
+    assert!(write(&doc, false).is_ok());
+    // More of them can be made here, but then a file has no room.
+    let many: Vec<Chart> = doc.now().charts.iter().chain(doc.now().charts.iter()).cloned().collect();
+    doc.book.sheet(0).charts = Rc::new(many);
+    assert!(write(&doc, false).is_err());
 }

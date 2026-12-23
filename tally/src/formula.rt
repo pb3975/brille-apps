@@ -604,7 +604,8 @@ impl<'a> Reader<'a> {
                 }
                 Op::Call(id, count as u8)
             }
-            None => Op::Unknown(Rc::new(name), count as u8),
+            // With what files write before it, since it has to be there again.
+            None => Op::Unknown(Rc::new(format!("{}{name}", prefix_of(&self.text[start..]))), count as u8),
         };
         self.ops.push(op);
         let end = self.ops.len() as u32;
@@ -703,11 +704,22 @@ fn unquote(text: &str) -> String {
     text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).replace("\"\"", "\"")
 }
 
-/// The names that newer functions have in files.
+/// What files write before the names of newer functions.
+const PREFIXES: [&str; 5] = ["_xlfn._xlws.", "_xlfn._xludf.", "_xlfn.", "_xlws.", "_xludf."];
+
+fn prefix_of(name: &str) -> &'static str {
+    let has = |prefix: &str| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    PREFIXES.into_iter().find(|p| has(p)).unwrap_or("")
+}
+
 fn without_prefix(name: &str) -> &str {
-    let name = name.strip_prefix("_XLFN.").unwrap_or(name);
-    let name = name.strip_prefix("_XLWS.").unwrap_or(name);
-    name.strip_prefix("_XLUDF.").unwrap_or(name)
+    &name[prefix_of(name).len()..]
+}
+
+/// A number in a formula. A person sees 15 digits of it, but a file must not lose any.
+fn constant(value: f64, for_file: bool) -> String {
+    let shown = crate::format::full(value);
+    if !for_file || !value.is_finite() || shown.parse::<f64>() == Ok(value) { shown } else { crate::plain::exact(value) }
 }
 
 impl Formula {
@@ -869,8 +881,18 @@ impl Formula {
         Formula { ops: Vec::new(), is_volatile: false, raw: Some(text.to_string()) }
     }
 
+    /// The same for what a name stands for. It gives an error to those who use it.
+    pub fn unread_name(text: &str) -> Formula {
+        Formula { ops: vec![Op::Error(Error::Name)], is_volatile: false, raw: Some(text.to_string()) }
+    }
+
     pub fn is_unread(&self) -> bool {
         self.raw.is_some()
+    }
+
+    /// Whether it uses a function that isn't there.
+    pub fn has_unknown(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Unknown(..)))
     }
 
     // ---- Writing
@@ -883,11 +905,11 @@ impl Formula {
         let mut stack: Vec<String> = Vec::new();
         for op in &self.ops {
             let text = match op {
-                Op::Number(value) => crate::format::full(*value),
+                Op::Number(value) => constant(*value, for_file),
                 Op::Text(text) => format!("\"{}\"", text.replace('"', "\"\"")),
                 Op::Bool(value) => if *value { "TRUE" } else { "FALSE" }.to_string(),
                 Op::Error(error) => error.name().to_string(),
-                Op::Array(array) => write_array(array),
+                Op::Array(array) => write_array(array, for_file),
                 Op::Missing => String::new(),
                 Op::Cell(sheet, spot) => match spot.at(host) {
                     Some(at) => format!("{}{}", prefix(*sheet, sheets), spot.name(at)),
@@ -926,7 +948,7 @@ impl Formula {
                 Op::Unknown(name, count) => {
                     let from = stack.len().saturating_sub(*count as usize);
                     let inner = stack.split_off(from).join(",");
-                    format!("{name}({inner})")
+                    format!("{}({inner})", if for_file { name.as_str() } else { without_prefix(name) })
                 }
                 Op::Unless(_) | Op::IfError(..) | Op::Jump(_) | Op::Else => continue,
             };
@@ -1080,14 +1102,14 @@ fn write_area(from: Spot, a: At, to: Spot, b: At) -> String {
     format!("{}:{}", from.name(a), to.name(b))
 }
 
-fn write_array(array: &Array) -> String {
+fn write_array(array: &Array, for_file: bool) -> String {
     let mut out = "{".to_string();
     for (i, value) in array.data.iter().enumerate() {
         if i > 0 {
             out.push(if i % array.cols.max(1) as usize == 0 { ';' } else { ',' });
         }
         match value {
-            Value::Number(value) => out.push_str(&crate::format::full(*value)),
+            Value::Number(value) => out.push_str(&constant(*value, for_file)),
             Value::Text(text) => out.push_str(&format!("\"{}\"", text.replace('"', "\"\""))),
             Value::Bool(value) => out.push_str(if *value { "TRUE" } else { "FALSE" }),
             Value::Error(error) => out.push_str(error.name()),
@@ -1168,6 +1190,19 @@ mod tests {
         assert_eq!(read(" sum( a1 , B2:a1 ) ").write(HOST, &Book, false), "SUM(A1,A1:B2)");
         assert_eq!(read("SUM(A1,(B1+2").write(HOST, &Book, false), "SUM(A1,(B1+2))");
         assert_eq!(read("_xlfn.XLOOKUP(1,A:A,B:B)").write(HOST, &Book, true), "_xlfn.XLOOKUP(1,A:A,B:B)");
+    }
+
+    #[test]
+    fn files_keep_what_people_dont_see() {
+        for (in_file, shown) in [
+            ("_xlfn.LAMBDA(1)+_xlfn._xlws.NEWER(A1)", "LAMBDA(1)+NEWER(A1)"), ("OLDER(1)", "OLDER(1)"), ("_xludf.MINE(1)", "MINE(1)"),
+            ("0.12345678901234568*{1.0000000000000002,2}", "0.123456789012346*{1,2}"), ("1.2345678901234568E+300", "1.23456789012346E+300"),
+            ("12345678901234568", "12345678901234600"),
+        ] {
+            let formula = read(in_file);
+            assert_eq!((formula.write(HOST, &Book, true).as_str(), formula.write(HOST, &Book, false).as_str()), (in_file, shown));
+        }
+        assert!(read("_XLFN.NEWER(1)").has_unknown() && !read("SUM(1)").has_unknown());
     }
 
     #[test]

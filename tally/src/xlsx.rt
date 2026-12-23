@@ -25,6 +25,10 @@ pub struct Opened {
     pub missing: Vec<crate::cell::Place>,
     /// Things that Tally doesn't know, and that would be gone after saving.
     pub lost: Vec<&'static str>,
+    /// Parts of the workbook that couldn't be read.
+    pub damaged: Vec<&'static str>,
+    /// Whether some formulas can't be computed here. They keep their results as long as they can.
+    pub has_unknown: bool,
 }
 
 impl Opened {
@@ -44,12 +48,27 @@ impl Opened {
 }
 
 /// Number formats that have a number of their own in files.
-const FORMATS: [(u32, &str); 28] = [
-    (0, "General"), (1, "0"), (2, "0.00"), (3, "#,##0"), (4, "#,##0.00"), (9, "0%"), (10, "0.00%"), (11, "0.00E+00"), (12, "# ?/?"),
-    (13, "# ??/??"), (14, "m/d/yyyy"), (15, "d-mmm-yy"), (16, "d-mmm"), (17, "mmm-yy"), (18, "h:mm AM/PM"), (19, "h:mm:ss AM/PM"),
-    (20, "h:mm"), (21, "h:mm:ss"), (22, "m/d/yyyy h:mm"), (37, "#,##0;(#,##0)"), (38, "#,##0;[Red](#,##0)"), (39, "#,##0.00;(#,##0.00)"),
-    (40, "#,##0.00;[Red](#,##0.00)"), (45, "mm:ss"), (46, "[h]:mm:ss"), (47, "mm:ss.0"), (48, "##0.0E+0"), (49, "@"),
+const FORMATS: [(u32, &str); 36] = [
+    (0, "General"), (1, "0"), (2, "0.00"), (3, "#,##0"), (4, "#,##0.00"), (5, "\"$\"#,##0_);(\"$\"#,##0)"), (6, "\"$\"#,##0_);[Red](\"$\"#,##0)"),
+    (7, "\"$\"#,##0.00_);(\"$\"#,##0.00)"), (8, "\"$\"#,##0.00_);[Red](\"$\"#,##0.00)"), (9, "0%"), (10, "0.00%"), (11, "0.00E+00"),
+    (12, "# ?/?"), (13, "# ??/??"), (14, "m/d/yyyy"), (15, "d-mmm-yy"), (16, "d-mmm"), (17, "mmm-yy"), (18, "h:mm AM/PM"), (19, "h:mm:ss AM/PM"),
+    (20, "h:mm"), (21, "h:mm:ss"), (22, "m/d/yyyy h:mm"), (37, "#,##0_);(#,##0)"), (38, "#,##0_);[Red](#,##0)"), (39, "#,##0.00_);(#,##0.00)"),
+    (40, "#,##0.00_);[Red](#,##0.00)"), (41, "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"), (42, "_($* #,##0_);_($* (#,##0);_($* \"-\"_);_(@_)"),
+    (43, "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"), (44, "_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)"),
+    (45, "mm:ss"), (46, "[h]:mm:ss"), (47, "mm:ss.0"), (48, "##0.0E+0"), (49, "@"),
 ];
+
+/// Whether a format's number means something else in other countries, as those for days and money do.
+fn is_local(format: u32) -> bool {
+    matches!(format, 5..=8 | 14..=17 | 22 | 37..=44)
+}
+
+/// More characters than these don't fit in a cell of Excel, which counts some of them twice.
+const LONGEST: usize = 32_767;
+
+pub fn is_too_long(text: &str) -> bool {
+    text.len() > LONGEST && text.encode_utf16().count() > LONGEST
+}
 
 /// How files call the lines around cells. The first of each is what is written.
 const LINES: [(&str, Line); 13] = [

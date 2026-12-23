@@ -10,7 +10,7 @@ use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
 use crate::functions;
 use crate::input;
 use crate::recompute::Engine;
-use crate::sheet::{Book, Cell, Name, Sheet};
+use crate::sheet::{Book, Cell, LONGEST_NAME, Name, Sheet};
 use crate::style::{BOTTOM, Edge, LEFT, RIGHT, Style, Styles, TOP};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -811,13 +811,16 @@ impl Doc {
         if name.trim().is_empty() {
             return Some("A sheet needs a name.");
         }
-        if name.chars().count() > 31 {
+        if name.encode_utf16().count() > LONGEST_NAME {
             return Some("A name can have 31 characters at most.");
         }
         if name.contains([':', '\\', '/', '?', '*', '[', ']']) || name.starts_with('\'') || name.ends_with('\'') {
             return Some("A name can't have any of : \\ / ? * [ ] in it.");
         }
         let lower = name.to_lowercase();
+        if lower == "history" {
+            return Some("Excel keeps the name History for itself.");
+        }
         if self.book.sheets.iter().any(|s| s.id != id && s.name.to_lowercase() == lower) {
             return Some("There is another sheet with this name.");
         }

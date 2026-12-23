@@ -1,15 +1,15 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
-use super::{FORMATS, LINES, to_height, to_points, to_width};
-use crate::cell::{Area, At, Error, Value, column_name};
+use super::read::is_linked;
+use super::{FORMATS, LINES, LONGEST, is_local, is_too_long, to_height, to_points, to_width};
+use crate::cell::{Area, At, Error, ROWS, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
 use crate::doc::{Doc, fixed};
 use crate::filter::{Filter, Pick};
 use crate::formula::{HERE, quoted};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
-use crate::sheet::{ARRAY, Book, Cell, Sheet};
+use crate::sheet::{ARRAY, Book, Cell, Sheet, shortened};
 use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
-use office::xml::escape;
 use office::zip::Builder;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -30,6 +30,22 @@ const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spre
     <futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\">\
     <xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>\
     <cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
+
+/// More parts than these aren't read again.
+const MOST_PARTS: usize = 20_000;
+
+/// The two characters that XML has no place for and that `office` lets through.
+const NEVER: [char; 2] = ['\u{fffe}', '\u{ffff}'];
+
+fn escape(text: &str) -> String {
+    let safe = office::xml::escape(text);
+    if safe.contains(NEVER) { safe.replace(NEVER, "") } else { safe }
+}
+
+/// Text in quotes, where a new line that is only written as one would be read as a space.
+fn attribute(text: &str) -> String {
+    escape(text).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+}
 
 /// Things that are kept once, and are named by their numbers.
 #[derive(Default)]
@@ -81,7 +97,9 @@ fn number(n: f64) -> String {
     if n != 0.0 && !(1.0e-5..1.0e17).contains(&n.abs()) { format!("{n:e}") } else { format!("{n}") }
 }
 
-pub fn write(doc: &Doc) -> Vec<u8> {
+/// The file of a workbook. Excel wants one that may have macros to say so, and opens it only if its name agrees.
+pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
+    let main = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml".to_string() } else { format!("{KIND}.spreadsheetml.sheet.main+xml") };
     let (book, styles, shown) = (&doc.book, &doc.styles, doc.sheet);
     let mut w = Writer {
         doc,
@@ -115,7 +133,7 @@ pub fn write(doc: &Doc) -> Vec<u8> {
 
     let mut types = format!(
         "{HEAD}<Types xmlns=\"{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-        <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{KIND}.spreadsheetml.sheet.main+xml\"/>\
+        <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{main}\"/>\
         <Override PartName=\"/xl/styles.xml\" ContentType=\"{KIND}.spreadsheetml.styles+xml\"/>\
         <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>"
     );
@@ -152,6 +170,9 @@ pub fn write(doc: &Doc) -> Vec<u8> {
         files.push(("xl/metadata.xml".to_string(), format!("{HEAD}{METADATA}")));
     }
     types.push_str("</Types>");
+    if files.len() + 6 > MOST_PARTS {
+        return Err("This workbook has too many charts for a file.".to_string());
+    }
 
     let mut zip = Builder::new();
     zip.add("[Content_Types].xml", types.as_bytes());
@@ -166,18 +187,36 @@ pub fn write(doc: &Doc) -> Vec<u8> {
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
     );
     zip.add("xl/sharedStrings.xml", strings.as_bytes());
-    zip.finish()
+    Ok(zip.finish())
+}
+
+/// The first of the rows that are all hidden down to the sheet's end, if a file is shorter when it says so than when it
+/// names every one of them.
+fn hidden_from(sheet: &Sheet) -> Option<u32> {
+    let mut first = ROWS;
+    for (from, to, _, why) in sheet.rows.runs().into_iter().rev() {
+        if why == 0 || to != first {
+            break;
+        }
+        first = from;
+    }
+    Some(first).filter(|first| *first < ROWS / 2)
 }
 
 fn relationships(links: &str) -> String {
     format!("{HEAD}<Relationships xmlns=\"{PACKAGE}/relationships\">{links}</Relationships>")
 }
 
-/// Text in an element, which keeps the spaces around it.
+/// A cell's text in an element, which keeps the spaces around it. No cell of Excel has room for more than is written.
 fn text(name: &str, text: &str) -> String {
-    let keeps = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) || text.contains('\n');
+    let short = if is_too_long(text) { shortened(text, LONGEST) } else { text };
+    let keeps = short.starts_with(char::is_whitespace) || short.ends_with(char::is_whitespace) || short.contains('\n');
     // What looks like an escaped character has to be escaped itself.
-    let safe = if text.contains("_x") { text.replace("_x", "_x005F_x") } else { text.to_string() };
+    let mut safe = if short.contains("_x") { short.replace("_x", "_x005F_x") } else { short.to_string() };
+    let is_odd = |c: char| (c.is_ascii_control() && c != '\n' && c != '\t') || NEVER.contains(&c);
+    if safe.contains(is_odd) {
+        safe = safe.chars().map(|c| if is_odd(c) { format!("_x{:04X}_", c as u32) } else { c.to_string() }).collect();
+    }
     format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, escape(&safe))
 }
 
@@ -189,7 +228,7 @@ impl<'a> Writer<'a> {
         );
         for (i, sheet) in self.book.sheets.iter().enumerate() {
             let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };
-            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&sheet.name), i + 1, i + 1);
+            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", attribute(&sheet.name), i + 1, i + 1);
         }
         out.push_str("</sheets>");
         let mut names = String::new();
@@ -219,19 +258,18 @@ impl<'a> Writer<'a> {
             return *i;
         }
         let style = *self.styles.get(id);
-        let font = self.fonts.add(font(&style));
+        let font = self.fonts.add(font(&style, &self.styles.font));
         let fill = match style.fill {
             Some(rgb) => self.fills.add(format!("<fill><patternFill patternType=\"solid\"><fgColor {}/><bgColor indexed=\"64\"/></patternFill></fill>", color(rgb))),
             None => 0,
         };
         let border = self.borders.add(border(&style));
         let pattern = self.styles.pattern(style.format);
-        // The numbers whose meaning depends on the country are left alone.
-        let format = match FORMATS.iter().find(|f| f.1 == pattern && !(14..=17).contains(&f.0) && f.0 != 22) {
+        let format = match FORMATS.iter().find(|f| f.1 == pattern && !is_local(f.0)) {
             Some((n, _)) => *n as usize,
             None => {
                 let next = self.formats.all.len();
-                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), escape(pattern)))
+                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), attribute(pattern)))
             }
         };
         let mut align = String::new();
@@ -330,7 +368,11 @@ impl<'a> Writer<'a> {
             let _ = write!(out, "<selection{part}/>");
         }
         out.push_str("</sheetView></sheetViews>");
-        let _ = write!(out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"/>", number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual)));
+        let hides = if hidden_from(sheet).is_some() { " zeroHeight=\"1\"" } else { "" };
+        let _ = write!(
+            out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
+            number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual))
+        );
         self.columns(sheet, &mut out);
         out.push_str("<sheetData>");
         self.cells_of(sheet, &mut out);
@@ -389,16 +431,15 @@ impl<'a> Writer<'a> {
     }
 
     fn cells_of(&mut self, sheet: &Sheet, out: &mut String) {
-        // Rows that have something about them even if they have no cells.
-        let mut special: Vec<(u32, u32)> = sheet.rows.runs().iter().map(|r| (r.0, r.1)).collect();
-        special.extend(sheet.row_styles.all().iter().map(|b| (b.0, b.1)));
-        special.sort();
-        let mut rows: Vec<u32> = Vec::new();
-        for (from, to) in special {
-            // A file can't say something about a million rows at once, so only those near others are kept.
-            for row in from..to.min(from + 100_000) {
-                rows.push(row);
-            }
+        // Rows that have something about them even if they have no cells. Those that are hidden down to the end are only
+        // named if there is more to say, but then each that shows has to be.
+        let end = hidden_from(sheet).unwrap_or(ROWS);
+        let mut rows: Vec<u32> = if end < ROWS { (0..end).collect() } else { Vec::new() };
+        for (from, to, size, _) in sheet.rows.runs() {
+            rows.extend(from..if size.is_some() { to } else { to.min(end) });
+        }
+        for (from, to, _) in sheet.row_styles.all() {
+            rows.extend(*from..*to);
         }
         rows.sort();
         rows.dedup();
@@ -449,13 +490,14 @@ impl<'a> Writer<'a> {
             out.push_str("/>");
             return;
         }
-        let is_array = cell.formula.is_some() && cell.flags & ARRAY != 0;
+        let formula = cell.formula.as_ref().filter(|f| !f.raw.as_ref().is_some_and(|text| is_linked(text)));
+        let is_array = formula.is_some() && cell.flags & ARRAY != 0;
         if is_array {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
         }
         let kind = match &cell.value {
-            Value::Text(_) if cell.formula.is_some() => " t=\"str\"",
+            Value::Text(_) if formula.is_some() => " t=\"str\"",
             Value::Text(_) => " t=\"s\"",
             Value::Bool(_) => " t=\"b\"",
             // Excel shows a circle as 0.
@@ -465,7 +507,7 @@ impl<'a> Writer<'a> {
         };
         out.push_str(kind);
         out.push('>');
-        if let Some(formula) = &cell.formula {
+        if let Some(formula) = formula {
             let source = escape(&formula.write(at, self.book, true));
             if is_array {
                 let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
@@ -478,7 +520,7 @@ impl<'a> Writer<'a> {
             Value::Number(n) => {
                 let _ = write!(out, "<v>{}</v>", number(*n));
             }
-            Value::Text(value) if cell.formula.is_some() => out.push_str(&text("v", value)),
+            Value::Text(value) if formula.is_some() => out.push_str(&text("v", value)),
             Value::Text(value) => {
                 let i = self.string(value);
                 let _ = write!(out, "<v>{i}</v>");
@@ -541,7 +583,7 @@ impl<'a> Writer<'a> {
                     Words::Starts => ("beginsWith", "beginsWith", format!("LEFT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                     Words::Ends => ("endsWith", "endsWith", format!("RIGHT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                 };
-                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", escape(wanted)), format!("<formula>{}</formula>", escape(&test)))
+                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", attribute(wanted)), format!("<formula>{}</formula>", escape(&test)))
             }
             Test::Rank { count, percent, lowest } => {
                 let flags = format!("{}{}", if *percent { " percent=\"1\"" } else { "" }, if *lowest { " bottom=\"1\"" } else { "" });
@@ -637,9 +679,9 @@ impl<'a> Writer<'a> {
             "<c:autoTitleDeleted val=\"1\"/>".to_string()
         } else {
             format!(
-                "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:pPr><a:defRPr sz=\"1300\" b=\"1\"/></a:pPr><a:r><a:rPr lang=\"en-US\" sz=\"1300\" b=\"1\"/>{}</a:r></a:p></c:rich></c:tx>\
+                "<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:pPr><a:defRPr sz=\"1300\" b=\"1\"/></a:pPr><a:r><a:rPr lang=\"en-US\" sz=\"1300\" b=\"1\"/><a:t>{}</a:t></a:r></a:p></c:rich></c:tx>\
                 <c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>",
-                text("a:t", &chart.title)
+                escape(&chart.title)
             )
         };
         let legend = if chart.has_legend { "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>" } else { "" };
@@ -657,11 +699,11 @@ impl<'a> Writer<'a> {
 
 /// The place of a number format that is there already.
 fn known(formats: &Parts, pattern: &str) -> Option<usize> {
-    let ending = format!("formatCode=\"{}\"/>", escape(pattern));
+    let ending = format!("formatCode=\"{}\"/>", attribute(pattern));
     formats.all.iter().position(|f| f.ends_with(&ending))
 }
 
-fn font(style: &Style) -> String {
+fn font(style: &Style, name: &str) -> String {
     let mut out = "<font>".to_string();
     for (is_on, tag) in [(style.bold, "<b/>"), (style.italic, "<i/>"), (style.strike, "<strike/>"), (style.underline, "<u/>")] {
         if is_on {
@@ -675,7 +717,7 @@ fn font(style: &Style) -> String {
         }
         None => out.push_str("<color theme=\"1\"/>"),
     }
-    out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>");
+    let _ = write!(out, "<name val=\"{}\"/></font>", attribute(name));
     out
 }
 
@@ -735,7 +777,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
             Pick::Values { keep, blanks } => {
                 let _ = write!(out, "<filters{}>", if *blanks { " blank=\"1\"" } else { "" });
                 for value in keep {
-                    let _ = write!(out, "<filter val=\"{}\"/>", escape(value));
+                    let _ = write!(out, "<filter val=\"{}\"/>", attribute(value));
                 }
                 out.push_str("</filters>");
             }
@@ -746,7 +788,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
                     let found = signs.iter().find_map(|s| test.strip_prefix(s.0).map(|rest| (s.1, rest)));
                     let (name, value) = found.unwrap_or(("", test));
                     let operator = if name.is_empty() { String::new() } else { format!(" operator=\"{name}\"") };
-                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", escape(value));
+                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", attribute(value));
                 }
                 out.push_str("</customFilters>");
             }
