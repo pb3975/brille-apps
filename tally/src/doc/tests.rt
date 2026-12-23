@@ -994,3 +994,17 @@ fn what_was_cut_is_copied_once_anything_has_changed() {
     own.paste(&clip, Paste::All, false).unwrap();
     assert_eq!(own.all("C1 A2 A3 A4"), "b a b c");
 }
+
+#[test]
+fn a_name_comes_to_another_workbook_as_its_result() {
+    let mut own = doc(&[("A1", "0.2"), ("B1", "100")]);
+    own.define("Rate", "Sheet1!$A$1").unwrap();
+    own.enter(at("C1"), "=B1*Rate", &[]).unwrap();
+    own.enter(at("D1"), "=B1+1", &[]).unwrap();
+    own.selection = Selection::area(area("B1:D1"));
+    let clip = own.copy(false).unwrap();
+    let mut other = doc(&[]);
+    let clip = clip.for_another(&own.styles, &mut other.styles).unwrap();
+    other.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!([other.src("A1"), other.src("B1"), other.src("C1")], ["100", "20", "=A1+1"]);
+}

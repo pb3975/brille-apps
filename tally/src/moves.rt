@@ -42,7 +42,7 @@ impl Clip {
     }
 
     /// The same cells for another workbook, where looks and sheets have other numbers. A formula that reads another
-    /// sheet can't come along, only its result.
+    /// sheet, or a name of this workbook, can't come along, only its result.
     pub fn for_another(&self, old: &Styles, new: &mut Styles) -> Option<Clip> {
         let source = self.book.by_id(self.sheet)?;
         let mut known: HashMap<u32, u32> = HashMap::new();
@@ -54,7 +54,7 @@ impl Clip {
         let own = |sheet: u32, area: Area| if sheet == HERE || sheet == self.sheet { Some((HERE, area)) } else { None };
         let brought = |formula: &Rc<Formula>, at: At| -> Option<Rc<Formula>> {
             let new = formula.moved(at, at, own).map_or(formula.clone(), Rc::new);
-            if lost(&new) > lost(formula) { None } else { Some(new) }
+            if lost(&new) > lost(formula) || !new.names().is_empty() { None } else { Some(new) }
         };
         let mut sheet = source.clone();
         sheet.id = ELSEWHERE;
