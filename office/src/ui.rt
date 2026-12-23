@@ -12,18 +12,19 @@ pub const TOOL_BAR: f32 = 44.0;
 pub const STATUS_BAR: f32 = 26.0;
 
 /// The same with the key that both apps give it. While no menu is open and a name in the bar has the focus, Left and Right
-/// go to the next one, and Down and Up open it. In an open menu, the kit does that.
+/// go to the next one, and Down and Up open it. In an open menu, the kit does that for the lines that can be picked. If
+/// there is none, as in Folio's menu for tables, Left and Right still go on from here.
 pub fn menu_bar<S: 'static, O, F>(cx: &Cx, menus: &[(&str, Vec<Item>)], open: Option<usize>, set_open: O, run: F) -> El<S>
 where
     O: Fn(&mut S, Option<usize>) + 'static,
     F: Fn(&mut S, usize, usize, &mut Tx) + 'static,
 {
     let count = menus.len();
-    let at = (0..count).find(|m| cx.has_focus(&format!("menu/{m}")));
+    let at = open.or((0..count).find(|m| cx.has_focus(&format!("menu/{m}"))));
     let set_open = Rc::new(set_open);
     let by_key = set_open.clone();
     let bar = brille_kit::menu_bar(cx, "menu", menus, open, move |s: &mut S, to| set_open(s, to), run);
-    let (Some(at), None) = (at, open) else {
+    let Some(at) = at else {
         return bar;
     };
     bar.on_key(move |s: &mut S, press: KeyPress, tx: &mut Tx| {
@@ -33,13 +34,17 @@ where
         let to = match press.key {
             Key::Left => (at + count - 1) % count,
             Key::Right => (at + 1) % count,
-            Key::Down | Key::Up => {
+            Key::Down | Key::Up if open.is_none() => {
                 by_key(s, Some(at));
                 return true;
             }
             _ => return false,
         };
-        tx.focus(&format!("menu/{to}"));
+        if open.is_some() {
+            by_key(s, Some(to));
+        } else {
+            tx.focus(&format!("menu/{to}"));
+        }
         true
     })
 }
@@ -173,5 +178,27 @@ mod tests {
         press(Key::F(6), Mods::NONE);
         assert_eq!(press(Key::Char('a'), Mods::NONE), at("page", None, 3));
         assert_eq!(app.state.picked, [(1, 1)]);
+    }
+
+    #[test]
+    fn arrow_keys_go_on_from_a_menu_with_nothing_to_pick() {
+        let view = |s: &Desk, cx: &Cx| {
+            let menus = [("File", vec![Item::new("New", "")]), ("Table", vec![Item::new("Delete row", "").off(true)]), ("Help", vec![Item::new("Keys", "")])];
+            col().full().child(menu_bar(cx, &menus, s.open, |s: &mut Desk, open| s.open = open, |_: &mut Desk, _, _, _: &mut Tx| {}))
+                .child(el().key("page").grow(1.0).focusable(true).autofocus())
+        };
+        let mut app = Runtime::new(Desk::default(), view, (400.0, 300.0), Env { is_dark: false, scale: 1.0 });
+        let mut press = |key: Key| {
+            app.key(KeyPress { key, mods: Mods::NONE });
+            app.frame(0.1);
+            app.state.open
+        };
+        press(Key::Tab);
+        assert_eq!(press(Key::Down), Some(0));
+        for (key, open) in [(Key::Right, 1), (Key::Right, 2), (Key::Left, 1), (Key::Left, 0)] {
+            assert_eq!(press(key), Some(open));
+        }
+        press(Key::Right);
+        assert_eq!(press(Key::Escape), None);
     }
 }
