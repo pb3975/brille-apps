@@ -1,0 +1,1335 @@
+//! Multi-threaded CPU 3D software renderer for molecules.
+//!
+//! Renders true per-pixel ray-intersected spheres, cylinders and extruded backbone ribbons into a
+//! depth/normal G-buffer, followed by screen-space ambient occlusion, studio lighting, depth cueing
+//! and 2x2 supersampled antialiasing when still. Uses `std::thread::scope` (<= 12 threads) and
+//! zero `unsafe`.
+
+use crate::camera::Camera;
+use crate::molecule::{ColorMode, Molecule, SecStruct, Vec3, ViewMode, atom_color, element};
+use std::thread;
+
+const MAX_THREADS: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderQuality {
+    /// Fast interactive rendering while turning or dragging.
+    Interactive,
+    /// Full resolution with 2x2 supersampled antialiasing when still or exporting.
+    Sharp,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderSettings {
+    pub view_mode: ViewMode,
+    pub color_mode: ColorMode,
+    pub is_dark: bool,
+    pub ao: bool,
+    pub depth_cue: f32,
+    pub atom_scale: f32,
+    pub hidden_elements: [bool; 119],
+    pub highlight_element: Option<u8>,
+    pub hovered_atom: Option<usize>,
+    pub selected_atoms: Vec<usize>,
+    pub quality: RenderQuality,
+}
+
+impl Default for RenderSettings {
+    fn default() -> RenderSettings {
+        RenderSettings {
+            view_mode: ViewMode::BallAndStick,
+            color_mode: ColorMode::Element,
+            is_dark: true,
+            ao: true,
+            depth_cue: 0.45,
+            atom_scale: 1.0,
+            hidden_elements: [false; 119],
+            highlight_element: None,
+            hovered_atom: None,
+            selected_atoms: Vec::new(),
+            quality: RenderQuality::Sharp,
+        }
+    }
+}
+
+/// Rendered image pixels (`0xffRRGGBB`) plus a per-pixel atom ID map for exact picking.
+#[derive(Clone)]
+pub struct RenderOutput {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+    pub pick: Vec<i32>,
+}
+
+impl RenderOutput {
+    pub fn pick_pixel(&self, x: usize, y: usize) -> Option<usize> {
+        if x < self.width && y < self.height {
+            let id = self.pick[y * self.width + x];
+            if id >= 0 { Some(id as usize) } else { None }
+        } else {
+            None
+        }
+    }
+
+    pub fn pick_point(&self, x_pt: f32, y_pt: f32, canvas_w: f32, canvas_h: f32) -> Option<usize> {
+        if canvas_w <= 0.0 || canvas_h <= 0.0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let px = ((x_pt / canvas_w) * self.width as f32).floor() as isize;
+        let py = ((y_pt / canvas_h) * self.height as f32).floor() as isize;
+        if px < 0 || py < 0 || px >= self.width as isize || py >= self.height as isize {
+            return None;
+        }
+        self.pick_pixel(px as usize, py as usize)
+    }
+}
+
+/// Reusable scratch buffers to avoid per-frame allocations during interactive turning.
+#[derive(Default)]
+pub struct RenderScratch {
+    zbuf: Vec<f32>,
+    nx: Vec<i16>,
+    ny: Vec<i16>,
+    col: Vec<u32>,
+    pick: Vec<i32>,
+    hi_pixels: Vec<u32>,
+    spheres: Vec<ProjSphere>,
+    cyls: Vec<ProjCyl>,
+    tris: Vec<ProjTri>,
+    sphere_bins: Vec<Vec<u32>>,
+    cyl_bins: Vec<Vec<u32>>,
+    tri_bins: Vec<Vec<u32>>,
+}
+
+#[derive(Clone, Copy)]
+struct ProjSphere {
+    /// Center in camera space (camera at origin, looking down -Z, so cz < 0).
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    r: f32,
+    inv_r: f32,
+    /// Constant `C.C - r^2` for exact ray-sphere intersection.
+    cc_r2: f32,
+    /// Screen bounding box (inclusive start, exclusive end).
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    /// Approximate front depth for bucket sorting.
+    front_z: f32,
+    color: u32,
+    atom_id: i32,
+}
+
+#[derive(Clone, Copy)]
+struct ProjCyl {
+    ax: f32,
+    ay: f32,
+    az: f32,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    /// `A_perp = A - (A.U)*U`
+    apx: f32,
+    apy: f32,
+    apz: f32,
+    a_dot_u: f32,
+    /// `qc = A_perp.A_perp - r^2`
+    qc: f32,
+    length: f32,
+    inv_r: f32,
+    /// Projected 2D capsule line segment + screen radius for tight scanline bounds.
+    sx0: f32,
+    sy0: f32,
+    sx1: f32,
+    sy1: f32,
+    sr: f32,
+    y0: i32,
+    y1: i32,
+    col_a: u32,
+    col_b: u32,
+    id_a: i32,
+    id_b: i32,
+}
+
+#[derive(Clone, Copy)]
+struct ProjTri {
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    x2: f32, y2: f32, z2: f32,
+    n0: Vec3, n1: Vec3, n2: Vec3,
+    col: u32,
+    atom_id: i32,
+    min_y: i32,
+    max_y: i32,
+}
+
+/// Packs `0x00RRGGBB` + material flags into `u32` (top byte carries flags: bit 0 = hover, bit 1 = selected, bit 2 = dimmed).
+fn tag_color(rgb24: u32, flags: u8) -> u32 {
+    ((flags as u32) << 24) | (rgb24 & 0x00ffffff)
+}
+
+fn shade_flags(atom_idx: usize, z: u8, s: &RenderSettings) -> u8 {
+    let mut f = 0u8;
+    if s.hovered_atom == Some(atom_idx) {
+        f |= 1;
+    }
+    if s.selected_atoms.iter().any(|&id| id == atom_idx) {
+        f |= 2;
+    }
+    if let Some(hl) = s.highlight_element {
+        if z != hl {
+            f |= 4;
+        }
+    }
+    f
+}
+
+/// Renders a molecule to `width x height` pixels, reusing `scratch` memory across frames.
+pub fn render_molecule(
+    mol: &Molecule,
+    cam: &Camera,
+    settings: &RenderSettings,
+    width: usize,
+    height: usize,
+    scratch: &mut RenderScratch,
+) -> RenderOutput {
+    let w = width.max(1);
+    let h = height.max(1);
+
+    // Choose internal resolution:
+    // - Sharp mode: 2x2 SSAA (capped so total internal pixels stay <= 9.6M).
+    // - Interactive mode: 1x native for smooth scenes, or 0.5x when pixel/atom load is very heavy.
+    let (rw, rh, mode) = match settings.quality {
+        RenderQuality::Sharp => {
+            if w * h <= 2_400_000 {
+                (w * 2, h * 2, ScaleMode::Downsample2x)
+            } else {
+                (w, h, ScaleMode::Native)
+            }
+        }
+        RenderQuality::Interactive => {
+            let heavy = (w * h > 1_100_000) || (mol.atoms.len() > 14_000 && w * h > 400_000);
+            if heavy && w >= 64 && h >= 64 {
+                ((w / 2).max(1), (h / 2).max(1), ScaleMode::Upscale)
+            } else {
+                (w, h, ScaleMode::Native)
+            }
+        }
+    };
+
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(MAX_THREADS)
+        .min((rh / 16).max(1))
+        .max(1);
+
+    // 1. Prepare projected geometry into `scratch`.
+    let (z_near_mol, z_far_mol) = prepare_geometry(mol, cam, settings, rw, rh, threads, scratch);
+
+    // 2. Ensure G-buffer capacity.
+    let npix = rw * rh;
+    if scratch.zbuf.len() < npix {
+        scratch.zbuf.resize(npix, f32::INFINITY);
+        scratch.nx.resize(npix, 0);
+        scratch.ny.resize(npix, 0);
+        scratch.col.resize(npix, 0);
+        scratch.pick.resize(npix, -1);
+    }
+
+    let strip_h = (rh + threads - 1) / threads;
+    let focal = cam.focal(rh as f32);
+    let half_w = rw as f32 * 0.5;
+    let half_h = rh as f32 * 0.5;
+
+    // 3. Parallel Pass 1: Clear + Rasterize binned spheres, cylinders, triangles per horizontal strip.
+    {
+        let zbuf = &mut scratch.zbuf[..npix];
+        let nx = &mut scratch.nx[..npix];
+        let ny = &mut scratch.ny[..npix];
+        let col = &mut scratch.col[..npix];
+        let pick = &mut scratch.pick[..npix];
+        let spheres = &scratch.spheres;
+        let cyls = &scratch.cyls;
+        let tris = &scratch.tris;
+        let sphere_bins = &scratch.sphere_bins;
+        let cyl_bins = &scratch.cyl_bins;
+        let tri_bins = &scratch.tri_bins;
+
+        thread::scope(|scope| {
+            let chunk_len = strip_h * rw;
+            let mut z_it = zbuf.chunks_mut(chunk_len);
+            let mut nx_it = nx.chunks_mut(chunk_len);
+            let mut ny_it = ny.chunks_mut(chunk_len);
+            let mut c_it = col.chunks_mut(chunk_len);
+            let mut p_it = pick.chunks_mut(chunk_len);
+
+            for t in 0..threads {
+                let y_start = t * strip_h;
+                if y_start >= rh {
+                    break;
+                }
+                let y_end = (y_start + strip_h).min(rh);
+                let z_s = z_it.next().unwrap();
+                let nx_s = nx_it.next().unwrap();
+                let ny_s = ny_it.next().unwrap();
+                let c_s = c_it.next().unwrap();
+                let p_s = p_it.next().unwrap();
+                let s_bin = &sphere_bins[t];
+                let cy_bin = &cyl_bins[t];
+                let tr_bin = &tri_bins[t];
+
+                scope.spawn(move || {
+                    z_s.fill(f32::INFINITY);
+                    p_s.fill(-1);
+
+                    // Spheres (front-to-back bucketed for early-Z rejection)
+                    for &si in s_bin {
+                        raster_sphere(&spheres[si as usize], rw, y_start, y_end, half_w, half_h, focal, z_s, nx_s, ny_s, c_s, p_s);
+                    }
+                    // Cylinders (bonds and ribbon tubes/rungs)
+                    for &ci in cy_bin {
+                        raster_cylinder(&cyls[ci as usize], rw, y_start, y_end, half_w, half_h, focal, z_s, nx_s, ny_s, c_s, p_s);
+                    }
+                    // Ribbon triangles (alpha helices and beta sheets)
+                    for &ti in tr_bin {
+                        raster_triangle(&tris[ti as usize], rw, y_start, y_end, z_s, nx_s, ny_s, c_s, p_s);
+                    }
+                });
+            }
+        });
+    }
+
+    // 4. Parallel Pass 2: Deferred shading (SSAO + 3-point lighting + depth cueing + vignette).
+    let need_hi = mode != ScaleMode::Native;
+    let mut direct_pixels: Vec<u32> = if need_hi { Vec::new() } else { vec![0u32; npix] };
+    if need_hi && scratch.hi_pixels.len() < npix {
+        scratch.hi_pixels.resize(npix, 0);
+    }
+
+    {
+        let out_slice: &mut [u32] = if need_hi { &mut scratch.hi_pixels[..npix] } else { &mut direct_pixels[..npix] };
+        let zbuf = &scratch.zbuf[..npix];
+        let nx = &scratch.nx[..npix];
+        let ny = &scratch.ny[..npix];
+        let col = &scratch.col[..npix];
+        let use_ao = settings.ao && !(settings.quality == RenderQuality::Interactive && mol.atoms.len() > 25_000);
+        let is_sharp = settings.quality == RenderQuality::Sharp;
+        let is_dark = settings.is_dark;
+        let depth_cue = settings.depth_cue.max(0.0).min(1.0);
+        let z_span = (z_far_mol - z_near_mol).max(2.0);
+        let ao_scale = focal * 2.2; // screen radius ~2.2 A in world units
+
+        thread::scope(|scope| {
+            let chunk_len = strip_h * rw;
+            for (t, px_s) in out_slice.chunks_mut(chunk_len).enumerate() {
+                let y_start = t * strip_h;
+                if y_start >= rh {
+                    break;
+                }
+                let y_end = (y_start + strip_h).min(rh);
+                scope.spawn(move || {
+                    shade_strip(
+                        rw, rh, y_start, y_end, zbuf, nx, ny, col, px_s,
+                        is_dark, use_ao, is_sharp, depth_cue, z_near_mol, z_span, ao_scale,
+                    );
+                });
+            }
+        });
+    }
+
+    // 5. Resolve to final output resolution `w x h`.
+    match mode {
+        ScaleMode::Native => {
+            let pick = scratch.pick[..npix].to_vec();
+            RenderOutput { width: w, height: h, pixels: direct_pixels, pick }
+        }
+        ScaleMode::Downsample2x => {
+            let mut pixels = vec![0u32; w * h];
+            let mut pick = vec![-1i32; w * h];
+            let hi = &scratch.hi_pixels[..npix];
+            let hi_pick = &scratch.pick[..npix];
+            let hi_z = &scratch.zbuf[..npix];
+            let out_strip = (h + threads - 1) / threads;
+            thread::scope(|scope| {
+                let mut p_it = pixels.chunks_mut(out_strip * w);
+                let mut id_it = pick.chunks_mut(out_strip * w);
+                for t in 0..threads {
+                    let y0 = t * out_strip;
+                    if y0 >= h {
+                        break;
+                    }
+                    let y1 = (y0 + out_strip).min(h);
+                    let ps = p_it.next().unwrap();
+                    let ids = id_it.next().unwrap();
+                    scope.spawn(move || {
+                        for oy in y0..y1 {
+                            let sy = oy * 2;
+                            let r0 = sy * rw;
+                            let r1 = (sy + 1) * rw;
+                            let out_row = (oy - y0) * w;
+                            for ox in 0..w {
+                                let sx = ox * 2;
+                                let c00 = hi[r0 + sx];
+                                let c10 = hi[r0 + sx + 1];
+                                let c01 = hi[r1 + sx];
+                                let c11 = hi[r1 + sx + 1];
+                                let r = (((c00 >> 16) & 255) + ((c10 >> 16) & 255) + ((c01 >> 16) & 255) + ((c11 >> 16) & 255) + 2) >> 2;
+                                let g = (((c00 >> 8) & 255) + ((c10 >> 8) & 255) + ((c01 >> 8) & 255) + ((c11 >> 8) & 255) + 2) >> 2;
+                                let b = ((c00 & 255) + (c10 & 255) + (c01 & 255) + (c11 & 255) + 2) >> 2;
+                                ps[out_row + ox] = 0xff000000 | (r << 16) | (g << 8) | b;
+
+                                // Choose closest hit subpixel for exact picking.
+                                let idxs = [r0 + sx, r0 + sx + 1, r1 + sx, r1 + sx + 1];
+                                let mut best_z = f32::INFINITY;
+                                let mut best_id = -1i32;
+                                for k in idxs {
+                                    let z = hi_z[k];
+                                    if z < best_z {
+                                        best_z = z;
+                                        best_id = hi_pick[k];
+                                    }
+                                }
+                                ids[out_row + ox] = best_id;
+                            }
+                        }
+                    });
+                }
+            });
+            RenderOutput { width: w, height: h, pixels, pick }
+        }
+        ScaleMode::Upscale => {
+            let mut pixels = vec![0u32; w * h];
+            let mut pick = vec![-1i32; w * h];
+            let lo = &scratch.hi_pixels[..npix];
+            let lo_pick = &scratch.pick[..npix];
+            let out_strip = (h + threads - 1) / threads;
+            let sx_step = rw as f32 / w as f32;
+            let sy_step = rh as f32 / h as f32;
+            thread::scope(|scope| {
+                let mut p_it = pixels.chunks_mut(out_strip * w);
+                let mut id_it = pick.chunks_mut(out_strip * w);
+                for t in 0..threads {
+                    let y0 = t * out_strip;
+                    if y0 >= h {
+                        break;
+                    }
+                    let y1 = (y0 + out_strip).min(h);
+                    let ps = p_it.next().unwrap();
+                    let ids = id_it.next().unwrap();
+                    scope.spawn(move || {
+                        for oy in y0..y1 {
+                            let fy = ((oy as f32 + 0.5) * sy_step - 0.5).max(0.0);
+                            let iy0 = (fy as usize).min(rh - 1);
+                            let iy1 = (iy0 + 1).min(rh - 1);
+                            let wy = ((fy - iy0 as f32) * 256.0) as u32;
+                            let wy0 = 256 - wy;
+                            let row0 = iy0 * rw;
+                            let row1 = iy1 * rw;
+                            let out_row = (oy - y0) * w;
+                            for ox in 0..w {
+                                let fx = ((ox as f32 + 0.5) * sx_step - 0.5).max(0.0);
+                                let ix0 = (fx as usize).min(rw - 1);
+                                let ix1 = (ix0 + 1).min(rw - 1);
+                                let wx = ((fx - ix0 as f32) * 256.0) as u32;
+                                let wx0 = 256 - wx;
+                                let c00 = lo[row0 + ix0];
+                                let c10 = lo[row0 + ix1];
+                                let c01 = lo[row1 + ix0];
+                                let c11 = lo[row1 + ix1];
+                                let w00 = (wx0 * wy0) >> 8;
+                                let w10 = (wx * wy0) >> 8;
+                                let w01 = (wx0 * wy) >> 8;
+                                let w11 = (wx * wy) >> 8;
+                                let r = (((c00 >> 16) & 255) * w00 + ((c10 >> 16) & 255) * w10 + ((c01 >> 16) & 255) * w01 + ((c11 >> 16) & 255) * w11) >> 8;
+                                let g = (((c00 >> 8) & 255) * w00 + ((c10 >> 8) & 255) * w10 + ((c01 >> 8) & 255) * w01 + ((c11 >> 8) & 255) * w11) >> 8;
+                                let b = ((c00 & 255) * w00 + (c10 & 255) * w10 + (c01 & 255) * w01 + (c11 & 255) * w11) >> 8;
+                                ps[out_row + ox] = 0xff000000 | (r << 16) | (g << 8) | b;
+                                ids[out_row + ox] = lo_pick[row0 + ix0];
+                            }
+                        }
+                    });
+                }
+            });
+            RenderOutput { width: w, height: h, pixels, pick }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaleMode {
+    Native,
+    Downsample2x,
+    Upscale,
+}
+
+fn prepare_geometry(
+    mol: &Molecule,
+    cam: &Camera,
+    settings: &RenderSettings,
+    rw: usize,
+    rh: usize,
+    threads: usize,
+    scratch: &mut RenderScratch,
+) -> (f32, f32) {
+    scratch.spheres.clear();
+    scratch.cyls.clear();
+    scratch.tris.clear();
+    if scratch.sphere_bins.len() < threads {
+        scratch.sphere_bins.resize_with(threads, Vec::new);
+        scratch.cyl_bins.resize_with(threads, Vec::new);
+        scratch.tri_bins.resize_with(threads, Vec::new);
+    }
+    for t in 0..threads {
+        scratch.sphere_bins[t].clear();
+        scratch.cyl_bins[t].clear();
+        scratch.tri_bins[t].clear();
+    }
+
+    let rows = cam.rot.to_rows();
+    let target = cam.target;
+    let dist = cam.distance;
+    let focal = cam.focal(rh as f32);
+    let half_w = rw as f32 * 0.5;
+    let half_h = rh as f32 * 0.5;
+    let strip_h = (rh + threads - 1) / threads;
+
+    let to_cam = |p: Vec3| -> Vec3 {
+        let d = p.sub(target);
+        let vx = rows[0].dot(d);
+        let vy = rows[1].dot(d);
+        let vz = rows[2].dot(d);
+        // Camera space: camera at origin looking along -Z, so point is at z = vz - dist (< 0 in front).
+        Vec3::new(vx, vy, vz - dist)
+    };
+
+    let to_cam_dir = |v: Vec3| -> Vec3 {
+        Vec3::new(rows[0].dot(v), rows[1].dot(v), rows[2].dot(v))
+    };
+
+    let effective_mode = if settings.view_mode == ViewMode::Ribbon && !mol.has_backbone() {
+        ViewMode::BallAndStick
+    } else {
+        settings.view_mode
+    };
+
+    let show_atoms_and_bonds = effective_mode != ViewMode::Ribbon;
+    let show_bonds = effective_mode == ViewMode::BallAndStick || effective_mode == ViewMode::Sticks;
+
+    // Transform atoms once when showing atoms or bonds.
+    let n_atoms = mol.atoms.len();
+    let mut cam_pos: Vec<Vec3> = Vec::new();
+    let mut atom_vis: Vec<bool> = Vec::new();
+    let mut atom_col: Vec<u32> = Vec::new();
+    let mut z_min = f32::INFINITY;
+    let mut z_max = 0.0f32;
+
+    let large_scene = n_atoms > 12_000;
+
+    if show_atoms_and_bonds || mol.atoms.iter().any(|a| a.is_het) {
+        cam_pos.reserve(n_atoms);
+        atom_vis.reserve(n_atoms);
+        atom_col.reserve(n_atoms);
+        for (i, a) in mol.atoms.iter().enumerate() {
+            let z_idx = (a.z as usize).min(118);
+            let vis = !settings.hidden_elements[z_idx] && (show_atoms_and_bonds || a.is_het);
+            let cp = to_cam(a.pos);
+            let depth = -cp.z;
+            if vis && depth > 0.2 {
+                if depth < z_min { z_min = depth; }
+                if depth > z_max { z_max = depth; }
+            }
+            let c = tag_color(atom_color(mol, i, settings.color_mode), shade_flags(i, a.z, settings));
+            cam_pos.push(cp);
+            atom_vis.push(vis);
+            atom_col.push(c);
+
+            if vis {
+                let el = element(a.z);
+                let r = match effective_mode {
+                    ViewMode::BallAndStick => (el.vdw * 0.27).max(0.24) * settings.atom_scale,
+                    ViewMode::SpaceFilling => el.vdw * settings.atom_scale,
+                    ViewMode::Sticks => 0.165 * settings.atom_scale,
+                    ViewMode::Ribbon => (el.vdw * 0.27).max(0.24) * settings.atom_scale, // HETATM ligands
+                };
+                push_sphere(&mut scratch.spheres, cp, r, c, i as i32, rw, rh, half_w, half_h, focal);
+            }
+        }
+    }
+
+    if show_bonds {
+        let stick_r = match effective_mode {
+            ViewMode::Sticks => 0.165 * settings.atom_scale,
+            _ => 0.135 * settings.atom_scale,
+        };
+        for b in &mol.bonds {
+            if !atom_vis[b.a] || !atom_vis[b.b] {
+                continue;
+            }
+            let pa = cam_pos[b.a];
+            let pb = cam_pos[b.b];
+            if -pa.z < 0.3 && -pb.z < 0.3 {
+                continue;
+            }
+            let order = if large_scene { 1 } else { b.order };
+            if order <= 1 {
+                push_cylinder(
+                    &mut scratch.cyls, pa, pb, stick_r,
+                    atom_col[b.a], atom_col[b.b], b.a as i32, b.b as i32,
+                    rw, rh, half_w, half_h, focal,
+                );
+            } else {
+                // Multi-bond parallel offset cylinders (double / triple bond).
+                let dir = pb.sub(pa).norm();
+                let mut perp = Vec3::new(-dir.y, dir.x, 0.0);
+                if perp.len_sq() < 1e-4 {
+                    perp = Vec3::new(0.0, -dir.z, dir.y);
+                }
+                perp = perp.norm();
+                if order == 2 {
+                    let off = perp.scale(stick_r * 0.85);
+                    let r2 = stick_r * 0.56;
+                    for sign in [-1.0f32, 1.0] {
+                        let o = off.scale(sign);
+                        push_cylinder(
+                            &mut scratch.cyls, pa.add(o), pb.add(o), r2,
+                            atom_col[b.a], atom_col[b.b], b.a as i32, b.b as i32,
+                            rw, rh, half_w, half_h, focal,
+                        );
+                    }
+                } else {
+                    let off = perp.scale(stick_r * 1.15);
+                    let r3 = stick_r * 0.44;
+                    for sign in [-1.0f32, 0.0, 1.0] {
+                        let o = off.scale(sign);
+                        push_cylinder(
+                            &mut scratch.cyls, pa.add(o), pb.add(o), r3,
+                            atom_col[b.a], atom_col[b.b], b.a as i32, b.b as i32,
+                            rw, rh, half_w, half_h, focal,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Ribbon / Tube geometry for proteins and DNA.
+    if effective_mode == ViewMode::Ribbon {
+        for chain in &mol.ribbons {
+            let pts = &chain.points;
+            if pts.len() < 2 {
+                continue;
+            }
+            for i in 0..pts.len() {
+                let depth = -to_cam(pts[i].pos).z;
+                if depth > 0.2 {
+                    if depth < z_min { z_min = depth; }
+                    if depth > z_max { z_max = depth; }
+                }
+            }
+
+            let mut prev_ring: Option<[Vec3; 8]> = None;
+            let mut prev_norms: Option<[Vec3; 8]> = None;
+
+            for i in 0..pts.len() {
+                let p = pts[i];
+                let a = &mol.atoms[p.atom_idx];
+                let col_rgb = ribbon_color(mol, p.atom_idx, p.sec, settings.color_mode);
+                let col = tag_color(col_rgb, shade_flags(p.atom_idx, a.z, settings));
+
+                if !chain.is_nucleic {
+                    // Continuous smooth 8-vertex elliptical ribbon across helices, sheets and coils!
+                    let c = to_cam(p.pos);
+                    let sv = to_cam_dir(p.side);
+                    let nv = to_cam_dir(p.normal);
+                    let mut ring = [Vec3::ZERO; 8];
+                    let mut rnorms = [Vec3::ZERO; 8];
+                    let w_rad = p.width;
+                    let t_rad = p.thickness;
+                    const COS8: [f32; 8] = [1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071, 0.0, 0.7071];
+                    const SIN8: [f32; 8] = [0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071];
+                    for k in 0..8 {
+                        let cs = COS8[k];
+                        let sn = SIN8[k];
+                        ring[k] = c.add(sv.scale(cs * w_rad)).add(nv.scale(sn * t_rad));
+                        // Exact ellipse outward normal: (cs / w_rad) * S + (sn / t_rad) * N
+                        rnorms[k] = sv.scale(cs / w_rad.max(0.05)).add(nv.scale(sn / t_rad.max(0.05))).norm();
+                    }
+
+                    if let (Some(pr), Some(pn)) = (prev_ring, prev_norms) {
+                        for k in 0..8 {
+                            let k2 = (k + 1) % 8;
+                            push_triangle(&mut scratch.tris, pr[k], pr[k2], ring[k2], pn[k], pn[k2], rnorms[k2], col, p.atom_idx as i32, rw, rh, half_w, half_h, focal);
+                            push_triangle(&mut scratch.tris, pr[k], ring[k2], ring[k], pn[k], rnorms[k2], rnorms[k], col, p.atom_idx as i32, rw, rh, half_w, half_h, focal);
+                        }
+                    }
+                    prev_ring = Some(ring);
+                    prev_norms = Some(rnorms);
+                } else {
+                    // Smooth tube segment via capsule (cylinder + joint sphere) for DNA/RNA backbones.
+                    if i + 1 < pts.len() {
+                        let p2 = pts[i + 1];
+                        let pa = to_cam(p.pos);
+                        let pb = to_cam(p2.pos);
+                        let col2_rgb = ribbon_color(mol, p2.atom_idx, p2.sec, settings.color_mode);
+                        let col2 = tag_color(col2_rgb, shade_flags(p2.atom_idx, mol.atoms[p2.atom_idx].z, settings));
+                        let r = p.width.max(0.32);
+                        push_cylinder(&mut scratch.cyls, pa, pb, r, col, col2, p.atom_idx as i32, p2.atom_idx as i32, rw, rh, half_w, half_h, focal);
+                        push_sphere(&mut scratch.spheres, pa, r, col, p.atom_idx as i32, rw, rh, half_w, half_h, focal);
+                        if i + 2 == pts.len() {
+                            push_sphere(&mut scratch.spheres, pb, r, col2, p2.atom_idx as i32, rw, rh, half_w, half_h, focal);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nucleic base-pair ladder rungs.
+        for rung in &mol.rungs {
+            let pa = to_cam(rung.a);
+            let pb = to_cam(rung.b);
+            let ca = tag_color(
+                ribbon_rung_color(mol, rung.atom_a, settings.color_mode),
+                shade_flags(rung.atom_a, mol.atoms[rung.atom_a].z, settings),
+            );
+            let cb = tag_color(
+                ribbon_rung_color(mol, rung.atom_b, settings.color_mode),
+                shade_flags(rung.atom_b, mol.atoms[rung.atom_b].z, settings),
+            );
+            push_cylinder(&mut scratch.cyls, pa, pb, rung.radius, ca, cb, rung.atom_a as i32, rung.atom_b as i32, rw, rh, half_w, half_h, focal);
+            push_sphere(&mut scratch.spheres, pb, rung.radius * 1.05, cb, rung.atom_b as i32, rw, rh, half_w, half_h, focal);
+        }
+    }
+
+    if !z_min.is_finite() || z_max <= z_min {
+        z_min = (dist - mol.radius).max(0.5);
+        z_max = dist + mol.radius;
+    }
+
+    // Front-to-back bucket sort spheres (64 buckets, O(N)) so early-Z skips occluded atoms!
+    let n_spheres = scratch.spheres.len();
+    if n_spheres > 64 {
+        let inv_span = 63.0 / (z_max - z_min).max(1.0);
+        let mut counts = [0usize; 64];
+        for s in &scratch.spheres {
+            let b = (((s.front_z - z_min) * inv_span).max(0.0).min(63.0)) as usize;
+            counts[b] += 1;
+        }
+        let mut offsets = [0usize; 64];
+        let mut sum = 0usize;
+        for b in 0..64 {
+            offsets[b] = sum;
+            sum += counts[b];
+        }
+        let mut sorted = vec![scratch.spheres[0]; n_spheres];
+        for &s in &scratch.spheres {
+            let b = (((s.front_z - z_min) * inv_span).max(0.0).min(63.0)) as usize;
+            sorted[offsets[b]] = s;
+            offsets[b] += 1;
+        }
+        scratch.spheres = sorted;
+    }
+
+    // Bin primitives into the horizontal thread strips they overlap.
+    for (idx, s) in scratch.spheres.iter().enumerate() {
+        let b0 = (s.y0.max(0) as usize / strip_h).min(threads - 1);
+        let b1 = ((s.y1 - 1).max(0) as usize / strip_h).min(threads - 1);
+        for b in b0..=b1 {
+            scratch.sphere_bins[b].push(idx as u32);
+        }
+    }
+    for (idx, c) in scratch.cyls.iter().enumerate() {
+        let b0 = (c.y0.max(0) as usize / strip_h).min(threads - 1);
+        let b1 = ((c.y1 - 1).max(0) as usize / strip_h).min(threads - 1);
+        for b in b0..=b1 {
+            scratch.cyl_bins[b].push(idx as u32);
+        }
+    }
+    for (idx, t) in scratch.tris.iter().enumerate() {
+        let b0 = (t.min_y.max(0) as usize / strip_h).min(threads - 1);
+        let b1 = ((t.max_y - 1).max(0) as usize / strip_h).min(threads - 1);
+        for b in b0..=b1 {
+            scratch.tri_bins[b].push(idx as u32);
+        }
+    }
+
+    (z_min, z_max)
+}
+
+fn ribbon_color(mol: &Molecule, atom_idx: usize, sec: SecStruct, mode: ColorMode) -> u32 {
+    match mode {
+        ColorMode::Element => match sec {
+            SecStruct::Helix => 0xe06868,  // warm coral-rose for alpha helices
+            SecStruct::Sheet => 0x4ca8db,  // crisp sky-blue for beta sheets
+            SecStruct::Nucleic => 0x45b89a, // seafoam teal for DNA backbone
+            _ => 0x9aa6b2,                 // clean slate gray for coils/turns
+        },
+        _ => atom_color(mol, atom_idx, mode),
+    }
+}
+
+fn ribbon_rung_color(mol: &Molecule, atom_idx: usize, mode: ColorMode) -> u32 {
+    match mode {
+        ColorMode::Element => atom_color(mol, atom_idx, ColorMode::Residue),
+        _ => atom_color(mol, atom_idx, mode),
+    }
+}
+
+fn push_sphere(
+    out: &mut Vec<ProjSphere>,
+    c: Vec3,
+    r: f32,
+    color: u32,
+    atom_id: i32,
+    rw: usize,
+    rh: usize,
+    half_w: f32,
+    half_h: f32,
+    focal: f32,
+) {
+    let depth = -c.z;
+    if depth <= r + 0.15 {
+        return;
+    }
+    let inv_d = 1.0 / depth;
+    let sx = half_w + c.x * focal * inv_d;
+    let sy = half_h - c.y * focal * inv_d;
+    // Perspective-inflated silhouette radius bound: accounts for oblique viewing angle cleanly.
+    let d_sq = c.len_sq();
+    let r2 = r * r;
+    let rad_factor = focal * r / (depth - r).max(0.1);
+    let sr = (rad_factor * 1.15 + 1.0).max(1.0);
+    let x0 = (sx - sr).floor() as i32;
+    let x1 = (sx + sr).ceil() as i32;
+    let y0 = (sy - sr).floor() as i32;
+    let y1 = (sy + sr).ceil() as i32;
+    if x1 <= 0 || y1 <= 0 || x0 >= rw as i32 || y0 >= rh as i32 {
+        return;
+    }
+    out.push(ProjSphere {
+        cx: c.x,
+        cy: c.y,
+        cz: c.z,
+        r,
+        inv_r: 1.0 / r,
+        cc_r2: d_sq - r2,
+        x0: x0.max(0),
+        x1: x1.min(rw as i32),
+        y0: y0.max(0),
+        y1: y1.min(rh as i32),
+        front_z: depth - r,
+        color,
+        atom_id,
+    });
+}
+
+fn push_cylinder(
+    out: &mut Vec<ProjCyl>,
+    a: Vec3,
+    b: Vec3,
+    r: f32,
+    col_a: u32,
+    col_b: u32,
+    id_a: i32,
+    id_b: i32,
+    rw: usize,
+    rh: usize,
+    half_w: f32,
+    half_h: f32,
+    focal: f32,
+) {
+    let da = -a.z;
+    let db = -b.z;
+    if da <= r + 0.15 || db <= r + 0.15 {
+        return;
+    }
+    let ab = b.sub(a);
+    let length = ab.len();
+    if length < 1e-4 {
+        return;
+    }
+    let u = ab.scale(1.0 / length);
+    let a_dot_u = a.dot(u);
+    let ap = a.sub(u.scale(a_dot_u));
+    let qc = ap.len_sq() - r * r;
+
+    let sx0 = half_w + a.x * focal / da;
+    let sy0 = half_h - a.y * focal / da;
+    let sx1 = half_w + b.x * focal / db;
+    let sy1 = half_h - b.y * focal / db;
+    let min_d = da.min(db);
+    let sr = (focal * r / (min_d - r).max(0.1)) + 1.5;
+
+    let min_x = sx0.min(sx1) - sr;
+    let max_x = sx0.max(sx1) + sr;
+    let min_y = sy0.min(sy1) - sr;
+    let max_y = sy0.max(sy1) + sr;
+    if max_x <= 0.0 || max_y <= 0.0 || min_x >= rw as f32 || min_y >= rh as f32 {
+        return;
+    }
+
+    out.push(ProjCyl {
+        ax: a.x, ay: a.y, az: a.z,
+        ux: u.x, uy: u.y, uz: u.z,
+        apx: ap.x, apy: ap.y, apz: ap.z,
+        a_dot_u,
+        qc,
+        length,
+        inv_r: 1.0 / r,
+        sx0, sy0, sx1, sy1, sr,
+        y0: (min_y.floor() as i32).max(0),
+        y1: (max_y.ceil() as i32).min(rh as i32),
+        col_a,
+        col_b,
+        id_a,
+        id_b,
+    });
+}
+
+fn push_triangle(
+    out: &mut Vec<ProjTri>,
+    p0: Vec3, p1: Vec3, p2: Vec3,
+    n0: Vec3, n1: Vec3, n2: Vec3,
+    col: u32,
+    atom_id: i32,
+    rw: usize, rh: usize,
+    half_w: f32, half_h: f32, focal: f32,
+) {
+    let (d0, d1, d2) = (-p0.z, -p1.z, -p2.z);
+    if d0 <= 0.2 || d1 <= 0.2 || d2 <= 0.2 {
+        return;
+    }
+    let x0 = half_w + p0.x * focal / d0;
+    let y0 = half_h - p0.y * focal / d0;
+    let x1 = half_w + p1.x * focal / d1;
+    let y1 = half_h - p1.y * focal / d1;
+    let x2 = half_w + p2.x * focal / d2;
+    let y2 = half_h - p2.y * focal / d2;
+
+    let min_x = x0.min(x1).min(x2);
+    let max_x = x0.max(x1).max(x2);
+    let min_y = y0.min(y1).min(y2);
+    let max_y = y0.max(y1).max(y2);
+    if max_x <= 0.0 || max_y <= 0.0 || min_x >= rw as f32 || min_y >= rh as f32 {
+        return;
+    }
+    out.push(ProjTri {
+        x0, y0, z0: d0,
+        x1, y1, z1: d1,
+        x2, y2, z2: d2,
+        n0, n1, n2,
+        col,
+        atom_id,
+        min_y: (min_y.floor() as i32).max(0),
+        max_y: (max_y.ceil() as i32).min(rh as i32),
+    });
+}
+
+/// Exact per-pixel ray-sphere intersection with incremental scanline stepping and early-Z rejection.
+#[inline]
+fn raster_sphere(
+    s: &ProjSphere,
+    rw: usize,
+    strip_y0: usize,
+    strip_y1: usize,
+    half_w: f32,
+    half_h: f32,
+    focal: f32,
+    zbuf: &mut [f32],
+    nx_buf: &mut [i16],
+    ny_buf: &mut [i16],
+    col_buf: &mut [u32],
+    pick_buf: &mut [i32],
+) {
+    let y0 = (s.y0 as usize).max(strip_y0);
+    let y1 = (s.y1 as usize).min(strip_y1);
+    if y0 >= y1 || s.x0 >= s.x1 {
+        return;
+    }
+    let x0 = s.x0 as usize;
+    let x1 = s.x1 as usize;
+    let f2 = focal * focal;
+    let c_cz_f = -s.cz * focal; // since R.z = -focal, R.z * cz = -focal * cz
+    let cc_r2 = s.cc_r2;
+    let inv_r = s.inv_r;
+    let rx0 = x0 as f32 + 0.5 - half_w;
+
+    for py in y0..y1 {
+        let ry = half_h - (py as f32 + 0.5);
+        let row_off = (py - strip_y0) * rw;
+        let a_row = ry * ry + f2;
+        let b_row = ry * s.cy + c_cz_f;
+        let mut rx = rx0;
+        let mut b = rx * s.cx + b_row;
+
+        for px in x0..x1 {
+            let a = rx * rx + a_row;
+            let disc = b * b - a * cc_r2;
+            if disc > 0.0 {
+                let idx = row_off + px;
+                let cur_z = zbuf[idx];
+                // Fast early-Z reject before sqrt: t_hit = (b - sqrt(disc)) / a, z_hit = t_hit * focal.
+                // We need z_hit < cur_z <=> b - sqrt(disc) < cur_z * a / focal.
+                let thresh = b - cur_z * (a / focal);
+                if thresh <= 0.0 || thresh * thresh < disc {
+                    let t = (b - disc.sqrt()) / a;
+                    let z = t * focal;
+                    if z > 0.0 && z < cur_z {
+                        zbuf[idx] = z;
+                        let nxf = (t * rx - s.cx) * inv_r;
+                        let nyf = (t * ry - s.cy) * inv_r;
+                        nx_buf[idx] = (nxf.max(-1.0).min(1.0) * 32767.0) as i16;
+                        ny_buf[idx] = (nyf.max(-1.0).min(1.0) * 32767.0) as i16;
+                        col_buf[idx] = s.color;
+                        pick_buf[idx] = s.atom_id;
+                    }
+                }
+            }
+            rx += 1.0;
+            b += s.cx;
+        }
+    }
+}
+
+/// Exact per-pixel ray-cylinder intersection bounded by a tight 2D capsule scanline span.
+#[inline]
+fn raster_cylinder(
+    c: &ProjCyl,
+    rw: usize,
+    strip_y0: usize,
+    strip_y1: usize,
+    half_w: f32,
+    half_h: f32,
+    focal: f32,
+    zbuf: &mut [f32],
+    nx_buf: &mut [i16],
+    ny_buf: &mut [i16],
+    col_buf: &mut [u32],
+    pick_buf: &mut [i32],
+) {
+    let y0 = (c.y0 as usize).max(strip_y0);
+    let y1 = (c.y1 as usize).min(strip_y1);
+    if y0 >= y1 {
+        return;
+    }
+    let f2 = focal * focal;
+    let dx2d = c.sx1 - c.sx0;
+    let dy2d = c.sy1 - c.sy0;
+    let seg_len = (dx2d * dx2d + dy2d * dy2d).sqrt();
+    let pad_x = if dy2d.abs() > 1e-3 { c.sr * (seg_len / dy2d.abs()).min(8.0) } else { c.sr };
+    let half_len = c.length * 0.5;
+
+    for py in y0..y1 {
+        let y_f = py as f32 + 0.5;
+        // Tight horizontal span on scanline `y_f` around the 2D segment `(sx0,sy0)-(sx1,sy1)`.
+        let (x_lo, x_hi) = if dy2d.abs() < 1e-3 {
+            (c.sx0.min(c.sx1) - c.sr, c.sx0.max(c.sx1) + c.sr)
+        } else {
+            let t0 = ((y_f - c.sr - c.sy0) / dy2d).max(0.0).min(1.0);
+            let t1 = ((y_f + c.sr - c.sy0) / dy2d).max(0.0).min(1.0);
+            let xa = c.sx0 + dx2d * t0;
+            let xb = c.sx0 + dx2d * t1;
+            (xa.min(xb) - pad_x, xa.max(xb) + pad_x)
+        };
+        let x0 = (x_lo.floor() as i32).max(0) as usize;
+        let x1 = (x_hi.ceil() as i32).min(rw as i32) as usize;
+        if x0 >= x1 {
+            continue;
+        }
+
+        let ry = half_h - y_f;
+        let row_off = (py - strip_y0) * rw;
+        let r2_row = ry * ry + f2;
+        let ru_row = ry * c.uy - focal * c.uz;
+        let qb_row = ry * c.apy - focal * c.apz;
+
+        let mut rx = x0 as f32 + 0.5 - half_w;
+        let mut r_dot_u = rx * c.ux + ru_row;
+        let mut qb = rx * c.apx + qb_row;
+
+        for px in x0..x1 {
+            let r2 = rx * rx + r2_row;
+            let qa = r2 - r_dot_u * r_dot_u;
+            if qa > 1e-6 {
+                let disc = qb * qb - qa * c.qc;
+                if disc > 0.0 {
+                    let t = (qb - disc.sqrt()) / qa;
+                    let z = t * focal;
+                    let idx = row_off + px;
+                    if z > 0.0 && z < zbuf[idx] {
+                        let s_along = t * r_dot_u - c.a_dot_u;
+                        if s_along >= 0.0 && s_along <= c.length {
+                            zbuf[idx] = z;
+                            let hx = t * rx - (c.ax + c.ux * s_along);
+                            let hy = t * ry - (c.ay + c.uy * s_along);
+                            nx_buf[idx] = ((hx * c.inv_r).max(-1.0).min(1.0) * 32767.0) as i16;
+                            ny_buf[idx] = ((hy * c.inv_r).max(-1.0).min(1.0) * 32767.0) as i16;
+                            if s_along < half_len {
+                                col_buf[idx] = c.col_a;
+                                pick_buf[idx] = c.id_a;
+                            } else {
+                                col_buf[idx] = c.col_b;
+                                pick_buf[idx] = c.id_b;
+                            }
+                        }
+                    }
+                }
+            }
+            rx += 1.0;
+            r_dot_u += c.ux;
+            qb += c.apx;
+        }
+    }
+}
+
+/// Smooth-normal triangle rasterizer for protein ribbons (double-sided).
+#[inline]
+fn raster_triangle(
+    t: &ProjTri,
+    rw: usize,
+    strip_y0: usize,
+    strip_y1: usize,
+    zbuf: &mut [f32],
+    nx_buf: &mut [i16],
+    ny_buf: &mut [i16],
+    col_buf: &mut [u32],
+    pick_buf: &mut [i32],
+) {
+    let area = (t.x1 - t.x0) * (t.y2 - t.y0) - (t.y1 - t.y0) * (t.x2 - t.x0);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let y0 = (t.min_y as usize).max(strip_y0);
+    let y1 = (t.max_y as usize).min(strip_y1);
+    if y0 >= y1 {
+        return;
+    }
+    let min_x = (t.x0.min(t.x1).min(t.x2).floor() as i32).max(0) as usize;
+    let max_x = (t.x0.max(t.x1).max(t.x2).ceil() as i32).min(rw as i32) as usize;
+    if min_x >= max_x {
+        return;
+    }
+
+    let inv_z0 = 1.0 / t.z0;
+    let inv_z1 = 1.0 / t.z1;
+    let inv_z2 = 1.0 / t.z2;
+
+    for py in y0..y1 {
+        let y = py as f32 + 0.5;
+        let row_off = (py - strip_y0) * rw;
+        for px in min_x..max_x {
+            let x = px as f32 + 0.5;
+            let w0 = ((t.x1 - x) * (t.y2 - y) - (t.y1 - y) * (t.x2 - x)) * inv_area;
+            let w1 = ((t.x2 - x) * (t.y0 - y) - (t.y2 - y) * (t.x0 - x)) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                let inv_z = w0 * inv_z0 + w1 * inv_z1 + w2 * inv_z2;
+                let z = 1.0 / inv_z;
+                let idx = row_off + px;
+                if z < zbuf[idx] {
+                    zbuf[idx] = z;
+                    let nx = t.n0.x * w0 + t.n1.x * w1 + t.n2.x * w2;
+                    let ny = t.n0.y * w0 + t.n1.y * w1 + t.n2.y * w2;
+                    let nz = t.n0.z * w0 + t.n1.z * w1 + t.n2.z * w2;
+                    let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    // Double-sided: flip normal toward camera if backfacing.
+                    let sign = if nz < 0.0 { -1.0 } else { 1.0 } / l;
+                    nx_buf[idx] = ((nx * sign).max(-1.0).min(1.0) * 32767.0) as i16;
+                    ny_buf[idx] = ((ny * sign).max(-1.0).min(1.0) * 32767.0) as i16;
+                    col_buf[idx] = t.col;
+                    pick_buf[idx] = t.atom_id;
+                }
+            }
+        }
+    }
+}
+
+/// 8-direction unit offsets for fast rotated screen-space ambient occlusion.
+const AO_DIRS: [(f32, f32); 8] = [
+    ( 1.000,  0.000),
+    ( 0.707,  0.707),
+    ( 0.000,  1.000),
+    (-0.707,  0.707),
+    (-1.000,  0.000),
+    (-0.707, -0.707),
+    ( 0.000, -1.000),
+    ( 0.707, -0.707),
+];
+
+/// Precomputed rotation cosines/sines for 8 interleaved jitter angles.
+const AO_ROT: [(f32, f32); 8] = [
+    (1.0000, 0.0000),
+    (0.9808, 0.1951),
+    (0.9239, 0.3827),
+    (0.8315, 0.5556),
+    (0.7071, 0.7071),
+    (0.5556, 0.8315),
+    (0.3827, 0.9239),
+    (0.1951, 0.9808),
+];
+
+#[inline]
+fn shade_strip(
+    rw: usize,
+    rh: usize,
+    y_start: usize,
+    y_end: usize,
+    zbuf: &[f32],
+    nx_buf: &[i16],
+    ny_buf: &[i16],
+    col_buf: &[u32],
+    out_pixels: &mut [u32],
+    is_dark: bool,
+    use_ao: bool,
+    is_sharp: bool,
+    depth_cue: f32,
+    z_near: f32,
+    z_span: f32,
+    ao_scale: f32,
+) {
+    // Key light (warm upper-left-front), fill light (cool right-bottom), half-vector for Blinn-Phong.
+    let (klx, kly, klz) = (-0.42f32, 0.62f32, 0.663f32);
+    // Half vector between key light and view (0, 0, 1): normalize(-0.42, 0.62, 1.663)
+    let (hx, hy, hz) = (-0.230f32, 0.340f32, 0.912f32);
+    let (flx, fly, flz) = (0.62f32, -0.35f32, 0.702f32);
+
+    // Subtle studio radial vignette background colors.
+    let (bg_c_r, bg_c_g, bg_c_b, bg_e_r, bg_e_g, bg_e_b) = if is_dark {
+        (25.0f32, 29.0f32, 32.0f32, 14.0f32, 16.0f32, 17.0f32)
+    } else {
+        (246.0f32, 248.0f32, 247.0f32, 226.0f32, 231.0f32, 229.0f32)
+    };
+    let inv_rw = 1.0 / rw.max(1) as f32;
+    let inv_rh = 1.0 / rh.max(1) as f32;
+    let inv_z_span = 1.0 / z_span;
+    let ao_range = (z_span * 0.16).max(2.2).min(7.5);
+    let inv_ao_range = 1.0 / ao_range;
+    let max_ao_r = if is_sharp { 24.0f32 } else { 14.0f32 };
+
+    for py in y_start..y_end {
+        let row = py * rw;
+        let out_row = (py - y_start) * rw;
+        let v_n = py as f32 * inv_rh * 2.0 - 1.0;
+        let v2 = v_n * v_n;
+
+        for px in 0..rw {
+            let idx = row + px;
+            let u_n = px as f32 * inv_rw * 2.0 - 1.0;
+            let vig = ((u_n * u_n + v2) * 0.45).min(1.0);
+            let bg_r = bg_c_r + (bg_e_r - bg_c_r) * vig;
+            let bg_g = bg_c_g + (bg_e_g - bg_c_g) * vig;
+            let bg_b = bg_c_b + (bg_e_b - bg_c_b) * vig;
+
+            let z = zbuf[idx];
+            if !z.is_finite() {
+                out_pixels[out_row + px] = 0xff000000
+                    | ((bg_r as u32) << 16)
+                    | ((bg_g as u32) << 8)
+                    | (bg_b as u32);
+                continue;
+            }
+
+            let packed = col_buf[idx];
+            let flags = (packed >> 24) as u8;
+            let mut ar = ((packed >> 16) & 255) as f32;
+            let mut ag = ((packed >> 8) & 255) as f32;
+            let mut ab = (packed & 255) as f32;
+
+            // Dim non-matching elements when user highlights a specific element in the legend.
+            if (flags & 4) != 0 {
+                let lum = ar * 0.3 + ag * 0.59 + ab * 0.11;
+                let dim = if is_dark { 0.35 } else { 0.52 };
+                ar = (ar * 0.25 + lum * 0.75) * dim;
+                ag = (ag * 0.25 + lum * 0.75) * dim;
+                ab = (ab * 0.25 + lum * 0.75) * dim;
+            }
+
+            let nx = nx_buf[idx] as f32 * (1.0 / 32767.0);
+            let ny = ny_buf[idx] as f32 * (1.0 / 32767.0);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+
+            // Screen-space ambient occlusion: samples a rotated ring around `(px, py)`.
+            let ao = if use_ao {
+                let rad = (ao_scale / z).max(2.5).min(max_ao_r);
+                let (rc, rs) = AO_ROT[((px * 3 + py * 5) & 7) as usize];
+                let mut occ = 0.0f32;
+                let w_i = rw as i32 - 1;
+                let h_i = rh as i32 - 1;
+                let pxi = px as i32;
+                let pyi = py as i32;
+                for (k, &(dx, dy)) in AO_DIRS.iter().enumerate() {
+                    let r_step = if (k & 1) == 0 { rad } else { rad * 0.55 };
+                    let ox = (dx * rc - dy * rs) * r_step;
+                    let oy = (dx * rs + dy * rc) * r_step;
+                    let sx = (pxi + ox as i32).max(0).min(w_i) as usize;
+                    let sy = (pyi + oy as i32).max(0).min(h_i) as usize;
+                    let sz = zbuf[sy * rw + sx];
+                    let dz = z - sz;
+                    if dz > 0.14 && dz < ao_range {
+                        let w_fall = 1.0 - dz * inv_ao_range;
+                        occ += w_fall * w_fall;
+                    }
+                }
+                (1.0 - occ * 0.135).max(0.32)
+            } else {
+                1.0
+            };
+
+            // Wrapped soft diffuse key light + subtle cool fill + hemisphere ambient.
+            let ndotl = (nx * klx + ny * kly + nz * klz).max(0.0);
+            let wrap = (nx * klx + ny * kly + nz * klz + 0.22).max(0.0) * (1.0 / 1.22);
+            let fill = (nx * flx + ny * fly + nz * flz).max(0.0);
+            let hemi = 0.20 + 0.08 * ny;
+
+            let light = (hemi + wrap * 0.64 + fill * 0.16) * ao;
+
+            // Crisp porcelain Blinn-Phong specular highlight.
+            let ndoth = (nx * hx + ny * hy + nz * hz).max(0.0);
+            let s2 = ndoth * ndoth;
+            let s4 = s2 * s2;
+            let s8 = s4 * s4;
+            let s16 = s8 * s8;
+            let spec = s16 * s16 * (0.42 * ndotl * ao);
+
+            // Subtle Fresnel rim so dark carbons stand out cleanly against dark background.
+            let rim_raw = 1.0 - nz;
+            let rim = rim_raw * rim_raw * rim_raw * if is_dark { 0.28 } else { 0.08 } * ao;
+
+            let mut r = ar * light + 255.0 * spec + (if is_dark { 175.0 } else { 140.0 }) * rim;
+            let mut g = ag * light + 252.0 * spec + (if is_dark { 205.0 } else { 160.0 }) * rim;
+            let mut b = ab * light + 248.0 * spec + (if is_dark { 215.0 } else { 170.0 }) * rim;
+
+            // Hover / Selected visual feedback.
+            if (flags & 2) != 0 {
+                // Selected measurement atom: bright emerald-mint rim + lift.
+                let edge = 0.22 + 0.65 * (1.0 - nz);
+                r = r * (1.0 - edge) + 63.0 * edge;
+                g = g * (1.0 - edge) + 215.0 * edge;
+                b = b * (1.0 - edge) + 148.0 * edge;
+            } else if (flags & 1) != 0 {
+                // Hovered atom: crisp luminous rim halo.
+                let edge = 0.16 + 0.55 * (1.0 - nz);
+                r = r * (1.0 - edge) + 245.0 * edge;
+                g = g * (1.0 - edge) + 250.0 * edge;
+                b = b * (1.0 - edge) + 255.0 * edge;
+            }
+
+            // Atmospheric depth cueing (gentle blend toward background at rear of molecule).
+            if depth_cue > 0.001 {
+                let d_norm = ((z - z_near) * inv_z_span).max(0.0).min(1.0);
+                let fog = d_norm * d_norm * depth_cue * 0.62;
+                r += (bg_r - r) * fog;
+                g += (bg_g - g) * fog;
+                b += (bg_b - b) * fog;
+            }
+
+            let ri = r.max(0.0).min(255.0) as u32;
+            let gi = g.max(0.0).min(255.0) as u32;
+            let bi = b.max(0.0).min(255.0) as u32;
+            out_pixels[out_row + px] = 0xff000000 | (ri << 16) | (gi << 8) | bi;
+        }
+    }
+}

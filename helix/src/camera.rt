@@ -1,0 +1,434 @@
+//! Arcball 3D camera with momentum, zoom-to-pointer, panning and smooth focus transitions.
+
+use crate::molecule::Vec3;
+use std::f32::consts::PI;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Quat {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Quat {
+    pub const IDENTITY: Quat = Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+
+    pub fn from_axis_angle(axis: Vec3, rad: f32) -> Quat {
+        let len = axis.len();
+        if len < 1e-8 || rad.abs() < 1e-8 {
+            return Quat::IDENTITY;
+        }
+        let half = rad * 0.5;
+        let s = half.sin() / len;
+        Quat { w: half.cos(), x: axis.x * s, y: axis.y * s, z: axis.z * s }
+    }
+
+    pub fn mul(self, o: Quat) -> Quat {
+        Quat {
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+        }
+    }
+
+    pub fn conj(self) -> Quat {
+        Quat { w: self.w, x: -self.x, y: -self.y, z: -self.z }
+    }
+
+    pub fn norm(self) -> Quat {
+        let l = (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if l > 1e-8 {
+            Quat { w: self.w / l, x: self.x / l, y: self.y / l, z: self.z / l }
+        } else {
+            Quat::IDENTITY
+        }
+    }
+
+    /// Rotates a vector by this unit quaternion.
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let qv = Vec3::new(self.x, self.y, self.z);
+        let t = qv.cross(v).scale(2.0);
+        v.add(t.scale(self.w)).add(qv.cross(t))
+    }
+
+    /// Returns the 3x3 rotation matrix rows `[row0, row1, row2]`.
+    pub fn to_rows(self) -> [Vec3; 3] {
+        let (w, x, y, z) = (self.w, self.x, self.y, self.z);
+        let (xx, yy, zz) = (x * x, y * y, z * z);
+        let (xy, xz, yz) = (x * y, x * z, y * z);
+        let (wx, wy, wz) = (w * x, w * y, w * z);
+        [
+            Vec3::new(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)),
+            Vec3::new(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)),
+            Vec3::new(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)),
+        ]
+    }
+
+    pub fn slerp(self, other: Quat, t: f32) -> Quat {
+        let mut dot = self.w * other.w + self.x * other.x + self.y * other.y + self.z * other.z;
+        let mut o = other;
+        if dot < 0.0 {
+            dot = -dot;
+            o = Quat { w: -o.w, x: -o.x, y: -o.y, z: -o.z };
+        }
+        if dot > 0.9995 {
+            return Quat {
+                w: self.w + (o.w - self.w) * t,
+                x: self.x + (o.x - self.x) * t,
+                y: self.y + (o.y - self.y) * t,
+                z: self.z + (o.z - self.z) * t,
+            }
+            .norm();
+        }
+        let theta = dot.min(1.0).acos();
+        let sin_t = theta.sin();
+        let s0 = ((1.0 - t) * theta).sin() / sin_t;
+        let s1 = (t * theta).sin() / sin_t;
+        Quat {
+            w: self.w * s0 + o.w * s1,
+            x: self.x * s0 + o.x * s1,
+            y: self.y * s0 + o.y * s1,
+            z: self.z * s0 + o.z * s1,
+        }
+        .norm()
+    }
+}
+
+/// Keys held down for smooth keyboard navigation.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct NavKeys {
+    pub left: bool,
+    pub right: bool,
+    pub up: bool,
+    pub down: bool,
+    pub zoom_in: bool,
+    pub zoom_out: bool,
+    pub pan: bool,
+}
+
+impl NavKeys {
+    pub fn any(&self) -> bool {
+        self.left || self.right || self.up || self.down || self.zoom_in || self.zoom_out
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CamAnim {
+    from_target: Vec3,
+    to_target: Vec3,
+    from_dist: f32,
+    to_dist: f32,
+    from_rot: Quat,
+    to_rot: Quat,
+    elapsed: f32,
+    duration: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DragKind {
+    Rotate,
+    Pan,
+}
+
+#[derive(Clone, Debug)]
+pub struct Camera {
+    pub target: Vec3,
+    pub rot: Quat,
+    pub distance: f32,
+    pub fov_deg: f32,
+    pub default_target: Vec3,
+    pub default_dist: f32,
+    pub default_rot: Quat,
+    pub min_dist: f32,
+    pub max_dist: f32,
+    pub ang_vel: Vec3,
+    pub auto_spin: bool,
+    pub drag: Option<DragKind>,
+    pub drag_start: (f32, f32),
+    pub drag_last: (f32, f32),
+    pub drag_moved: bool,
+    anim: Option<CamAnim>,
+}
+
+impl Camera {
+    pub fn new() -> Camera {
+        let default_rot = default_orientation();
+        Camera {
+            target: Vec3::ZERO,
+            rot: default_rot,
+            distance: 20.0,
+            fov_deg: 36.0,
+            default_target: Vec3::ZERO,
+            default_dist: 20.0,
+            default_rot,
+            min_dist: 1.5,
+            max_dist: 600.0,
+            ang_vel: Vec3::ZERO,
+            auto_spin: false,
+            drag: None,
+            drag_start: (0.0, 0.0),
+            drag_last: (0.0, 0.0),
+            drag_moved: false,
+            anim: None,
+        }
+    }
+
+    /// Positions the camera to frame a molecule with given center and bounding radius.
+    pub fn frame(&mut self, center: Vec3, radius: f32) {
+        let r = radius.max(1.5);
+        let half_fov = (self.fov_deg * 0.5).to_radians();
+        let dist = (r / half_fov.sin()) * 1.12;
+        self.target = center;
+        self.distance = dist;
+        self.rot = default_orientation();
+        self.default_target = center;
+        self.default_dist = dist;
+        self.default_rot = self.rot;
+        self.min_dist = (r * 0.12).max(1.2);
+        self.max_dist = (dist * 8.0).max(200.0);
+        self.ang_vel = Vec3::ZERO;
+        self.anim = None;
+    }
+
+    pub fn focal(&self, height: f32) -> f32 {
+        let half = (self.fov_deg * 0.5).to_radians();
+        (height.max(1.0) * 0.5) / half.tan()
+    }
+
+    pub fn world_to_view(&self, p: Vec3) -> Vec3 {
+        self.rot.rotate(p.sub(self.target))
+    }
+
+    /// Projects a world point into `(sx, sy, depth)` in viewport coordinates (origin top-left).
+    pub fn project(&self, p: Vec3, width: f32, height: f32) -> Option<(f32, f32, f32)> {
+        let v = self.world_to_view(p);
+        let depth = self.distance - v.z;
+        if depth <= 0.05 {
+            return None;
+        }
+        let f = self.focal(height);
+        let sx = width * 0.5 + v.x * f / depth;
+        let sy = height * 0.5 - v.y * f / depth;
+        Some((sx, sy, depth))
+    }
+
+    /// Maps screen point `(x, y)` onto a Shoemaker-Holroyd trackball sphere (smooth beyond corners).
+    fn arcball_vec(x: f32, y: f32, width: f32, height: f32) -> Vec3 {
+        let r = width.min(height).max(1.0) * 0.45;
+        let nx = (x - width * 0.5) / r;
+        let ny = -(y - height * 0.5) / r;
+        let d2 = nx * nx + ny * ny;
+        let nz = if d2 <= 0.5 {
+            (1.0 - d2).sqrt()
+        } else {
+            0.5 / d2.sqrt()
+        };
+        Vec3::new(nx, ny, nz).norm()
+    }
+
+    pub fn begin_drag(&mut self, kind: DragKind, x: f32, y: f32) {
+        self.drag = Some(kind);
+        self.drag_start = (x, y);
+        self.drag_last = (x, y);
+        self.drag_moved = false;
+        self.ang_vel = Vec3::ZERO;
+        self.anim = None;
+    }
+
+    pub fn drag_to(&mut self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        let Some(kind) = self.drag else {
+            return false;
+        };
+        let (lx, ly) = self.drag_last;
+        let dx = x - lx;
+        let dy = y - ly;
+        if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+            return false;
+        }
+        if (x - self.drag_start.0).hypot(y - self.drag_start.1) > 3.5 {
+            self.drag_moved = true;
+        }
+        self.drag_last = (x, y);
+
+        match kind {
+            DragKind::Rotate => {
+                let va = Camera::arcball_vec(lx, ly, width, height);
+                let vb = Camera::arcball_vec(x, y, width, height);
+                let axis = va.cross(vb);
+                let axis_len = axis.len();
+                if axis_len > 1e-6 {
+                    let dot = va.dot(vb).max(-1.0).min(1.0);
+                    let angle = dot.acos() * 1.45;
+                    let dq = Quat::from_axis_angle(axis.scale(1.0 / axis_len), angle);
+                    self.rot = dq.mul(self.rot).norm();
+                    // Smooth angular velocity estimate for release momentum.
+                    let sample_vel = axis.scale(angle / (axis_len * (1.0 / 60.0)));
+                    let speed = sample_vel.len();
+                    let capped = if speed > 10.0 { sample_vel.scale(10.0 / speed) } else { sample_vel };
+                    self.ang_vel = self.ang_vel.scale(0.45).add(capped.scale(0.55));
+                }
+            }
+            DragKind::Pan => {
+                self.pan(dx, dy, width, height);
+            }
+        }
+        true
+    }
+
+    pub fn end_drag(&mut self) -> bool {
+        let moved = self.drag_moved;
+        if self.drag != Some(DragKind::Rotate) || !moved {
+            self.ang_vel = Vec3::ZERO;
+        }
+        self.drag = None;
+        moved
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32, _width: f32, height: f32) {
+        self.anim = None;
+        let f = self.focal(height);
+        let world_per_px = self.distance / f;
+        // View-space shift: moving pointer right drags molecule right -> camera target moves left (-dx).
+        let shift_view = Vec3::new(-dx * world_per_px, dy * world_per_px, 0.0);
+        let shift_world = self.rot.conj().rotate(shift_view);
+        self.target = self.target.add(shift_world);
+    }
+
+    /// Zooms toward screen pointer `(x, y)` so the world point on the focal plane under the cursor stays fixed.
+    pub fn zoom_at(&mut self, x: f32, y: f32, wheel_dy: f32, width: f32, height: f32) {
+        self.anim = None;
+        let factor = (wheel_dy * 0.0018).exp().max(0.6).min(1.6);
+        let new_dist = (self.distance * factor).max(self.min_dist).min(self.max_dist);
+        let ratio = new_dist / self.distance.max(1e-6);
+        let f = self.focal(height);
+        let vx = (x - width * 0.5) * self.distance / f;
+        let vy = -(y - height * 0.5) * self.distance / f;
+        let shift_view = Vec3::new(vx * (1.0 - ratio), vy * (1.0 - ratio), 0.0);
+        self.target = self.target.add(self.rot.conj().rotate(shift_view));
+        self.distance = new_dist;
+    }
+
+    /// Zooms around viewport center by a multiplicative factor (`< 1` zooms in, `> 1` zooms out).
+    pub fn zoom_center(&mut self, factor: f32) {
+        self.anim = None;
+        self.distance = (self.distance * factor).max(self.min_dist).min(self.max_dist);
+    }
+
+    /// Rotates around view X/Y axes (radians), for keyboard navigation.
+    pub fn orbit(&mut self, yaw: f32, pitch: f32) {
+        self.anim = None;
+        let qy = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), yaw);
+        let qx = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), pitch);
+        self.rot = qy.mul(qx).mul(self.rot).norm();
+    }
+
+    /// Smoothly centers the camera on `point`.
+    pub fn center_on(&mut self, point: Vec3) {
+        self.ang_vel = Vec3::ZERO;
+        self.anim = Some(CamAnim {
+            from_target: self.target,
+            to_target: point,
+            from_dist: self.distance,
+            to_dist: self.distance,
+            from_rot: self.rot,
+            to_rot: self.rot,
+            elapsed: 0.0,
+            duration: 0.28,
+        });
+    }
+
+    /// Smoothly resets camera to the default framing.
+    pub fn reset(&mut self) {
+        self.ang_vel = Vec3::ZERO;
+        self.anim = Some(CamAnim {
+            from_target: self.target,
+            to_target: self.default_target,
+            from_dist: self.distance,
+            to_dist: self.default_dist,
+            from_rot: self.rot,
+            to_rot: self.default_rot,
+            elapsed: 0.0,
+            duration: 0.30,
+        });
+    }
+
+    /// Advances animations, auto-spin, keyboard controls and drag momentum. Returns whether the camera moved.
+    pub fn step(&mut self, dt: f32, nav: &NavKeys, width: f32, height: f32) -> bool {
+        let mut moved = false;
+
+        if let Some(mut anim) = self.anim {
+            anim.elapsed += dt;
+            let raw = (anim.elapsed / anim.duration).min(1.0);
+            let ease = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
+            self.target = anim.from_target.lerp(anim.to_target, ease);
+            self.distance = anim.from_dist + (anim.to_dist - anim.from_dist) * ease;
+            self.rot = anim.from_rot.slerp(anim.to_rot, ease);
+            self.anim = if raw < 1.0 { Some(anim) } else { None };
+            moved = true;
+        }
+
+        if nav.any() {
+            let turn = 1.8 * dt;
+            let pan_px = 320.0 * dt;
+            if nav.pan {
+                let dx = if nav.right { -pan_px } else { 0.0 } + if nav.left { pan_px } else { 0.0 };
+                let dy = if nav.down { -pan_px } else { 0.0 } + if nav.up { pan_px } else { 0.0 };
+                if dx != 0.0 || dy != 0.0 {
+                    self.pan(dx, dy, width, height);
+                    moved = true;
+                }
+            } else {
+                let yaw = if nav.right { turn } else { 0.0 } - if nav.left { turn } else { 0.0 };
+                let pitch = if nav.down { turn } else { 0.0 } - if nav.up { turn } else { 0.0 };
+                if yaw != 0.0 || pitch != 0.0 {
+                    self.orbit(yaw, pitch);
+                    moved = true;
+                }
+            }
+            if nav.zoom_in {
+                self.zoom_center((-1.4 * dt).exp());
+                moved = true;
+            }
+            if nav.zoom_out {
+                self.zoom_center((1.4 * dt).exp());
+                moved = true;
+            }
+        }
+
+        if self.drag.is_none() {
+            let speed = self.ang_vel.len();
+            if speed > 0.015 {
+                let axis = self.ang_vel.scale(1.0 / speed);
+                let dq = Quat::from_axis_angle(axis, speed * dt);
+                self.rot = dq.mul(self.rot).norm();
+                let decay = (-5.5 * dt).exp();
+                self.ang_vel = self.ang_vel.scale(decay);
+                moved = true;
+            } else {
+                self.ang_vel = Vec3::ZERO;
+            }
+
+            if self.auto_spin && self.anim.is_none() {
+                let dq = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 0.36 * dt);
+                self.rot = dq.mul(self.rot).norm();
+                moved = true;
+            }
+        }
+
+        moved
+    }
+
+    pub fn is_moving(&self, nav: &NavKeys) -> bool {
+        self.anim.is_some() || self.ang_vel.len() > 0.015 || (self.auto_spin && self.drag.is_none()) || nav.any()
+    }
+}
+
+/// Pleasant 3/4 initial viewing angle so planar rings and helices show depth immediately.
+fn default_orientation() -> Quat {
+    let qy = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 0.42);
+    let qx = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 0.28);
+    let qz = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), -0.06 * PI);
+    qx.mul(qy).mul(qz).norm()
+}

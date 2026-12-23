@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "helix",
+    o3 = True,
+    deps = [
+        "//crates/brille",
+        "//crates/kit:brille_kit",
+        "//crates/paint:brille_paint",
+        "@rattle//library/std",
+    ],
+)

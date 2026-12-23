@@ -1,0 +1,1590 @@
+//! Helix: a real-time 3D molecule viewer with a memory-safe CPU software renderer.
+
+#![dialect(Rust)]
+
+mod bonds;
+mod camera;
+mod molecule;
+mod parse;
+mod render;
+mod samples;
+#[cfg(test)]
+mod tests;
+
+use brille::tok::{motion, radius, type_};
+use brille::{
+    Act, Align, App, Button, Color, Cursor, Cx, El, Justify, Key, KeyPress, Painter, Picture,
+    Pixmap, Point, Pointer, Rect, TextEdit, Tx, Wheel, canvas, col, el, rgb, row, spacer, text,
+};
+use brille_kit::*;
+use brille_paint::png;
+use camera::{Camera, DragKind, NavKeys};
+use molecule::{
+    ColorMode, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance, measure_torsion,
+};
+use render::{RenderQuality, RenderScratch, RenderSettings, render_molecule};
+use samples::{DEFAULT_DNA_SEQ, SAMPLES, build_dna, build_sample};
+use std::cell::RefCell;
+use std::fs;
+use std::rc::Rc;
+
+const OPEN_EXTS: &[&str] = &[".pdb", ".ent", ".xyz", ".sdf", ".mol"];
+const PNG_EXTS: &[&str] = &[".png"];
+const EXPORT_PRESETS: [(&str, usize, usize); 3] = [
+    ("1280 x 800", 1280, 800),
+    ("1920 x 1200", 1920, 1200),
+    ("2400 x 1600", 2400, 1600),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderKey {
+    version: u64,
+    width: usize,
+    height: usize,
+    is_dark: bool,
+    quality: RenderQuality,
+}
+
+struct RenderCache {
+    key: Option<RenderKey>,
+    picture: Option<Picture>,
+    pick: Vec<i32>,
+    pick_w: usize,
+    pick_h: usize,
+    scratch: RenderScratch,
+}
+
+impl RenderCache {
+    fn new() -> RenderCache {
+        RenderCache {
+            key: None,
+            picture: None,
+            pick: Vec::new(),
+            pick_w: 0,
+            pick_h: 0,
+            scratch: RenderScratch::default(),
+        }
+    }
+
+    fn pick_point(&self, x_pt: f32, y_pt: f32, canvas_w: f32, canvas_h: f32) -> Option<usize> {
+        if canvas_w <= 0.0 || canvas_h <= 0.0 || self.pick_w == 0 || self.pick_h == 0 {
+            return None;
+        }
+        let px = ((x_pt / canvas_w) * self.pick_w as f32).floor() as isize;
+        let py = ((y_pt / canvas_h) * self.pick_h as f32).floor() as isize;
+        if px < 0 || py < 0 || px >= self.pick_w as isize || py >= self.pick_h as isize {
+            return None;
+        }
+        let id = self.pick[py as usize * self.pick_w + px as usize];
+        if id >= 0 { Some(id as usize) } else { None }
+    }
+}
+
+struct ExportState {
+    preset: usize,
+    width: TextEdit,
+    height: TextEdit,
+    dark_bg: bool,
+    error: Option<String>,
+}
+
+struct State {
+    mol: Rc<Molecule>,
+    sample_id: String,
+    source_path: Option<String>,
+    cam: Camera,
+    nav: NavKeys,
+    view_mode: ViewMode,
+    color_mode: ColorMode,
+    ao: bool,
+    depth_cue: f32,
+    atom_scale: f32,
+    hidden_elements: [bool; 119],
+    highlight_element: Option<u8>,
+    hovered_atom: Option<usize>,
+    selected_atoms: Vec<usize>,
+    show_left: bool,
+    show_right: bool,
+    search: TextEdit,
+    dna_seq: TextEdit,
+    dna_error: Option<String>,
+    open_picker: Option<FilePicker>,
+    export_dialog: Option<ExportState>,
+    export_picker: Option<FilePicker>,
+    pending_export: (usize, usize, bool),
+    show_help: bool,
+    toast: Option<(Tone, String)>,
+    render_version: u64,
+    is_sharp: bool,
+    still_time: f32,
+    viewport_size: RefCell<(f32, f32)>,
+    cache: RefCell<RenderCache>,
+}
+
+impl State {
+    fn new() -> State {
+        let mol = Rc::new(build_sample("dna", DEFAULT_DNA_SEQ));
+        let mut cam = Camera::new();
+        cam.frame(mol.center, mol.radius);
+        State {
+            mol,
+            sample_id: "dna".to_string(),
+            source_path: None,
+            cam,
+            nav: NavKeys::default(),
+            view_mode: ViewMode::BallAndStick,
+            color_mode: ColorMode::Element,
+            ao: true,
+            depth_cue: 0.45,
+            atom_scale: 1.0,
+            hidden_elements: [false; 119],
+            highlight_element: None,
+            hovered_atom: None,
+            selected_atoms: Vec::new(),
+            show_left: true,
+            show_right: true,
+            search: TextEdit::new(""),
+            dna_seq: TextEdit::new(DEFAULT_DNA_SEQ),
+            dna_error: None,
+            open_picker: None,
+            export_dialog: None,
+            export_picker: None,
+            pending_export: (1920, 1200, true),
+            show_help: false,
+            toast: None,
+            render_version: 1,
+            is_sharp: true,
+            still_time: 0.0,
+            viewport_size: RefCell::new((640.0, 640.0)),
+            cache: RefCell::new(RenderCache::new()),
+        }
+    }
+
+    fn dirty_interactive(&mut self) {
+        self.render_version = self.render_version.wrapping_add(1);
+        self.is_sharp = false;
+        self.still_time = 0.0;
+    }
+
+    fn dirty_sharp(&mut self) {
+        self.render_version = self.render_version.wrapping_add(1);
+        self.is_sharp = true;
+        self.still_time = 0.0;
+    }
+
+    fn set_molecule(&mut self, mol: Molecule, sample_id: &str) {
+        self.cam.frame(mol.center, mol.radius);
+        self.mol = Rc::new(mol);
+        self.sample_id = sample_id.to_string();
+        self.hidden_elements = [false; 119];
+        self.highlight_element = None;
+        self.hovered_atom = None;
+        self.selected_atoms.clear();
+        self.dirty_sharp();
+    }
+
+    fn load_sample(&mut self, id: &str) {
+        let mol = build_sample(id, self.dna_seq.text());
+        self.dna_error = None;
+        self.toast = None;
+        self.set_molecule(mol, id);
+    }
+
+    fn apply_dna_sequence(&mut self) {
+        match build_dna(self.dna_seq.text()) {
+            Ok(mol) => {
+                self.dna_error = None;
+                self.toast = None;
+                self.set_molecule(mol, "dna");
+            }
+            Err(err) => {
+                self.dna_error = Some(err);
+            }
+        }
+    }
+
+    fn open_file(&mut self, path: &str) {
+        match parse::load_file(path) {
+            Ok(mol) => {
+                let count = mol.atoms.len();
+                let name = mol.name.clone();
+                self.source_path = Some(path.to_string());
+                self.set_molecule(mol, "");
+                self.toast = Some((Tone::Success, format!("Opened {name} ({count} atoms)")));
+            }
+            Err(err) => {
+                self.toast = Some((Tone::Danger, err));
+            }
+        }
+    }
+
+    fn render_settings(&self, is_dark: bool, quality: RenderQuality) -> RenderSettings {
+        RenderSettings {
+            view_mode: self.view_mode,
+            color_mode: self.color_mode,
+            is_dark,
+            ao: self.ao,
+            depth_cue: self.depth_cue,
+            atom_scale: self.atom_scale,
+            hidden_elements: self.hidden_elements,
+            highlight_element: self.highlight_element,
+            hovered_atom: self.hovered_atom,
+            selected_atoms: self.selected_atoms.clone(),
+            quality,
+        }
+    }
+
+    fn ensure_rendered(&self, w_pt: f32, h_pt: f32, scale: f32, is_dark: bool) -> Option<Picture> {
+        let pw = (w_pt * scale).round().max(1.0).min(8192.0) as usize;
+        let ph = (h_pt * scale).round().max(1.0).min(8192.0) as usize;
+        let quality = if self.is_sharp && !self.cam.auto_spin && self.cam.drag.is_none() {
+            RenderQuality::Sharp
+        } else {
+            RenderQuality::Interactive
+        };
+        let key = RenderKey { version: self.render_version, width: pw, height: ph, is_dark, quality };
+        let mut cache = self.cache.borrow_mut();
+        if cache.key == Some(key) {
+            return cache.picture.clone();
+        }
+        let settings = self.render_settings(is_dark, quality);
+        let out = render_molecule(&self.mol, &self.cam, &settings, pw, ph, &mut cache.scratch);
+        cache.pick = out.pick;
+        cache.pick_w = out.width;
+        cache.pick_h = out.height;
+        let pic = Pixmap::from_pixels(out.width, out.height, out.pixels).map(Picture::new);
+        cache.picture = pic.clone();
+        cache.key = Some(key);
+        pic
+    }
+
+    fn toggle_select_atom(&mut self, atom_idx: usize) {
+        if let Some(pos) = self.selected_atoms.iter().position(|&id| id == atom_idx) {
+            self.selected_atoms.remove(pos);
+        } else {
+            if self.selected_atoms.len() >= 4 {
+                self.selected_atoms.remove(0);
+            }
+            self.selected_atoms.push(atom_idx);
+        }
+        self.dirty_sharp();
+    }
+
+    fn toggle_hide_element(&mut self, z: u8) {
+        let zi = (z as usize).min(118);
+        self.hidden_elements[zi] = !self.hidden_elements[zi];
+        if self.hidden_elements[zi] && self.highlight_element == Some(z) {
+            self.highlight_element = None;
+        }
+        self.dirty_sharp();
+    }
+
+    fn toggle_highlight_element(&mut self, z: u8) {
+        if self.highlight_element == Some(z) {
+            self.highlight_element = None;
+        } else {
+            let zi = (z as usize).min(118);
+            self.hidden_elements[zi] = false;
+            self.highlight_element = Some(z);
+        }
+        self.dirty_sharp();
+    }
+
+    fn has_hidden_elements(&self) -> bool {
+        self.hidden_elements.iter().any(|&h| h)
+    }
+
+    fn open_export_dialog(&mut self, is_dark: bool) {
+        self.export_dialog = Some(ExportState {
+            preset: 1,
+            width: TextEdit::new("1920"),
+            height: TextEdit::new("1200"),
+            dark_bg: is_dark,
+            error: None,
+        });
+    }
+
+    fn export_png(&mut self, path: &str) {
+        let (w, h, dark_bg) = self.pending_export;
+        let mut settings = self.render_settings(dark_bg, RenderQuality::Sharp);
+        settings.hovered_atom = None;
+        let mut scratch = RenderScratch::default();
+        let out = render_molecule(&self.mol, &self.cam, &settings, w, h, &mut scratch);
+        let Some(pixmap) = Pixmap::from_pixels(out.width, out.height, out.pixels) else {
+            self.toast = Some((Tone::Danger, "Could not assemble PNG image.".to_string()));
+            return;
+        };
+        let bytes = png::encode(&pixmap);
+        match fs::write(path, bytes) {
+            Ok(()) => {
+                let short = path.rsplit('/').next().unwrap_or(path);
+                self.toast = Some((Tone::Success, format!("Exported {w}\u{00d7}{h} PNG to {short}")));
+            }
+            Err(e) => {
+                self.toast = Some((Tone::Danger, format!("Could not write {path}: {e}")));
+            }
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let (vw, vh) = *self.viewport_size.borrow();
+        let moved = self.cam.step(dt, &self.nav, vw.max(1.0), vh.max(1.0));
+        if moved {
+            self.dirty_interactive();
+            return true;
+        }
+        if !self.is_sharp && self.cam.drag.is_none() {
+            self.still_time += dt;
+            if self.still_time >= 0.08 {
+                self.dirty_sharp();
+                return false;
+            }
+            return true;
+        }
+        self.cam.is_moving(&self.nav)
+    }
+
+    fn measurement_summary(&self) -> Option<String> {
+        let sel = &self.selected_atoms;
+        match sel.len() {
+            0 => None,
+            1 => {
+                let a = sel[0];
+                Some(format!("Selected {} \u{00b7} click another atom to measure", self.mol.atoms[a].short_label(a)))
+            }
+            2 => {
+                let (a, b) = (sel[0], sel[1]);
+                let d = measure_distance(self.mol.atoms[a].pos, self.mol.atoms[b].pos);
+                Some(format!(
+                    "Distance {} \u{2013} {}: {:.2} \u{00c5}",
+                    self.mol.atoms[a].short_label(a),
+                    self.mol.atoms[b].short_label(b),
+                    d
+                ))
+            }
+            3 => {
+                let (a, b, c) = (sel[0], sel[1], sel[2]);
+                let ang = measure_angle(self.mol.atoms[a].pos, self.mol.atoms[b].pos, self.mol.atoms[c].pos)
+                    .map(|v| format!("{v:.1}\u{00b0}"))
+                    .unwrap_or_else(|| "\u{2014}".to_string());
+                Some(format!(
+                    "Angle {}\u{2013}{}\u{2013}{}: {ang}",
+                    self.mol.atoms[a].short_label(a),
+                    self.mol.atoms[b].short_label(b),
+                    self.mol.atoms[c].short_label(c),
+                ))
+            }
+            _ => {
+                let (a, b, c, d) = (sel[0], sel[1], sel[2], sel[3]);
+                let tor = measure_torsion(
+                    self.mol.atoms[a].pos,
+                    self.mol.atoms[b].pos,
+                    self.mol.atoms[c].pos,
+                    self.mol.atoms[d].pos,
+                )
+                .map(|v| format!("{v:.1}\u{00b0}"))
+                .unwrap_or_else(|| "\u{2014}".to_string());
+                Some(format!(
+                    "Torsion {}\u{2013}{}\u{2013}{}\u{2013}{}: {tor}",
+                    self.mol.atoms[a].short_label(a),
+                    self.mol.atoms[b].short_label(b),
+                    self.mol.atoms[c].short_label(c),
+                    self.mol.atoms[d].short_label(d),
+                ))
+            }
+        }
+    }
+}
+
+// ---- View ----
+
+fn view(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let narrow = cx.width < 760.0;
+    let medium = cx.width < 980.0;
+    let show_left = s.show_left && !narrow;
+    let show_right = s.show_right && (!narrow || !show_left);
+
+    let mut body = row().grow(1.0).clip();
+    if show_left {
+        body = body.child(left_panel(s, cx, if medium { 204.0 } else { 228.0 })).child(divider(cx));
+    }
+    body = body.child(viewport(s, cx));
+    if show_right {
+        body = body.child(divider(cx)).child(right_panel(s, cx, if medium { 222.0 } else { 252.0 }));
+    }
+
+    let mut root = col()
+        .full()
+        .fill(t.bg)
+        .on_key(handle_key)
+        .on_key_up(handle_key_up)
+        .child(toolbar(s, cx))
+        .child(divider(cx))
+        .child(body);
+
+    if let Some(picker) = &s.open_picker {
+        root = root.child(file_picker(
+            cx,
+            "open_file",
+            picker,
+            |s: &mut State| s.open_picker.as_mut(),
+            |s: &mut State, path: &str, tx: &mut Tx| {
+                s.open_picker = None;
+                s.open_file(path);
+                tx.title(&format!("Helix \u{2014} {}", s.mol.name));
+            },
+            |s: &mut State| s.open_picker = None,
+        ));
+    }
+
+    if let Some(exp) = &s.export_dialog {
+        root = root.child(export_dialog_view(exp, cx));
+    }
+
+    if let Some(picker) = &s.export_picker {
+        root = root.child(file_picker(
+            cx,
+            "save_png",
+            picker,
+            |s: &mut State| s.export_picker.as_mut(),
+            |s: &mut State, path: &str, _: &mut Tx| {
+                s.export_picker = None;
+                s.export_png(path);
+            },
+            |s: &mut State| s.export_picker = None,
+        ));
+    }
+
+    if s.show_help {
+        root = root.child(help_dialog(cx));
+    }
+
+    if let Some((tone, msg)) = &s.toast {
+        root = root.child(toast(
+            cx,
+            "toast",
+            *tone,
+            msg,
+            Some(icon_button(cx, Icon::Close, "Dismiss").key("toast/close").on_press(|s: &mut State| s.toast = None)),
+        ));
+    }
+
+    root
+}
+
+fn toolbar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let is_dark = t.is_dark;
+    let compact = cx.width < 880.0;
+    let tiny = cx.width < 640.0;
+    let mode_labels: &[&str] = if compact { &ViewMode::SHORT } else { &ViewMode::NAMES };
+
+    let left_toggle = icon_button(cx, if s.show_left { Icon::Left } else { Icon::Right }, "Toggle samples panel")
+        .key("toggle_left")
+        .on_press(|s: &mut State| s.show_left = !s.show_left);
+    let right_toggle = icon_button(cx, if s.show_right { Icon::Right } else { Icon::Left }, "Toggle inspector panel")
+        .key("toggle_right")
+        .on_press(|s: &mut State| s.show_right = !s.show_right);
+
+    let spin_icon = if s.cam.auto_spin { Icon::Pause } else { Icon::Play };
+    let spin_label = if s.cam.auto_spin { "Stop spinning" } else { "Auto-spin" };
+
+    row()
+        .h(48.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.surface)
+        .child(left_toggle)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(text("Helix").font(type_::HEADING))
+                .maybe((!tiny).then(|| {
+                    text(&s.mol.name).font(type_::SMALL).color(t.muted).max_w(if compact { 120.0 } else { 190.0 }).truncate()
+                })),
+        )
+        .child(spacer())
+        .child(
+            segmented(cx, "mode", mode_labels, s.view_mode.index(), |s: &mut State, i| {
+                s.view_mode = ViewMode::from_index(i);
+                s.dirty_sharp();
+            })
+            .align_self(Align::Center),
+        )
+        .child(spacer())
+        .child(
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(
+                    button(cx, "Open")
+                        .key("open")
+                        .help("Open a PDB, XYZ, SDF or MOL file (Ctrl+O)")
+                        .on_press(|s: &mut State| {
+                            let start = s.source_path.as_deref().unwrap_or("");
+                            s.open_picker = Some(FilePicker::open(start, OPEN_EXTS));
+                        }),
+                )
+                .maybe((!tiny).then(|| {
+                    button(cx, "Export")
+                        .key("export")
+                        .help("Export a PNG image (Ctrl+E)")
+                        .on_press(move |s: &mut State| s.open_export_dialog(is_dark))
+                }))
+                .child(
+                    icon_button(cx, spin_icon, spin_label)
+                        .key("spin")
+                        .when(s.cam.auto_spin, |b| b.fill(t.accent_soft).color(t.accent))
+                        .on_press(|s: &mut State| {
+                            s.cam.auto_spin = !s.cam.auto_spin;
+                            if s.cam.auto_spin {
+                                s.dirty_interactive();
+                            }
+                        }),
+                )
+                .child(
+                    icon_button(cx, Icon::Undo, "Reset camera (R)")
+                        .key("reset")
+                        .on_press(|s: &mut State| {
+                            s.cam.reset();
+                            s.dirty_interactive();
+                        }),
+                )
+                .child(
+                    icon_button(cx, Icon::Info, "Controls and shortcuts (?)")
+                        .key("help")
+                        .on_press(|s: &mut State| s.show_help = !s.show_help),
+                )
+                .child(
+                    icon_button(
+                        cx,
+                        if is_dark { Icon::Sun } else { Icon::Moon },
+                        if is_dark { "Switch to light theme (T)" } else { "Switch to dark theme (T)" },
+                    )
+                    .key("theme")
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.set_dark(!is_dark)),
+                )
+                .child(right_toggle),
+        )
+}
+
+fn left_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
+    let t = cx.theme;
+    let query = s.search.text().trim().to_lowercase();
+
+    let mut list_col = col().key("samples_list").role("list").grow(1.0).scroll().px(8.0).pb(8.0).gap(2.0);
+    let mut last_cat = "";
+    let mut matches = 0usize;
+
+    for sample in &SAMPLES {
+        let hit = query.is_empty()
+            || sample.name.to_lowercase().contains(query.as_str())
+            || sample.subtitle.to_lowercase().contains(query.as_str())
+            || sample.category.to_lowercase().contains(query.as_str());
+        if !hit {
+            continue;
+        }
+        matches += 1;
+        if sample.category != last_cat {
+            last_cat = sample.category;
+            list_col = list_col.child(
+                text(sample.category)
+                    .font(type_::CAPTION)
+                    .color(t.faint)
+                    .px(8.0)
+                    .pt(if matches == 1 { 4.0 } else { 10.0 })
+                    .pb(3.0),
+            );
+        }
+        let is_active = s.sample_id == sample.id;
+        let id = sample.id;
+        let item = col()
+            .key(&format!("sample/{id}"))
+            .role("option")
+            .label(sample.name)
+            .checked(is_active)
+            .px(9.0)
+            .py(6.0)
+            .gap(1.0)
+            .radius(radius::SMALL + 1.0)
+            .fill(if is_active { t.accent_soft } else { t.control.fade(0.0) })
+            .hover_fill(if is_active { t.accent_soft } else { t.control })
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.load_sample(id);
+                tx.title(&format!("Helix \u{2014} {}", s.mol.name));
+            })
+            .child(
+                text(sample.name)
+                    .font(if is_active { type_::STRONG } else { type_::LABEL })
+                    .color(if is_active { t.accent } else { t.text })
+                    .truncate(),
+            )
+            .child(text(sample.subtitle).font(type_::CAPTION).color(t.muted).truncate());
+        list_col = list_col.child(item);
+    }
+
+    if matches == 0 {
+        list_col = list_col.child(
+            text("No sample matches that search.").font(type_::SMALL).color(t.muted).p(10.0).wrap(),
+        );
+    }
+
+    // Procedural DNA Builder card at bottom of left panel.
+    let dna_builder = col()
+        .p(12.0)
+        .gap(6.0)
+        .fill(t.surface)
+        .child(
+            row()
+                .between()
+                .items_center()
+                .child(text("DNA Sequence").font(type_::LABEL))
+                .child(text("5' \u{2192} 3'").font(type_::MONO_SMALL).color(t.faint)),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    input(cx, "dna_seq", &s.dna_seq, |s: &mut State| &mut s.dna_seq)
+                        .placeholder("ATGC...")
+                        .font(type_::MONO_SMALL)
+                        .grow(1.0)
+                        .on_change(|s: &mut State| s.dna_error = None)
+                        .on_submit(|s: &mut State, tx: &mut Tx| {
+                            s.apply_dna_sequence();
+                            tx.title(&format!("Helix \u{2014} {}", s.mol.name));
+                        }),
+                )
+                .child(
+                    primary(cx, "Build")
+                        .key("dna_build")
+                        .px(10.0)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                            s.apply_dna_sequence();
+                            tx.title(&format!("Helix \u{2014} {}", s.mol.name));
+                        }),
+                ),
+        )
+        .maybe(s.dna_error.as_ref().map(|err| text(err).font(type_::CAPTION).color(t.danger).wrap()));
+
+    col()
+        .key("left_panel")
+        .w(width)
+        .fill(t.surface)
+        .child(
+            col()
+                .p(10.0)
+                .pb(6.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .between()
+                        .items_center()
+                        .px(2.0)
+                        .child(text("Samples").font(type_::LABEL).color(t.muted))
+                        .child(badge(cx, Tone::Neutral, &SAMPLES.len().to_string())),
+                )
+                .child(search(cx, "sample_search", &s.search, |s: &mut State| &mut s.search)),
+        )
+        .child(list_col)
+        .child(divider(cx))
+        .child(dna_builder)
+}
+
+fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
+    let t = cx.theme;
+    let mol = &s.mol;
+
+    // 1. Molecule facts
+    let stat = |label: &str, value: String| {
+        col()
+            .grow(1.0)
+            .gap(1.0)
+            .p(7.0)
+            .radius(radius::SMALL + 1.0)
+            .fill(t.sunken)
+            .border(1.0, t.border)
+            .child(text(label).font(type_::CAPTION).color(t.faint))
+            .child(text(&value).font(type_::MONO_SMALL).color(t.text).truncate())
+    };
+
+    let mass_str = if mol.mass >= 1000.0 {
+        format!("{:.2} kDa", mol.mass / 1000.0)
+    } else {
+        format!("{:.2} Da", mol.mass)
+    };
+
+    let mut facts = col()
+        .gap(8.0)
+        .child(text("Molecule").font(type_::LABEL).color(t.muted))
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(&mol.name).font(type_::STRONG).wrap())
+                .child(text(&mol.description).font(type_::CAPTION).color(t.muted).wrap()),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(stat("Formula", mol.formula.clone()).grow(1.45))
+                .child(stat("Mass", mass_str).grow(1.0)),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(stat("Atoms", mol.atoms.len().to_string()))
+                .child(stat("Bonds", mol.bonds.len().to_string()))
+                .child(stat("Chains", mol.chains.len().to_string())),
+        );
+
+    let seq_chains: Vec<&molecule::ChainInfo> = mol.chains.iter().filter(|c| !c.sequence.is_empty()).collect();
+    if !seq_chains.is_empty() {
+        let mut seq_box = col().gap(4.0).p(8.0).radius(radius::SMALL + 1.0).fill(t.sunken).border(1.0, t.border);
+        seq_box = seq_box.child(text("Sequence").font(type_::CAPTION).color(t.faint));
+        for ch in seq_chains.iter().take(4) {
+            let shown = if ch.sequence.len() > 64 {
+                format!("{}: {}\u{2026} ({})", ch.id, &ch.sequence[..60], ch.residue_count)
+            } else {
+                format!("{}: {}", ch.id, ch.sequence)
+            };
+            seq_box = seq_box.child(text(&shown).font(type_::MONO_SMALL).color(t.text).wrap());
+        }
+        if seq_chains.len() > 4 {
+            seq_box = seq_box.child(text(&format!("+ {} more chains", seq_chains.len() - 4)).font(type_::CAPTION).color(t.faint));
+        }
+        facts = facts.child(seq_box);
+    }
+
+    // 2. Interactive Element Legend (click to highlight, toggle visibility per element)
+    let has_hidden = s.has_hidden_elements();
+    let mut legend = col().gap(4.0).child(
+        row()
+            .between()
+            .items_center()
+            .child(text("Elements").font(type_::LABEL).color(t.muted))
+            .maybe(has_hidden.then(|| {
+                quiet(cx, "Show all")
+                    .key("show_all_elements")
+                    .h(22.0)
+                    .px(7.0)
+                    .font(type_::CAPTION)
+                    .color(t.accent)
+                    .on_press(|s: &mut State| {
+                        s.hidden_elements = [false; 119];
+                        s.dirty_sharp();
+                    })
+            })),
+    );
+
+    for &(z, count) in &mol.element_counts {
+        let el_info = element(z);
+        let is_hidden = s.hidden_elements[(z as usize).min(118)];
+        let is_hl = s.highlight_element == Some(z);
+        let dot = el()
+            .size(10.0, 10.0)
+            .radius(radius::FULL)
+            .fill(rgb(el_info.color))
+            .border(1.0, t.border_strong)
+            .opacity(if is_hidden { 0.3 } else { 1.0 });
+
+        let main_btn = row()
+            .key(&format!("elem_hl/{}", el_info.symbol))
+            .role("button")
+            .label(&format!("Highlight {}", el_info.name))
+            .help("Click to highlight this element")
+            .grow(1.0)
+            .h(26.0)
+            .px(7.0)
+            .gap(8.0)
+            .items_center()
+            .radius(radius::SMALL)
+            .fill(if is_hl { t.accent_soft } else { t.control.fade(0.0) })
+            .hover_fill(if is_hl { t.accent_soft } else { t.control })
+            .on_press(move |s: &mut State| s.toggle_highlight_element(z))
+            .child(dot)
+            .child(
+                text(el_info.symbol)
+                    .font(type_::MONO_SMALL)
+                    .w(20.0)
+                    .color(if is_hidden { t.faint } else if is_hl { t.accent } else { t.text }),
+            )
+            .child(
+                text(el_info.name)
+                    .font(type_::SMALL)
+                    .grow(1.0)
+                    .truncate()
+                    .color(if is_hidden { t.faint } else { t.muted }),
+            )
+            .child(text(&count.to_string()).font(type_::MONO_SMALL).color(t.faint));
+
+        let hide_btn = row()
+            .key(&format!("elem_vis/{}", el_info.symbol))
+            .role("button")
+            .label(&format!("{} {}", if is_hidden { "Show" } else { "Hide" }, el_info.name))
+            .help(if is_hidden { "Show element" } else { "Hide element" })
+            .h(24.0)
+            .px(7.0)
+            .center()
+            .radius(radius::SMALL)
+            .fill(if is_hidden { t.control } else { t.control.fade(0.0) })
+            .hover_fill(t.control_hover)
+            .on_press(move |s: &mut State| s.toggle_hide_element(z))
+            .child(text(if is_hidden { "Show" } else { "Hide" }).font(type_::CAPTION).color(if is_hidden { t.accent } else { t.faint }));
+
+        legend = legend.child(row().gap(4.0).items_center().child(main_btn).child(hide_btn));
+    }
+
+    // 3. Settings (Color scheme, AO, Depth cueing, Atom scale, Hydrogens)
+    let mut color_grid = col().gap(4.0);
+    for chunk in [(0usize, 1usize), (2, 3)] {
+        let mut r = row().gap(4.0);
+        for idx in [chunk.0, chunk.1] {
+            let mode = ColorMode::ALL[idx];
+            let active = s.color_mode == mode;
+            r = r.child(
+                row()
+                    .key(&format!("color/{idx}"))
+                    .role("radio")
+                    .label(ColorMode::NAMES[idx])
+                    .checked(active)
+                    .grow(1.0)
+                    .h(28.0)
+                    .center()
+                    .radius(radius::SMALL + 1.0)
+                    .fill(if active { t.accent_soft } else { t.control })
+                    .hover_fill(if active { t.accent_soft } else { t.control_hover })
+                    .border(1.0, if active { t.accent.fade(0.55) } else { t.border })
+                    .on_press(move |s: &mut State| {
+                        s.color_mode = mode;
+                        s.dirty_sharp();
+                    })
+                    .child(text(ColorMode::NAMES[idx]).font(type_::CAPTION).color(if active { t.accent } else { t.text })),
+            );
+        }
+        color_grid = color_grid.child(r);
+    }
+
+    let has_h = mol.element_counts.iter().any(|&(z, _)| z == 1);
+    let show_h = !s.hidden_elements[1];
+
+    let settings = col()
+        .gap(10.0)
+        .child(text("Settings").font(type_::LABEL).color(t.muted))
+        .child(col().gap(5.0).child(text("Color by").font(type_::CAPTION).color(t.faint)).child(color_grid))
+        .child(switch(cx, "ao", "Ambient occlusion", s.ao, |s: &mut State, on| {
+            s.ao = on;
+            s.dirty_sharp();
+        }))
+        .maybe(has_h.then(|| {
+            switch(cx, "hydrogens", "Show hydrogens", show_h, |s: &mut State, on| {
+                s.hidden_elements[1] = !on;
+                s.dirty_sharp();
+            })
+        }))
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    row()
+                        .between()
+                        .child(text("Depth cueing").font(type_::SMALL))
+                        .child(text(&format!("{}%", (s.depth_cue * 100.0).round())).font(type_::MONO_SMALL).color(t.faint)),
+                )
+                .child(slider(cx, "depth_cue", "Depth cueing", s.depth_cue, 0.0..=1.0, 0.05, |s: &mut State, v| {
+                    s.depth_cue = v;
+                    s.dirty_sharp();
+                })),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    row()
+                        .between()
+                        .child(text("Atom scale").font(type_::SMALL))
+                        .child(text(&format!("{:.2}x", s.atom_scale)).font(type_::MONO_SMALL).color(t.faint)),
+                )
+                .child(slider(cx, "atom_scale", "Atom scale", s.atom_scale, 0.5..=1.5, 0.05, |s: &mut State, v| {
+                    s.atom_scale = v;
+                    s.dirty_sharp();
+                })),
+        );
+
+    col()
+        .key("right_panel")
+        .w(width)
+        .fill(t.surface)
+        .scroll()
+        .p(12.0)
+        .gap(14.0)
+        .child(facts)
+        .child(divider(cx))
+        .child(legend)
+        .child(divider(cx))
+        .child(settings)
+}
+
+fn viewport(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let is_dark = t.is_dark;
+    let mol = s.mol.clone();
+    let cam = s.cam.clone();
+    let selected = s.selected_atoms.clone();
+    let hovered = s.hovered_atom;
+    let view_mode = s.view_mode;
+
+    let canvas_el = canvas(cx, "viewport", |p: &mut Painter| {
+        *s.viewport_size.borrow_mut() = (p.width, p.height);
+        if let Some(pic) = s.ensure_rendered(p.width, p.height, p.scale(), is_dark) {
+            p.image(&pic, Rect::new(0.0, 0.0, p.width, p.height));
+        }
+
+        // Draw 3D measurement overlays (selected atom markers, lines, arcs and badges).
+        draw_measurements(p, &mol, &cam, &selected, t);
+
+        // Draw subtle 3D orientation triad (top-right) and Angstrom scale bar (bottom-right).
+        draw_triad(p, &cam, t);
+        draw_scale_bar(p, &cam, t);
+
+        // Bottom-left HUD: hovered atom description or quiet interaction hint.
+        let hud_text = if let Some(idx) = hovered.filter(|&i| i < mol.atoms.len()) {
+            let a = &mol.atoms[idx];
+            format!("{} \u{00b7} ({:.2}, {:.2}, {:.2}) \u{00c5}", a.describe(idx), a.pos.x, a.pos.y, a.pos.z)
+        } else if view_mode == ViewMode::Ribbon && !mol.has_backbone() {
+            "No protein or DNA backbone \u{2014} showing Ball & Stick".to_string()
+        } else {
+            "Drag turn \u{00b7} Right-drag pan \u{00b7} Wheel zoom \u{00b7} Click to measure".to_string()
+        };
+        let font = type_::CAPTION;
+        let tw = p.width_of(font, &hud_text).min((p.width - 140.0).max(80.0));
+        let pill = Rect::new(12.0, p.height - 34.0, tw + 20.0, 24.0);
+        let pill_bg = if is_dark { rgb(0x16191a).fade(0.84) } else { rgb(0xffffff).fade(0.88) };
+        p.round(pill, radius::FULL, pill_bg);
+        p.border(pill, radius::FULL, 1.0, t.border);
+        let text_col = if hovered.is_some() { t.text } else { t.muted };
+        p.text_in(font, &hud_text, Rect::new(pill.x + 10.0, pill.y, tw, pill.h), Align::Start, text_col);
+    })
+    .grow(1.0)
+    .focusable(true)
+    .autofocus()
+    .cursor(if s.cam.drag == Some(DragKind::Pan) {
+        Cursor::Move
+    } else if s.hovered_atom.is_some() {
+        Cursor::Hand
+    } else {
+        Cursor::Arrow
+    })
+    .on_pointer(handle_pointer)
+    .on_wheel(handle_wheel);
+
+    // Floating top-left measurement summary bar when 1+ atoms are selected.
+    let meas_pill = s.measurement_summary().map(|summary| {
+        row()
+            .key("measure_bar")
+            .absolute(12.0, 12.0)
+            .h(32.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(8.0)
+            .items_center()
+            .radius(radius::CONTROL)
+            .fill(if is_dark { t.raised.fade(0.92) } else { t.surface.fade(0.94) })
+            .border(1.0, t.accent.fade(0.55))
+            .shadow(4.0, 14.0, t.shadow)
+            .child(el().size(7.0, 7.0).radius(radius::FULL).fill(t.accent))
+            .child(text(&summary).font(type_::LABEL).color(t.text))
+            .child(
+                quiet(cx, "Clear")
+                    .key("clear_measure")
+                    .h(22.0)
+                    .px(7.0)
+                    .font(type_::CAPTION)
+                    .color(t.muted)
+                    .on_press(|s: &mut State| {
+                        s.selected_atoms.clear();
+                        s.dirty_sharp();
+                    }),
+            )
+    });
+
+    canvas_el.maybe(meas_pill)
+}
+
+fn draw_measurements(p: &mut Painter, mol: &Molecule, cam: &Camera, selected: &[usize], t: brille::tok::Theme) {
+    if selected.is_empty() {
+        return;
+    }
+    let mut pts: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(selected.len());
+    for &idx in selected {
+        let proj = mol.atoms.get(idx).and_then(|a| cam.project(a.pos, p.width, p.height));
+        pts.push(proj);
+    }
+
+    let accent = t.accent;
+    let halo = if t.is_dark { Color::BLACK.fade(0.55) } else { Color::WHITE.fade(0.75) };
+
+    // Connecting lines between consecutive selected atoms.
+    for i in 0..pts.len().saturating_sub(1) {
+        if let (Some((x0, y0, _)), Some((x1, y1, _))) = (pts[i], pts[i + 1]) {
+            p.line(Point { x: x0, y: y0 }, Point { x: x1, y: y1 }, 3.4, halo);
+            p.line(Point { x: x0, y: y0 }, Point { x: x1, y: y1 }, 1.8, accent);
+        }
+    }
+
+    // Angle arc when 3 atoms are selected.
+    if pts.len() == 3 {
+        if let (Some((ax, ay, _)), Some((bx, by, _)), Some((cx, cy, _))) = (pts[0], pts[1], pts[2]) {
+            let a1 = (ay - by).atan2(ax - bx);
+            let a2 = (cy - by).atan2(cx - bx);
+            let mut da = a2 - a1;
+            while da > std::f32::consts::PI { da -= 2.0 * std::f32::consts::PI; }
+            while da < -std::f32::consts::PI { da += 2.0 * std::f32::consts::PI; }
+            let r = 24.0f32.min((ax - bx).hypot(ay - by) * 0.45).min((cx - bx).hypot(cy - by) * 0.45);
+            if r > 6.0 {
+                let mut arc_pts = Vec::with_capacity(17);
+                for k in 0..=16 {
+                    let ang = a1 + da * (k as f32 / 16.0);
+                    arc_pts.push(Point { x: bx + r * ang.cos(), y: by + r * ang.sin() });
+                }
+                p.stroke(arc_pts, 1.8, accent);
+            }
+        }
+    }
+
+    // Numbered markers at each selected atom.
+    for (i, proj) in pts.iter().enumerate() {
+        if let Some((sx, sy, _)) = proj {
+            p.circle(*sx, *sy, 9.0, halo);
+            p.circle(*sx, *sy, 7.5, accent);
+            let num = (i + 1).to_string();
+            let rect = Rect::new(sx - 7.5, sy - 7.5, 15.0, 15.0);
+            p.text_in(type_::CAPTION, &num, rect, Align::Center, t.on_accent);
+        }
+    }
+
+    // Floating value pill inside the 3D view.
+    let badge_pos_val: Option<(f32, f32, String)> = match selected.len() {
+        2 => {
+            if let (Some((x0, y0, _)), Some((x1, y1, _))) = (pts[0], pts[1]) {
+                let d = measure_distance(mol.atoms[selected[0]].pos, mol.atoms[selected[1]].pos);
+                Some(((x0 + x1) * 0.5, (y0 + y1) * 0.5 - 18.0, format!("{d:.2} \u{00c5}")))
+            } else {
+                None
+            }
+        }
+        3 => {
+            if let Some((bx, by, _)) = pts[1] {
+                let v = measure_angle(
+                    mol.atoms[selected[0]].pos,
+                    mol.atoms[selected[1]].pos,
+                    mol.atoms[selected[2]].pos,
+                );
+                v.map(|deg| (bx, by - 26.0, format!("{deg:.1}\u{00b0}")))
+            } else {
+                None
+            }
+        }
+        4 => {
+            if let (Some((x1, y1, _)), Some((x2, y2, _))) = (pts[1], pts[2]) {
+                let v = measure_torsion(
+                    mol.atoms[selected[0]].pos,
+                    mol.atoms[selected[1]].pos,
+                    mol.atoms[selected[2]].pos,
+                    mol.atoms[selected[3]].pos,
+                );
+                v.map(|deg| ((x1 + x2) * 0.5, (y1 + y2) * 0.5 - 20.0, format!("{deg:.1}\u{00b0}")))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((bx, by, label)) = badge_pos_val {
+        let font = type_::MONO_SMALL;
+        let tw = p.width_of(font, &label);
+        let w = tw + 14.0;
+        let h = 22.0;
+        let rx = (bx - w * 0.5).max(8.0).min((p.width - w - 8.0).max(8.0));
+        let ry = (by - h * 0.5).max(8.0).min((p.height - h - 40.0).max(8.0));
+        let rect = Rect::new(rx, ry, w, h);
+        p.round(rect, radius::FULL, if t.is_dark { rgb(0x131917).fade(0.92) } else { rgb(0xffffff).fade(0.94) });
+        p.border(rect, radius::FULL, 1.2, accent);
+        p.text_in(font, &label, rect, Align::Center, t.text);
+    }
+}
+
+fn draw_triad(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
+    if p.width < 220.0 || p.height < 180.0 {
+        return;
+    }
+    let cx = p.width - 40.0;
+    let cy = 40.0;
+    let len = 21.0f32;
+    let mut axes = [
+        ("X", cam.rot.rotate(Vec3::new(1.0, 0.0, 0.0)), rgb(0xe55d5d)),
+        ("Y", cam.rot.rotate(Vec3::new(0.0, 1.0, 0.0)), rgb(0x45bf7c)),
+        ("Z", cam.rot.rotate(Vec3::new(0.0, 0.0, 1.0)), rgb(0x528ff0)),
+    ];
+    axes.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
+
+    p.circle(cx, cy, 28.0, if t.is_dark { rgb(0x141718).fade(0.55) } else { rgb(0xffffff).fade(0.65) });
+    p.ring(cx, cy, 28.0, 1.0, t.border.fade(0.7));
+    for (name, v, color) in axes {
+        let ex = cx + v.x * len;
+        let ey = cy - v.y * len;
+        p.line(Point { x: cx, y: cy }, Point { x: ex, y: ey }, 1.6, color);
+        p.circle(ex, ey, 2.2, color);
+        if v.z > -0.65 {
+            let lx = cx + v.x * (len + 7.5);
+            let ly = cy - v.y * (len + 7.5);
+            p.text_in(type_::CAPTION, name, Rect::new(lx - 7.0, ly - 8.0, 14.0, 16.0), Align::Center, color);
+        }
+    }
+    p.circle(cx, cy, 2.0, t.muted);
+}
+
+fn draw_scale_bar(p: &mut Painter, cam: &Camera, t: brille::tok::Theme) {
+    if p.width < 260.0 || p.height < 160.0 {
+        return;
+    }
+    let f = cam.focal(p.height);
+    let px_per_a = f / cam.distance.max(0.1);
+    let choices = [0.5f32, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
+    let mut best_a = 5.0f32;
+    for &c in &choices {
+        let w = c * px_per_a;
+        best_a = c;
+        if w >= 42.0 && w <= 120.0 {
+            break;
+        }
+    }
+    let bar_w = (best_a * px_per_a).max(24.0).min(130.0);
+    let right = p.width - 16.0;
+    let left = right - bar_w;
+    let y = p.height - 18.0;
+    let col = t.muted;
+    p.line(Point { x: left, y }, Point { x: right, y }, 1.5, col);
+    p.line(Point { x: left, y: y - 4.0 }, Point { x: left, y: y + 1.0 }, 1.5, col);
+    p.line(Point { x: right, y: y - 4.0 }, Point { x: right, y: y + 1.0 }, 1.5, col);
+    let label = if best_a < 1.0 { format!("{best_a:.1} \u{00c5}") } else { format!("{:.0} \u{00c5}", best_a) };
+    p.text_in(type_::CAPTION, &label, Rect::new(left, y - 19.0, bar_w, 16.0), Align::Center, col);
+}
+
+fn export_dialog_view(exp: &ExportState, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let preset_names: [&str; 3] = [EXPORT_PRESETS[0].0, EXPORT_PRESETS[1].0, EXPORT_PRESETS[2].0];
+    let body = col()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(5.0)
+                .child(text("Size preset").font(type_::LABEL))
+                .child(segmented(cx, "exp_preset", &preset_names, exp.preset, |s: &mut State, i| {
+                    if let Some(e) = &mut s.export_dialog {
+                        e.preset = i;
+                        let (_, w, h) = EXPORT_PRESETS[i];
+                        e.width.set(&w.to_string());
+                        e.height.set(&h.to_string());
+                        e.error = None;
+                    }
+                })),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .child(
+                    labeled(
+                        cx,
+                        "Width (px)",
+                        input(cx, "exp_w", &exp.width, |s: &mut State| &mut s.export_dialog.as_mut().unwrap().width)
+                            .on_change(|s: &mut State| {
+                                if let Some(e) = &mut s.export_dialog { e.error = None; }
+                            }),
+                        None,
+                        None,
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    labeled(
+                        cx,
+                        "Height (px)",
+                        input(cx, "exp_h", &exp.height, |s: &mut State| &mut s.export_dialog.as_mut().unwrap().height)
+                            .on_change(|s: &mut State| {
+                                if let Some(e) = &mut s.export_dialog { e.error = None; }
+                            }),
+                        None,
+                        None,
+                    )
+                    .grow(1.0),
+                ),
+        )
+        .child(switch(cx, "exp_dark", "Dark studio background", exp.dark_bg, |s: &mut State, on| {
+            if let Some(e) = &mut s.export_dialog { e.dark_bg = on; }
+        }))
+        .maybe(exp.error.as_ref().map(|e| text(e).font(type_::SMALL).color(t.danger).wrap()));
+
+    let close = |s: &mut State| s.export_dialog = None;
+    let proceed = |s: &mut State| {
+        let Some(exp) = &mut s.export_dialog else { return; };
+        let w = exp.width.text().trim().parse::<usize>().ok().filter(|&v| v >= 64 && v <= 4096);
+        let h = exp.height.text().trim().parse::<usize>().ok().filter(|&v| v >= 64 && v <= 4096);
+        match (w, h) {
+            (Some(w), Some(h)) => {
+                let dark = exp.dark_bg;
+                s.pending_export = (w, h, dark);
+                s.export_dialog = None;
+                let default_name = format!(
+                    "{}.png",
+                    s.mol.name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>()
+                );
+                s.export_picker = Some(FilePicker::save(&default_name, PNG_EXTS));
+            }
+            _ => {
+                exp.error = Some("Enter width and height between 64 and 4096 pixels.".to_string());
+            }
+        }
+    };
+
+    dialog(
+        cx,
+        "export_dialog",
+        "Export PNG",
+        body,
+        vec![
+            button(cx, "Cancel").key("exp_cancel").on_press(close),
+            primary(cx, "Choose file\u{2026}").key("exp_next").on_press(proceed),
+        ],
+        close,
+    )
+}
+
+fn help_dialog(cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let item = |desc: &str, shortcut: &[&str]| {
+        row()
+            .between()
+            .items_center()
+            .py(3.0)
+            .child(text(desc).font(type_::SMALL).color(t.muted))
+            .child(keys(cx, shortcut))
+    };
+    let body = col()
+        .gap(4.0)
+        .child(item("Turn molecule", &["Drag", "Arrows"]))
+        .child(item("Pan view", &["Right-drag", "Shift+Arrows"]))
+        .child(item("Zoom toward pointer", &["Wheel", "+", "-"]))
+        .child(item("Center on atom", &["Double-click"]))
+        .child(item("Measure (2 / 3 / 4 atoms)", &["Click"]))
+        .child(item("Auto-spin", &["Space"]))
+        .child(item("Reset camera", &["R"]))
+        .child(item("View styles", &["1", "2", "3", "4"]))
+        .child(item("Cycle coloring", &["C"]))
+        .child(item("Toggle hydrogens", &["H"]))
+        .child(item("Toggle panels", &["[", "]", "F"]))
+        .child(item("Open / Export PNG", &["Ctrl+O", "Ctrl+E"]));
+    let close = |s: &mut State| s.show_help = false;
+    dialog(
+        cx,
+        "help_dialog",
+        "Controls",
+        body,
+        vec![primary(cx, "Done").key("help_done").autofocus().on_press(close)],
+        close,
+    )
+}
+
+// ---- Input Handlers ----
+
+fn handle_pointer(s: &mut State, p: Pointer, tx: &mut Tx) {
+    let (vw, vh) = *s.viewport_size.borrow();
+    match p.act {
+        Act::Hover => {
+            let hit = s.cache.borrow().pick_point(p.x, p.y, vw, vh);
+            if hit != s.hovered_atom {
+                s.hovered_atom = hit;
+                s.render_version = s.render_version.wrapping_add(1);
+            }
+        }
+        Act::Leave => {
+            if s.hovered_atom.is_some() {
+                s.hovered_atom = None;
+                s.render_version = s.render_version.wrapping_add(1);
+            }
+        }
+        Act::Down => {
+            tx.focus("viewport");
+            let kind = match p.button {
+                Button::Middle | Button::Right => DragKind::Pan,
+                Button::Left if p.mods.shift => DragKind::Pan,
+                Button::Left => DragKind::Rotate,
+            };
+            s.cam.begin_drag(kind, p.x, p.y);
+        }
+        Act::Move => {
+            if s.cam.drag_to(p.x, p.y, vw, vh) {
+                s.dirty_interactive();
+            }
+        }
+        Act::Up => {
+            let moved = s.cam.end_drag();
+            if !moved && p.button == Button::Left {
+                let hit = s.cache.borrow().pick_point(p.x, p.y, vw, vh);
+                if p.clicks >= 2 {
+                    if let Some(idx) = hit {
+                        if let Some(atom) = s.mol.atoms.get(idx) {
+                            s.cam.center_on(atom.pos);
+                            s.dirty_interactive();
+                        }
+                    } else {
+                        s.cam.reset();
+                        s.dirty_interactive();
+                    }
+                } else if let Some(idx) = hit {
+                    s.toggle_select_atom(idx);
+                } else if !s.selected_atoms.is_empty() {
+                    s.selected_atoms.clear();
+                    s.dirty_sharp();
+                }
+            } else if moved {
+                s.dirty_interactive();
+            }
+        }
+    }
+}
+
+fn handle_wheel(s: &mut State, w: Wheel) -> bool {
+    let (vw, vh) = *s.viewport_size.borrow();
+    if w.dy.abs() < 1e-4 {
+        return false;
+    }
+    s.cam.zoom_at(w.x, w.y, w.dy, vw, vh);
+    s.dirty_interactive();
+    true
+}
+
+fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
+    // Ctrl shortcuts work globally.
+    if press.mods.ctrl && !press.mods.alt {
+        if let Key::Char(c) = press.key {
+            match c.to_ascii_lowercase() {
+                'o' => {
+                    let start = s.source_path.as_deref().unwrap_or("");
+                    s.open_picker = Some(FilePicker::open(start, OPEN_EXTS));
+                    return true;
+                }
+                'e' | 's' => {
+                    s.open_export_dialog(true);
+                    return true;
+                }
+                'q' => {
+                    tx.quit();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if press.mods.ctrl || press.mods.alt {
+        return false;
+    }
+
+    match press.key {
+        Key::Escape => {
+            if !s.selected_atoms.is_empty() {
+                s.selected_atoms.clear();
+                s.dirty_sharp();
+                return true;
+            }
+            if s.highlight_element.is_some() {
+                s.highlight_element = None;
+                s.dirty_sharp();
+                return true;
+            }
+            false
+        }
+        Key::Left => {
+            s.nav.left = true;
+            s.nav.pan = press.mods.shift;
+            s.dirty_interactive();
+            true
+        }
+        Key::Right => {
+            s.nav.right = true;
+            s.nav.pan = press.mods.shift;
+            s.dirty_interactive();
+            true
+        }
+        Key::Up => {
+            s.nav.up = true;
+            s.nav.pan = press.mods.shift;
+            s.dirty_interactive();
+            true
+        }
+        Key::Down => {
+            s.nav.down = true;
+            s.nav.pan = press.mods.shift;
+            s.dirty_interactive();
+            true
+        }
+        Key::Char(c) => match c.to_ascii_lowercase() {
+            'a' => { s.nav.left = true; s.nav.pan = press.mods.shift; s.dirty_interactive(); true }
+            'd' => { s.nav.right = true; s.nav.pan = press.mods.shift; s.dirty_interactive(); true }
+            'w' => { s.nav.up = true; s.nav.pan = press.mods.shift; s.dirty_interactive(); true }
+            's' => { s.nav.down = true; s.nav.pan = press.mods.shift; s.dirty_interactive(); true }
+            '+' | '=' => { s.nav.zoom_in = true; s.cam.zoom_center(0.88); s.dirty_interactive(); true }
+            '-' | '_' => { s.nav.zoom_out = true; s.cam.zoom_center(1.14); s.dirty_interactive(); true }
+            ' ' => {
+                s.cam.auto_spin = !s.cam.auto_spin;
+                if s.cam.auto_spin { s.dirty_interactive(); }
+                true
+            }
+            'r' | '0' => {
+                s.cam.reset();
+                s.dirty_interactive();
+                true
+            }
+            '1' => { s.view_mode = ViewMode::BallAndStick; s.dirty_sharp(); true }
+            '2' => { s.view_mode = ViewMode::SpaceFilling; s.dirty_sharp(); true }
+            '3' => { s.view_mode = ViewMode::Sticks; s.dirty_sharp(); true }
+            '4' => { s.view_mode = ViewMode::Ribbon; s.dirty_sharp(); true }
+            'c' => {
+                s.color_mode = ColorMode::from_index((s.color_mode.index() + 1) % 4);
+                s.dirty_sharp();
+                true
+            }
+            'h' => {
+                s.toggle_hide_element(1);
+                true
+            }
+            '[' => { s.show_left = !s.show_left; true }
+            ']' => { s.show_right = !s.show_right; true }
+            'f' => {
+                let any_open = s.show_left || s.show_right;
+                s.show_left = !any_open;
+                s.show_right = !any_open;
+                true
+            }
+            '/' => {
+                s.show_left = true;
+                tx.focus("sample_search");
+                true
+            }
+            '?' => {
+                s.show_help = !s.show_help;
+                true
+            }
+            't' => {
+                let next_dark = !s.cache.borrow().key.map_or(true, |k| k.is_dark);
+                tx.set_dark(next_dark);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn handle_key_up(s: &mut State, key: Key) {
+    match key {
+        Key::Left => s.nav.left = false,
+        Key::Right => s.nav.right = false,
+        Key::Up => s.nav.up = false,
+        Key::Down => s.nav.down = false,
+        Key::LeftShift | Key::RightShift => s.nav.pan = false,
+        Key::Char(c) => match c.to_ascii_lowercase() {
+            'a' => s.nav.left = false,
+            'd' => s.nav.right = false,
+            'w' => s.nav.up = false,
+            's' => s.nav.down = false,
+            '+' | '=' => s.nav.zoom_in = false,
+            '-' | '_' => s.nav.zoom_out = false,
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+// ---- Scenes & Entry Point ----
+
+fn main() -> u8 {
+    App::new("Helix", (1160.0, 740.0), State::new(), view)
+        .min_size(520.0, 400.0)
+        .on_frame(State::step)
+        .on_open(State::open_file)
+        .scene("dna", |s| {
+            s.load_sample("dna");
+            s.view_mode = ViewMode::BallAndStick;
+            s.color_mode = ColorMode::Element;
+        })
+        .scene("dna-ribbon", |s| {
+            s.load_sample("dna");
+            s.view_mode = ViewMode::Ribbon;
+            s.color_mode = ColorMode::Chain;
+        })
+        .scene("protein", |s| {
+            s.load_sample("protein");
+            s.view_mode = ViewMode::Ribbon;
+            s.color_mode = ColorMode::AlongChain;
+        })
+        .scene("helix", |s| {
+            s.load_sample("alpha_helix");
+            s.view_mode = ViewMode::Ribbon;
+            s.color_mode = ColorMode::Residue;
+        })
+        .scene("caffeine", |s| {
+            s.load_sample("caffeine");
+            s.view_mode = ViewMode::BallAndStick;
+            s.selected_atoms = vec![0, 1, 2]; // N1-C2-N3 angle measurement
+            s.dirty_sharp();
+        })
+        .scene("spacefill", |s| {
+            s.load_sample("glucose");
+            s.view_mode = ViewMode::SpaceFilling;
+            s.dirty_sharp();
+        })
+        .scene("sticks", |s| {
+            s.load_sample("aspirin");
+            s.view_mode = ViewMode::Sticks;
+            s.selected_atoms = vec![0, 1, 14, 15]; // Torsion across ester linkage
+            s.dirty_sharp();
+        })
+        .scene("buckyball", |s| {
+            s.load_sample("buckyball");
+            s.view_mode = ViewMode::BallAndStick;
+        })
+        .scene("atp", |s| {
+            s.load_sample("atp");
+            s.view_mode = ViewMode::BallAndStick;
+        })
+        .scene("bench5k", |s| {
+            s.load_sample("bench5k");
+            s.view_mode = ViewMode::BallAndStick;
+            s.color_mode = ColorMode::Chain;
+            s.show_left = false;
+            s.show_right = false;
+            s.cam.auto_spin = true;
+            s.dirty_interactive();
+        })
+        .scene("bench50k", |s| {
+            s.load_sample("bench50k");
+            s.view_mode = ViewMode::SpaceFilling;
+            s.color_mode = ColorMode::Chain;
+            s.show_left = false;
+            s.show_right = false;
+            s.cam.auto_spin = true;
+            s.dirty_interactive();
+        })
+        .scene("focus", |s| {
+            s.load_sample("dna");
+            s.show_left = false;
+            s.show_right = false;
+        })
+        .run()
+}

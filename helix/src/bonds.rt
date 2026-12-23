@@ -1,0 +1,141 @@
+//! Spatial-hash covalent bond perception from 3D coordinates.
+
+use crate::molecule::{Atom, Bond, element};
+use std::collections::HashSet;
+
+const CELL_SIZE: f32 = 2.6;
+const MIN_BOND_DIST: f32 = 0.4;
+const COVALENT_TOL: f32 = 0.42;
+const MAX_COVALENT_DIST: f32 = 3.2;
+
+fn cell_coord(v: f32) -> i32 {
+    let clamped = v.max(-1e5).min(1e5);
+    (clamped / CELL_SIZE).floor() as i32
+}
+
+/// Packs a 3D cell coordinate into a sortable 64-bit key.
+fn cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
+    let bias: i64 = 1 << 20;
+    let x = ((cx as i64 + bias) & 0x1fffff) as u64;
+    let y = ((cy as i64 + bias) & 0x1fffff) as u64;
+    let z = ((cz as i64 + bias) & 0x1fffff) as u64;
+    (x << 42) | (y << 21) | z
+}
+
+/// Finds covalent bonds from atom distances, preserving any explicit bonds already given.
+pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
+    let n = atoms.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut bonds: Vec<Bond> = Vec::with_capacity(explicit.len() + n);
+    let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(explicit.len() + n);
+    let mut degree: Vec<u16> = vec![0; n];
+
+    for b in explicit {
+        if b.a < n && b.b < n && b.a != b.b {
+            let (u, v) = if b.a < b.b { (b.a, b.b) } else { (b.b, b.a) };
+            if seen.insert((u, v)) {
+                bonds.push(Bond { a: u, b: v, order: b.order.max(1).min(4) });
+                degree[u] = degree[u].saturating_add(1);
+                degree[v] = degree[v].saturating_add(1);
+            }
+        }
+    }
+
+    // Build flat sorted spatial grid: (cell_key, atom_index).
+    let mut entries: Vec<(u64, usize)> = Vec::with_capacity(n);
+    for (i, a) in atoms.iter().enumerate() {
+        let key = cell_key(cell_coord(a.pos.x), cell_coord(a.pos.y), cell_coord(a.pos.z));
+        entries.push((key, i));
+    }
+    entries.sort_unstable_by_key(|&(k, _)| k);
+
+    // Index unique cells to their [start..end) ranges in `entries`.
+    let mut cells: Vec<(u64, usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < entries.len() {
+        let key = entries[pos].0;
+        let start = pos;
+        while pos < entries.len() && entries[pos].0 == key {
+            pos += 1;
+        }
+        cells.push((key, start, pos));
+    }
+
+    // Collect candidate bonds: (distance_sq, atom_a, atom_b).
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(n * 2);
+    let min_sq = MIN_BOND_DIST * MIN_BOND_DIST;
+
+    for (i, ai) in atoms.iter().enumerate() {
+        let ei = element(ai.z);
+        if ei.max_valence == 0 {
+            continue;
+        }
+        let cx = cell_coord(ai.pos.x);
+        let cy = cell_coord(ai.pos.y);
+        let cz = cell_coord(ai.pos.z);
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let key = cell_key(cx + dx, cy + dy, cz + dz);
+                    let Ok(ci) = cells.binary_search_by_key(&key, |&(k, _, _)| k) else {
+                        continue;
+                    };
+                    let (_, start, end) = cells[ci];
+                    for &(_, j) in &entries[start..end] {
+                        if j <= i {
+                            continue;
+                        }
+                        let aj = &atoms[j];
+                        let ej = element(aj.z);
+                        if ej.max_valence == 0 {
+                            continue;
+                        }
+                        // Avoid false H-H bonds inside crowded structures (keep H2 molecule valid).
+                        if ai.z == 1 && aj.z == 1 && n > 2 {
+                            continue;
+                        }
+                        // Skip non-disulfide cross-chain organic contacts in multi-chain macromolecules.
+                        if ai.chain != aj.chain && !ai.res_name.is_empty() && !aj.res_name.is_empty() {
+                            let is_disulfide = ai.z == 16 && aj.z == 16;
+                            let is_metal = ai.z >= 19 || aj.z >= 19;
+                            if !is_disulfide && !is_metal {
+                                continue;
+                            }
+                        }
+                        let max_d = (ei.covalent + ej.covalent + COVALENT_TOL).min(MAX_COVALENT_DIST);
+                        let dxp = ai.pos.x - aj.pos.x;
+                        let dyp = ai.pos.y - aj.pos.y;
+                        let dzp = ai.pos.z - aj.pos.z;
+                        let d2 = dxp * dxp + dyp * dyp + dzp * dzp;
+                        if d2 >= min_sq && d2 <= max_d * max_d {
+                            candidates.push((d2, i, j));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort shortest first so valence caps keep genuine covalent bonds over close non-bonded contacts.
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    for (_, u, v) in candidates {
+        if seen.contains(&(u, v)) {
+            continue;
+        }
+        let max_u = element(atoms[u].z).max_valence as u16;
+        let max_v = element(atoms[v].z).max_valence as u16;
+        if degree[u] < max_u && degree[v] < max_v {
+            seen.insert((u, v));
+            bonds.push(Bond { a: u, b: v, order: 1 });
+            degree[u] += 1;
+            degree[v] += 1;
+        }
+    }
+
+    bonds
+}

@@ -1,0 +1,402 @@
+//! Parsers for PDB, XYZ and SDF/MOL molecular structure files.
+//!
+//! Input is treated as untrusted: malformed or hostile files return a clear error and never panic.
+
+use crate::bonds::perceive_bonds;
+use crate::molecule::{Atom, Bond, Molecule, SecStruct, Vec3, element_by_symbol, element_from_pdb_name};
+use std::collections::HashMap;
+use std::fs;
+
+/// Maximum input file size (32 MiB).
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of atoms accepted from a file.
+pub const MAX_ATOMS: usize = 200_000;
+/// Maximum number of explicit bonds accepted from a file.
+pub const MAX_BONDS: usize = 500_000;
+/// Maximum coordinate magnitude in Angstroms.
+const MAX_COORD: f32 = 1.0e6;
+
+/// Opens a file from disk, checking size limits before reading.
+pub fn load_file(path: &str) -> Result<Molecule, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("can't open {path}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{path} is a folder, not a molecule file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("file is too large ({} MB; limit is 32 MB)", meta.len() / (1024 * 1024)));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("file is too large (limit is 32 MB)".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+    let ext = file_name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    parse_str(stem, &text, &ext)
+}
+
+/// Parses a molecule string using the file extension, or sniffs the format when empty.
+pub fn parse_str(name: &str, text: &str, ext: &str) -> Result<Molecule, String> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err("input is too large (limit is 32 MB)".to_string());
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "pdb" | "ent" => parse_pdb(name, text),
+        "xyz" => parse_xyz(name, text),
+        "mol" | "sdf" => parse_sdf(name, text),
+        _ => sniff_and_parse(name, text),
+    }
+}
+
+fn sniff_and_parse(name: &str, text: &str) -> Result<Molecule, String> {
+    for line in text.lines().take(20) {
+        if line.starts_with("ATOM  ") || line.starts_with("HETATM") || line.starts_with("HEADER") {
+            return parse_pdb(name, text);
+        }
+        if line.contains("V2000") {
+            return parse_sdf(name, text);
+        }
+    }
+    if let Some(first) = text.lines().next() {
+        if first.trim().parse::<usize>().is_ok() {
+            return parse_xyz(name, text);
+        }
+    }
+    Err("unrecognized format; open a .pdb, .xyz, .mol or .sdf file".to_string())
+}
+
+/// Safely slices 1-based inclusive character columns `[from..=to]` without panicking on short or UTF-8 lines.
+fn cols(line: &str, from_1: usize, to_1: usize) -> &str {
+    if from_1 == 0 || to_1 < from_1 {
+        return "";
+    }
+    let start_c = from_1 - 1;
+    let end_c = to_1;
+    let mut start_b = None;
+    let mut end_b = line.len();
+    for (ci, (bi, _)) in line.char_indices().enumerate() {
+        if ci == start_c {
+            start_b = Some(bi);
+        }
+        if ci == end_c {
+            end_b = bi;
+            break;
+        }
+    }
+    match start_b {
+        Some(sb) if sb <= end_b => &line[sb..end_b],
+        _ => "",
+    }
+}
+
+fn valid_coord(text: &str) -> Option<f32> {
+    let v = text.trim().parse::<f32>().ok()?;
+    if v.is_finite() && v.abs() <= MAX_COORD { Some(v) } else { None }
+}
+
+/// Parses Protein Data Bank (`.pdb`) files.
+pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
+    let mut title = String::new();
+    let mut header = String::new();
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut serial_to_idx: HashMap<i32, usize> = HashMap::new();
+    let mut explicit_bonds: Vec<Bond> = Vec::new();
+    let mut sec_ranges: Vec<(char, i32, i32, SecStruct)> = Vec::new();
+    let mut in_model = false;
+    let mut saw_atom = false;
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let rec = cols(line, 1, 6);
+        match rec {
+            "HEADER" => {
+                let desc = cols(line, 11, 50).trim();
+                let id = cols(line, 63, 66).trim();
+                if !id.is_empty() && !desc.is_empty() {
+                    header = format!("{id} - {desc}");
+                } else if !desc.is_empty() {
+                    header = desc.to_string();
+                } else if !id.is_empty() {
+                    header = id.to_string();
+                }
+            }
+            "TITLE " => {
+                let part = cols(line, 11, 80).trim();
+                if !part.is_empty() {
+                    if !title.is_empty() {
+                        title.push(' ');
+                    }
+                    title.push_str(part);
+                }
+            }
+            "HELIX " => {
+                let chain = cols(line, 20, 20).chars().next().unwrap_or(' ');
+                if let (Ok(s), Ok(e)) = (cols(line, 22, 25).trim().parse::<i32>(), cols(line, 34, 37).trim().parse::<i32>()) {
+                    sec_ranges.push((chain, s.min(e), s.max(e), SecStruct::Helix));
+                }
+            }
+            "SHEET " => {
+                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
+                if let (Ok(s), Ok(e)) = (cols(line, 23, 26).trim().parse::<i32>(), cols(line, 34, 37).trim().parse::<i32>()) {
+                    sec_ranges.push((chain, s.min(e), s.max(e), SecStruct::Sheet));
+                }
+            }
+            "MODEL " => {
+                if saw_atom {
+                    break;
+                }
+                in_model = true;
+            }
+            "ENDMDL" => {
+                if in_model && saw_atom {
+                    break;
+                }
+            }
+            "ATOM  " | "HETATM" => {
+                if atoms.len() >= MAX_ATOMS {
+                    return Err(format!("too many atoms (limit is {MAX_ATOMS})"));
+                }
+                let alt = cols(line, 17, 17).chars().next().unwrap_or(' ');
+                if alt != ' ' && alt != 'A' && alt != '1' {
+                    continue;
+                }
+                let x = valid_coord(cols(line, 31, 38))
+                    .ok_or_else(|| format!("invalid X coordinate on PDB line {}", line_no + 1))?;
+                let y = valid_coord(cols(line, 39, 46))
+                    .ok_or_else(|| format!("invalid Y coordinate on PDB line {}", line_no + 1))?;
+                let z_pos = valid_coord(cols(line, 47, 54))
+                    .ok_or_else(|| format!("invalid Z coordinate on PDB line {}", line_no + 1))?;
+
+                let is_het = rec == "HETATM";
+                let serial = cols(line, 7, 11).trim().parse::<i32>().unwrap_or((atoms.len() + 1) as i32);
+                let atom_name = cols(line, 13, 16).trim().to_string();
+                let res_name = cols(line, 18, 20).trim().to_string();
+                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
+                let res_seq = cols(line, 23, 26).trim().parse::<i32>().unwrap_or(1);
+                let elem_col = cols(line, 77, 78).trim();
+                let z = if !elem_col.is_empty() {
+                    let found = element_by_symbol(elem_col);
+                    if found != 0 { found } else { element_from_pdb_name(&atom_name, is_het) }
+                } else {
+                    element_from_pdb_name(&atom_name, is_het)
+                };
+
+                let idx = atoms.len();
+                serial_to_idx.insert(serial, idx);
+                atoms.push(Atom {
+                    pos: Vec3::new(x, y, z_pos),
+                    z,
+                    name: atom_name,
+                    res_name,
+                    res_seq,
+                    chain,
+                    is_het,
+                    sec: SecStruct::None,
+                    chain_t: 0.0,
+                    chain_idx: 0,
+                });
+                saw_atom = true;
+            }
+            "CONECT" => {
+                if let Ok(src_serial) = cols(line, 7, 11).trim().parse::<i32>() {
+                    if let Some(&a) = serial_to_idx.get(&src_serial) {
+                        for start in [12usize, 17, 22, 27] {
+                            let s = cols(line, start, start + 4).trim();
+                            if s.is_empty() {
+                                continue;
+                            }
+                            if let Ok(dst_serial) = s.parse::<i32>() {
+                                if let Some(&b) = serial_to_idx.get(&dst_serial) {
+                                    if a != b && explicit_bonds.len() < MAX_BONDS {
+                                        explicit_bonds.push(Bond { a, b, order: 1 });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if atoms.is_empty() {
+        return Err("no ATOM or HETATM records found in PDB file".to_string());
+    }
+
+    // Apply HELIX/SHEET annotations.
+    if !sec_ranges.is_empty() {
+        for atom in &mut atoms {
+            for &(ch, s, e, kind) in &sec_ranges {
+                if atom.chain == ch && atom.res_seq >= s && atom.res_seq <= e {
+                    atom.sec = kind;
+                    break;
+                }
+            }
+        }
+    }
+
+    let bonds = perceive_bonds(&atoms, &explicit_bonds);
+    let name = if !fallback_name.is_empty() {
+        fallback_name.to_string()
+    } else if !header.is_empty() {
+        header.clone()
+    } else {
+        "PDB Structure".to_string()
+    };
+    let description = if !title.is_empty() {
+        title
+    } else if !header.is_empty() {
+        header
+    } else {
+        "Loaded from PDB".to_string()
+    };
+
+    Ok(Molecule::new(&name, &description, atoms, bonds))
+}
+
+/// Parses `.xyz` coordinate files.
+pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
+    let mut lines = text.lines();
+    let count_line = lines.next().ok_or("XYZ file is empty")?.trim();
+    let count: usize = count_line
+        .parse()
+        .map_err(|_| format!("first line of XYZ must be an atom count, found \"{count_line}\""))?;
+    if count == 0 {
+        return Err("XYZ file declares 0 atoms".to_string());
+    }
+    if count > MAX_ATOMS {
+        return Err(format!("XYZ declares {count} atoms (limit is {MAX_ATOMS})"));
+    }
+
+    let comment = lines.next().ok_or("XYZ file is missing its title line")?.trim().to_string();
+    let mut atoms: Vec<Atom> = Vec::with_capacity(count.min(4096));
+
+    for i in 0..count {
+        let raw = lines
+            .next()
+            .ok_or_else(|| format!("XYZ ended early: expected {count} atoms, got {i}"))?;
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if parts.len() < 4 {
+            return Err(format!("XYZ line {} needs symbol and x y z coordinates", i + 3));
+        }
+        let z = element_by_symbol(parts[0]);
+        let x = valid_coord(parts[1]).ok_or_else(|| format!("invalid X coordinate on XYZ line {}", i + 3))?;
+        let y = valid_coord(parts[2]).ok_or_else(|| format!("invalid Y coordinate on XYZ line {}", i + 3))?;
+        let z_pos = valid_coord(parts[3]).ok_or_else(|| format!("invalid Z coordinate on XYZ line {}", i + 3))?;
+        atoms.push(Atom::simple(z, x, y, z_pos));
+    }
+
+    let bonds = perceive_bonds(&atoms, &[]);
+    let name = if !fallback_name.is_empty() {
+        fallback_name.to_string()
+    } else if !comment.is_empty() {
+        comment.clone()
+    } else {
+        "XYZ Molecule".to_string()
+    };
+    let description = if !comment.is_empty() { comment } else { "Loaded from XYZ".to_string() };
+    Ok(Molecule::new(&name, &description, atoms, bonds))
+}
+
+/// Parses MDL Molfile / SDF V2000 (`.mol`, `.sdf`).
+pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.len() < 4 {
+        return Err("MOL/SDF file is too short (needs at least a 4-line header)".to_string());
+    }
+    let header_title = lines[0].trim().to_string();
+    let comment = lines[2].trim().to_string();
+    let counts = lines[3];
+    if counts.contains("V3000") {
+        return Err("MOL V3000 format is not supported; use V2000, PDB or XYZ".to_string());
+    }
+
+    // Standard V2000 uses fixed 3-character widths: cols 1-3 atom count, 4-6 bond count.
+    let (atom_count, bond_count) = match (cols(counts, 1, 3).trim().parse::<usize>(), cols(counts, 4, 6).trim().parse::<usize>()) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => {
+            let parts: Vec<&str> = counts.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let a = parts[0].parse::<usize>().map_err(|_| "invalid atom count in MOL/SDF counts line".to_string())?;
+                let b = parts[1].parse::<usize>().map_err(|_| "invalid bond count in MOL/SDF counts line".to_string())?;
+                (a, b)
+            } else {
+                return Err("can't read atom and bond counts in MOL/SDF line 4".to_string());
+            }
+        }
+    };
+
+    if atom_count == 0 {
+        return Err("MOL/SDF file has 0 atoms".to_string());
+    }
+    if atom_count > MAX_ATOMS {
+        return Err(format!("MOL/SDF declares {atom_count} atoms (limit is {MAX_ATOMS})"));
+    }
+    if bond_count > MAX_BONDS {
+        return Err(format!("MOL/SDF declares {bond_count} bonds (limit is {MAX_BONDS})"));
+    }
+    let needed = 4usize.checked_add(atom_count).and_then(|n| n.checked_add(bond_count))
+        .ok_or("MOL/SDF counts overflow")?;
+    if lines.len() < needed {
+        return Err(format!("MOL/SDF ended early: expected {needed} lines, found {}", lines.len()));
+    }
+
+    let mut atoms: Vec<Atom> = Vec::with_capacity(atom_count.min(4096));
+    for i in 0..atom_count {
+        let line = lines[4 + i];
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            return Err(format!("MOL/SDF atom line {} is incomplete", 5 + i));
+        }
+        let x = valid_coord(parts[0]).ok_or_else(|| format!("invalid X on MOL/SDF line {}", 5 + i))?;
+        let y = valid_coord(parts[1]).ok_or_else(|| format!("invalid Y on MOL/SDF line {}", 5 + i))?;
+        let z_pos = valid_coord(parts[2]).ok_or_else(|| format!("invalid Z on MOL/SDF line {}", 5 + i))?;
+        let z = element_by_symbol(parts[3]);
+        atoms.push(Atom::simple(z, x, y, z_pos));
+    }
+
+    let mut explicit_bonds: Vec<Bond> = Vec::with_capacity(bond_count.min(8192));
+    for i in 0..bond_count {
+        let line = lines[4 + atom_count + i];
+        let parsed = match (
+            cols(line, 1, 3).trim().parse::<usize>(),
+            cols(line, 4, 6).trim().parse::<usize>(),
+            cols(line, 7, 9).trim().parse::<u8>(),
+        ) {
+            (Ok(a), Ok(b), Ok(ord)) => Some((a, b, ord)),
+            _ => {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    match (parts[0].parse::<usize>(), parts[1].parse::<usize>(), parts[2].parse::<u8>()) {
+                        (Ok(a), Ok(b), Ok(ord)) => Some((a, b, ord)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let (a1, b1, order) = parsed.ok_or_else(|| format!("invalid bond on MOL/SDF line {}", 5 + atom_count + i))?;
+        if a1 == 0 || b1 == 0 || a1 > atom_count || b1 > atom_count || a1 == b1 {
+            return Err(format!("bond index out of range on MOL/SDF line {}", 5 + atom_count + i));
+        }
+        explicit_bonds.push(Bond { a: a1 - 1, b: b1 - 1, order: order.max(1).min(4) });
+    }
+
+    let bonds = if explicit_bonds.is_empty() && atoms.len() > 1 {
+        perceive_bonds(&atoms, &[])
+    } else {
+        explicit_bonds
+    };
+    let name = if !header_title.is_empty() {
+        header_title
+    } else if !fallback_name.is_empty() {
+        fallback_name.to_string()
+    } else {
+        "MOL Structure".to_string()
+    };
+    let description = if !comment.is_empty() { comment } else { "Loaded from MOL/SDF".to_string() };
+    Ok(Molecule::new(&name, &description, atoms, bonds))
+}

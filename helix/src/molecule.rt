@@ -1,0 +1,1184 @@
+//! Molecules, the periodic table, geometry, coloring and backbone ribbons.
+
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+
+    pub const fn new(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3 { x, y, z }
+    }
+
+    pub fn add(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    pub fn sub(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    pub fn scale(self, s: f32) -> Vec3 {
+        Vec3::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    pub fn dot(self, o: Vec3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    pub fn cross(self, o: Vec3) -> Vec3 {
+        Vec3::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    pub fn len_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    pub fn len(self) -> f32 {
+        self.len_sq().sqrt()
+    }
+
+    pub fn dist(self, o: Vec3) -> f32 {
+        self.sub(o).len()
+    }
+
+    pub fn norm(self) -> Vec3 {
+        let l = self.len();
+        if l > 1e-8 { self.scale(1.0 / l) } else { Vec3::new(0.0, 0.0, 1.0) }
+    }
+
+    pub fn lerp(self, o: Vec3, t: f32) -> Vec3 {
+        Vec3::new(self.x + (o.x - self.x) * t, self.y + (o.y - self.y) * t, self.z + (o.z - self.z) * t)
+    }
+}
+
+/// Distance between two points, in Angstroms.
+pub fn measure_distance(a: Vec3, b: Vec3) -> f32 {
+    a.dist(b)
+}
+
+/// Angle A-B-C at vertex B, in degrees (0 to 180). `None` if two points coincide.
+pub fn measure_angle(a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let u = a.sub(b);
+    let v = c.sub(b);
+    let lu = u.len();
+    let lv = v.len();
+    if lu < 1e-6 || lv < 1e-6 {
+        return None;
+    }
+    let cos = (u.dot(v) / (lu * lv)).max(-1.0).min(1.0);
+    Some(cos.acos().to_degrees())
+}
+
+/// Signed dihedral (torsion) angle A-B-C-D in degrees (-180 to 180). `None` if collinear.
+pub fn measure_torsion(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<f32> {
+    let b1 = b.sub(a);
+    let b2 = c.sub(b);
+    let b3 = d.sub(c);
+    let l2 = b2.len();
+    if l2 < 1e-6 {
+        return None;
+    }
+    let n1 = b1.cross(b2);
+    let n2 = b2.cross(b3);
+    let ln1 = n1.len();
+    let ln2 = n2.len();
+    if ln1 < 1e-6 || ln2 < 1e-6 {
+        return None;
+    }
+    let n1 = n1.scale(1.0 / ln1);
+    let n2 = n2.scale(1.0 / ln2);
+    let b2_hat = b2.scale(1.0 / l2);
+    let x = n1.dot(n2);
+    let y = b2_hat.dot(n1.cross(n2));
+    Some(y.atan2(x).to_degrees())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Element {
+    pub z: u8,
+    pub symbol: &'static str,
+    pub name: &'static str,
+    pub mass: f64,
+    pub covalent: f32,
+    pub vdw: f32,
+    pub color: u32,
+    pub max_valence: u8,
+}
+
+const fn elem(z: u8, symbol: &'static str, name: &'static str, mass: f64, covalent: f32, vdw: f32, color: u32, max_valence: u8) -> Element {
+    Element { z, symbol, name, mass, covalent, vdw, color, max_valence }
+}
+
+/// Periodic table: index 0 is unknown, indices 1..=118 are H through Og.
+/// Atomic weights follow IUPAC standard values; covalent radii follow Alvarez (2008);
+/// van der Waals radii follow Bondi (1964) and Mantina et al. (2009).
+pub static ELEMENTS: [Element; 119] = [
+    elem(0,  "?",  "Unknown",        0.0,     0.77, 1.70, 0xd46be0, 6),
+    elem(1,  "H",  "Hydrogen",       1.008,   0.31, 1.20, 0xe8edf2, 1),
+    elem(2,  "He", "Helium",         4.0026,  0.28, 1.40, 0xc2f0ff, 0),
+    elem(3,  "Li", "Lithium",        6.94,    1.28, 1.82, 0xb87ef0, 4),
+    elem(4,  "Be", "Beryllium",      9.0122,  0.96, 1.53, 0xb0e848, 4),
+    elem(5,  "B",  "Boron",         10.81,    0.84, 1.92, 0xf2a899, 4),
+    elem(6,  "C",  "Carbon",        12.011,   0.76, 1.70, 0x525d69, 4),
+    elem(7,  "N",  "Nitrogen",      14.007,   0.71, 1.55, 0x3b78f2, 4),
+    elem(8,  "O",  "Oxygen",        15.999,   0.66, 1.52, 0xe54646, 2),
+    elem(9,  "F",  "Fluorine",      18.998,   0.57, 1.47, 0x70d668, 1),
+    elem(10, "Ne", "Neon",          20.180,   0.58, 1.54, 0x9eddf5, 0),
+    elem(11, "Na", "Sodium",        22.990,   1.66, 2.27, 0x906be6, 6),
+    elem(12, "Mg", "Magnesium",     24.305,   1.41, 1.73, 0x54c464, 6),
+    elem(13, "Al", "Aluminium",     26.982,   1.21, 1.84, 0x9aa4b0, 6),
+    elem(14, "Si", "Silicon",       28.085,   1.11, 2.10, 0xdcb48c, 6),
+    elem(15, "P",  "Phosphorus",    30.974,   1.07, 1.80, 0xf0882e, 5),
+    elem(16, "S",  "Sulfur",        32.06,    1.05, 1.80, 0xe5c13b, 6),
+    elem(17, "Cl", "Chlorine",      35.45,    1.02, 1.75, 0x2ec25c, 6),
+    elem(18, "Ar", "Argon",         39.948,   1.06, 1.88, 0x78cce8, 0),
+    elem(19, "K",  "Potassium",     39.098,   2.03, 2.75, 0x8650d6, 8),
+    elem(20, "Ca", "Calcium",       40.078,   1.76, 2.31, 0x45ba7a, 8),
+    elem(21, "Sc", "Scandium",      44.956,   1.70, 2.11, 0xc8ccd0, 8),
+    elem(22, "Ti", "Titanium",      47.867,   1.60, 2.00, 0xa8b2bd, 8),
+    elem(23, "V",  "Vanadium",      50.942,   1.53, 2.00, 0x989ca8, 8),
+    elem(24, "Cr", "Chromium",      51.996,   1.39, 2.00, 0x7b92c2, 8),
+    elem(25, "Mn", "Manganese",     54.938,   1.39, 2.00, 0x9c76c4, 8),
+    elem(26, "Fe", "Iron",          55.845,   1.32, 2.00, 0xdc6b35, 8),
+    elem(27, "Co", "Cobalt",        58.933,   1.26, 2.00, 0xda7496, 8),
+    elem(28, "Ni", "Nickel",        58.693,   1.24, 1.63, 0x48be6e, 8),
+    elem(29, "Cu", "Copper",        63.546,   1.32, 1.40, 0xc87a42, 8),
+    elem(30, "Zn", "Zinc",          65.38,    1.22, 1.39, 0x7084ab, 6),
+    elem(31, "Ga", "Gallium",       69.723,   1.22, 1.87, 0xb88488, 6),
+    elem(32, "Ge", "Germanium",     72.630,   1.20, 2.11, 0x6c8c8a, 6),
+    elem(33, "As", "Arsenic",       74.922,   1.19, 1.85, 0xb276d4, 6),
+    elem(34, "Se", "Selenium",      78.971,   1.20, 1.90, 0xeb9820, 6),
+    elem(35, "Br", "Bromine",       79.904,   1.20, 1.85, 0xa83b2c, 6),
+    elem(36, "Kr", "Krypton",       83.798,   1.16, 2.02, 0x5ab2d4, 0),
+    elem(37, "Rb", "Rubidium",      85.468,   2.20, 3.03, 0x6f38b8, 8),
+    elem(38, "Sr", "Strontium",     87.62,    1.95, 2.49, 0x30c94a, 8),
+    elem(39, "Y",  "Yttrium",       88.906,   1.90, 2.19, 0x86e0e0, 8),
+    elem(40, "Zr", "Zirconium",     91.224,   1.75, 2.06, 0x86ccce, 8),
+    elem(41, "Nb", "Niobium",       92.906,   1.64, 2.07, 0x6eb6c8, 8),
+    elem(42, "Mo", "Molybdenum",    95.95,    1.54, 2.09, 0x52a8b4, 8),
+    elem(43, "Tc", "Technetium",    98.0,     1.47, 2.09, 0x3b969c, 8),
+    elem(44, "Ru", "Ruthenium",    101.07,    1.46, 2.07, 0x26888e, 8),
+    elem(45, "Rh", "Rhodium",      102.91,    1.42, 1.95, 0x187a84, 8),
+    elem(46, "Pd", "Palladium",    106.42,    1.39, 1.63, 0x1a6884, 8),
+    elem(47, "Ag", "Silver",       107.87,    1.45, 1.72, 0xbec4cc, 8),
+    elem(48, "Cd", "Cadmium",      112.41,    1.44, 1.58, 0xe8cc7a, 8),
+    elem(49, "In", "Indium",       114.82,    1.42, 1.93, 0xa27470, 6),
+    elem(50, "Sn", "Tin",          118.71,    1.39, 2.17, 0x667f82, 6),
+    elem(51, "Sb", "Antimony",     121.76,    1.39, 2.06, 0x9964b4, 6),
+    elem(52, "Te", "Tellurium",    127.60,    1.38, 2.06, 0xcc7c20, 6),
+    elem(53, "I",  "Iodine",       126.90,    1.39, 1.98, 0x9040b8, 6),
+    elem(54, "Xe", "Xenon",        131.29,    1.40, 2.16, 0x4298b8, 0),
+    elem(55, "Cs", "Cesium",       132.91,    2.44, 3.43, 0x5c24a0, 8),
+    elem(56, "Ba", "Barium",       137.33,    2.15, 2.68, 0x20bd3c, 8),
+    elem(57, "La", "Lanthanum",    138.91,    2.07, 2.40, 0x6cc8f5, 8),
+    elem(58, "Ce", "Cerium",       140.12,    2.04, 2.35, 0xf2f0b8, 8),
+    elem(59, "Pr", "Praseodymium", 140.91,    2.03, 2.39, 0xcff0b8, 8),
+    elem(60, "Nd", "Neodymium",    144.24,    2.01, 2.29, 0xbef0b8, 8),
+    elem(61, "Pm", "Promethium",   145.0,     1.99, 2.36, 0x9cf0b8, 8),
+    elem(62, "Sm", "Samarium",     150.36,    1.98, 2.29, 0x86f0b8, 8),
+    elem(63, "Eu", "Europium",     151.96,    1.98, 2.33, 0x62f0b8, 8),
+    elem(64, "Gd", "Gadolinium",   157.25,    1.96, 2.37, 0x48e8b8, 8),
+    elem(65, "Tb", "Terbium",      158.93,    1.94, 2.21, 0x32e0b4, 8),
+    elem(66, "Dy", "Dysprosium",   162.50,    1.92, 2.29, 0x24d4a8, 8),
+    elem(67, "Ho", "Holmium",      164.93,    1.92, 2.16, 0x1cc894, 8),
+    elem(68, "Er", "Erbium",       167.26,    1.89, 2.35, 0x1ab87c, 8),
+    elem(69, "Tm", "Thulium",      168.93,    1.90, 2.27, 0x18a668, 8),
+    elem(70, "Yb", "Ytterbium",    173.05,    1.87, 2.42, 0x189652, 8),
+    elem(71, "Lu", "Lutetium",     174.97,    1.87, 2.21, 0x188844, 8),
+    elem(72, "Hf", "Hafnium",      178.49,    1.75, 2.12, 0x4cc0f0, 8),
+    elem(73, "Ta", "Tantalum",     180.95,    1.70, 2.17, 0x4ca6f0, 8),
+    elem(74, "W",  "Tungsten",     183.84,    1.62, 2.10, 0x3290d4, 8),
+    elem(75, "Re", "Rhenium",      186.21,    1.51, 2.05, 0x2a7ec0, 8),
+    elem(76, "Os", "Osmium",       190.23,    1.44, 2.00, 0x266aa4, 8),
+    elem(77, "Ir", "Iridium",      192.22,    1.41, 2.00, 0x225a90, 8),
+    elem(78, "Pt", "Platinum",     195.08,    1.36, 1.75, 0xc0c4d4, 8),
+    elem(79, "Au", "Gold",         196.97,    1.36, 1.66, 0xe8c448, 8),
+    elem(80, "Hg", "Mercury",      200.59,    1.32, 1.55, 0xb0b0c8, 8),
+    elem(81, "Tl", "Thallium",     204.38,    1.45, 1.96, 0xa05448, 6),
+    elem(82, "Pb", "Lead",         207.2,     1.46, 2.02, 0x5c6068, 6),
+    elem(83, "Bi", "Bismuth",      208.98,    1.48, 2.07, 0x984eb2, 6),
+    elem(84, "Po", "Polonium",     209.0,     1.40, 1.97, 0xa85a18, 6),
+    elem(85, "At", "Astatine",     210.0,     1.50, 2.02, 0x764f48, 6),
+    elem(86, "Rn", "Radon",        222.0,     1.50, 2.20, 0x428496, 0),
+    elem(87, "Fr", "Francium",     223.0,     2.60, 3.48, 0x441878, 8),
+    elem(88, "Ra", "Radium",       226.0,     2.21, 2.83, 0x188424, 8),
+    elem(89, "Ac", "Actinium",     227.0,     2.15, 2.47, 0x70a6f0, 8),
+    elem(90, "Th", "Thorium",      232.04,    2.06, 2.45, 0x26b2f0, 8),
+    elem(91, "Pa", "Protactinium", 231.04,    2.00, 2.43, 0x20a0f0, 8),
+    elem(92, "U",  "Uranium",      238.03,    1.96, 2.41, 0x208ee8, 8),
+    elem(93, "Np", "Neptunium",    237.0,     1.90, 2.39, 0x2080e0, 8),
+    elem(94, "Pu", "Plutonium",    244.0,     1.87, 2.43, 0x2072d8, 8),
+    elem(95, "Am", "Americium",    243.0,     1.80, 2.44, 0x585ec8, 8),
+    elem(96, "Cm", "Curium",       247.0,     1.69, 2.45, 0x7458d4, 8),
+    elem(97, "Bk", "Berkelium",    247.0,     1.68, 2.44, 0x864ed4, 8),
+    elem(98, "Cf", "Californium",  251.0,     1.68, 2.45, 0x9842c8, 8),
+    elem(99, "Es", "Einsteinium",  252.0,     1.65, 2.45, 0xaa38c0, 8),
+    elem(100, "Fm", "Fermium",     257.0,     1.67, 2.45, 0xb838b0, 8),
+    elem(101, "Md", "Mendelevium", 258.0,     1.73, 2.46, 0xb8309a, 8),
+    elem(102, "No", "Nobelium",    259.0,     1.76, 2.46, 0xb82c86, 8),
+    elem(103, "Lr", "Lawrencium",  266.0,     1.61, 2.46, 0xc0286e, 8),
+    elem(104, "Rf", "Rutherfordium", 267.0,   1.57, 2.00, 0xc8285e, 8),
+    elem(105, "Db", "Dubnium",     268.0,     1.49, 2.00, 0xd02850, 8),
+    elem(106, "Sg", "Seaborgium",  269.0,     1.43, 2.00, 0xd82846, 8),
+    elem(107, "Bh", "Bohrium",     270.0,     1.41, 2.00, 0xe0283c, 8),
+    elem(108, "Hs", "Hassium",     277.0,     1.34, 2.00, 0xe62834, 8),
+    elem(109, "Mt", "Meitnerium",  278.0,     1.29, 2.00, 0xec282c, 8),
+    elem(110, "Ds", "Darmstadtium", 281.0,    1.28, 2.00, 0xec322c, 8),
+    elem(111, "Rg", "Roentgenium", 282.0,     1.21, 2.00, 0xec3c2c, 8),
+    elem(112, "Cn", "Copernicium", 285.0,     1.22, 2.00, 0xec462c, 8),
+    elem(113, "Nh", "Nihonium",    286.0,     1.36, 2.00, 0xec502c, 8),
+    elem(114, "Fl", "Flerovium",   289.0,     1.43, 2.00, 0xec5a2c, 8),
+    elem(115, "Mc", "Moscovium",   290.0,     1.62, 2.00, 0xec642c, 8),
+    elem(116, "Lv", "Livermorium", 293.0,     1.75, 2.00, 0xec6e2c, 8),
+    elem(117, "Ts", "Tennessine",  294.0,     1.65, 2.00, 0xec782c, 8),
+    elem(118, "Og", "Oganesson",   294.0,     1.57, 2.00, 0xec822c, 8),
+];
+
+pub fn element(z: u8) -> &'static Element {
+    ELEMENTS.get(z as usize).unwrap_or(&ELEMENTS[0])
+}
+
+/// Finds an atomic number by element symbol (case-insensitive) or decimal atomic number.
+pub fn element_by_symbol(sym: &str) -> u8 {
+    let trimmed = sym.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(num) = trimmed.parse::<u8>() {
+        if (num as usize) < ELEMENTS.len() {
+            return num;
+        }
+    }
+    let clean: String = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).take(2).collect();
+    if clean.is_empty() {
+        return 0;
+    }
+    for e in &ELEMENTS[1..] {
+        if e.symbol.eq_ignore_ascii_case(&clean) {
+            return e.z;
+        }
+    }
+    if clean.len() == 2 {
+        let first = &clean[..1];
+        for e in &ELEMENTS[1..] {
+            if e.symbol.eq_ignore_ascii_case(first) {
+                return e.z;
+            }
+        }
+    }
+    0
+}
+
+/// Infers element from a PDB atom name when the element column is blank.
+pub fn element_from_pdb_name(atom_name: &str, is_het: bool) -> u8 {
+    let trimmed = atom_name.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    // Standard protein/nucleic atoms start with C, N, O, S, P, H (e.g. CA is alpha-carbon, not Calcium).
+    if !is_het {
+        let first = trimmed.chars().find(|c| c.is_ascii_alphabetic());
+        if let Some(c) = first {
+            match c.to_ascii_uppercase() {
+                'H' | 'D' => return 1,
+                'C' => return 6,
+                'N' => return 7,
+                'O' => return 8,
+                'P' => return 15,
+                'S' => return 16,
+                _ => {}
+            }
+        }
+    }
+    let letters: String = trimmed.chars().skip_while(|c| c.is_ascii_digit()).take_while(|c| c.is_ascii_alphabetic()).collect();
+    if letters.len() >= 2 {
+        let two = &letters[..2];
+        // Common two-letter elements in ligands/ions.
+        for e in &ELEMENTS[1..] {
+            if e.symbol.len() == 2 && e.symbol.eq_ignore_ascii_case(two) {
+                return e.z;
+            }
+        }
+    }
+    if let Some(first) = letters.chars().next() {
+        if first.eq_ignore_ascii_case(&'D') {
+            return 1;
+        }
+        let s = first.to_string();
+        for e in &ELEMENTS[1..] {
+            if e.symbol.eq_ignore_ascii_case(&s) {
+                return e.z;
+            }
+        }
+    }
+    0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    BallAndStick,
+    SpaceFilling,
+    Sticks,
+    Ribbon,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 4] = [ViewMode::BallAndStick, ViewMode::SpaceFilling, ViewMode::Sticks, ViewMode::Ribbon];
+    pub const NAMES: [&'static str; 4] = ["Ball & Stick", "Space Fill", "Sticks", "Ribbon"];
+    pub const SHORT: [&'static str; 4] = ["Balls", "Space", "Sticks", "Ribbon"];
+
+    pub fn index(self) -> usize {
+        match self {
+            ViewMode::BallAndStick => 0,
+            ViewMode::SpaceFilling => 1,
+            ViewMode::Sticks => 2,
+            ViewMode::Ribbon => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> ViewMode {
+        ViewMode::ALL.get(i).copied().unwrap_or(ViewMode::BallAndStick)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorMode {
+    Element,
+    Chain,
+    Residue,
+    AlongChain,
+}
+
+impl ColorMode {
+    pub const ALL: [ColorMode; 4] = [ColorMode::Element, ColorMode::Chain, ColorMode::Residue, ColorMode::AlongChain];
+    pub const NAMES: [&'static str; 4] = ["Element", "Chain", "Residue", "Along chain"];
+
+    pub fn index(self) -> usize {
+        match self {
+            ColorMode::Element => 0,
+            ColorMode::Chain => 1,
+            ColorMode::Residue => 2,
+            ColorMode::AlongChain => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> ColorMode {
+        ColorMode::ALL.get(i).copied().unwrap_or(ColorMode::Element)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecStruct {
+    None,
+    Coil,
+    Helix,
+    Sheet,
+    Nucleic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChainKind {
+    Small,
+    Protein,
+    Nucleic,
+}
+
+#[derive(Clone, Debug)]
+pub struct Atom {
+    pub pos: Vec3,
+    pub z: u8,
+    pub name: String,
+    pub res_name: String,
+    pub res_seq: i32,
+    pub chain: char,
+    pub is_het: bool,
+    pub sec: SecStruct,
+    /// Position along its chain from 0.0 to 1.0, filled during `finalize`.
+    pub chain_t: f32,
+    /// Chain ordinal index, filled during `finalize`.
+    pub chain_idx: usize,
+}
+
+impl Atom {
+    pub fn simple(z: u8, x: f32, y: f32, z_pos: f32) -> Atom {
+        Atom {
+            pos: Vec3::new(x, y, z_pos),
+            z,
+            name: element(z).symbol.to_string(),
+            res_name: String::new(),
+            res_seq: 1,
+            chain: 'A',
+            is_het: false,
+            sec: SecStruct::None,
+            chain_t: 0.0,
+            chain_idx: 0,
+        }
+    }
+
+    /// Short description of this atom, e.g. `CA · Carbon · ALA 12 · Chain A`.
+    pub fn describe(&self, idx: usize) -> String {
+        let el = element(self.z);
+        let label = if self.name.is_empty() || self.name == el.symbol {
+            format!("{}{}", el.symbol, idx + 1)
+        } else {
+            self.name.clone()
+        };
+        if !self.res_name.is_empty() {
+            if self.chain != ' ' {
+                format!("{label} \u{00b7} {} \u{00b7} {} {} \u{00b7} Chain {}", el.name, self.res_name, self.res_seq, self.chain)
+            } else {
+                format!("{label} \u{00b7} {} \u{00b7} {} {}", el.name, self.res_name, self.res_seq)
+            }
+        } else {
+            format!("{label} \u{00b7} {}", el.name)
+        }
+    }
+
+    /// Compact identifier for measurement labels.
+    pub fn short_label(&self, idx: usize) -> String {
+        let el = element(self.z);
+        if !self.res_name.is_empty() {
+            format!("{}{}:{}", self.res_name, self.res_seq, self.name)
+        } else if !self.name.is_empty() && self.name != el.symbol {
+            self.name.clone()
+        } else {
+            format!("{}{}", el.symbol, idx + 1)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bond {
+    pub a: usize,
+    pub b: usize,
+    pub order: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChainInfo {
+    pub id: char,
+    pub atom_count: usize,
+    pub residue_count: usize,
+    pub sequence: String,
+    pub kind: ChainKind,
+}
+
+/// One interpolated sample along a backbone ribbon or tube.
+#[derive(Clone, Copy, Debug)]
+pub struct RibbonPoint {
+    pub pos: Vec3,
+    pub tangent: Vec3,
+    pub normal: Vec3,
+    pub side: Vec3,
+    pub width: f32,
+    pub thickness: f32,
+    pub sec: SecStruct,
+    pub atom_idx: usize,
+}
+
+/// One continuous backbone chain for ribbon/tube rendering.
+#[derive(Clone, Debug)]
+pub struct RibbonChain {
+    pub is_nucleic: bool,
+    pub points: Vec<RibbonPoint>,
+}
+
+/// A rung connecting a nucleic backbone anchor toward a base or across a base pair.
+#[derive(Clone, Copy, Debug)]
+pub struct RibbonRung {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub atom_a: usize,
+    pub atom_b: usize,
+    pub radius: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Molecule {
+    pub name: String,
+    pub description: String,
+    pub atoms: Vec<Atom>,
+    pub bonds: Vec<Bond>,
+    pub center: Vec3,
+    pub radius: f32,
+    pub formula: String,
+    pub mass: f64,
+    pub element_counts: Vec<(u8, usize)>,
+    pub chains: Vec<ChainInfo>,
+    pub ribbons: Vec<RibbonChain>,
+    pub rungs: Vec<RibbonRung>,
+}
+
+impl Molecule {
+    pub fn new(name: &str, description: &str, atoms: Vec<Atom>, bonds: Vec<Bond>) -> Molecule {
+        let mut mol = Molecule {
+            name: name.to_string(),
+            description: description.to_string(),
+            atoms,
+            bonds,
+            center: Vec3::ZERO,
+            radius: 1.0,
+            formula: String::new(),
+            mass: 0.0,
+            element_counts: Vec::new(),
+            chains: Vec::new(),
+            ribbons: Vec::new(),
+            rungs: Vec::new(),
+        };
+        mol.finalize();
+        mol
+    }
+
+    pub fn has_backbone(&self) -> bool {
+        !self.ribbons.is_empty()
+    }
+
+    pub fn finalize(&mut self) {
+        self.compute_bounds();
+        self.compute_composition();
+        self.compute_chains();
+        self.compute_ribbons();
+    }
+
+    fn compute_bounds(&mut self) {
+        if self.atoms.is_empty() {
+            self.center = Vec3::ZERO;
+            self.radius = 1.0;
+            return;
+        }
+        let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
+        for a in &self.atoms {
+            sx += a.pos.x as f64;
+            sy += a.pos.y as f64;
+            sz += a.pos.z as f64;
+        }
+        let n = self.atoms.len() as f64;
+        let center = Vec3::new((sx / n) as f32, (sy / n) as f32, (sz / n) as f32);
+        let mut max_r = 1.0f32;
+        for a in &self.atoms {
+            let d = a.pos.dist(center) + element(a.z).vdw * 0.6;
+            if d > max_r {
+                max_r = d;
+            }
+        }
+        self.center = center;
+        self.radius = max_r;
+    }
+
+    fn compute_composition(&mut self) {
+        let mut counts = [0usize; 119];
+        let mut mass = 0.0f64;
+        for a in &self.atoms {
+            let z = if (a.z as usize) < counts.len() { a.z as usize } else { 0 };
+            counts[z] += 1;
+            mass += element(a.z).mass;
+        }
+        self.mass = mass;
+
+        // Hill system: if carbon is present, C first, H second, then remaining alphabetically.
+        // Otherwise all elements alphabetically by symbol.
+        let mut present: Vec<(u8, usize)> = Vec::new();
+        for z in 1..counts.len() {
+            if counts[z] > 0 {
+                present.push((z as u8, counts[z]));
+            }
+        }
+        if counts[0] > 0 {
+            present.push((0, counts[0]));
+        }
+
+        let has_carbon = counts[6] > 0;
+        let mut formula_order = present.clone();
+        formula_order.sort_by(|a, b| {
+            let rank = |z: u8| -> u8 {
+                if has_carbon {
+                    if z == 6 { 0 } else if z == 1 { 1 } else if z == 0 { 3 } else { 2 }
+                } else if z == 0 {
+                    3
+                } else {
+                    2
+                }
+            };
+            rank(a.0).cmp(&rank(b.0)).then_with(|| element(a.0).symbol.cmp(element(b.0).symbol))
+        });
+
+        let mut formula = String::new();
+        for (z, count) in &formula_order {
+            formula.push_str(element(*z).symbol);
+            if *count > 1 {
+                formula.push_str(&count.to_string());
+            }
+        }
+        self.formula = formula;
+
+        // Legend order: heaviest-count first (or Hill order for small molecules).
+        present.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.element_counts = present;
+    }
+
+    fn compute_chains(&mut self) {
+        let mut order: Vec<char> = Vec::new();
+        let mut by_chain: HashMap<char, Vec<usize>> = HashMap::new();
+        for (i, a) in self.atoms.iter().enumerate() {
+            let entry = by_chain.entry(a.chain).or_insert_with(|| {
+                order.push(a.chain);
+                Vec::new()
+            });
+            entry.push(i);
+        }
+
+        let mut chains = Vec::new();
+        for (chain_idx, &ch) in order.iter().enumerate() {
+            let indices = &by_chain[&ch];
+            let mut seen_res: Vec<(i32, String)> = Vec::new();
+            let mut protein_hits = 0usize;
+            let mut nucleic_hits = 0usize;
+            for &idx in indices {
+                let a = &self.atoms[idx];
+                if !a.res_name.is_empty() && !a.is_het {
+                    if seen_res.last().map_or(true, |(seq, _)| *seq != a.res_seq) {
+                        if amino_one_letter(&a.res_name).is_some() {
+                            protein_hits += 1;
+                        }
+                        if nucleic_one_letter(&a.res_name).is_some() {
+                            nucleic_hits += 1;
+                        }
+                        seen_res.push((a.res_seq, a.res_name.clone()));
+                    }
+                }
+            }
+            let kind = if nucleic_hits >= 2 && nucleic_hits >= protein_hits {
+                ChainKind::Nucleic
+            } else if protein_hits >= 2 {
+                ChainKind::Protein
+            } else {
+                ChainKind::Small
+            };
+
+            let mut sequence = String::new();
+            if kind == ChainKind::Protein {
+                for (_, r) in &seen_res {
+                    sequence.push(amino_one_letter(r).unwrap_or('X'));
+                }
+            } else if kind == ChainKind::Nucleic {
+                for (_, r) in &seen_res {
+                    sequence.push(nucleic_one_letter(r).unwrap_or('N'));
+                }
+            }
+
+            // Assign chain_idx and chain_t (0..1 along chain) to every atom.
+            let res_count = seen_res.len();
+            let mut res_pos: HashMap<i32, usize> = HashMap::new();
+            for (pos, (seq, _)) in seen_res.iter().enumerate() {
+                res_pos.entry(*seq).or_insert(pos);
+            }
+            let atom_total = indices.len().max(1);
+            for (local_i, &idx) in indices.iter().enumerate() {
+                self.atoms[idx].chain_idx = chain_idx;
+                if res_count > 1 {
+                    let rp = res_pos.get(&self.atoms[idx].res_seq).copied().unwrap_or(0);
+                    self.atoms[idx].chain_t = rp as f32 / (res_count - 1) as f32;
+                } else {
+                    self.atoms[idx].chain_t = if atom_total > 1 { local_i as f32 / (atom_total - 1) as f32 } else { 0.5 };
+                }
+            }
+
+            chains.push(ChainInfo {
+                id: ch,
+                atom_count: indices.len(),
+                residue_count: seen_res.len(),
+                sequence,
+                kind,
+            });
+        }
+        self.chains = chains;
+    }
+
+    fn compute_ribbons(&mut self) {
+        self.ribbons.clear();
+        self.rungs.clear();
+
+        // Collect residues per chain.
+        let mut chain_order: Vec<char> = Vec::new();
+        let mut chain_atoms: HashMap<char, Vec<usize>> = HashMap::new();
+        for (i, a) in self.atoms.iter().enumerate() {
+            if a.is_het {
+                continue;
+            }
+            let entry = chain_atoms.entry(a.chain).or_insert_with(|| {
+                chain_order.push(a.chain);
+                Vec::new()
+            });
+            entry.push(i);
+        }
+
+        // Collect nucleic base tips for pairing rungs across strands.
+        let mut nucleic_anchors: Vec<(char, usize, Vec3, usize, Vec3)> = Vec::new();
+
+        for ch in chain_order {
+            let indices = &chain_atoms[&ch];
+            let kind = self.chains.iter().find(|c| c.id == ch).map(|c| c.kind).unwrap_or(ChainKind::Small);
+
+            // Group atoms by residue sequence preserving appearance order.
+            let mut res_order: Vec<i32> = Vec::new();
+            let mut by_res: HashMap<i32, Vec<usize>> = HashMap::new();
+            for &idx in indices {
+                let seq = self.atoms[idx].res_seq;
+                let entry = by_res.entry(seq).or_insert_with(|| {
+                    res_order.push(seq);
+                    Vec::new()
+                });
+                entry.push(idx);
+            }
+
+            if kind == ChainKind::Protein {
+                struct CaNode {
+                    atom_idx: usize,
+                    pos: Vec3,
+                    o_pos: Option<Vec3>,
+                    sec: SecStruct,
+                }
+                let mut nodes: Vec<CaNode> = Vec::new();
+                for seq in &res_order {
+                    let res_atoms = &by_res[seq];
+                    let ca = res_atoms.iter().copied().find(|&i| self.atoms[i].name == "CA");
+                    if let Some(ca_idx) = ca {
+                        let o_pos = res_atoms.iter().copied().find(|&i| self.atoms[i].name == "O").map(|i| self.atoms[i].pos);
+                        nodes.push(CaNode {
+                            atom_idx: ca_idx,
+                            pos: self.atoms[ca_idx].pos,
+                            o_pos,
+                            sec: self.atoms[ca_idx].sec,
+                        });
+                    }
+                }
+                if nodes.len() < 3 {
+                    continue;
+                }
+                // Infer secondary structure if none was annotated in the file.
+                let has_sec = nodes.iter().any(|n| n.sec == SecStruct::Helix || n.sec == SecStruct::Sheet);
+                if !has_sec {
+                    let n = nodes.len();
+                    let mut inferred = vec![SecStruct::Coil; n];
+                    for i in 0..n {
+                        if i + 3 < n {
+                            let d3 = nodes[i].pos.dist(nodes[i + 3].pos);
+                            if d3 > 4.6 && d3 < 6.4 {
+                                let d1 = nodes[i].pos.dist(nodes[i + 1].pos);
+                                if d1 > 3.2 && d1 < 4.4 {
+                                    for k in i..=i + 3 {
+                                        inferred[k] = SecStruct::Helix;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        if inferred[i] == SecStruct::Coil && i + 2 < n {
+                            let d2 = nodes[i].pos.dist(nodes[i + 2].pos);
+                            if d2 > 6.2 && d2 < 7.6 {
+                                for k in i..=i + 2 {
+                                    if inferred[k] == SecStruct::Coil {
+                                        inferred[k] = SecStruct::Sheet;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        nodes[i].sec = inferred[i];
+                        self.atoms[nodes[i].atom_idx].sec = inferred[i];
+                    }
+                }
+
+                // Split into continuous segments if CA-CA distance jumps (> 5.5 A).
+                let mut seg_start = 0;
+                while seg_start < nodes.len() {
+                    let mut seg_end = seg_start + 1;
+                    while seg_end < nodes.len() && nodes[seg_end - 1].pos.dist(nodes[seg_end].pos) < 5.5 {
+                        seg_end += 1;
+                    }
+                    if seg_end - seg_start >= 3 {
+                        let slice = &nodes[seg_start..seg_end];
+                        let positions: Vec<Vec3> = slice.iter().map(|n| n.pos).collect();
+                        let mut sides: Vec<Vec3> = Vec::with_capacity(slice.len());
+                        for i in 0..slice.len() {
+                            let prev = if i > 0 { positions[i - 1] } else { positions[i] };
+                            let next = if i + 1 < slice.len() { positions[i + 1] } else { positions[i] };
+                            let tang = next.sub(prev).norm();
+                            let raw_side = if let Some(op) = slice[i].o_pos {
+                                op.sub(positions[i])
+                            } else if i > 0 && i + 1 < slice.len() {
+                                let v1 = positions[i].sub(positions[i - 1]);
+                                let v2 = positions[i + 1].sub(positions[i]);
+                                v1.cross(v2)
+                            } else {
+                                Vec3::new(0.0, 1.0, 0.0)
+                            };
+                            let mut s = raw_side.sub(tang.scale(raw_side.dot(tang)));
+                            if s.len_sq() < 1e-5 {
+                                s = fallback_perp(tang);
+                            } else {
+                                s = s.norm();
+                            }
+                            // For helices, orient ribbon flat face roughly parallel to helix axis so ribbon coils nicely.
+                            if slice[i].sec == SecStruct::Helix && i > 0 && i + 1 < slice.len() {
+                                let curv = positions[i - 1].add(positions[i + 1]).scale(0.5).sub(positions[i]);
+                                let binorm = tang.cross(curv);
+                                if binorm.len_sq() > 1e-5 {
+                                    s = binorm.norm();
+                                }
+                            }
+                            if let Some(prev_s) = sides.last() {
+                                if s.dot(*prev_s) < 0.0 {
+                                    s = s.scale(-1.0);
+                                }
+                            }
+                            sides.push(s);
+                        }
+                        let secs: Vec<SecStruct> = slice.iter().map(|n| n.sec).collect();
+                        let ids: Vec<usize> = slice.iter().map(|n| n.atom_idx).collect();
+                        let points = build_protein_spline(&positions, &sides, &secs, &ids);
+                        if points.len() >= 2 {
+                            self.ribbons.push(RibbonChain { is_nucleic: false, points });
+                        }
+                    }
+                    seg_start = seg_end;
+                }
+            } else if kind == ChainKind::Nucleic {
+                let mut backbone_pos: Vec<Vec3> = Vec::new();
+                let mut backbone_ids: Vec<usize> = Vec::new();
+                for seq in &res_order {
+                    let res_atoms = &by_res[seq];
+                    let anchor = res_atoms.iter().copied().find(|&i| self.atoms[i].name == "P")
+                        .or_else(|| res_atoms.iter().copied().find(|&i| self.atoms[i].name == "O5'"))
+                        .or_else(|| res_atoms.iter().copied().find(|&i| self.atoms[i].name == "C4'"))
+                        .or_else(|| res_atoms.iter().copied().find(|&i| self.atoms[i].name == "C3'"));
+                    if let Some(a_idx) = anchor {
+                        let a_pos = self.atoms[a_idx].pos;
+                        backbone_pos.push(a_pos);
+                        backbone_ids.push(a_idx);
+                        // Find distal Watson-Crick pairing atom (N1/N3) to orient the base rung.
+                        let tip = res_atoms.iter().copied().find(|&i| {
+                            let n = self.atoms[i].name.as_str();
+                            n == "N1" || n == "N3"
+                        }).or_else(|| {
+                            res_atoms.iter().copied().find(|&i| {
+                                let n = self.atoms[i].name.as_str();
+                                n == "C4" || n == "C2"
+                            })
+                        });
+                        if let Some(t_idx) = tip {
+                            if t_idx != a_idx {
+                                nucleic_anchors.push((ch, a_idx, a_pos, t_idx, self.atoms[t_idx].pos));
+                            }
+                        }
+                    }
+                }
+                if backbone_pos.len() >= 2 {
+                    let points = build_tube_spline(&backbone_pos, &backbone_ids, 0.56, SecStruct::Nucleic);
+                    if points.len() >= 2 {
+                        self.ribbons.push(RibbonChain { is_nucleic: true, points });
+                    }
+                }
+            }
+        }
+
+        // Connect complementary nucleic base rungs (or stub rungs for single strands).
+        let mut paired = vec![false; nucleic_anchors.len()];
+        for i in 0..nucleic_anchors.len() {
+            if paired[i] {
+                continue;
+            }
+            let (ch_a, a_idx, a_pos, tip_a, tip_a_pos) = nucleic_anchors[i];
+            let mut best_j: Option<usize> = None;
+            let mut best_d = 7.5f32;
+            for j in (i + 1)..nucleic_anchors.len() {
+                if paired[j] || nucleic_anchors[j].0 == ch_a {
+                    continue;
+                }
+                let d = tip_a_pos.dist(nucleic_anchors[j].4);
+                if d < best_d {
+                    best_d = d;
+                    best_j = Some(j);
+                }
+            }
+            if let Some(j) = best_j {
+                paired[i] = true;
+                paired[j] = true;
+                let (_, b_idx, b_pos, tip_b, tip_b_pos) = nucleic_anchors[j];
+                let mid = tip_a_pos.lerp(tip_b_pos, 0.5);
+                self.rungs.push(RibbonRung { a: a_pos, b: mid, atom_a: a_idx, atom_b: tip_a, radius: 0.34 });
+                self.rungs.push(RibbonRung { a: mid, b: b_pos, atom_a: tip_b, atom_b: b_idx, radius: 0.34 });
+            } else {
+                self.rungs.push(RibbonRung { a: a_pos, b: tip_a_pos, atom_a: a_idx, atom_b: tip_a, radius: 0.34 });
+            }
+        }
+    }
+}
+
+fn fallback_perp(v: Vec3) -> Vec3 {
+    let ref_v = if v.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    v.cross(ref_v).norm()
+}
+
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = 0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * t + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+    let y = 0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * t + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+    let z = 0.5 * ((2.0 * p1.z) + (-p0.z + p2.z) * t + (2.0 * p0.z - 5.0 * p1.z + 4.0 * p2.z - p3.z) * t2 + (-p0.z + 3.0 * p1.z - 3.0 * p2.z + p3.z) * t3);
+    Vec3::new(x, y, z)
+}
+
+fn build_protein_spline(pos: &[Vec3], sides: &[Vec3], secs: &[SecStruct], ids: &[usize]) -> Vec<RibbonPoint> {
+    let n = pos.len();
+    let sub = 6usize;
+    let mut raw_pos: Vec<Vec3> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_side: Vec<Vec3> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_sec: Vec<SecStruct> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_id: Vec<usize> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_w: Vec<f32> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_t: Vec<f32> = Vec::with_capacity((n - 1) * sub + 1);
+
+    // Smoothly guide positions slightly for beta-sheets (reduce zigzag) while keeping helices crisp.
+    let mut guide = pos.to_vec();
+    for i in 1..(n - 1) {
+        if secs[i] == SecStruct::Sheet {
+            guide[i] = pos[i - 1].scale(0.22).add(pos[i].scale(0.56)).add(pos[i + 1].scale(0.22));
+        }
+    }
+
+    let width_of = |sec: SecStruct| -> (f32, f32) {
+        match sec {
+            SecStruct::Helix => (1.25, 0.28),
+            SecStruct::Sheet => (1.35, 0.24),
+            _ => (0.34, 0.34),
+        }
+    };
+
+    for i in 0..(n - 1) {
+        let p0 = if i > 0 { guide[i - 1] } else { guide[0].scale(2.0).sub(guide[1]) };
+        let p1 = guide[i];
+        let p2 = guide[i + 1];
+        let p3 = if i + 2 < n { guide[i + 2] } else { guide[n - 1].scale(2.0).sub(guide[n - 2]) };
+        let is_sheet_end = secs[i] == SecStruct::Sheet && secs[i + 1] != SecStruct::Sheet;
+        let (w1, th1) = width_of(secs[i]);
+        let (w2, th2) = width_of(secs[i + 1]);
+        let steps = if i + 1 == n - 1 { sub + 1 } else { sub };
+        for s in 0..steps {
+            let u = s as f32 / sub as f32;
+            let pt = catmull_rom(p0, p1, p2, p3, u);
+            let sd = sides[i].lerp(sides[i + 1], u).norm();
+            let (w, th) = if is_sheet_end {
+                // Beta-sheet directional arrowhead taper.
+                let aw = if u < 0.22 { 2.05 } else { 2.05 * (1.0 - (u - 0.22) / 0.78).max(0.18) };
+                (aw, 0.24)
+            } else {
+                (w1 + (w2 - w1) * u, th1 + (th2 - th1) * u)
+            };
+            raw_pos.push(pt);
+            raw_side.push(sd);
+            raw_sec.push(if u < 0.5 { secs[i] } else { secs[i + 1] });
+            raw_id.push(if u < 0.5 { ids[i] } else { ids[i + 1] });
+            raw_w.push(w);
+            raw_t.push(th);
+        }
+    }
+
+    let m = raw_pos.len();
+    let mut out = Vec::with_capacity(m);
+    let mut prev_side = raw_side[0];
+    for i in 0..m {
+        let prev = if i > 0 { raw_pos[i - 1] } else { raw_pos[i] };
+        let next = if i + 1 < m { raw_pos[i + 1] } else { raw_pos[i] };
+        let tangent = next.sub(prev).norm();
+        let mut side = raw_side[i].sub(tangent.scale(raw_side[i].dot(tangent)));
+        if side.len_sq() < 1e-5 {
+            side = prev_side.sub(tangent.scale(prev_side.dot(tangent)));
+        }
+        if side.len_sq() < 1e-5 {
+            side = fallback_perp(tangent);
+        } else {
+            side = side.norm();
+        }
+        if side.dot(prev_side) < 0.0 {
+            side = side.scale(-1.0);
+        }
+        prev_side = side;
+        let normal = tangent.cross(side).norm();
+        out.push(RibbonPoint {
+            pos: raw_pos[i],
+            tangent,
+            normal,
+            side,
+            width: raw_w[i],
+            thickness: raw_t[i],
+            sec: raw_sec[i],
+            atom_idx: raw_id[i],
+        });
+    }
+    out
+}
+
+fn build_tube_spline(pos: &[Vec3], ids: &[usize], radius: f32, sec: SecStruct) -> Vec<RibbonPoint> {
+    let n = pos.len();
+    let sub = 5usize;
+    let mut raw_pos: Vec<Vec3> = Vec::with_capacity((n - 1) * sub + 1);
+    let mut raw_id: Vec<usize> = Vec::with_capacity((n - 1) * sub + 1);
+    for i in 0..(n - 1) {
+        let p0 = if i > 0 { pos[i - 1] } else { pos[0].scale(2.0).sub(pos[1]) };
+        let p1 = pos[i];
+        let p2 = pos[i + 1];
+        let p3 = if i + 2 < n { pos[i + 2] } else { pos[n - 1].scale(2.0).sub(pos[n - 2]) };
+        let steps = if i + 1 == n - 1 { sub + 1 } else { sub };
+        for s in 0..steps {
+            let u = s as f32 / sub as f32;
+            raw_pos.push(catmull_rom(p0, p1, p2, p3, u));
+            raw_id.push(if u < 0.5 { ids[i] } else { ids[i + 1] });
+        }
+    }
+    let m = raw_pos.len();
+    let mut out = Vec::with_capacity(m);
+    let mut prev_side = Vec3::new(0.0, 1.0, 0.0);
+    for i in 0..m {
+        let prev = if i > 0 { raw_pos[i - 1] } else { raw_pos[i] };
+        let next = if i + 1 < m { raw_pos[i + 1] } else { raw_pos[i] };
+        let tangent = next.sub(prev).norm();
+        let mut side = prev_side.sub(tangent.scale(prev_side.dot(tangent)));
+        if side.len_sq() < 1e-5 {
+            side = fallback_perp(tangent);
+        } else {
+            side = side.norm();
+        }
+        prev_side = side;
+        let normal = tangent.cross(side).norm();
+        out.push(RibbonPoint {
+            pos: raw_pos[i],
+            tangent,
+            normal,
+            side,
+            width: radius,
+            thickness: radius,
+            sec,
+            atom_idx: raw_id[i],
+        });
+    }
+    out
+}
+
+pub fn amino_one_letter(res: &str) -> Option<char> {
+    match res.trim().to_ascii_uppercase().as_str() {
+        "ALA" => Some('A'),
+        "ARG" => Some('R'),
+        "ASN" => Some('N'),
+        "ASP" => Some('D'),
+        "CYS" => Some('C'),
+        "GLN" => Some('Q'),
+        "GLU" => Some('E'),
+        "GLY" => Some('G'),
+        "HIS" | "HID" | "HIE" | "HIP" => Some('H'),
+        "ILE" => Some('I'),
+        "LEU" => Some('L'),
+        "LYS" => Some('K'),
+        "MET" | "MSE" => Some('M'),
+        "PHE" => Some('F'),
+        "PRO" => Some('P'),
+        "SER" => Some('S'),
+        "THR" => Some('T'),
+        "TRP" => Some('W'),
+        "TYR" => Some('Y'),
+        "VAL" => Some('V'),
+        _ => None,
+    }
+}
+
+pub fn nucleic_one_letter(res: &str) -> Option<char> {
+    match res.trim().to_ascii_uppercase().as_str() {
+        "DA" | "A" | "ADE" => Some('A'),
+        "DT" | "T" | "THY" => Some('T'),
+        "DG" | "G" | "GUA" => Some('G'),
+        "DC" | "C" | "CYT" => Some('C'),
+        "DU" | "U" | "URA" => Some('U'),
+        _ => None,
+    }
+}
+
+const CHAIN_COLORS: [u32; 8] = [
+    0x38b69a, // teal
+    0xe87461, // coral
+    0x5a8dee, // cobalt
+    0xeab64d, // amber
+    0xa972e6, // violet
+    0x5bc774, // emerald
+    0xe86ba6, // rose
+    0x56c2db, // cyan
+];
+
+/// Returns an RGB hex color `0x00RRGGBB` for an atom under the chosen color mode.
+pub fn atom_color(mol: &Molecule, idx: usize, mode: ColorMode) -> u32 {
+    let Some(atom) = mol.atoms.get(idx) else {
+        return 0x888888;
+    };
+    match mode {
+        ColorMode::Element => element(atom.z).color,
+        ColorMode::Chain => CHAIN_COLORS[atom.chain_idx % CHAIN_COLORS.len()],
+        ColorMode::Residue => residue_color(&atom.res_name, atom.z),
+        ColorMode::AlongChain => spectrum_color(atom.chain_t),
+    }
+}
+
+fn residue_color(res: &str, fallback_z: u8) -> u32 {
+    match res.trim().to_ascii_uppercase().as_str() {
+        // DNA/RNA bases
+        "DA" | "A" | "ADE" => 0x4a90e2, // blue
+        "DT" | "T" | "THY" | "DU" | "U" => 0xe66855, // coral red
+        "DG" | "G" | "GUA" => 0x45b87b, // green
+        "DC" | "C" | "CYT" => 0xe8b848, // gold
+        // Hydrophobic amino acids
+        "ALA" | "VAL" | "ILE" | "LEU" | "MET" | "PRO" => 0xd9a752,
+        // Aromatic
+        "PHE" | "TYR" | "TRP" => 0x9b72d9,
+        // Polar uncharged
+        "SER" | "THR" | "ASN" | "GLN" | "CYS" | "GLY" => 0x45b89a,
+        // Positively charged
+        "LYS" | "ARG" | "HIS" | "HID" | "HIE" | "HIP" => 0x4882e8,
+        // Negatively charged
+        "ASP" | "GLU" => 0xe65a5a,
+        // Water / solvent
+        "HOH" | "WAT" | "SOL" => 0x62b4d9,
+        _ => element(fallback_z).color,
+    }
+}
+
+/// Smooth rainbow palette from deep blue through cyan, emerald and amber to coral.
+pub fn spectrum_color(t: f32) -> u32 {
+    let t = t.max(0.0).min(1.0);
+    let stops: [(f32, f32, f32); 5] = [
+        (58.0, 114.0, 232.0),  // 0.00 cobalt
+        (46.0, 188.0, 198.0),  // 0.25 cyan-teal
+        (78.0, 204.0, 114.0),  // 0.50 emerald
+        (242.0, 190.0, 68.0),  // 0.75 gold
+        (232.0, 86.0, 76.0),   // 1.00 coral-red
+    ];
+    let scaled = t * 4.0;
+    let i = (scaled.floor() as usize).min(3);
+    let f = scaled - i as f32;
+    let a = stops[i];
+    let b = stops[i + 1];
+    let r = (a.0 + (b.0 - a.0) * f).round().max(0.0).min(255.0) as u32;
+    let g = (a.1 + (b.1 - a.1) * f).round().max(0.0).min(255.0) as u32;
+    let bl = (a.2 + (b.2 - a.2) * f).round().max(0.0).min(255.0) as u32;
+    (r << 16) | (g << 8) | bl
+}

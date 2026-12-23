@@ -1,0 +1,549 @@
+//! Unit and integration tests for parsers, bond perception, chemistry, measurements,
+//! camera, picking against the rendered image and the UI runtime.
+
+use super::*;
+use crate::bonds::perceive_bonds;
+use crate::camera::{Camera, DragKind, NavKeys};
+use crate::molecule::{
+    Atom, Bond, ColorMode, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance,
+    measure_torsion,
+};
+use crate::parse::{load_file, parse_pdb, parse_sdf, parse_str, parse_xyz};
+use crate::render::{RenderQuality, RenderScratch, RenderSettings, render_molecule};
+use crate::samples::{DEFAULT_DNA_SEQ, SAMPLES, build_dna, build_sample, nerf};
+use brille::{Env, Key, KeyPress, Mods, Runtime};
+
+// ---- Chemistry, formulas, masses and sample bond lengths ----
+
+fn expected_bond_range(za: u8, zb: u8) -> (f32, f32) {
+    let (lo, hi) = if za < zb { (za, zb) } else { (zb, za) };
+    match (lo, hi) {
+        (1, 1) => (0.65, 0.85),
+        (1, 6) => (1.02, 1.15),
+        (1, 7) => (0.95, 1.08),
+        (1, 8) => (0.90, 1.03),
+        (6, 6) => (1.32, 1.62),
+        (6, 7) => (1.28, 1.54),
+        (6, 8) => (1.18, 1.50),
+        (6, 16) => (1.72, 1.90),
+        (7, 26) => (1.90, 2.15),
+        (8, 15) => (1.42, 1.72),
+        (11, 17) => (2.75, 2.90),
+        _ => {
+            let sum = element(lo).covalent + element(hi).covalent;
+            ((sum * 0.72).max(0.5), sum + 0.50)
+        }
+    }
+}
+
+#[test]
+fn all_builtin_samples_have_valid_bond_lengths() {
+    for sample in &SAMPLES {
+        let mol = build_sample(sample.id, DEFAULT_DNA_SEQ);
+        assert!(!mol.atoms.is_empty(), "{} has no atoms", sample.id);
+        assert!(!mol.bonds.is_empty(), "{} has no bonds", sample.id);
+        for b in &mol.bonds {
+            let a = &mol.atoms[b.a];
+            let c = &mol.atoms[b.b];
+            let d = a.pos.dist(c.pos);
+            let (lo, hi) = expected_bond_range(a.z, c.z);
+            assert!(
+                d >= lo && d <= hi,
+                "sample {}: bond {}-{} ({}-{}) length {:.3} A outside [{:.2}, {:.2}]",
+                sample.id,
+                element(a.z).symbol,
+                element(c.z).symbol,
+                a.name,
+                c.name,
+                d,
+                lo,
+                hi
+            );
+        }
+    }
+}
+
+#[test]
+fn formulas_and_masses_match_chemistry() {
+    let cases: [(&str, &str, f64, usize); 9] = [
+        ("water",       "H2O",           18.015,  2),
+        ("methane",     "CH4",           16.043,  4),
+        ("ethanol",     "C2H6O",         46.069,  8),
+        ("benzene",     "C6H6",          78.114, 12),
+        ("cyclohexane", "C6H12",         84.162, 18),
+        ("glucose",     "C6H12O6",      180.156, 24),
+        ("caffeine",    "C8H10N4O2",    194.194, 25),
+        ("aspirin",     "C9H8O4",       180.159, 21),
+        ("atp",         "C10H16N5O13P3",507.181, 49),
+    ];
+    for (id, formula, mass, bond_count) in cases {
+        let mol = build_sample(id, DEFAULT_DNA_SEQ);
+        assert_eq!(mol.formula, formula, "{id} formula");
+        assert!((mol.mass - mass).abs() < 0.05, "{id}: got {:.3}, want {:.3}", mol.mass, mass);
+        assert_eq!(mol.bonds.len(), bond_count, "{id} bond count");
+    }
+
+    let c60 = build_sample("buckyball", DEFAULT_DNA_SEQ);
+    assert_eq!(c60.formula, "C60");
+    assert_eq!(c60.atoms.len(), 60);
+    assert_eq!(c60.bonds.len(), 90);
+
+    let heme = build_sample("porphyrin", DEFAULT_DNA_SEQ);
+    assert_eq!(heme.formula, "C20H12FeN4");
+
+    let nacl = build_sample("nacl", DEFAULT_DNA_SEQ);
+    assert_eq!(nacl.formula, "Cl32Na32"); // Hill system without carbon: alphabetical
+}
+
+#[test]
+fn benchmark_assemblies_meet_atom_counts() {
+    let m5k = build_sample("bench5k", DEFAULT_DNA_SEQ);
+    assert!(m5k.atoms.len() >= 5000, "bench5k has {} atoms", m5k.atoms.len());
+    assert!(m5k.bonds.len() >= 4800);
+    let m50k = build_sample("bench50k", DEFAULT_DNA_SEQ);
+    assert!(m50k.atoms.len() >= 50_000, "bench50k has {} atoms", m50k.atoms.len());
+}
+
+#[test]
+fn dna_generator_builds_complementary_antiparallel_duplex() {
+    let mol = build_dna("ATGGCTAG").unwrap();
+    assert_eq!(mol.chains.len(), 2);
+    assert_eq!(mol.chains[0].sequence, "ATGGCTAG");
+    assert_eq!(mol.chains[1].sequence, "CTAGCCAT");
+    assert!(mol.has_backbone());
+    assert_eq!(mol.ribbons.len(), 2);
+    assert!(!mol.rungs.is_empty());
+
+    // Reject invalid sequences cleanly.
+    assert!(build_dna("").is_err());
+    assert!(build_dna("A").is_err());
+    assert!(build_dna("ATGX").is_err());
+    assert!(build_dna(&"A".repeat(81)).is_err());
+}
+
+// ---- Geometry and measurements ----
+
+#[test]
+fn measurements_and_nerf_agree() {
+    let water = build_sample("water", DEFAULT_DNA_SEQ);
+    let oh = measure_distance(water.atoms[0].pos, water.atoms[1].pos);
+    assert!((oh - 0.958).abs() < 1e-3);
+    let hoh = measure_angle(water.atoms[1].pos, water.atoms[0].pos, water.atoms[2].pos).unwrap();
+    assert!((hoh - 104.52).abs() < 0.05);
+
+    let ch4 = build_sample("methane", DEFAULT_DNA_SEQ);
+    let hch = measure_angle(ch4.atoms[1].pos, ch4.atoms[0].pos, ch4.atoms[2].pos).unwrap();
+    assert!((hch - 109.471).abs() < 0.05);
+
+    let aspirin = build_sample("aspirin", DEFAULT_DNA_SEQ);
+    let tor = measure_torsion(
+        aspirin.atoms[0].pos,
+        aspirin.atoms[1].pos,
+        aspirin.atoms[14].pos,
+        aspirin.atoms[15].pos,
+    )
+    .unwrap();
+    assert!((tor - 75.0).abs() < 0.5, "got {tor}");
+
+    // Round-trip NeRF across all quadrants of dihedral angles.
+    let a = Vec3::new(0.0, 1.2, 0.3);
+    let b = Vec3::new(0.0, 0.0, 0.0);
+    let c = Vec3::new(1.5, 0.0, 0.0);
+    for &want_deg in &[-150.0f32, -90.0, -45.0, 0.0, 35.0, 90.0, 140.0, 180.0] {
+        let d = nerf(a, b, c, 1.54, 111.5, want_deg);
+        assert!((measure_distance(c, d) - 1.54).abs() < 1e-4);
+        assert!((measure_angle(b, c, d).unwrap() - 111.5).abs() < 1e-2);
+        let got = measure_torsion(a, b, c, d).unwrap();
+        let diff = (got - want_deg).abs().min((got - want_deg + 360.0).abs()).min((got - want_deg - 360.0).abs());
+        assert!(diff < 0.05, "want {want_deg}, got {got}");
+    }
+
+    // Degenerate cases return None instead of NaN.
+    assert!(measure_angle(b, b, c).is_none());
+    assert!(measure_torsion(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)).is_none());
+}
+
+// ---- Bond perception ----
+
+#[test]
+fn bond_perception_recovers_covalent_graphs() {
+    for id in ["water", "methane", "ethanol", "benzene", "cyclohexane", "glucose", "caffeine", "buckyball", "alpha_helix"] {
+        let mol = build_sample(id, DEFAULT_DNA_SEQ);
+        let found = perceive_bonds(&mol.atoms, &[]);
+        assert_eq!(found.len(), mol.bonds.len(), "{id}: perceived {} bonds, expected {}", found.len(), mol.bonds.len());
+    }
+
+    // Explicit bond orders are preserved and not duplicated.
+    let c2 = vec![Atom::simple(6, 0.0, 0.0, 0.0), Atom::simple(6, 1.34, 0.0, 0.0)];
+    let bonds = perceive_bonds(&c2, &[Bond { a: 0, b: 1, order: 2 }]);
+    assert_eq!(bonds.len(), 1);
+    assert_eq!(bonds[0].order, 2);
+
+    // Noble gases never bond, clashing atoms (< 0.4 A) don't bond, H2 does bond.
+    let he2 = vec![Atom::simple(2, 0.0, 0.0, 0.0), Atom::simple(2, 1.0, 0.0, 0.0)];
+    assert!(perceive_bonds(&he2, &[]).is_empty());
+    let clash = vec![Atom::simple(6, 0.0, 0.0, 0.0), Atom::simple(6, 0.1, 0.0, 0.0)];
+    assert!(perceive_bonds(&clash, &[]).is_empty());
+    let h2 = vec![Atom::simple(1, 0.0, 0.0, 0.0), Atom::simple(1, 0.74, 0.0, 0.0)];
+    assert_eq!(perceive_bonds(&h2, &[]).len(), 1);
+}
+
+// ---- Parsers (valid and damaged/hostile inputs) ----
+
+#[test]
+fn parsers_read_pdb_xyz_and_sdf() {
+    let xyz = "3\nWater molecule\nO 0.0 0.0 0.0\nH 0.757 0.586 0.0\nH -0.757 0.586 0.0\n";
+    let m_xyz = parse_xyz("water", xyz).unwrap();
+    assert_eq!(m_xyz.formula, "H2O");
+    assert_eq!(m_xyz.bonds.len(), 2);
+
+    let pdb = "\
+HEADER    TEST PEPTIDE                            23-DEC-26   TEST
+TITLE     MINI HELIX
+HELIX    1   1 ALA A    1  ALA A    3  1                                   3
+MODEL        1
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 10.00           C
+ATOM      3  CA  ALA A   1       1.458   0.000   0.000  0.50 10.00           C
+ATOM      4  C   ALA A   1       2.009   1.420   0.000  1.00 10.00           C
+ATOM      5  O   ALA A   1       1.251   2.390   0.000  1.00 10.00           O
+CONECT    1    2
+ENDMDL
+MODEL        2
+ATOM      6  N   ALA A   1       9.000   9.000   9.000  1.00 10.00           N
+ENDMDL
+";
+    // Line 3 has altLoc=' ' (duplicate test): let's put 'B' in col 17 for real altLoc filtering test too.
+    let pdb_alt = pdb.replace("ATOM      3  CA  ALA A   1", "ATOM      3  CA BALA A   1");
+    let m_pdb = parse_pdb("mini", &pdb_alt).unwrap();
+    assert_eq!(m_pdb.atoms.len(), 4); // altLoc B skipped, MODEL 2 skipped!
+    assert_eq!(m_pdb.atoms[0].sec, molecule::SecStruct::Helix);
+    assert!(m_pdb.bonds.len() >= 3);
+
+    let sdf = "\
+Formaldehyde
+  Helix
+  CH2O
+  4  3  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    1.2100    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+    0.9400   -0.5400    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.9400   -0.5400    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  2  0  0  0  0
+  1  3  1  0  0  0  0
+  1  4  1  0  0  0  0
+M  END
+$$$$
+";
+    let m_sdf = parse_sdf("ch2o", sdf).unwrap();
+    assert_eq!(m_sdf.formula, "CH2O");
+    assert_eq!(m_sdf.bonds.len(), 3);
+    assert_eq!(m_sdf.bonds[0].order, 2);
+
+    // Format sniffing with no extension.
+    assert_eq!(parse_str("auto", xyz, "").unwrap().formula, "H2O");
+    assert_eq!(parse_str("auto", sdf, "").unwrap().formula, "CH2O");
+}
+
+#[test]
+fn damaged_and_hostile_inputs_return_errors_never_panic() {
+    let bad_inputs = [
+        "",
+        "   \n\n  ",
+        "999999999\nbomb\nC 0 0 0\n",
+        "-5\nneg\nC 0 0 0\n",
+        "2\nshort\nC 0 0 0\n",
+        "1\nnan\nC NaN 0.0 0.0\n",
+        "1\ninf\nC inf 0.0 0.0\n",
+        "1\nhuge\nC 1e20 0.0 0.0\n",
+        "ATOM  1\n",
+        "ATOM      1  CA  ALA A   1      NaN     0.000   0.000\n",
+        "ATOM  \u{1f9ec}\u{1f9ec}\u{1f9ec}\u{1f9ec} 漢字 café   1.000   2.000   3.000\n",
+        "title\nprog\ncomm\n999999999 0 V2000\n",
+        "title\nprog\ncomm\n  1  1  0  0  0  0  0  0  0  0999 V2000\n  0.0 0.0 0.0 C\n  1  1  1\n",
+        "title\nprog\ncomm\n  1  1  0  0  0  0  0  0  0  0999 V2000\n  0.0 0.0 0.0 C\n  1  9  1\n",
+        "title\nprog\ncomm\n  0  0  0  0  0  0  0  0  0  0999 V3000\n",
+    ];
+    for bad in bad_inputs {
+        assert!(parse_pdb("bad", bad).is_err(), "pdb accepted: {bad:?}");
+        assert!(parse_xyz("bad", bad).is_err(), "xyz accepted: {bad:?}");
+        assert!(parse_sdf("bad", bad).is_err(), "sdf accepted: {bad:?}");
+    }
+
+    // Deterministic mutation fuzzing across all three parsers.
+    let seeds = [
+        ("pdb", "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 10.00           C\nCONECT    1    2\n"),
+        ("xyz", "2\nH2\nH 0.0 0.0 0.0\nH 0.74 0.0 0.0\n"),
+        ("sdf", "h\np\nc\n  2  1  0  0  0  0  0  0  0  0999 V2000\n 0.0 0.0 0.0 H\n 0.7 0.0 0.0 H\n  1  2  1\nM  END\n"),
+    ];
+    let mut rng: u32 = 0x51a7_9c3d;
+    for (ext, base) in seeds {
+        let orig = base.as_bytes();
+        for _ in 0..80 {
+            let mut buf = orig.to_vec();
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cut = (rng as usize) % (buf.len() + 1);
+            buf.truncate(cut);
+            if !buf.is_empty() {
+                let idx = ((rng >> 8) as usize) % buf.len();
+                buf[idx] = (rng >> 16) as u8;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let _ = parse_str("fuzz", &text, ext);
+        }
+    }
+
+    assert!(load_file("/nonexistent/helix-missing-file.pdb").is_err());
+    assert!(load_file("/tmp").is_err());
+}
+
+// ---- Camera math ----
+
+#[test]
+fn camera_zoom_toward_pointer_keeps_cursor_world_point_fixed() {
+    let mut cam = Camera::new();
+    cam.frame(Vec3::new(1.0, -2.0, 0.5), 10.0);
+    let (w, h) = (800.0f32, 600.0f32);
+    let (px, py) = (260.0f32, 410.0f32);
+
+    // Compute world point on focal plane under (px, py) before zoom.
+    let f = cam.focal(h);
+    let vx = (px - w * 0.5) * cam.distance / f;
+    let vy = -(py - h * 0.5) * cam.distance / f;
+    let world_pt = cam.target.add(cam.rot.conj().rotate(Vec3::new(vx, vy, 0.0)));
+    let (bx, by, _) = cam.project(world_pt, w, h).unwrap();
+    assert!((bx - px).abs() < 1e-3 && (by - py).abs() < 1e-3);
+
+    cam.zoom_at(px, py, -180.0, w, h);
+    let (ax, ay, _) = cam.project(world_pt, w, h).unwrap();
+    assert!((ax - px).abs() < 0.05 && (ay - py).abs() < 0.05, "shifted from ({px},{py}) to ({ax},{ay})");
+}
+
+#[test]
+fn camera_pan_arcball_momentum_and_centering() {
+    let mut cam = Camera::new();
+    cam.frame(Vec3::ZERO, 8.0);
+    let (w, h) = (640.0f32, 480.0f32);
+
+    // Pan by (40, -25) px moves origin projection by (40, -25) px.
+    let (x0, y0, _) = cam.project(Vec3::ZERO, w, h).unwrap();
+    cam.pan(40.0, -25.0, w, h);
+    let (x1, y1, _) = cam.project(Vec3::ZERO, w, h).unwrap();
+    assert!((x1 - (x0 + 40.0)).abs() < 0.1 && (y1 - (y0 - 25.0)).abs() < 0.1);
+
+    // Arcball drag rotates and creates decaying momentum.
+    let rot_before = cam.rot;
+    cam.begin_drag(DragKind::Rotate, 200.0, 200.0);
+    cam.drag_to(320.0, 240.0, w, h);
+    assert!(cam.end_drag());
+    assert!(cam.rot != rot_before);
+    let vel0 = cam.ang_vel.len();
+    assert!(vel0 > 0.1);
+    let nav = NavKeys::default();
+    for _ in 0..120 {
+        cam.step(1.0 / 60.0, &nav, w, h);
+    }
+    assert!(cam.ang_vel.len() < 0.02);
+
+    // Center on a point glides it to screen center.
+    let pt = Vec3::new(4.0, 3.0, -2.0);
+    cam.center_on(pt);
+    for _ in 0..30 {
+        cam.step(1.0 / 60.0, &nav, w, h);
+    }
+    let (cx, cy, _) = cam.project(pt, w, h).unwrap();
+    assert!((cx - w * 0.5).abs() < 0.1 && (cy - h * 0.5).abs() < 0.1);
+}
+
+// ---- Picking against the rendered picture ----
+
+#[test]
+fn picking_matches_rendered_pixels_and_depth_occlusion() {
+    // Two atoms directly along view Z axis: red Oxygen (atom 0) in front, blue Nitrogen (atom 1) behind.
+    let atoms = vec![Atom::simple(8, 0.0, 0.0, 2.5), Atom::simple(7, 0.0, 0.0, -2.5)];
+    let mol = Molecule::new("Occlusion", "Two aligned atoms", atoms, Vec::new());
+    let empty = Molecule::new("Empty", "", Vec::new(), Vec::new());
+
+    let mut cam = Camera::new();
+    cam.target = Vec3::ZERO;
+    cam.rot = camera::Quat::IDENTITY;
+    cam.distance = 14.0;
+
+    let mut scratch = RenderScratch::default();
+    for quality in [RenderQuality::Interactive, RenderQuality::Sharp] {
+        let mut settings = RenderSettings::default();
+        settings.view_mode = ViewMode::SpaceFilling;
+        settings.quality = quality;
+        settings.ao = false;
+
+        let bg = render_molecule(&empty, &cam, &settings, 160, 120, &mut scratch);
+        let out = render_molecule(&mol, &cam, &settings, 160, 120, &mut scratch);
+
+        // Center pixel must pick front atom (0, Oxygen = red) and have red > blue.
+        assert_eq!(out.pick_pixel(80, 60), Some(0));
+        let center_px = out.pixels[60 * 160 + 80];
+        let (r, b) = ((center_px >> 16) & 255, center_px & 255);
+        assert!(r > b + 40, "expected front red Oxygen pixel, got {center_px:#010x}");
+
+        // Corner pixels must be background.
+        assert_eq!(out.pick_pixel(2, 2), None);
+        assert_eq!(out.pixels[2 * 160 + 2], bg.pixels[2 * 160 + 2]);
+
+        // Rotate 180 deg around Y so Nitrogen (atom 1) is now in front!
+        let mut cam_back = cam.clone();
+        cam_back.rot = camera::Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), std::f32::consts::PI);
+        let out_back = render_molecule(&mol, &cam_back, &settings, 160, 120, &mut scratch);
+        assert_eq!(out_back.pick_pixel(80, 60), Some(1));
+        let back_px = out_back.pixels[60 * 160 + 80];
+        let (r2, b2) = ((back_px >> 16) & 255, back_px & 255);
+        assert!(b2 > r2 + 40, "expected front blue Nitrogen pixel, got {back_px:#010x}");
+
+        // For native Interactive mode, every single pixel agrees 100% with background vs foreground.
+        if quality == RenderQuality::Interactive {
+            for i in 0..out.pixels.len() {
+                if out.pick[i] < 0 {
+                    assert_eq!(out.pixels[i], bg.pixels[i], "background pixel {i} mismatch");
+                } else {
+                    assert_ne!(out.pixels[i], bg.pixels[i], "foreground pixel {i} matches background");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn picking_hits_projected_atoms_in_caffeine() {
+    let mol = build_sample("caffeine", DEFAULT_DNA_SEQ);
+    let mut cam = Camera::new();
+    cam.frame(mol.center, mol.radius);
+    let mut scratch = RenderScratch::default();
+    let settings = RenderSettings::default();
+    let out = render_molecule(&mol, &cam, &settings, 320, 240, &mut scratch);
+
+    // Every non-occluded heavy atom projection should hit a valid atom (itself or a closer occluder).
+    let mut exact_hits = 0usize;
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if a.z == 1 {
+            continue;
+        }
+        let (sx, sy, _) = cam.project(a.pos, 320.0, 240.0).unwrap();
+        let hit = out.pick_point(sx, sy, 320.0, 240.0);
+        assert!(hit.is_some(), "heavy atom {i} at ({sx:.1}, {sy:.1}) missed pick buffer");
+        if hit == Some(i) {
+            exact_hits += 1;
+        }
+    }
+    assert!(exact_hits >= 10, "only {exact_hits} exact heavy-atom hits in caffeine");
+}
+
+// ---- End-to-end UI Runtime tests ----
+
+#[test]
+fn ui_search_dna_builder_measuring_and_export() {
+    let mut r = Runtime::new(State::new(), view, (1100.0, 720.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    r.render();
+
+    // Filter samples to Caffeine and select it.
+    r.click("sample_search");
+    r.type_text("caff");
+    assert!(r.find("sample/caffeine").is_some());
+    assert!(r.find("sample/water").is_none());
+    r.click("sample/caffeine");
+    assert_eq!(r.state.mol.formula, "C8H10N4O2");
+
+    // Switch modes via toolbar and keyboard.
+    r.click("mode/1");
+    assert_eq!(r.state.view_mode, ViewMode::SpaceFilling);
+    let vp = r.rect("viewport").unwrap();
+    r.pointer_down(vp.x + 8.0, vp.y + 8.0);
+    r.pointer_up(vp.x + 8.0, vp.y + 8.0);
+    r.key(KeyPress { key: Key::Char('1'), mods: Mods::NONE });
+    assert_eq!(r.state.view_mode, ViewMode::BallAndStick);
+    r.render();
+
+    // Click two heavy atoms projected onto the viewport to measure distance.
+    let p0 = r.state.cam.project(r.state.mol.atoms[0].pos, vp.w, vp.h).unwrap();
+    let p1 = r.state.cam.project(r.state.mol.atoms[1].pos, vp.w, vp.h).unwrap();
+    r.pointer_down(vp.x + p0.0, vp.y + p0.1);
+    r.pointer_up(vp.x + p0.0, vp.y + p0.1);
+    r.pointer_down(vp.x + p1.0, vp.y + p1.1);
+    r.pointer_up(vp.x + p1.0, vp.y + p1.1);
+    assert_eq!(r.state.selected_atoms.len(), 2);
+    assert!(r.state.measurement_summary().unwrap().contains("Distance"));
+
+    // Escape clears measurement selection.
+    r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
+    assert!(r.state.selected_atoms.is_empty());
+
+    // Build custom DNA sequence through the input field.
+    r.click("dna_seq");
+    r.key(KeyPress { key: Key::Char('a'), mods: Mods::CTRL });
+    r.type_text("GATTACA");
+    r.click("dna_build");
+    assert_eq!(r.state.mol.chains[0].sequence, "GATTACA");
+    assert_eq!(r.state.mol.chains[1].sequence, "TGTAATC");
+
+    // Hide and show elements from legend.
+    r.click("elem_vis/P");
+    assert!(r.state.hidden_elements[15]);
+    r.click("show_all_elements");
+    assert!(!r.state.hidden_elements[15]);
+
+    // Export PNG and verify valid PNG file dimensions.
+    let out_path = format!("{}/helix-test-{}.png", std::env::temp_dir().display(), std::process::id());
+    r.state.pending_export = (320, 200, true);
+    r.state.export_png(&out_path);
+    let data = std::fs::read(&out_path).unwrap();
+    let decoded = png::decode(&data, Color::BLACK).expect("exported PNG must decode");
+    assert_eq!((decoded.width(), decoded.height()), (320, 200));
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn ui_double_click_centers_panels_hide_and_files_open() {
+    let mut r = Runtime::new(State::new(), view, (1100.0, 720.0), Env { is_dark: false, scale: 1.0 });
+    r.on_frame(State::step);
+    r.state.load_sample("caffeine");
+    r.touch();
+    r.render();
+
+    // Double-click atom 0 to smoothly center camera on atom 0.
+    let vp = r.rect("viewport").unwrap();
+    let target_pos = r.state.mol.atoms[0].pos;
+    let p0 = r.state.cam.project(target_pos, vp.w, vp.h).unwrap();
+    r.pointer_down(vp.x + p0.0, vp.y + p0.1);
+    r.pointer_up(vp.x + p0.0, vp.y + p0.1);
+    r.pointer_down(vp.x + p0.0, vp.y + p0.1);
+    r.pointer_up(vp.x + p0.0, vp.y + p0.1);
+    r.finish_motion();
+    assert!(r.state.cam.target.dist(target_pos) < 0.05);
+
+    // Reset with 'r' returns target to molecule centroid.
+    r.key(KeyPress { key: Key::Char('r'), mods: Mods::NONE });
+    r.finish_motion();
+    assert!(r.state.cam.target.dist(r.state.mol.center) < 0.05);
+
+    // Hide and restore panels via keys '[' and ']'.
+    r.key(KeyPress { key: Key::Char('['), mods: Mods::NONE });
+    r.key(KeyPress { key: Key::Char(']'), mods: Mods::NONE });
+    assert!(!r.state.show_left && !r.state.show_right);
+    assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_none());
+    r.key(KeyPress { key: Key::Char('f'), mods: Mods::NONE });
+    assert!(r.state.show_left && r.state.show_right);
+
+    // Open a valid XYZ file and a damaged file from disk.
+    let dir = std::env::temp_dir();
+    let good_path = format!("{}/helix-valid-{}.xyz", dir.display(), std::process::id());
+    let bad_path = format!("{}/helix-bad-{}.pdb", dir.display(), std::process::id());
+    std::fs::write(&good_path, "3\nTest H2O\nO 0 0 0\nH 0.757 0.586 0\nH -0.757 0.586 0\n").unwrap();
+    std::fs::write(&bad_path, "ATOM broken line\n").unwrap();
+
+    r.state.open_file(&good_path);
+    assert_eq!(r.state.mol.formula, "H2O");
+    r.state.open_file(&bad_path);
+    assert!(r.state.toast.as_ref().is_some_and(|(tone, _)| *tone == Tone::Danger));
+
+    let _ = std::fs::remove_file(&good_path);
+    let _ = std::fs::remove_file(&bad_path);
+}
