@@ -90,12 +90,13 @@ fn to_points(size: u16) -> f64 {
     if from_points(half) == size { half } else { (points * 4.0).round() / 4.0 }
 }
 
+/// A column has some room beside its characters. Below one of them that shrinks too.
 fn from_width(characters: f64) -> f32 {
-    (characters * 8.0 + 5.0).round().max(0.0).min(2000.0) as f32
+    (if characters < 1.0 { characters * 13.0 } else { characters * 8.0 + 5.0 }).round().max(0.0).min(2000.0) as f32
 }
 
 fn to_width(size: f32) -> f64 {
-    ((size as f64 - 5.0) / 8.0).max(0.1)
+    if size < 13.0 { size as f64 / 13.0 } else { (size as f64 - 5.0) / 8.0 }
 }
 
 fn from_height(points: f64) -> f32 {

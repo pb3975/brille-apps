@@ -636,6 +636,13 @@ fn a_chart_whose_cells_are_gone_stays_empty() {
 }
 
 #[test]
+fn narrow_columns_stay_as_narrow() {
+    for size in 0..2001 {
+        assert_eq!(super::from_width(super::to_width(size as f32)), size as f32);
+    }
+}
+
+#[test]
 fn text_has_the_same_size_in_a_file() {
     for size in 8..800 {
         assert_eq!(super::from_points(super::to_points(size)), size);
