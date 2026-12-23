@@ -800,10 +800,6 @@ impl Document {
         self.paras.iter().filter_map(|p| p.cell.as_ref().map(|c| c.table.id)).max().unwrap_or(0) + 1
     }
 
-    pub fn new_list_id(&self) -> u32 {
-        self.paras.iter().filter_map(|p| p.list.map(|l| l.id)).max().unwrap_or(0) + 1
-    }
-
     /// The first words, for a file that has no name yet and for `{title}`.
     pub fn title(&self) -> String {
         if let Some(title) = &self.setup.title {

@@ -59,13 +59,15 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// Gives each list another number, from this one on.
-    pub fn renumber_lists(&mut self, from: u32) {
+    /// Gives each list the next number after the last one.
+    pub fn renumber_lists(&mut self, last: &mut u32) {
         let mut known: HashMap<u32, u32> = HashMap::new();
         for para in &mut self.paras {
             if let Some(list) = &mut para.list {
-                let next = from + known.len() as u32;
-                list.id = *known.entry(list.id).or_insert(next);
+                list.id = *known.entry(list.id).or_insert_with(|| {
+                    *last += 1;
+                    *last
+                });
             }
         }
     }
@@ -106,6 +108,8 @@ pub struct Editor {
     pub typing: Option<Format>,
     /// Makes curly quotes and dashes, and lists and headings from what is typed.
     pub is_smart: bool,
+    /// The number of the newest list. None is used again, as a list that was cut may come back.
+    pub last_list: u32,
     past: Vec<Step>,
     future: Vec<Step>,
     group: Group,
@@ -128,6 +132,7 @@ fn kind(c: char) -> u8 {
 
 impl Editor {
     pub fn new(doc: Document) -> Editor {
+        let last_list = doc.paras.iter().filter_map(|p| p.list.map(|l| l.id)).max().unwrap_or(0);
         Editor {
             doc,
             caret: Pos::default(),
@@ -135,6 +140,7 @@ impl Editor {
             is_end: false,
             typing: None,
             is_smart: true,
+            last_list,
             past: Vec::new(),
             future: Vec::new(),
             group: Group::None,
@@ -1181,9 +1187,12 @@ impl Editor {
     }
 
     /// The list that a new item here is part of: the one just above, or a new one.
-    fn list_for(&self, i: usize, marker: Marker) -> List {
+    fn list_for(&mut self, i: usize, marker: Marker) -> List {
         let above = if i > 0 { self.para(i - 1).list.filter(|l| l.marker == marker || l.depth > 0) } else { None };
-        List { id: above.map_or_else(|| self.doc.new_list_id(), |l| l.id), marker, depth: 0 }
+        if above.is_none() {
+            self.last_list += 1;
+        }
+        List { id: above.map_or(self.last_list, |l| l.id), marker, depth: 0 }
     }
 
     /// Makes items of the chosen paragraphs, or if they all are, makes them plain again.

@@ -690,6 +690,35 @@ fn a_list_from_another_document_starts_anew() {
 }
 
 #[test]
+fn a_list_that_was_gone_comes_back_as_its_own() {
+    let mut d = Desk::new(super::markdown::read("1. a\n2. b\n\nend\n", &|_| None));
+    let add_and_paste = |d: &mut Desk, copied: &str| {
+        d.key(Key::End, CTRL);
+        d.key(Key::Enter, PLAIN);
+        d.type_("1. new");
+        d.key(Key::Enter, PLAIN);
+        d.key(Key::Enter, PLAIN);
+        d.type_("after");
+        d.key(Key::Enter, PLAIN);
+        d.r.paste(copied);
+        super::markdown::write(&d.r.state.editor.doc, &mut |_| String::new())
+    };
+    d.key(Key::Home, CTRL);
+    d.key(Key::Down, SHIFT);
+    d.key(Key::End, SHIFT);
+    d.ctrl('x');
+    let cut = d.r.take_copied().unwrap();
+    // The empty item goes, too, and nothing of the list is left.
+    d.key(Key::Backspace, PLAIN);
+    assert_eq!(add_and_paste(&mut d, &cut), "end\n\n1. new\n\nafter\n\n1. a\n2. b\n");
+    // The same in another document, where it was pasted and taken back.
+    d.r.state.show(super::markdown::read("end\n", &|_| None), None);
+    d.r.paste(&cut);
+    d.ctrl('z');
+    assert_eq!(add_and_paste(&mut d, &cut), "end\n\n1. new\n\nafter\n\n1. a\n2. b\n");
+}
+
+#[test]
 fn all_that_a_file_would_lose_fits_in_the_window() {
     let mut d = Desk::with(&["one"]);
     let long = "columns; tab stops; bookmarks; ".repeat(12);

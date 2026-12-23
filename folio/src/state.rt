@@ -1496,7 +1496,7 @@ impl State {
         if text == self.copied.0 {
             if !self.copied_here {
                 // Its lists have numbers that other lists have here.
-                self.copied.1.renumber_lists(self.editor.doc.new_list_id());
+                self.copied.1.renumber_lists(&mut self.editor.last_list);
                 self.copied_here = true;
             }
             let fragment = self.copied.1.clone();
