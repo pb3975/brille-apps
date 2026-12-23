@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::{env, fs};
 pub struct Scores {
@@ -11,7 +12,12 @@ pub fn path() -> Option<PathBuf> {
     if let Ok(file) = env::var("SIDEWINDER_SCORES") {
         return Some(PathBuf::from(file));
     }
-    if env::args().skip(1).next().is_some() {
+    if env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--script" | "--snap" | "--scene" | "--bench" | "--tree" | "--help" | "--scenes"
+        )
+    }) {
         return None;
     }
     let root = env::var("XDG_DATA_HOME")
@@ -76,9 +82,10 @@ impl Scores {
                 data.push_str(&format!("{} {}\n", score, name));
             }
             if let Some(dir) = file.parent() {
-                let tmp = file.with_extension("new");
+                let tmp = dir.join(format!(".sidewinder-{}.tmp", std::process::id()));
                 self.error = fs::create_dir_all(dir)
-                    .and_then(|_| fs::write(&tmp, data))
+                    .and_then(|_| fs::OpenOptions::new().write(true).create_new(true).open(&tmp))
+                    .and_then(|mut stream| stream.write_all(data.as_bytes()))
                     .and_then(|_| fs::rename(&tmp, file))
                     .is_err();
             }

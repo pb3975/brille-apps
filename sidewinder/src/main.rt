@@ -17,6 +17,7 @@ struct State {
     keys: Vec<Key>,
     pointer: Option<Key>,
     demo: bool,
+    still: bool,
     cache: RefCell<Option<(f32, Picture)>>,
 }
 fn control(k: Key) -> Key {
@@ -30,6 +31,24 @@ fn control(k: Key) -> Key {
 }
 impl State {
     fn input(&mut self, key: Key, on: bool) {
+        if self.g.over && key != Key::F(2) {
+            if on && !self.scores.saved {
+                match key {
+                    Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
+                        self.scores.initials.push(c.to_ascii_uppercase())
+                    }
+                    Key::Backspace => {
+                        self.scores.initials.pop();
+                    }
+                    Key::Enter => self.scores.save(self.g.score),
+                    _ => {}
+                }
+            }
+            if !on {
+                self.keys.retain(|k| *k != key);
+            }
+            return;
+        }
         if on {
             if self.keys.contains(&key) {
                 return;
@@ -44,6 +63,7 @@ impl State {
         }
         if on && k == Key::F(2) {
             self.g = Game::new();
+            self.keys.retain(|k| *k == Key::F(2));
             self.scores.saved = false;
             self.scores.initials.clear();
             self.demo = false;
@@ -51,21 +71,6 @@ impl State {
             return;
         }
         let g = &mut self.g;
-        if g.over {
-            if on && !self.scores.saved {
-                match key {
-                    Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
-                        self.scores.initials.push(c.to_ascii_uppercase())
-                    }
-                    Key::Backspace => {
-                        self.scores.initials.pop();
-                    }
-                    Key::Enter => self.scores.save(g.score),
-                    _ => {}
-                }
-            }
-            return;
-        }
         match k {
             Key::Left | Key::Right => g.flip(if k == Key::Left { 0 } else { 1 }, on),
             Key::Char(' ') => g.pull(on),
@@ -86,9 +91,10 @@ impl State {
         if self.g.over && self.demo {
             self.g = Game::new();
         }
-        if self.g.pause || self.g.over {
+        if self.still || self.g.pause || self.g.over {
             return false;
         }
+        // Round elapsed time once. Keep the signed fraction for the next frame.
         self.rest += dt as f64 * 1000.;
         while self.rest >= 0.5 {
             self.rest -= 1.;
@@ -101,6 +107,10 @@ impl State {
         true
     }
     fn play(&mut self) {
+        let args: Vec<String> = std::env::args().collect();
+        let still = args.iter().any(|a| a == "--snap")
+            && !args.iter().any(|a| a == "--wait" || a == "--script" || a == "--bench");
+        self.still = still;
         let g = &mut self.g;
         g.balls.push(Ball::new(292., 508., -358., 862.));
         g.score = 128450;
@@ -213,6 +223,7 @@ fn main() -> u8 {
         keys: Vec::new(),
         pointer: None,
         demo: bench,
+        still: false,
         cache: RefCell::new(None),
     };
     App::new("Sidewinder", (900., 800.), s, view)
@@ -238,12 +249,13 @@ fn main() -> u8 {
             s.g.balls.clear();
             s.g.over = true;
             s.g.number = 3;
-            s.scores.list = vec![
-                (185240, "ASP".to_string()),
-                (96250, "BOA".to_string()),
-                (67500, "VIP".to_string()),
-            ];
-            s.scores.path = None;
+            if s.scores.path.is_none() {
+                s.scores.list = vec![
+                    (185240, "ASP".to_string()),
+                    (96250, "BOA".to_string()),
+                    (67500, "VIP".to_string()),
+                ];
+            }
         })
         .scene("demo", |s| s.demo = true)
         .run()

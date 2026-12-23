@@ -25,6 +25,7 @@ fn run(hz: u32) -> Game {
         keys: Vec::new(),
         pointer: None,
         demo: false,
+        still: false,
         cache: RefCell::new(None),
     };
     for i in 0..hz * 6 {
@@ -108,4 +109,35 @@ fn save_and_bonus() {
     g.balls[0] = Ball::new(250., 760., 0., 100.);
     g.step();
     assert!(g.settle > 0 && g.score == 12000);
+}
+
+#[test]
+fn launch_and_return() {
+    let mut g = Game::new();
+    g.pull(true);
+    g.pull(false);
+    for _ in 0..3000 {
+        g.step();
+    }
+    assert!(g.ready() && g.number == 1 && g.score == 0);
+    g.pull(true);
+    for _ in 0..900 {
+        g.step();
+    }
+    g.pull(false);
+    for _ in 0..700 {
+        g.step();
+    }
+    assert!(g.save > 0 && !g.balls[0].shooter);
+}
+
+#[test]
+fn tip_is_faster_than_heel() {
+    let strike = |x: f32| {
+        let mut ball = Ball::new(x, 670., 0., 0.);
+        let lift = 0.48 / 0.87;
+        ball.step([lift, 0.], [-18., 0.], 0, false);
+        -ball.v
+    };
+    assert!(strike(215.) > strike(165.) * 2.);
 }

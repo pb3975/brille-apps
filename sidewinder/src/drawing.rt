@@ -713,7 +713,12 @@ fn panel(p: &mut Pen, s: &State) {
             if i < g.progress { ICE } else { 0x30405a },
         );
     }
-    p.label(570., 403., 13., GOLD, &format!("+{} pts   •   Rank up", reward), false);
+    let perk = match g.rank {
+        1 => "Rank up + extra ball",
+        5 => "Canyon king",
+        _ => "Rank up",
+    };
+    p.label(570., 403., 13., GOLD, &format!("+{} pts   •   {}", reward, perk), false);
     let line = if s.scores.error {
         "Check the scores file."
     } else if g.over {
@@ -750,7 +755,7 @@ fn panel(p: &mut Pen, s: &State) {
             802. + i as f32 * 17.,
             535.,
             5.,
-            if g.heat > i * 1700 { RED } else { 0x394761 },
+            if g.heat > i * 2000 { RED } else { 0x394761 },
         );
     }
     button(
@@ -795,7 +800,10 @@ fn overlay(p: &mut Pen, s: &State) {
             p.label(132., y, 17., FAINT, &format!("{}     {}", i + 1, name), false);
             p.label(275., y, 17., WHITE, &format!("{:09}", n), false);
         }
-        if s.scores.saved {
+        if s.scores.error {
+            p.text(250., 500., 20., RED, "Scores unavailable");
+            p.text(250., 541., 15., WHITE, "Check the file and restart.");
+        } else if s.scores.saved {
             p.text(250., 508., 21., GOLD, "Score entered");
             p.text(250., 555., 15., WHITE, "F2 for another round");
         } else {
