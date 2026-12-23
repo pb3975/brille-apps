@@ -637,7 +637,7 @@ fn left_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
                     .color(if is_active { t.accent } else { t.text })
                     .truncate(),
             )
-            .child(text(sample.subtitle).font(type_::CAPTION).color(t.muted).truncate());
+            .child(text(&lowered(sample.subtitle)).font(type_::CAPTION).color(t.muted).truncate());
         list_col = list_col.child(item);
     }
 
@@ -745,7 +745,7 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
         .child(
             row()
                 .gap(6.0)
-                .child(stat("Formula", mol.formula.clone()).grow(1.45))
+                .child(stat("Formula", lowered(&mol.formula)).grow(1.45))
                 .child(stat("Mass", mass_str).grow(1.0)),
         )
         .child(
@@ -1533,6 +1533,24 @@ fn handle_key_up(s: &mut State, key: Key) {
 }
 
 // ---- Scenes & Entry Point ----
+
+/// Puts the counts in formulas below the line, as in H₂O. A digit counts there if it follows a letter or another count.
+fn lowered(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for word in text.split_inclusive(' ') {
+        let name = word.trim_end();
+        // Only words of letters and digits that start with a capital, such as C6H6, and not DNA or 12.
+        let is_formula = name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && name.chars().any(|c| c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_alphanumeric());
+        for c in word.chars() {
+            match c.to_digit(10) {
+                Some(digit) if is_formula => out.push(char::from_u32(0x2080 + digit).unwrap_or(c)),
+                _ => out.push(c),
+            }
+        }
+    }
+    out
+}
 
 fn main() -> u8 {
     App::new("Helix", (1160.0, 740.0), State::new(), view)

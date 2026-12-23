@@ -1,7 +1,8 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
     name = "helix",
+    const_eval = True,
     o3 = True,
     deps = [
         "//crates/brille",
@@ -9,4 +10,9 @@ rattle_binary(
         "//crates/paint:brille_paint",
         "@rattle//library/std",
     ],
+)
+
+rattle_test(
+    name = "test",
+    crate = ":helix",
 )
