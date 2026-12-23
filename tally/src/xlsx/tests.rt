@@ -733,6 +733,13 @@ fn a_rule_is_as_from_the_corner_of_all_its_areas() {
     assert_eq!(opened.now().rules, doc.now().rules);
     opened.change_lines(true, 0, 1, true).unwrap();
     assert_eq!((names(&opened.now().rules[0]), says(&opened, At::new(1, 1))), ("B2:B9".to_string(), "B2=B1".to_string()));
+    // It means the cell above even if there is only one, or two.
+    for rows in ["B1", "B1:B2"] {
+        doc.book.sheet(0).rules = Rc::new(vec![Rule { areas: vec![area(rows)], ..doc.now().rules[0].clone() }]);
+        let mut opened = read(&write(&doc, false).unwrap()).unwrap().doc();
+        opened.change_lines(true, 0, 1, true).unwrap();
+        assert_eq!(says(&opened, At::new(1, 1)), "B2=B1");
+    }
 }
 
 #[test]

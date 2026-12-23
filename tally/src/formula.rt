@@ -70,11 +70,12 @@ fn in_order(a: Corner, b: Corner) -> (Corner, Corner) {
 }
 
 /// How far away something is from the lines `from` to `to`, or the same the other way round the sheet if more of them
-/// can go there without coming to its edge.
+/// can go there without coming to its edge, or if it is close by. A rule for B1 alone that says B1048576 means the cell
+/// above too, and has to find it when a row comes in there.
 fn shorter(by: i32, from: u32, to: u32, size: u32) -> i32 {
     let fits = |by: i32| (to as i64).min(size as i64 - 1 - by as i64) - (from as i64).max(-by as i64);
     let other = if by > 0 { by - size as i32 } else { by + size as i32 };
-    if fits(other) > fits(by) { other } else { by }
+    if other.abs() < 1000 || fits(other) > fits(by) { other } else { by }
 }
 
 fn dollar(is_fixed: bool) -> &'static str {
