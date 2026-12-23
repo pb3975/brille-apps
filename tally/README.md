@@ -11,12 +11,12 @@ build/o3/tally "My budget.xlsx"
 
 - **Sheets** have 1,048,576 rows and 16,384 columns, and only what shows is drawn. Rows and columns can be resized, hidden, frozen, inserted and deleted, and formulas follow.
 - **Formulas** have 292 functions, from `SUM` to `XLOOKUP` and `XIRR`, with Excel's results. References have the colors of their boxes on the sheet, and are picked with the pointer or the arrows. Names are completed, and arrays spill. Only what depends on a change is computed again.
-- **Cells** have number formats and your own patterns, fonts, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
+- **Cells** have number formats and your own patterns, bold and italic, sizes, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
 - **Data** can be sorted by several columns, filtered by a list of values, and found and replaced. The fill handle goes on with numbers, dates, days and months.
 - **Charts** are columns, bars, lines, areas, pies and points. They sit on the sheet and follow its cells.
 - **Files** are `.xlsx`, `.csv` and `.tsv`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it. `tally --convert FROM TO` makes one of another without a window.
 
-Everything can be undone, up to 200 steps.
+Everything can be undone, up to 200 steps, or fewer if they are very large.
 
 ## Keys
 
