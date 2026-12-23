@@ -812,8 +812,8 @@ fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, 
 }
 
 /// Builds one DNA strand (chain A or antiparallel chain B) oriented vertically along +Y,
-/// with canonical Arnott B-DNA groove geometry, planar Watson-Crick bases, deoxyribose
-/// sugar rings and exact phosphodiester linkages.
+/// with canonical B-DNA groove geometry, planar base pairs, deoxyribose sugar rings
+/// and exact phosphodiester linkages.
 fn build_dna_strand(
     atoms: &mut Vec<Atom>,
     bonds: &mut Vec<Bond>,

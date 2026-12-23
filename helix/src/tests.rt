@@ -92,7 +92,7 @@ fn formulas_and_masses_match_chemistry() {
     assert_eq!(heme.formula, "C20H12FeN4");
 
     let nacl = build_sample("nacl", DEFAULT_DNA_SEQ);
-    assert_eq!(nacl.formula, "Cl32Na32"); // Hill system without carbon: alphabetical
+    assert_eq!(nacl.formula, "Cl32Na32"); // Formula without carbon: alphabetical order
 }
 
 #[test]

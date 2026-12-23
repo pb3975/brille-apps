@@ -2,8 +2,7 @@
 //!
 //! Renders true per-pixel ray-intersected spheres, cylinders and extruded backbone ribbons into a
 //! depth/normal G-buffer, followed by screen-space ambient occlusion, studio lighting, depth cueing
-//! and 2x2 supersampled antialiasing when still. Uses `std::thread::scope` (<= 12 threads) and
-//! zero `unsafe`.
+//! and 2x2 supersampled antialiasing when still. Uses `std::thread::scope` (<= 12 threads).
 
 use crate::camera::Camera;
 use crate::molecule::{ColorMode, Molecule, SecStruct, Vec3, ViewMode, atom_color, element};
@@ -1190,7 +1189,7 @@ fn shade_strip(
     z_span: f32,
     ao_scale: f32,
 ) {
-    // Key light (warm upper-left-front), fill light (cool right-bottom), half-vector for Blinn-Phong.
+    // Key light (warm upper-left-front), fill light (cool right-bottom) and specular half-vector.
     let (klx, kly, klz) = (-0.42f32, 0.62f32, 0.663f32);
     // Half vector between key light and view (0, 0, 1): normalize(-0.42, 0.62, 1.663)
     let (hx, hy, hz) = (-0.230f32, 0.340f32, 0.912f32);
@@ -1286,7 +1285,7 @@ fn shade_strip(
 
             let light = (hemi + wrap * 0.64 + fill * 0.16) * ao;
 
-            // Crisp porcelain Blinn-Phong specular highlight.
+            // Crisp porcelain specular highlight.
             let ndoth = (nx * hx + ny * hy + nz * hz).max(0.0);
             let s2 = ndoth * ndoth;
             let s4 = s2 * s2;

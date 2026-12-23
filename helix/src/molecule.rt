@@ -120,9 +120,8 @@ const fn elem(z: u8, symbol: &'static str, name: &'static str, mass: f64, covale
     Element { z, symbol, name, mass, covalent, vdw, color, max_valence }
 }
 
-/// Periodic table: index 0 is unknown, indices 1..=118 are H through Og.
-/// Atomic weights follow IUPAC standard values; covalent radii follow Alvarez (2008);
-/// van der Waals radii follow Bondi (1964) and Mantina et al. (2009).
+/// Periodic table: index 0 is unknown, indices 1..=118 are H through Og, with standard
+/// atomic weights, covalent radii and van der Waals radii.
 pub static ELEMENTS: [Element; 119] = [
     elem(0,  "?",  "Unknown",        0.0,     0.77, 1.70, 0xd46be0, 6),
     elem(1,  "H",  "Hydrogen",       1.008,   0.31, 1.20, 0xe8edf2, 1),
@@ -586,7 +585,7 @@ impl Molecule {
         }
         self.mass = mass;
 
-        // Hill system: if carbon is present, C first, H second, then remaining alphabetically.
+        // Standard formula order: if carbon is present, C first, H second, then remaining alphabetically.
         // Otherwise all elements alphabetically by symbol.
         let mut present: Vec<(u8, usize)> = Vec::new();
         for z in 1..counts.len() {
@@ -622,7 +621,7 @@ impl Molecule {
         }
         self.formula = formula;
 
-        // Legend order: heaviest-count first (or Hill order for small molecules).
+        // Legend order: highest count first.
         present.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.element_counts = present;
     }
@@ -869,16 +868,13 @@ impl Molecule {
                         let a_pos = self.atoms[a_idx].pos;
                         backbone_pos.push(a_pos);
                         backbone_ids.push(a_idx);
-                        // Find distal Watson-Crick pairing atom (N1/N3) to orient the base rung.
-                        let tip = res_atoms.iter().copied().find(|&i| {
-                            let n = self.atoms[i].name.as_str();
-                            n == "N1" || n == "N3"
-                        }).or_else(|| {
-                            res_atoms.iter().copied().find(|&i| {
-                                let n = self.atoms[i].name.as_str();
-                                n == "C4" || n == "C2"
-                            })
-                        });
+                        // Find the base-pairing edge atom: N1 for purines (A/G), N3 for pyrimidines (T/C/U).
+                        let res_up = self.atoms[a_idx].res_name.to_ascii_uppercase();
+                        let is_pyr = matches!(res_up.as_str(), "DT" | "DC" | "DU" | "T" | "C" | "U" | "THY" | "CYT" | "URA");
+                        let want = if is_pyr { "N3" } else { "N1" };
+                        let tip = res_atoms.iter().copied().find(|&i| self.atoms[i].name == want)
+                            .or_else(|| res_atoms.iter().copied().find(|&i| self.atoms[i].name == "N3" || self.atoms[i].name == "N1"))
+                            .or_else(|| res_atoms.iter().copied().find(|&i| self.atoms[i].name == "C4" || self.atoms[i].name == "C2"));
                         if let Some(t_idx) = tip {
                             if t_idx != a_idx {
                                 nucleic_anchors.push((ch, a_idx, a_pos, t_idx, self.atoms[t_idx].pos));
