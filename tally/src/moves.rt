@@ -6,7 +6,7 @@ use crate::chart::Chart;
 use crate::doc::{Doc, MOST_CELLS, Selection, TOO_MANY};
 use crate::formula::{Formula, HERE, Op};
 use crate::recompute::cells;
-use crate::rules::{Rule, Test};
+use crate::rules::{Rule, Test, frame};
 use crate::sheet::{Book, Cell, Sheet};
 use crate::style::{Style, Styles};
 use std::collections::HashMap;
@@ -72,11 +72,12 @@ impl Clip {
         }
         let mut rules = sheet.rules.to_vec();
         rules.retain_mut(|rule| {
-            let host = rule.areas.first().map_or(At::default(), |a| a.first());
+            let all = frame(&rule.areas);
+            let brought = |formula: &Rc<Formula>| brought(&Rc::new(formula.around(all.first())), all.first()).map(|f| Rc::new(f.for_all(all)));
             let test = match &rule.test {
-                Test::Formula(formula) => brought(formula, host).map(Test::Formula),
-                Test::Value(compare, a, None) => brought(a, host).map(|a| Test::Value(*compare, a, None)),
-                Test::Value(compare, a, Some(b)) => match (brought(a, host), brought(b, host)) {
+                Test::Formula(formula) => brought(formula).map(Test::Formula),
+                Test::Value(compare, a, None) => brought(a).map(|a| Test::Value(*compare, a, None)),
+                Test::Value(compare, a, Some(b)) => match (brought(a), brought(b)) {
                     (Some(a), Some(b)) => Some(Test::Value(*compare, a, Some(b))),
                     _ => None,
                 },
@@ -231,17 +232,12 @@ impl Doc {
         }
         let mut rules: Vec<Rule> = Vec::new();
         for rule in self.book.sheets[i].rules.iter() {
-            let first = rule.areas.first().map_or(At::default(), |a| a.first());
             let kept: Vec<(Area, Area)> = rule.areas.iter().filter_map(|a| Some((*a, place(HERE, *a)?.1))).collect();
             let Some((old, new)) = kept.first().copied() else {
                 continue;
             };
             let areas: Vec<Area> = kept.into_iter().map(|a| a.1).collect();
-            let fix = |formula: &Rc<Formula>| {
-                // Its references are as from the first cell of all, which may be gone.
-                let formula = if first == old.first() { formula.clone() } else { Formula::copied_to(formula, old.first()) };
-                follow_rule(&formula, old, new, own, place)
-            };
+            let fix = |formula: &Rc<Formula>| follow_rule(formula, old, new, own, place);
             let test = match &rule.test {
                 Test::Formula(formula) => Test::Formula(fix(formula)),
                 Test::Value(compare, a, b) => Test::Value(*compare, fix(a), b.as_ref().map(|b| fix(b))),

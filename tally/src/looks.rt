@@ -180,9 +180,11 @@ impl Looks {
     }
 
     fn result(&mut self, doc: &Doc, formula: &crate::formula::Formula, at: At) -> Value {
+        // A rule about the cell above has none for the first row.
+        let own = if formula.fits(at) { None } else { Some(formula.around(at)) };
         let mut seed = 1;
         let mut machine = Machine::new(&doc.book, &mut self.cache, &mut seed, (doc.clock)());
-        let result = machine.run(formula, doc.id(), at);
+        let result = machine.run(own.as_ref().unwrap_or(formula), doc.id(), at);
         machine.one(&result)
     }
 }
@@ -317,6 +319,16 @@ mod tests {
         for (test, rows) in cases {
             assert_eq!(held(&sheet(vec![rule(test.clone())])), rows, "{test:?}");
         }
+    }
+
+    #[test]
+    fn the_cell_above_the_first_row_is_the_last() {
+        let above = |doc: &Doc| Rc::new(Formula::read("A2>A1", At::new(1, 0), &doc.book).unwrap());
+        let mut doc = sheet(Vec::new());
+        doc.book.sheet(0).rules = Rc::new(vec![rule(Test::Formula(above(&doc)))]);
+        assert_eq!(held(&doc), vec![0, 1, 2, 3, 4, 5]);
+        doc.enter(At::new(crate::cell::ROWS - 1, 0), "7", &[]).unwrap();
+        assert_eq!(held(&doc), vec![1, 2, 3, 4, 5]);
     }
 
     /// The rows are 1 to 4, two texts, 4, and an error in the last.

@@ -1,6 +1,6 @@
 //! Conditional formats: looks that cells have because of their values.
 
-use crate::cell::{Area, Value};
+use crate::cell::{Area, At, Value};
 use crate::formula::Formula;
 use std::rc::Rc;
 
@@ -64,12 +64,17 @@ pub struct Look {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Rule {
-    /// References in formulas are as from the first cell of the first area.
     pub areas: Vec<Area>,
     pub test: Test,
     pub look: Look,
     /// If it holds, the rules after it don't count.
     pub stops: bool,
+}
+
+/// The box around all areas of a rule. Files have formulas as they are for its first cell.
+pub fn frame(areas: &[Area]) -> Area {
+    let first = areas.first().copied().unwrap_or(Area::one(At::default()));
+    areas.iter().fold(first, |all, area| all.with(*area))
 }
 
 /// What a rule has to know about all of its cells before it can say anything about one.
@@ -83,7 +88,7 @@ pub struct Facts {
 }
 
 impl Rule {
-    pub fn has(&self, at: crate::cell::At) -> bool {
+    pub fn has(&self, at: At) -> bool {
         self.areas.iter().any(|a| a.has(at))
     }
 

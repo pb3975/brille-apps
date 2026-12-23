@@ -8,7 +8,7 @@ use crate::chart::{Cells, Chart, Shape};
 use crate::doc::{Doc, fixed};
 use crate::filter::{Filter, Pick};
 use crate::formula::{HERE, quoted};
-use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::sheet::{ARRAY, Book, Cell, Sheet, shortened};
 use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
 use office::zip::Builder;
@@ -559,14 +559,12 @@ impl<'a> Writer<'a> {
     // ---- Conditional formats
 
     fn rule(&mut self, rule: &Rule, priority: usize, out: &mut String) {
-        let Some(host) = rule.areas.first().map(|a| a.first()) else {
-            return;
-        };
+        let host = frame(&rule.areas).first();
         let areas: Vec<String> = rule.areas.iter().map(|a| a.name()).collect();
         let look = if rule.look == Look::default() { String::new() } else { format!(" dxfId=\"{}\"", self.rule_looks.add(rule_look(&rule.look))) };
         let stops = if rule.stops { " stopIfTrue=\"1\"" } else { "" };
         let first = host.name();
-        let formula = |f: &crate::formula::Formula| format!("<formula>{}</formula>", escape(&f.write(host, self.book, true)));
+        let formula = |f: &crate::formula::Formula| format!("<formula>{}</formula>", escape(&f.around(host).write(host, self.book, true)));
         let quoted_text = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
         let stop = |stop: Stop| match stop {
             Stop::Least => "<cfvo type=\"min\"/>".to_string(),

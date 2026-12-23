@@ -635,6 +635,36 @@ fn a_chart_whose_cells_are_gone_stays_empty() {
 }
 
 #[test]
+fn a_rule_is_as_from_the_corner_of_all_its_areas() {
+    let names = |rule: &Rule| rule.areas.iter().map(|a| a.name()).collect::<Vec<String>>().join(" ");
+    // What a rule says for one cell.
+    let says = |doc: &Doc, at: At| match &doc.now().rules[0].test {
+        Test::Formula(formula) => formula.write(at, &doc.book, false),
+        _ => String::new(),
+    };
+    let mut doc = Doc::new();
+    let test = Test::Formula(formula(&doc, "D5>$F5", At::new(4, 3)));
+    let own = Rule { areas: vec![area("D5:D9"), area("B2:B4"), area("C1")], test, look: Look::default(), stops: false };
+    doc.book.sheet(0).rules = Rc::new(vec![own]);
+    let file = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(file.contains("sqref=\"D5:D9 B2:B4 C1\"") && file.contains("<formula>B1&gt;$F1</formula>"), "{file}");
+    let opened = read(&write(&doc, false).unwrap()).unwrap().doc();
+    assert_eq!(opened.now().rules, doc.now().rules);
+    // The cell above the first row is the last one there, as in Excel.
+    let mut doc = Doc::new();
+    let test = Test::Formula(formula(&doc, "B2=B1", At::new(1, 1)));
+    doc.book.sheet(0).rules = Rc::new(vec![Rule { areas: vec![area("B2:B9")], test, look: Look::default(), stops: false }]);
+    doc.change_lines(true, 0, 1, false).unwrap();
+    assert_eq!((names(&doc.now().rules[0]), says(&doc, At::new(4, 1))), ("B1:B8".to_string(), "B5=B4".to_string()));
+    let file = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(file.contains("<formula>B1=B1048576</formula>"), "{file}");
+    let mut opened = read(&write(&doc, false).unwrap()).unwrap().doc();
+    assert_eq!(opened.now().rules, doc.now().rules);
+    opened.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!((names(&opened.now().rules[0]), says(&opened, At::new(1, 1))), ("B2:B9".to_string(), "B2=B1".to_string()));
+}
+
+#[test]
 fn charts_are_as_high_as_the_rows_that_they_cover() {
     let opened = with_parts(&[
         ("xl/s.xml", "<worksheet><sheetData><row r='2' ht='60' customHeight='1'/><row r='3' ht='90'/></sheetData><drawing r:id='d'/></worksheet>"),

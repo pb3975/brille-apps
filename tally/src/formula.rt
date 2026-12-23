@@ -43,6 +43,13 @@ impl Spot {
         if row >= 0 && row < ROWS as i64 && col >= 0 && col < COLUMNS as i64 { Some(At::new(row as u32, col as u32)) } else { None }
     }
 
+    /// The same place, or where one comes to that goes on over the sheet's edge and in again on the other side.
+    fn around(self, host: At) -> Spot {
+        let row = if self.row_fixed { self.row } else { (self.row + host.row as i32).rem_euclid(ROWS as i32) - host.row as i32 };
+        let col = if self.col_fixed { self.col } else { (self.col + host.col as i32).rem_euclid(COLUMNS as i32) - host.col as i32 };
+        Spot { row, col, ..self }
+    }
+
     fn corner(self, at: At) -> Corner {
         (at, self.row_fixed, self.col_fixed)
     }
@@ -60,6 +67,14 @@ fn in_order(a: Corner, b: Corner) -> (Corner, Corner) {
     let (top, bottom) = if a.0.row <= b.0.row { (a, b) } else { (b, a) };
     let (left, right) = if a.0.col <= b.0.col { (a, b) } else { (b, a) };
     ((At::new(top.0.row, left.0.col), top.1, left.2), (At::new(bottom.0.row, right.0.col), bottom.1, right.2))
+}
+
+/// How far away something is from the lines `from` to `to`, or the same the other way round the sheet if more of them
+/// can go there without coming to its edge.
+fn shorter(by: i32, from: u32, to: u32, size: u32) -> i32 {
+    let fits = |by: i32| (to as i64).min(size as i64 - 1 - by as i64) - (from as i64).max(-by as i64);
+    let other = if by > 0 { by - size as i32 } else { by + size as i32 };
+    if fits(other) > fits(by) { other } else { by }
 }
 
 fn dollar(is_fixed: bool) -> &'static str {
@@ -1123,6 +1138,34 @@ impl Formula {
             Op::Area(_, from, to) => from.at(host).is_some() && to.at(host).is_some(),
             _ => true,
         })
+    }
+
+    /// The formula of a conditional format in one of its cells. There, what is above the first row is the last one, as
+    /// in Excel, and no reference is lost.
+    pub fn around(&self, host: At) -> Formula {
+        self.with_spots(|spot| spot.around(host))
+    }
+
+    /// The other way: such a formula after it was read as that of the first of these cells. If it says B1048576 there,
+    /// the others may well mean the cell above them.
+    pub fn for_all(&self, cells: Area) -> Formula {
+        self.with_spots(|spot| Spot {
+            row: if spot.row_fixed { spot.row } else { shorter(spot.row, cells.top, cells.bottom, ROWS) },
+            col: if spot.col_fixed { spot.col } else { shorter(spot.col, cells.left, cells.right, COLUMNS) },
+            ..spot
+        })
+    }
+
+    fn with_spots<F: Fn(Spot) -> Spot>(&self, change: F) -> Formula {
+        let mut new = self.clone();
+        for op in new.ops.iter_mut() {
+            match op {
+                Op::Cell(_, spot) => *spot = change(*spot),
+                Op::Area(_, from, to) => (*from, *to) = (change(*from), change(*to)),
+                _ => {}
+            }
+        }
+        new
     }
 
     /// The same with the references that would be beyond the edge as errors, for a cell that it was copied to.

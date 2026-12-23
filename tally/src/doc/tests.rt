@@ -707,6 +707,28 @@ fn a_rule_about_the_cell_above_stays_one() {
 }
 
 #[test]
+fn a_rule_about_the_cell_above_goes_to_the_top_and_elsewhere() {
+    // The first area goes, and the other one starts in the first row.
+    let mut own = doc(&[("A1", "1"), ("B1", "1")]);
+    with_rule(&mut own, "A5:A9", "A5=A4");
+    own.change_sheet("Conditional format", |s| Rc::make_mut(&mut s.rules)[0].areas.push(area("B1:B5")));
+    own.change_lines(false, 0, 1, false).unwrap();
+    let says = |own: &Doc, name: &str| match &own.now().rules[0].test {
+        crate::rules::Test::Formula(formula) => formula.write(at(name), &own.book, false),
+        _ => String::new(),
+    };
+    assert_eq!((own.now().rules[0].areas.clone(), says(&own, "A3")), (vec![area("A1:A5")], "A3=A2".into()));
+    // Another workbook gets it too.
+    own.selection = Selection::area(area("A1:A3"));
+    let clip = own.copy(false).unwrap();
+    let mut other = doc(&[]);
+    let clip = clip.for_another(&own.styles, &mut other.styles).unwrap();
+    other.select(at("C4"));
+    other.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!(rule(&other), "C4:C6 C4=C3");
+}
+
+#[test]
 fn a_rule_stays_one_wherever_it_is_copied() {
     let mut own = doc(&[("A2", "500"), ("A3", "600"), ("A4", "7"), ("A5", "800")]);
     with_rule(&mut own, "A2:B5", "$A2>100");

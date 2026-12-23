@@ -10,7 +10,7 @@ use crate::chart::{Cells, Chart, Series, Shape};
 use crate::doc::Selection;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
-use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::sheet::{ARRAY, Book, Cell, Name, SPILLED};
 use crate::style::{Across, Down, Edge, Line, Style, Styles};
 use office::xml::{Node, parse, unescape};
@@ -1142,7 +1142,7 @@ impl Reader {
     }
 
     fn read_rules(&mut self, scan: &mut Scan, areas: Vec<Area>, rules: &mut Vec<(u32, Rule)>) {
-        let host = areas.first().map_or(At::default(), |a| a.first());
+        let all = frame(&areas);
         while let Some(part) = scan.next() {
             match part {
                 Part::Close("conditionalFormatting") => return,
@@ -1176,7 +1176,7 @@ impl Reader {
                     if !is_whole_look {
                         self.lose("lines and number formats of conditional formats");
                     }
-                    let formula = |i: usize| formulas.get(i).and_then(|t| Formula::read_from_file(t, host, &self.book).ok()).map(Rc::new);
+                    let formula = |i: usize| formulas.get(i).and_then(|t| Formula::read_from_file(t, all.first(), &self.book).ok()).map(|f| Rc::new(f.for_all(all)));
                     // The text can also be that of a cell, and then only the formula says so.
                     let words = |kind: Words| match attribute(a, "text") {
                         Some(text) => Some(Test::Text(kind, text)),

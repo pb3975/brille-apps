@@ -7,7 +7,7 @@ use crate::filter::Pick;
 use crate::format::Format;
 use crate::formula::{Formula, Written};
 use crate::functions::{self, Function};
-use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::state::{SHEET_KEY, State};
 use brille::{TextEdit, Tx};
 use brille_kit::Tone;
@@ -160,7 +160,7 @@ pub const BARS: [(&str, u32); 6] = [
 /// What a rule does, in a few words.
 pub fn about(rule: &Rule, doc: &Doc) -> String {
     let host = rule.areas.first().map_or(At::default(), |a| a.first());
-    let say = |formula: &Rc<Formula>| formula.write(host, &doc.book, false);
+    let say = |formula: &Rc<Formula>| formula.around(host).write(host, &doc.book, false);
     match &rule.test {
         Test::Scale(stops) => if stops.len() > 2 { "Scale of three colors" } else { "Scale of two colors" }.to_string(),
         Test::Bar { .. } => "Data bars".to_string(),
@@ -202,6 +202,8 @@ impl RuleForm {
 
     fn rule(&self, areas: Vec<Area>, doc: &Doc) -> Result<Rule, String> {
         let host = areas.first().map_or(At::default(), |a| a.first());
+        let all = frame(&areas);
+        let read = |text: &str| Formula::read(text, host, &doc.book).map(|f| Rc::new(f.for_all(all))).map_err(|p| p.what);
         let formula = |edit: &TextEdit| -> Result<Rc<Formula>, String> {
             let text = edit.text().trim();
             if text.is_empty() {
@@ -215,7 +217,7 @@ impl RuleForm {
                     _ => text.trim_start_matches('=').to_string(),
                 }
             };
-            Formula::read(&text, host, &doc.book).map(Rc::new).map_err(|p| p.what)
+            read(&text)
         };
         let count = |edit: &TextEdit| edit.text().trim().parse::<u32>().ok().filter(|n| *n > 0).ok_or("Type how many.".to_string());
         let compare = |how: Compare| -> Result<Test, String> { Ok(Test::Value(how, formula(&self.a)?, None)) };
@@ -248,7 +250,7 @@ impl RuleForm {
                 if text.is_empty() {
                     return Err("Type a formula that is true or false.".to_string());
                 }
-                Test::Formula(Rc::new(Formula::read(text, host, &doc.book).map_err(|p| p.what)?))
+                Test::Formula(read(text)?)
             }
         };
         let look = if self.kind < 2 {
