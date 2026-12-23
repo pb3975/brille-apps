@@ -1,0 +1,2065 @@
+//! A document with a caret, a selection and a history. Every change goes through here.
+//!
+//! A change puts paragraphs in the place of others and keeps both, so undoing it gives back the very same ones.
+
+use super::doc::{
+    Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, Marker, Name, OBJECT, Object, Para, Setup, Shape,
+    StyleId, Table, name,
+};
+use super::layout::Pos;
+use super::type_::{Family, family};
+use brille::Color;
+use std::rc::Rc;
+
+/// Paragraphs that took the place of others.
+struct Splice {
+    at: usize,
+    before: Vec<Rc<Para>>,
+    after: Vec<Rc<Para>>,
+}
+
+/// What one press of undo takes back.
+struct Step {
+    splices: Vec<Splice>,
+    setup: Option<(Rc<Setup>, Rc<Setup>)>,
+    /// The caret and the anchor, before and after.
+    from: (Pos, Pos),
+    to: (Pos, Pos),
+    /// Numbers for the document's two states, to know the one that was saved.
+    versions: (u64, u64),
+}
+
+/// Whether the last change goes on with the next one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Group {
+    None,
+    Typing,
+    Erasing,
+}
+
+const MOST_STEPS: usize = 2000;
+
+/// What is selected.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Area {
+    None,
+    /// Both ends are in one cell, or in no table.
+    Text { from: Pos, to: Pos },
+    /// Whole cells of the table whose paragraphs are from `first` up to `end`. Both corners count.
+    Cells { first: usize, end: usize, rows: (usize, usize), cols: (usize, usize) },
+    /// Text and whole rows. The ends are moved to those of the rows.
+    Rows { from: Pos, to: Pos },
+}
+
+/// Part of a document that was copied.
+#[derive(Clone, Default)]
+pub struct Fragment {
+    pub paras: Vec<Para>,
+}
+
+/// How the selected text looks, for the tool bar. Where it isn't all the same, there is none.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Shown {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub level: Level,
+    pub font: Option<Name>,
+    pub size: Option<u16>,
+    pub color: Option<Color>,
+    pub highlight: Option<Color>,
+    pub link: Option<Name>,
+    pub style: Option<StyleId>,
+    pub align: Option<Align>,
+    pub line: Option<f32>,
+    pub list: Option<Marker>,
+    pub in_table: bool,
+}
+
+pub const SIZES: [u16; 16] = [16, 18, 20, 22, 24, 26, 28, 32, 36, 40, 48, 56, 72, 96, 144, 192];
+
+/// How far one press of an indent goes.
+const INDENT: f32 = 18.0;
+
+pub struct Editor {
+    pub doc: Document,
+    pub caret: Pos,
+    pub anchor: Pos,
+    /// Whether the caret is at the end of the line that breaks here, and not at the start of the next.
+    pub is_end: bool,
+    /// How the next letter will look, if that was chosen with nothing selected.
+    pub typing: Option<Format>,
+    /// Makes curly quotes and dashes, and lists and headings from what is typed.
+    pub is_smart: bool,
+    past: Vec<Step>,
+    future: Vec<Step>,
+    group: Group,
+    /// What the change that is being made did so far.
+    open: Vec<Splice>,
+    from: (Pos, Pos),
+    version: u64,
+    last_version: u64,
+    saved: u64,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '’' || c == '\''
+}
+
+/// A character's kind, for keys that go by words.
+fn kind(c: char) -> u8 {
+    if c.is_whitespace() { 0 } else if is_word(c) { 1 } else { 2 }
+}
+
+impl Editor {
+    pub fn new(doc: Document) -> Editor {
+        Editor {
+            doc,
+            caret: Pos::default(),
+            anchor: Pos::default(),
+            is_end: false,
+            typing: None,
+            is_smart: true,
+            past: Vec::new(),
+            future: Vec::new(),
+            group: Group::None,
+            open: Vec::new(),
+            from: (Pos::default(), Pos::default()),
+            version: 0,
+            last_version: 0,
+            saved: 0,
+        }
+    }
+
+    pub fn para(&self, i: usize) -> &Para {
+        &self.doc.paras[i]
+    }
+
+    fn here(&self) -> &Para {
+        self.para(self.caret.para)
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.version == self.saved
+    }
+
+    /// Notes that the document is in its file as it is now.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.version;
+        self.group = Group::None;
+    }
+
+    /// For a document that is in no file, though nobody changed it yet.
+    pub fn mark_unsaved(&mut self) {
+        self.saved = u64::MAX;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    // ---- History
+
+    fn begin(&mut self) {
+        self.from = (self.caret, self.anchor);
+        self.open.clear();
+    }
+
+    /// Puts paragraphs in the place of `count` others.
+    fn splice(&mut self, at: usize, count: usize, new: Vec<Para>) {
+        let after: Vec<Rc<Para>> = new.into_iter().map(Rc::new).collect();
+        let is_same = after.len() == count && after.iter().zip(&self.doc.paras[at..at + count]).all(|(a, b)| **a == **b);
+        if is_same {
+            return;
+        }
+        let before: Vec<Rc<Para>> = self.doc.paras.splice(at..at + count, after.iter().cloned()).collect();
+        self.open.push(Splice { at, before, after });
+    }
+
+    fn put(&mut self, at: usize, para: Para) {
+        self.splice(at, 1, vec![para]);
+    }
+
+    fn commit(&mut self, group: Group) {
+        self.commit_with(group, None)
+    }
+
+    fn commit_with(&mut self, group: Group, setup: Option<(Rc<Setup>, Rc<Setup>)>) {
+        self.is_end = false;
+        let splices = std::mem::take(&mut self.open);
+        if splices.is_empty() && setup.is_none() {
+            self.group = Group::None;
+            return;
+        }
+        let before = self.version;
+        self.last_version += 1;
+        self.version = self.last_version;
+        self.future.clear();
+        let to = (self.caret, self.anchor);
+        // Typing goes on in the paragraph that it was in, so the last change can take this one in.
+        if group != Group::None && group == self.group && setup.is_none() && splices.len() == 1 && self.saved != before {
+            if let Some(last) = self.past.last_mut() {
+                let fits = last.splices.len() == 1 && last.setup.is_none() && last.splices[0].at == splices[0].at
+                    && last.splices[0].after.len() == 1 && splices[0].before.len() == 1 && splices[0].after.len() == 1;
+                if fits {
+                    last.splices[0].after = splices.into_iter().next().map_or(Vec::new(), |s| s.after);
+                    last.to = to;
+                    last.versions.1 = self.version;
+                    return;
+                }
+            }
+        }
+        self.group = group;
+        self.past.push(Step { splices, setup, from: self.from, to, versions: (before, self.version) });
+        if self.past.len() > MOST_STEPS {
+            self.past.remove(0);
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(step) = self.past.pop() else {
+            return false;
+        };
+        for splice in step.splices.iter().rev() {
+            self.doc.paras.splice(splice.at..splice.at + splice.after.len(), splice.before.iter().cloned());
+        }
+        if let Some((before, _)) = &step.setup {
+            self.doc.setup = before.clone();
+        }
+        self.go_to(step.from, step.versions.0);
+        self.future.push(step);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(step) = self.future.pop() else {
+            return false;
+        };
+        for splice in &step.splices {
+            self.doc.paras.splice(splice.at..splice.at + splice.before.len(), splice.after.iter().cloned());
+        }
+        if let Some((_, after)) = &step.setup {
+            self.doc.setup = after.clone();
+        }
+        self.go_to(step.to, step.versions.1);
+        self.past.push(step);
+        true
+    }
+
+    fn go_to(&mut self, ends: (Pos, Pos), version: u64) {
+        self.caret = ends.0;
+        self.anchor = ends.1;
+        self.version = version;
+        self.typing = None;
+        self.is_end = false;
+        self.group = Group::None;
+    }
+
+    /// Changes what holds for the whole document.
+    pub fn set_setup(&mut self, setup: Setup) {
+        if setup == *self.doc.setup {
+            return;
+        }
+        self.begin();
+        let new = Rc::new(setup);
+        let old = std::mem::replace(&mut self.doc.setup, new.clone());
+        self.commit_with(Group::None, Some((old, new)));
+    }
+
+    // ---- The caret
+
+    /// Puts the caret somewhere. With `select`, the other end of the selection stays.
+    pub fn place(&mut self, pos: Pos, select: bool) {
+        let para = pos.para.min(self.doc.paras.len() - 1);
+        let text = &self.doc.paras[para].text;
+        let mut at = pos.at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.caret = Pos::new(para, at);
+        if !select {
+            self.anchor = self.caret;
+        }
+        self.is_end = false;
+        self.typing = None;
+        self.group = Group::None;
+    }
+
+    pub fn select(&mut self, from: Pos, to: Pos) {
+        self.place(from, false);
+        self.place(to, true);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.caret != self.anchor
+    }
+
+    /// The two ends of the selection, in order.
+    pub fn range(&self) -> (Pos, Pos) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    pub fn end(&self) -> Pos {
+        let last = self.doc.paras.len() - 1;
+        Pos::new(last, self.doc.paras[last].text.len())
+    }
+
+    pub fn left(&self, from: Pos) -> Pos {
+        match self.para(from.para).text[..from.at].chars().next_back() {
+            Some(c) => Pos::new(from.para, from.at - c.len_utf8()),
+            None if from.para > 0 => Pos::new(from.para - 1, self.para(from.para - 1).text.len()),
+            None => from,
+        }
+    }
+
+    pub fn right(&self, from: Pos) -> Pos {
+        match self.para(from.para).text[from.at..].chars().next() {
+            Some(c) => Pos::new(from.para, from.at + c.len_utf8()),
+            None if from.para + 1 < self.doc.paras.len() => Pos::new(from.para + 1, 0),
+            None => from,
+        }
+    }
+
+    /// The start of this word, or of the one before.
+    pub fn word_left(&self, from: Pos) -> Pos {
+        if from.at == 0 {
+            return self.left(from);
+        }
+        let mut at = from.at;
+        let mut found: Option<u8> = None;
+        for c in self.para(from.para).text[..from.at].chars().rev() {
+            let k = kind(c);
+            if found.map_or(false, |f| f != k) {
+                break;
+            }
+            if k != 0 {
+                found = Some(k);
+            }
+            at -= c.len_utf8();
+        }
+        Pos::new(from.para, at)
+    }
+
+    /// The start of the next word.
+    pub fn word_right(&self, from: Pos) -> Pos {
+        let text = &self.para(from.para).text;
+        if from.at == text.len() {
+            return self.right(from);
+        }
+        let mut at = from.at;
+        let mut before: Option<u8> = None;
+        for c in text[from.at..].chars() {
+            let k = kind(c);
+            if before.map_or(false, |b| k != 0 && k != b) {
+                break;
+            }
+            before = Some(k);
+            at += c.len_utf8();
+        }
+        Pos::new(from.para, at)
+    }
+
+    /// The word around a place, or the spaces or signs that are there.
+    pub fn word_at(&self, pos: Pos) -> (Pos, Pos) {
+        let text = &self.para(pos.para).text;
+        let after = text[pos.at..].chars().next().map(kind);
+        let before = text[..pos.at].chars().next_back().map(kind);
+        let wanted = match (before, after) {
+            (Some(1), a) if a != Some(1) => 1,
+            (_, Some(a)) => a,
+            (Some(b), None) => b,
+            _ => return (pos, pos),
+        };
+        let back: usize = text[..pos.at].chars().rev().take_while(|c| kind(*c) == wanted).map(|c| c.len_utf8()).sum();
+        let ahead: usize = text[pos.at..].chars().take_while(|c| kind(*c) == wanted).map(|c| c.len_utf8()).sum();
+        (Pos::new(pos.para, pos.at - back), Pos::new(pos.para, pos.at + ahead))
+    }
+
+    pub fn paragraph_at(&self, pos: Pos) -> (Pos, Pos) {
+        (Pos::new(pos.para, 0), Pos::new(pos.para, self.para(pos.para).text.len()))
+    }
+
+    pub fn select_all(&mut self) {
+        let end = self.end();
+        self.select(Pos::default(), end);
+    }
+
+    // ---- What is selected
+
+    fn cell(&self, i: usize) -> Option<&Cell> {
+        self.para(i).cell.as_ref()
+    }
+
+    /// The first paragraph of the row that this one is in, and the one after the row's last.
+    fn row_of(&self, i: usize) -> (usize, usize) {
+        let key = |i: usize| self.doc.paras.get(i).and_then(|p| p.cell.as_ref()).map(|c| (c.table.id, c.row));
+        let (mut from, mut to) = (i, i + 1);
+        while from > 0 && key(from - 1) == key(i) {
+            from -= 1;
+        }
+        while key(to) == key(i) && to < self.doc.paras.len() {
+            to += 1;
+        }
+        (from, to)
+    }
+
+    pub fn area(&self) -> Area {
+        let (from, to) = self.range();
+        if from == to {
+            return Area::None;
+        }
+        match (self.cell(from.para), self.cell(to.para)) {
+            (None, None) => Area::Text { from, to },
+            (Some(a), Some(b)) if a.is_same(b) => Area::Text { from, to },
+            (Some(a), Some(b)) if a.table.id == b.table.id => {
+                let (first, end) = self.doc.table_at(from.para).unwrap_or((from.para, to.para + 1));
+                let order = |x: usize, y: usize| (x.min(y), x.max(y));
+                Area::Cells { first, end, rows: order(a.row, b.row), cols: order(a.col, b.col) }
+            }
+            (a, b) => {
+                let from = if a.is_some() { Pos::new(self.row_of(from.para).0, 0) } else { from };
+                let to = if b.is_some() {
+                    let last = self.row_of(to.para).1 - 1;
+                    Pos::new(last, self.para(last).text.len())
+                } else {
+                    to
+                };
+                Area::Rows { from, to }
+            }
+        }
+    }
+
+    /// The selected text of each paragraph. One that the selection only touches at its start is left out.
+    pub fn spans(&self) -> Vec<(usize, usize, usize)> {
+        match self.area() {
+            Area::None => Vec::new(),
+            Area::Text { from, to } | Area::Rows { from, to } => {
+                let last = if to.at == 0 && to.para > from.para && self.cell(to.para).is_none() { to.para - 1 } else { to.para };
+                (from.para..last + 1)
+                    .map(|i| {
+                        let start = if i == from.para { from.at } else { 0 };
+                        (i, start, if i == to.para { to.at } else { self.para(i).text.len() })
+                    })
+                    .collect()
+            }
+            Area::Cells { first, end, rows, cols } => (first..end)
+                .filter(|i| {
+                    self.cell(*i).map_or(false, |c| c.row >= rows.0 && c.row <= rows.1 && c.col >= cols.0 && c.col <= cols.1)
+                })
+                .map(|i| (i, 0, self.para(i).text.len()))
+                .collect(),
+        }
+    }
+
+    /// The paragraphs that a command for whole ones is about.
+    fn chosen(&self) -> Vec<usize> {
+        let spans = self.spans();
+        if spans.is_empty() { vec![self.caret.para] } else { spans.into_iter().map(|s| s.0).collect() }
+    }
+
+    /// Changes some paragraphs, which are in order.
+    fn change_paras<F: FnMut(&mut Para, usize, &Setup)>(&mut self, which: &[usize], mut change: F) {
+        let setup = self.doc.setup.clone();
+        let mut i = 0;
+        while i < which.len() {
+            let mut end = i + 1;
+            while end < which.len() && which[end] == which[end - 1] + 1 {
+                end += 1;
+            }
+            let new = (i..end)
+                .map(|k| {
+                    let mut para = self.para(which[k]).clone();
+                    change(&mut para, k, &setup);
+                    para
+                })
+                .collect();
+            self.splice(which[i], end - i, new);
+            i = end;
+        }
+    }
+
+    // ---- Deleting
+
+    /// Deletes what is selected, as part of a larger change. The caret goes to where it was.
+    fn delete_area(&mut self) {
+        match self.area() {
+            Area::None => return,
+            Area::Text { from, to } => {
+                self.join(from, to);
+                self.caret = from;
+            }
+            Area::Cells { first, end, rows, cols } => {
+                let Some(mut grid) = Grid::read(&self.doc.paras[first..end]) else {
+                    return;
+                };
+                for row in rows.0..rows.1 + 1 {
+                    for col in cols.0..cols.1 + 1 {
+                        let kept = grid.rows[row][col].first().map(|p| p.emptied(p.format_at(0)));
+                        grid.rows[row][col] = kept.into_iter().collect();
+                    }
+                }
+                self.splice(first, end - first, grid.paras());
+                self.caret = self.cell_start(first, rows.0, cols.0);
+            }
+            Area::Rows { from, to } => self.delete_rows_and_text(from, to),
+        }
+        self.anchor = self.caret;
+    }
+
+    /// Takes out the text between two places, which are in one cell or in no table.
+    fn join(&mut self, from: Pos, to: Pos) {
+        let mut head = self.para(from.para).clone();
+        if from.para == to.para {
+            head.remove(from.at, to.at);
+        } else {
+            let tail = self.para(to.para);
+            let rest = tail.slice(to.at, tail.text.len());
+            if from.at == 0 && !rest.text.is_empty() {
+                // Nothing is left of the first, so the paragraph is the second's.
+                let starts_page = head.shape.starts_page;
+                head = rest;
+                head.shape.starts_page = starts_page;
+            } else {
+                head = head.slice(0, from.at);
+                head.append(&rest);
+            }
+        }
+        self.splice(from.para, to.para - from.para + 1, vec![head]);
+    }
+
+    fn delete_rows_and_text(&mut self, from: Pos, to: Pos) {
+        let first = self.doc.table_at(from.para).map_or(from.para, |t| t.0);
+        let end = self.doc.table_at(to.para).map_or(to.para + 1, |t| t.1);
+        let mut new: Vec<Para> = Vec::new();
+        // The rows above what goes.
+        if let Some(cell) = self.cell(from.para).cloned() {
+            if let Some(mut grid) = Grid::read(&self.doc.paras[first..from.para.max(first)]) {
+                grid.rows.truncate(cell.row);
+                new.extend(grid.paras());
+            }
+        } else {
+            new.push(self.para(from.para).slice(0, from.at));
+        }
+        let above = new.len();
+        if self.cell(to.para).is_some() {
+            let after = to.para + 1;
+            if after < end {
+                let rows = self.cell(to.para).map_or(0, |c| c.row) + 1;
+                if let Some(mut grid) = Grid::read(&self.doc.paras[after..end]) {
+                    // The rows that are gone were read as empty ones.
+                    grid.rows.drain(..rows.min(grid.rows.len()));
+                    if new.last().map_or(false, |p| p.cell.is_some()) {
+                        new.push(Para::body(""));
+                    }
+                    new.extend(grid.paras());
+                }
+            }
+        } else {
+            let tail = self.para(to.para);
+            new.push(tail.slice(to.at, tail.text.len()));
+        }
+        // An empty first line is only worth keeping if it keeps two tables apart, or if nothing else is left.
+        let is_apart = first > 0 && self.cell(first - 1).is_some() && new.get(1).map_or(true, |p| p.cell.is_some());
+        if above == 1 && new[0].cell.is_none() && new[0].text.is_empty() && new.len() > 1 && !is_apart {
+            new.remove(0);
+        }
+        let is_last = end == self.doc.paras.len();
+        let ends_in_table = new.last().map_or(true, |p| p.cell.is_some());
+        let table_before = first > 0 && self.cell(first - 1).is_some();
+        let table_after = !is_last && self.cell(end).is_some();
+        if ends_in_table && (is_last || table_after) || (new.is_empty() && table_before && table_after) {
+            new.push(Para::body(""));
+        }
+        let count = new.len();
+        self.splice(first, end - first, new);
+        // The caret stays in the text above, or else goes to the text below, and to a table only if there is no other.
+        if count > 0 && self.cell(first).is_none() && above > 0 {
+            self.caret = Pos::new(first, from.at.min(self.para(first).text.len()));
+        } else {
+            let para = (first..first + count).find(|i| self.cell(*i).is_none()).unwrap_or(first.min(self.doc.paras.len() - 1));
+            self.caret = Pos::new(para, 0);
+        }
+    }
+
+    pub fn delete_selection(&mut self) {
+        self.begin();
+        self.delete_area();
+        self.commit(Group::None);
+    }
+
+    /// Backspace, and with `by_word` the same with Control.
+    pub fn backspace(&mut self, by_word: bool) {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        let here = self.caret;
+        self.begin();
+        if here.at > 0 {
+            let from = if by_word { self.word_left(here) } else { self.left(here) };
+            self.erase(from, here);
+            self.commit(if by_word { Group::None } else { Group::Erasing });
+            return;
+        }
+        // At its start, a paragraph first loses what sets it apart.
+        let para = self.here();
+        let left = self.doc.setup.frame(para).left - self.doc.setup.usual_frame(para).left;
+        let mut new = para.clone();
+        if para.list.is_some() {
+            new.list = None;
+        } else if para.shape.starts_page {
+            new.shape.starts_page = false;
+        } else if para.shape.first.unwrap_or(0.0) != 0.0 {
+            new.shape.first = None;
+        } else if left > 0.5 {
+            new.shape.left = if left > INDENT + 0.5 { Some(self.doc.setup.frame(para).left - INDENT) } else { None };
+        } else if here.para > 0 {
+            self.delete_mark(here.para - 1, false);
+            self.commit(Group::None);
+            return;
+        } else if para.style != StyleId::Body && para.text.is_empty() {
+            new.style = StyleId::Body;
+        }
+        self.put(here.para, new);
+        self.commit(Group::None);
+    }
+
+    pub fn delete(&mut self, by_word: bool) {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        let here = self.caret;
+        self.begin();
+        if here.at < self.here().text.len() {
+            let to = if by_word { self.word_right(here) } else { self.right(here) };
+            self.erase(here, to);
+            self.commit(if by_word { Group::None } else { Group::Erasing });
+        } else if here.para + 1 < self.doc.paras.len() {
+            self.delete_mark(here.para, true);
+            self.commit(Group::None);
+        }
+    }
+
+    fn erase(&mut self, from: Pos, to: Pos) {
+        let mut para = self.para(from.para).clone();
+        para.remove(from.at, to.at);
+        self.put(from.para, para);
+        self.caret = from;
+        self.anchor = from;
+    }
+
+    /// Joins a paragraph with the next one, if both are in the same cell or in no table. Beside a table, the caret
+    /// goes in or out instead, and an empty paragraph there goes away if the tables allow it.
+    fn delete_mark(&mut self, i: usize, is_ahead: bool) {
+        let end = Pos::new(i, self.para(i).text.len());
+        let is_same = match (self.cell(i), self.cell(i + 1)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.is_same(b),
+            _ => false,
+        };
+        if is_same {
+            self.join(end, Pos::new(i + 1, 0));
+            self.caret = end;
+        } else {
+            let own = if is_ahead { i } else { i + 1 };
+            let is_loose = self.cell(own).is_none() && self.para(own).text.is_empty() && own + 1 < self.doc.paras.len();
+            let is_between = own > 0 && self.cell(own - 1).is_some() && self.doc.paras.get(own + 1).map_or(true, |p| p.cell.is_some());
+            if is_loose && !is_between {
+                self.splice(own, 1, Vec::new());
+                self.caret = if is_ahead { Pos::new(i, 0) } else { end };
+            } else if self.cell(own).is_none() {
+                self.caret = if is_ahead { Pos::new(i + 1, 0) } else { end };
+            }
+        }
+        self.anchor = self.caret;
+    }
+
+    // ---- Typing
+
+    /// How the next letter will look.
+    pub fn next_format(&self) -> Format {
+        self.typing.clone().unwrap_or_else(|| {
+            let (from, _) = self.range();
+            let at = if self.has_selection() { self.right(from) } else { from };
+            let para = self.para(from.para);
+            // What replaces a selection looks as its first letter did.
+            para.format_at(if at.para == from.para { at.at } else { from.at })
+        })
+    }
+
+    /// Puts text in place of what is selected. It has no line ends.
+    fn write(&mut self, text: &str) {
+        let format = self.next_format();
+        self.delete_area();
+        let mut para = self.here().clone();
+        para.insert(self.caret.at, text, format);
+        self.put(self.caret.para, para);
+        self.caret.at += text.len();
+        self.anchor = self.caret;
+        self.typing = None;
+    }
+
+    /// Types one character, as a key does.
+    pub fn type_char(&mut self, c: char) {
+        let had_selection = self.has_selection();
+        let before = if had_selection { None } else { self.here().text[..self.caret.at].chars().next_back() };
+        let is_code = self.is_code();
+        let shown = if self.is_smart && !is_code { curl(c, before) } else { c };
+        // Each word can be undone by itself.
+        let starts_word = c != ' ' && before == Some(' ');
+        let group = self.group;
+        self.begin();
+        self.write(&shown.to_string());
+        if had_selection || starts_word {
+            self.group = Group::None;
+        } else {
+            self.group = group;
+        }
+        self.commit(Group::Typing);
+        if self.is_smart && !is_code {
+            self.correct(c);
+        }
+    }
+
+    fn is_code(&self) -> bool {
+        let para = self.here();
+        let font = self.next_format().font.unwrap_or_else(|| self.doc.setup.style(para.style).font.clone());
+        family(&font) == Family::Mono
+    }
+
+    /// Replaces what was just typed by what was meant, as a change of its own, so that undo gives back what was typed.
+    fn correct(&mut self, typed: char) {
+        let text = self.here().text[..self.caret.at].to_string();
+        let turn = |from: &str, to: &'static str| if text.ends_with(from) { Some((from.len(), to)) } else { None };
+        let found = match typed {
+            '-' if text.trim_matches('-').is_empty() => None,
+            '-' => turn("–-", "—").or(turn("--", "–")),
+            '>' => turn("->", "→").or(turn("–>", "→")),
+            '.' if !text.ends_with("....") => turn("...", "…"),
+            ')' => turn("(c)", "©").or(turn("(r)", "®")).or(turn("(tm)", "™")),
+            ' ' => {
+                self.link_last_word(1);
+                return self.start_block(&text);
+            }
+            _ => None,
+        };
+        if let Some((length, to)) = found {
+            let at = self.caret.at - length;
+            let mut para = self.here().clone();
+            let format = para.format_at(self.caret.at);
+            para.remove(at, self.caret.at);
+            para.insert(at, to, format);
+            self.begin();
+            self.put(self.caret.para, para);
+            self.caret.at = at + to.len();
+            self.anchor = self.caret;
+            self.commit(Group::None);
+        }
+    }
+
+    /// Makes a list, a heading or a quote from what starts a paragraph, as in `- `, `1. `, `# ` and `> `.
+    fn start_block(&mut self, text: &str) {
+        let para = self.here();
+        if para.style != StyleId::Body || para.list.is_some() {
+            return;
+        }
+        let sign = &text[..text.len() - 1];
+        let mut new = para.slice(text.len(), para.text.len());
+        let is_number = |s: &str| s.len() < 4 && !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        match sign {
+            "-" | "*" | "•" => new.list = Some(self.list_for(self.caret.para, Marker::Bullet)),
+            _ if (sign.ends_with('.') || sign.ends_with(')')) && is_number(&sign[..sign.len() - 1]) => {
+                new.list = Some(self.list_for(self.caret.para, Marker::Number));
+            }
+            "#" | "##" | "###" => new.style = StyleId::of_heading(sign.len()),
+            ">" => new.style = StyleId::Quote,
+            "```" => new.style = StyleId::Code,
+            _ => return,
+        }
+        self.begin();
+        self.put(self.caret.para, new);
+        self.caret.at = 0;
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// Makes a link of an address that ends `back` bytes before the caret.
+    fn link_last_word(&mut self, back: usize) {
+        let end = self.caret.at.saturating_sub(back);
+        let para = self.here();
+        let start = para.text[..end].rfind(|c: char| c.is_whitespace() || c == '(' || c == OBJECT).map_or(0, |at| {
+            at + para.text[at..].chars().next().map_or(1, |c| c.len_utf8())
+        });
+        let word = para.text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+        let is_address = ["https://", "http://", "www.", "mailto:"].iter().any(|s| word.starts_with(s) && word.len() > s.len() + 2);
+        if !is_address || para.runs[para.run_at(start)].format.link.is_some() {
+            return;
+        }
+        let address = name(&if word.starts_with("www.") { format!("https://{word}") } else { word.to_string() });
+        let mut new = para.clone();
+        new.format(start, start + word.len(), |f| f.link = Some(address.clone()));
+        self.begin();
+        self.put(self.caret.para, new);
+        self.commit(Group::None);
+    }
+
+    /// Enter.
+    pub fn new_line(&mut self) {
+        if self.is_smart && !self.has_selection() && !self.is_code() {
+            let text = self.here().text.clone();
+            if self.caret.at == text.len() && self.cell(self.caret.para).is_none() && ["---", "***", "___"].contains(&text.as_str()) {
+                return self.insert_rule();
+            }
+            self.link_last_word(0);
+        }
+        self.begin();
+        let format = self.next_format();
+        self.delete_area();
+        let (here, para) = (self.caret, self.here().clone());
+        if para.text.is_empty() && para.list.is_some() {
+            // Enter on an empty item ends the list, level by level.
+            let mut new = para;
+            new.list = new.list.filter(|l| l.depth > 0).map(|l| List { depth: l.depth - 1, ..l });
+            self.put(here.para, new);
+            return self.commit(Group::None);
+        }
+        let mut head = para.slice(0, here.at);
+        let mut tail = para.slice(here.at, para.text.len());
+        tail.shape.starts_page = false;
+        if tail.text.is_empty() {
+            let next = para.style.next();
+            // A heading's own look doesn't go on in the text below it.
+            let kept = if next == para.style { Format { link: None, ..format } } else { Format::default() };
+            tail = Para { style: next, ..tail.emptied(kept) };
+            if next != para.style {
+                tail.shape = Shape::default();
+            }
+        } else if head.text.is_empty() {
+            head = para.emptied(para.format_at(0));
+        }
+        self.splice(here.para, 1, vec![head, tail]);
+        self.caret = Pos::new(here.para + 1, 0);
+        self.anchor = self.caret;
+        self.typing = None;
+        self.commit(Group::None);
+    }
+
+    /// Shift+Enter: a new line in the same paragraph.
+    pub fn break_line(&mut self) {
+        self.begin();
+        self.write(&LINE_BREAK.to_string());
+        self.commit(Group::None);
+    }
+
+    pub fn can_break_page(&self) -> bool {
+        self.cell(self.caret.para).is_none()
+    }
+
+    /// Some things can't go where rows of a table are selected. They go to the caret, and delete nothing.
+    fn spare_rows(&mut self) {
+        if matches!(self.area(), Area::Rows { .. } | Area::Cells { .. }) {
+            let caret = self.caret;
+            self.place(caret, false);
+        }
+    }
+
+    pub fn break_page(&mut self) {
+        self.spare_rows();
+        if !self.can_break_page() {
+            return;
+        }
+        self.begin();
+        self.delete_area();
+        let (here, para) = (self.caret, self.here().clone());
+        let mut tail = para.slice(here.at, para.text.len());
+        tail.shape.starts_page = true;
+        self.splice(here.para, 1, vec![para.slice(0, here.at), tail]);
+        self.caret = Pos::new(here.para + 1, 0);
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// Puts a paragraph by itself where the caret is, and the caret after it.
+    fn insert_between(&mut self, new: Vec<Para>) {
+        self.delete_area();
+        let (here, para) = (self.caret, self.here().clone());
+        let count = new.len();
+        let mut all = Vec::new();
+        let is_apart = here.para > 0 && self.cell(here.para - 1).is_some() && new.first().map_or(false, |p| p.cell.is_some());
+        if here.at > 0 || is_apart {
+            all.push(para.slice(0, here.at));
+        }
+        let first = here.para + all.len();
+        all.extend(new);
+        let mut tail = para.slice(here.at, para.text.len());
+        if here.at > 0 {
+            tail.shape.starts_page = false;
+        }
+        all.push(tail);
+        self.splice(here.para, 1, all);
+        self.caret = Pos::new(first + count, 0);
+        self.anchor = self.caret;
+    }
+
+    pub fn insert_rule(&mut self) {
+        self.spare_rows();
+        self.begin();
+        let para = self.here();
+        let cell = para.cell.clone();
+        // The signs that asked for it go.
+        if ["---", "***", "___"].contains(&para.text.as_str()) {
+            let empty = para.emptied(Format::default());
+            self.put(self.caret.para, empty);
+            self.caret.at = 0;
+            self.anchor = self.caret;
+        }
+        let mut rule = Para { cell, ..Para::body("") };
+        rule.push(&OBJECT.to_string(), Format { object: Some(Object::Rule), ..Format::default() });
+        self.insert_between(vec![rule]);
+        self.commit(Group::None);
+    }
+
+    pub fn insert_object(&mut self, object: Object) {
+        self.begin();
+        self.delete_area();
+        let mut para = self.here().clone();
+        let format = Format { object: Some(object), ..self.next_format() };
+        para.insert(self.caret.at, &OBJECT.to_string(), format);
+        self.put(self.caret.para, para);
+        self.caret.at += OBJECT.len_utf8();
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// The object that is selected by itself.
+    pub fn object(&self) -> Option<(Pos, Object)> {
+        let (from, to) = self.range();
+        if from.para != to.para || to.at != from.at + OBJECT.len_utf8() {
+            return None;
+        }
+        let para = self.para(from.para);
+        let object = para.runs[para.run_at(from.at)].format.object.clone()?;
+        Some((from, object))
+    }
+
+    /// Gives the object at a place another size.
+    pub fn resize_object(&mut self, pos: Pos, to: (f32, f32)) {
+        let mut para = self.para(pos.para).clone();
+        para.format(pos.at, pos.at + OBJECT.len_utf8(), |f| {
+            if let Some(Object::Picture { width, height, .. }) = &mut f.object {
+                *width = to.0;
+                *height = to.1;
+            }
+        });
+        self.begin();
+        self.put(pos.para, para);
+        self.commit(Group::None);
+    }
+
+    // ---- How text looks
+
+    /// Changes the selected text. With none selected it changes the word that the caret is in, or else what is typed
+    /// next.
+    pub fn format<F: Fn(&mut Format, &Para, &Setup)>(&mut self, change: F) {
+        let mut spans = self.spans();
+        if spans.is_empty() {
+            let text = &self.here().text;
+            let is_letter = |c: Option<char>| c.map_or(false, |c| kind(c) == 1);
+            let is_inside = is_letter(text[..self.caret.at].chars().next_back()) && is_letter(text[self.caret.at..].chars().next());
+            if !is_inside {
+                let mut format = self.next_format();
+                change(&mut format, self.here(), &self.doc.setup);
+                if self.here().text.is_empty() {
+                    // An empty paragraph keeps it, even if the caret goes away and comes back.
+                    let empty = self.here().emptied(format);
+                    self.begin();
+                    self.put(self.caret.para, empty);
+                    self.commit(Group::None);
+                } else {
+                    self.typing = Some(format);
+                }
+                return;
+            }
+            let (from, to) = self.word_at(self.caret);
+            spans = vec![(from.para, from.at, to.at)];
+        }
+        self.begin();
+        let which: Vec<usize> = spans.iter().map(|s| s.0).collect();
+        self.change_paras(&which, |para, k, setup| {
+            let context = para.clone();
+            para.format(spans[k].1, spans[k].2, |f| change(f, &context, setup));
+        });
+        self.commit(Group::None);
+    }
+
+    pub fn set_bold(&mut self, is_bold: bool) {
+        self.format(|f, para, setup| f.bold = if usual_bold(para, setup) == is_bold { None } else { Some(is_bold) });
+    }
+
+    pub fn set_italic(&mut self, is_italic: bool) {
+        self.format(|f, para, setup| f.italic = if setup.style(para.style).italic == is_italic { None } else { Some(is_italic) });
+    }
+
+    pub fn set_font(&mut self, font: &str) {
+        let font = name(font);
+        self.format(|f, para, setup| f.font = if setup.style(para.style).font == font { None } else { Some(font.clone()) });
+    }
+
+    pub fn set_size(&mut self, size: u16) {
+        self.format(|f, para, setup| f.size = if setup.style(para.style).size == size { None } else { Some(size) });
+    }
+
+    /// Makes each run one size larger or smaller.
+    pub fn step_size(&mut self, is_up: bool) {
+        self.format(|f, para, setup| {
+            let usual = setup.style(para.style).size;
+            let now = f.size.unwrap_or(usual);
+            let next = if is_up { SIZES.iter().find(|s| **s > now) } else { SIZES.iter().rev().find(|s| **s < now) };
+            let size = next.copied().unwrap_or(now);
+            f.size = if size == usual { None } else { Some(size) };
+        });
+    }
+
+    /// Text goes back to what its style says. Links stay.
+    pub fn clear_format(&mut self) {
+        self.format(|f, _, _| *f = Format { link: f.link.clone(), object: f.object.clone(), ..Format::default() });
+    }
+
+    /// The link that the caret is in, from its first letter to its last.
+    pub fn link_at(&self, pos: Pos) -> Option<(Pos, Pos, Name)> {
+        let para = self.para(pos.para);
+        let has = |run: usize| para.runs[run].format.link.clone();
+        let mut run = para.run_at(pos.at);
+        if has(run).is_none() && pos.at > 0 {
+            run = para.run_at(pos.at - 1);
+        }
+        let link = has(run)?;
+        let (mut first, mut last) = (run, run);
+        while first > 0 && has(first - 1).as_ref() == Some(&link) {
+            first -= 1;
+        }
+        while last + 1 < para.runs.len() && has(last + 1).as_ref() == Some(&link) {
+            last += 1;
+        }
+        Some((Pos::new(pos.para, para.start_of(first)), Pos::new(pos.para, para.runs[last].end), link))
+    }
+
+    /// Links the selected text, or the link that the caret is in, or else new text. An empty address takes the link away.
+    pub fn set_link(&mut self, address: &str, text: &str) {
+        let link = if address.is_empty() { None } else { Some(name(address)) };
+        if !self.has_selection() {
+            if let Some((from, to, _)) = self.link_at(self.caret) {
+                self.select(from, to);
+            }
+        }
+        let (from, to) = self.range();
+        let is_kept = self.has_selection() && (text.is_empty() || (from.para == to.para && self.para(from.para).text[from.at..to.at] == *text));
+        if is_kept {
+            self.format(|f, _, _| f.link = link.clone());
+            return;
+        }
+        let shown = if text.is_empty() { address } else { text };
+        if shown.is_empty() {
+            return;
+        }
+        self.begin();
+        let format = Format { link, ..self.next_format() };
+        self.delete_area();
+        let mut para = self.here().clone();
+        para.insert(self.caret.at, shown, format);
+        self.put(self.caret.para, para);
+        self.caret.at += shown.len();
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// Changes letters to capitals, to small ones, or to a capital for each word.
+    pub fn change_case(&mut self) {
+        let spans = self.spans();
+        let spans = if spans.is_empty() {
+            let (from, to) = self.word_at(self.caret);
+            vec![(from.para, from.at, to.at)]
+        } else {
+            spans
+        };
+        let all: String = spans.iter().map(|(i, from, to)| self.para(*i).text[*from..*to].to_string()).collect();
+        let (has_small, has_large) = (all.chars().any(|c| c.is_lowercase()), all.chars().any(|c| c.is_uppercase()));
+        // From small letters to a capital for each word, to all capitals, and back.
+        let to_words = has_small && !has_large;
+        let to_small = !has_small;
+        let (caret, anchor) = (self.caret, self.anchor);
+        self.begin();
+        let which: Vec<usize> = spans.iter().map(|s| s.0).collect();
+        self.change_paras(&which, |para, k, _| {
+            let (from, to) = (spans[k].1, spans[k].2);
+            let mut before = para.text[..from].chars().next_back().unwrap_or(' ');
+            let mut new = String::new();
+            for c in para.text[from..to].chars() {
+                let changed: String = if to_small || (to_words && is_word(before)) {
+                    c.to_lowercase().collect()
+                } else {
+                    c.to_uppercase().collect()
+                };
+                // A letter that would take more room keeps its form, so that the runs still fit.
+                if changed.len() == c.len_utf8() { new.push_str(&changed) } else { new.push(c) }
+                before = c;
+            }
+            para.text.replace_range(from..to, &new);
+        });
+        self.commit(Group::None);
+        self.caret = caret;
+        self.anchor = anchor;
+    }
+
+    // ---- How paragraphs look
+
+    pub fn set_style(&mut self, style: StyleId) {
+        let which = self.chosen();
+        self.begin();
+        self.change_paras(&which, |para, _, _| {
+            para.style = style;
+            para.shape = Shape { starts_page: para.shape.starts_page, ..Shape::default() };
+            if style != StyleId::Body {
+                para.list = None;
+            }
+            // A size or a weight that was given to the letters would hide the style.
+            let end = para.text.len();
+            para.format(0, end, |f| {
+                f.size = None;
+                f.font = None;
+                f.color = None;
+                if style.heading() > 0 || style == StyleId::Title || style == StyleId::Code {
+                    f.bold = None;
+                }
+            });
+        });
+        self.commit(Group::None);
+    }
+
+    pub fn shape<F: Fn(&mut Shape)>(&mut self, change: F) {
+        let which = self.chosen();
+        self.begin();
+        self.change_paras(&which, |para, _, _| change(&mut para.shape));
+        self.commit(Group::None);
+    }
+
+    pub fn set_align(&mut self, align: Align) {
+        let which = self.chosen();
+        self.begin();
+        self.change_paras(&which, |para, _, setup| {
+            para.shape.align = if setup.usual_frame(para).align == align { None } else { Some(align) };
+        });
+        self.commit(Group::None);
+    }
+
+    /// The list that a new item here is part of: the one just above, or a new one.
+    fn list_for(&self, i: usize, marker: Marker) -> List {
+        let above = if i > 0 { self.para(i - 1).list.filter(|l| l.marker == marker || l.depth > 0) } else { None };
+        List { id: above.map_or_else(|| self.doc.new_list_id(), |l| l.id), marker, depth: 0 }
+    }
+
+    /// Makes items of the chosen paragraphs, or if they all are, makes them plain again.
+    pub fn toggle_list(&mut self, marker: Marker) {
+        let which = self.chosen();
+        let is_on = which.iter().all(|i| self.para(*i).list.map_or(false, |l| l.marker == marker));
+        let list = self.list_for(which[0], marker);
+        self.begin();
+        self.change_paras(&which, |para, _, _| {
+            para.list = if is_on { None } else { Some(List { depth: para.list.map_or(0, |l| l.depth), ..list }) };
+            if !is_on && para.style != StyleId::Body {
+                para.style = StyleId::Body;
+            }
+            para.shape.left = None;
+            para.shape.first = None;
+        });
+        self.commit(Group::None);
+    }
+
+    /// Moves paragraphs in or out: items of a list by a level, and others by some points.
+    pub fn indent(&mut self, is_in: bool) {
+        let which = self.chosen();
+        self.begin();
+        self.change_paras(&which, |para, _, setup| {
+            if let Some(list) = &mut para.list {
+                list.depth = if is_in { (list.depth + 1).min(DEEPEST_LIST) } else { list.depth.saturating_sub(1) };
+                return;
+            }
+            let usual = setup.usual_frame(para).left;
+            let now = setup.frame(para).left;
+            let left = if is_in { now + INDENT } else { (now - INDENT).max(0.0) };
+            para.shape.left = if (left - usual).abs() < 0.5 { None } else { Some(left.min(setup.page.inner_width() - 72.0)) };
+        });
+        self.commit(Group::None);
+    }
+
+    /// Gives each chosen paragraph the look that its style has.
+    pub fn clear_shape(&mut self) {
+        self.shape(|s| *s = Shape::default());
+    }
+
+    pub fn shown(&self) -> Shown {
+        let setup = &self.doc.setup;
+        let para = self.here();
+        let frame = setup.frame(para);
+        let usual = |format: &Format, para: &Para| {
+            let style = setup.style(para.style);
+            Shown {
+                bold: format.bold.unwrap_or(usual_bold(para, setup)),
+                italic: format.italic.unwrap_or(style.italic),
+                underline: format.underline,
+                strike: format.strike,
+                level: format.level,
+                font: Some(format.font.clone().unwrap_or_else(|| style.font.clone())),
+                size: Some(format.size.unwrap_or(style.size)),
+                color: format.color,
+                highlight: format.highlight,
+                link: format.link.clone(),
+                style: Some(para.style),
+                align: Some(frame.align),
+                line: Some(frame.line),
+                list: para.list.map(|l| l.marker),
+                in_table: para.cell.is_some(),
+            }
+        };
+        let spans = self.spans();
+        if spans.is_empty() {
+            let mut shown = usual(&self.next_format(), para);
+            shown.link = self.link_at(self.caret).map(|l| l.2);
+            return shown;
+        }
+        let mut all: Option<Shown> = None;
+        for (i, from, to) in &spans {
+            let para = self.para(*i);
+            let frame = setup.frame(para);
+            for run in para.run_at(*from)..para.runs.len() {
+                if para.start_of(run) >= *to && !(from == to) {
+                    break;
+                }
+                let one = usual(&para.runs[run].format, para);
+                all = Some(match all {
+                    None => Shown { align: Some(frame.align), line: Some(frame.line), ..one },
+                    Some(a) => Shown {
+                        bold: a.bold && one.bold,
+                        italic: a.italic && one.italic,
+                        underline: a.underline && one.underline,
+                        strike: a.strike && one.strike,
+                        level: if a.level == one.level { a.level } else { Level::Base },
+                        font: a.font.filter(|f| Some(f) == one.font.as_ref()),
+                        size: a.size.filter(|s| Some(*s) == one.size),
+                        color: a.color.filter(|c| Some(*c) == one.color),
+                        highlight: a.highlight.filter(|c| Some(*c) == one.highlight),
+                        link: a.link.filter(|l| Some(l) == one.link.as_ref()),
+                        style: a.style.filter(|s| Some(*s) == one.style),
+                        align: a.align.filter(|x| *x == frame.align),
+                        line: a.line.filter(|x| *x == frame.line),
+                        list: a.list.filter(|l| Some(*l) == one.list),
+                        in_table: a.in_table && one.in_table,
+                    },
+                });
+                if from == to {
+                    break;
+                }
+            }
+        }
+        all.unwrap_or_else(|| usual(&self.next_format(), para))
+    }
+
+    // ---- Tables
+
+    pub fn in_table(&self) -> bool {
+        self.cell(self.caret.para).is_some()
+    }
+
+    /// The start of a cell of the table whose first paragraph this is.
+    pub fn cell_start(&self, first: usize, row: usize, col: usize) -> Pos {
+        let found = (first..self.doc.paras.len())
+            .take_while(|i| self.cell(*i).is_some())
+            .find(|i| self.cell(*i).map_or(false, |c| c.row == row && c.col == col));
+        Pos::new(found.unwrap_or(first), 0)
+    }
+
+    pub fn insert_table(&mut self, rows: usize, cols: usize) {
+        self.spare_rows();
+        if self.in_table() || rows == 0 || cols == 0 {
+            return;
+        }
+        let width = self.doc.setup.page.inner_width();
+        let table = Table {
+            id: self.doc.new_table_id(),
+            widths: vec![width / cols as f32; cols],
+            has_head: rows > 1,
+            lines: Lines::Rows,
+        };
+        self.begin();
+        self.insert_between(Grid::new(table, rows).paras());
+        let first = self.doc.table_at(self.caret.para - 1).map_or(0, |t| t.0);
+        self.caret = Pos::new(first, 0);
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// Changes the table that the caret is in. `change` gets its cells, and the row and the column of the caret, and
+    /// gives those where the caret goes. A table that it leaves with no cells goes.
+    pub fn change_table<F: FnOnce(&mut Grid, usize, usize) -> (usize, usize)>(&mut self, change: F) {
+        let (Some((first, end)), Some(cell)) = (self.doc.table_at(self.caret.para), self.cell(self.caret.para).cloned()) else {
+            return;
+        };
+        let Some(mut grid) = Grid::read(&self.doc.paras[first..end]) else {
+            return;
+        };
+        self.begin();
+        let (row, col) = change(&mut grid, cell.row, cell.col);
+        if grid.rows.is_empty() || grid.table.widths.is_empty() {
+            let is_needed = first > 0 && self.cell(first - 1).is_some() && self.doc.paras.get(end).map_or(true, |p| p.cell.is_some());
+            self.splice(first, end - first, if is_needed { vec![Para::body("")] } else { Vec::new() });
+            self.caret = Pos::new(first.min(self.doc.paras.len() - 1), 0);
+        } else {
+            let (row, col) = (row.min(grid.rows.len() - 1), col.min(grid.table.widths.len() - 1));
+            let at = self.caret.at;
+            let index = self.caret.para;
+            let is_kept = (row, col) == (cell.row, cell.col) && grid.rows.get(row).map_or(false, |r| r.len() == grid.table.widths.len());
+            self.splice(first, end - first, grid.paras());
+            self.caret = self.cell_start(first, row, col);
+            // A change elsewhere leaves the caret in its text.
+            let stays = self.doc.paras.get(index).and_then(|p| p.cell.as_ref()).map_or(false, |c| (c.row, c.col) == (row, col));
+            if is_kept && stays && at <= self.para(index).text.len() && self.para(index).text.is_char_boundary(at) {
+                self.caret = Pos::new(index, at);
+            }
+        }
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    pub fn add_row(&mut self, is_below: bool) {
+        self.change_table(|grid, row, col| {
+            let at = if is_below { row + 1 } else { row };
+            let new = grid.rows[row].iter().map(|cell| cell.first().map(|p| p.emptied(Format::default())).into_iter().collect()).collect();
+            grid.rows.insert(at, new);
+            (at, col)
+        });
+    }
+
+    /// A new column takes its width from the others, so that the table stays as wide.
+    pub fn add_column(&mut self, is_after: bool) {
+        self.change_table(|grid, row, col| {
+            let at = if is_after { col + 1 } else { col };
+            let all: f32 = grid.table.widths.iter().sum();
+            let count = grid.table.widths.len() as f32;
+            for width in &mut grid.table.widths {
+                *width *= count / (count + 1.0);
+            }
+            grid.table.widths.insert(at, all / (count + 1.0));
+            for cells in &mut grid.rows {
+                cells.insert(at, Vec::new());
+            }
+            (row, at)
+        });
+    }
+
+    /// The rows and the columns that are selected, or the ones of the caret.
+    fn chosen_cells(&self) -> ((usize, usize), (usize, usize)) {
+        let own = self.cell(self.caret.para).map_or((0, 0), |c| (c.row, c.col));
+        match self.area() {
+            Area::Cells { rows, cols, .. } => (rows, cols),
+            _ => ((own.0, own.0), (own.1, own.1)),
+        }
+    }
+
+    pub fn delete_rows(&mut self) {
+        let (rows, _) = self.chosen_cells();
+        self.change_table(|grid, _, col| {
+            grid.rows.drain(rows.0..rows.1 + 1);
+            (rows.0, col)
+        });
+    }
+
+    pub fn delete_columns(&mut self) {
+        let (_, cols) = self.chosen_cells();
+        self.change_table(|grid, row, _| {
+            let all: f32 = grid.table.widths.iter().sum();
+            grid.table.widths.drain(cols.0..cols.1 + 1);
+            let left: f32 = grid.table.widths.iter().sum();
+            for width in &mut grid.table.widths {
+                *width *= all / left.max(1.0);
+            }
+            for cells in &mut grid.rows {
+                cells.drain(cols.0..cols.1 + 1);
+            }
+            (row, cols.0)
+        });
+    }
+
+    pub fn delete_table(&mut self) {
+        self.change_table(|grid, _, _| {
+            grid.rows.clear();
+            (0, 0)
+        });
+    }
+
+    /// Moves the edge between two columns. The last one moves the table's own edge.
+    pub fn resize_columns(&mut self, table: usize, widths: Vec<f32>) {
+        let Some((first, end)) = self.doc.table_at(table) else {
+            return;
+        };
+        let Some(mut grid) = Grid::read(&self.doc.paras[first..end]) else {
+            return;
+        };
+        if widths.len() != grid.table.widths.len() {
+            return;
+        }
+        grid.table.widths = widths;
+        self.begin();
+        self.splice(first, end - first, grid.paras());
+        self.commit(Group::None);
+    }
+
+    /// Tab in a table: the next cell, or a new row after the last. It gives whether the caret is in a table.
+    pub fn next_cell(&mut self, is_back: bool) -> bool {
+        let (Some((first, end)), Some(cell)) = (self.doc.table_at(self.caret.para), self.cell(self.caret.para).cloned()) else {
+            return false;
+        };
+        let across = cell.table.widths.len();
+        let rows = self.cell(end - 1).map_or(1, |c| c.row + 1);
+        let at = cell.row * across + cell.col;
+        if is_back && at == 0 {
+            return true;
+        }
+        let to = if is_back { at - 1 } else { at + 1 };
+        if to == rows * across {
+            self.add_row(true);
+            let start = self.cell_start(first, rows, 0);
+            self.place(start, false);
+            return true;
+        }
+        let start = self.cell_start(first, to / across, to % across);
+        // The whole cell is selected, so that typing replaces it.
+        let mut last = start.para;
+        while last + 1 < end && self.cell(last + 1).map_or(false, |c| (c.row, c.col) == (to / across, to % across)) {
+            last += 1;
+        }
+        self.select(start, Pos::new(last, self.para(last).text.len()));
+        true
+    }
+
+    // ---- Copying
+
+    pub fn copy(&self) -> Fragment {
+        let paras = match self.area() {
+            Area::None => Vec::new(),
+            Area::Text { from, to } | Area::Rows { from, to } => {
+                let mut all = Vec::new();
+                for i in from.para..to.para + 1 {
+                    let para = self.para(i);
+                    let start = if i == from.para { from.at } else { 0 };
+                    let end = if i == to.para { to.at } else { para.text.len() };
+                    let mut part = para.slice(start, end);
+                    if matches!(self.area(), Area::Text { .. }) && self.cell(from.para).is_some() {
+                        part.cell = None;
+                    }
+                    all.push(part);
+                }
+                with_whole_tables(all)
+            }
+            Area::Cells { first, end, rows, cols } => match Grid::read(&self.doc.paras[first..end]) {
+                Some(mut grid) => {
+                    grid.rows = grid.rows[rows.0..rows.1 + 1].iter().map(|row| row[cols.0..cols.1 + 1].to_vec()).collect();
+                    grid.table.widths = grid.table.widths[cols.0..cols.1 + 1].to_vec();
+                    grid.table.has_head &= rows.0 == 0;
+                    grid.paras()
+                }
+                None => Vec::new(),
+            },
+        };
+        Fragment { paras }
+    }
+
+    pub fn paste(&mut self, fragment: &Fragment) {
+        if fragment.paras.is_empty() {
+            return;
+        }
+        self.begin();
+        self.delete_area();
+        let (here, para) = (self.caret, self.here().clone());
+        let mut new = fragment.paras.clone();
+        if let Some(cell) = &para.cell {
+            // A table in a cell becomes the text of its cells.
+            for one in &mut new {
+                one.cell = Some(cell.clone());
+                one.shape.starts_page = false;
+            }
+        } else {
+            self.renumber_tables(&mut new);
+        }
+        let is_table = |p: Option<&Para>| p.map_or(false, |p| p.cell.is_some() && para.cell.is_none());
+        let (starts_with_table, ends_with_table) = (is_table(new.first()), is_table(new.last()));
+        let head = para.slice(0, here.at);
+        let tail = para.slice(here.at, para.text.len());
+        let mut all: Vec<Para> = Vec::new();
+        if starts_with_table {
+            let is_apart = here.para > 0 && self.cell(here.para - 1).is_some();
+            if !head.text.is_empty() || is_apart {
+                all.push(head);
+            }
+        } else {
+            let first = new.remove(0);
+            // An empty paragraph takes on what comes, and any other stays what it is.
+            let takes = head.text.is_empty() && (!new.is_empty() || tail.text.is_empty());
+            let mut merged = if takes { Para { shape: Shape { starts_page: para.shape.starts_page, ..first.shape }, ..first.clone() } } else { head };
+            if !takes {
+                merged.append(&first);
+            }
+            all.push(merged);
+        }
+        all.extend(new);
+        if ends_with_table {
+            all.push(tail.clone());
+        } else if let Some(last) = all.last_mut() {
+            last.append(&tail);
+        }
+        let last = all.len() - 1;
+        let at = all[last].text.len() - tail.text.len();
+        self.splice(here.para, 1, all);
+        self.caret = Pos::new(here.para + last, at);
+        self.anchor = self.caret;
+        self.typing = None;
+        self.commit(Group::None);
+    }
+
+    /// Tables that are pasted are new ones.
+    fn renumber_tables(&self, paras: &mut Vec<Para>) {
+        let mut id = self.doc.new_table_id();
+        let mut now: Option<(u32, Rc<Table>)> = None;
+        for para in paras {
+            let Some(cell) = &mut para.cell else {
+                now = None;
+                continue;
+            };
+            let table = match &now {
+                Some((old, new)) if *old == cell.table.id => new.clone(),
+                _ => {
+                    let new = Rc::new(Table { id, ..(*cell.table).clone() });
+                    id += 1;
+                    now = Some((cell.table.id, new.clone()));
+                    new
+                }
+            };
+            cell.table = table;
+        }
+    }
+
+    /// Pastes plain text: each line is a paragraph like the one that the caret is in.
+    pub fn paste_text(&mut self, text: &str) {
+        let format = self.next_format();
+        let here = self.para(self.range().0.para);
+        let mut paras = Vec::new();
+        for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            let clean: String = line.chars().filter(|c| *c == '\t' || (!c.is_control() && *c != OBJECT)).collect();
+            let mut para = Para { cell: None, ..here.emptied(format.clone()) };
+            para.shape.starts_page = false;
+            para.push(&clean, format.clone());
+            paras.push(para);
+        }
+        self.paste(&Fragment { paras });
+    }
+
+    // ---- Searching
+
+    pub fn replace(&mut self, from: Pos, to: Pos, text: &str) {
+        self.begin();
+        self.replace_in(from.para, &[(from.at, to.at)], text);
+        self.caret = Pos::new(from.para, from.at + text.len());
+        self.anchor = self.caret;
+        self.commit(Group::None);
+    }
+
+    /// Replaces many places at once, which are in order and don't overlap. Undo takes them all back together.
+    pub fn replace_all(&mut self, found: &[(usize, usize, usize)], text: &str) {
+        self.begin();
+        let mut i = 0;
+        while i < found.len() {
+            let para = found[i].0;
+            let mut places = Vec::new();
+            while i < found.len() && found[i].0 == para {
+                places.push((found[i].1, found[i].2));
+                i += 1;
+            }
+            self.replace_in(para, &places, text);
+        }
+        let caret = self.caret;
+        self.place(caret, false);
+        self.commit(Group::None);
+    }
+
+    fn replace_in(&mut self, i: usize, places: &[(usize, usize)], text: &str) {
+        let mut para = self.para(i).clone();
+        for (from, to) in places.iter().rev() {
+            let format = para.runs[para.run_at(*from)].format.without_object();
+            para.insert(*to, text, format);
+            para.remove(*from, *to);
+        }
+        self.put(i, para);
+    }
+}
+
+/// Whether text is bold if nothing else is said.
+pub fn usual_bold(para: &Para, setup: &Setup) -> bool {
+    setup.style(para.style).bold || para.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head)
+}
+
+/// The curly form of a quote that comes after a character.
+fn curl(c: char, before: Option<char>) -> char {
+    let opens = before.map_or(true, |b| b.is_whitespace() || ['(', '[', '{', '—', '–', '“', '‘', '/'].contains(&b));
+    match c {
+        '"' => if opens { '“' } else { '”' },
+        '\'' => if opens { '‘' } else { '’' },
+        _ => c,
+    }
+}
+
+/// Tables of which some rows were taken count from their first row again.
+fn with_whole_tables(paras: Vec<Para>) -> Vec<Para> {
+    let mut all: Vec<Para> = Vec::new();
+    let mut first: Option<(u32, usize)> = None;
+    for mut para in paras {
+        if let Some(cell) = &mut para.cell {
+            let start = match first {
+                Some((id, start)) if id == cell.table.id => start,
+                _ => cell.row,
+            };
+            first = Some((cell.table.id, start));
+            if start > 0 {
+                cell.row -= start;
+                if cell.table.has_head {
+                    cell.table = Rc::new(Table { has_head: false, ..(*cell.table).clone() });
+                }
+            }
+        }
+        all.push(para);
+    }
+    all
+}
+
+impl Fragment {
+    /// As text for other apps, with a tab between two cells.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (i, para) in self.paras.iter().enumerate() {
+            if i > 0 {
+                let above = self.paras[i - 1].cell.as_ref();
+                let is_beside = matches!((above, &para.cell), (Some(a), Some(b)) if a.table.id == b.table.id && a.row == b.row && a.col != b.col);
+                out.push(if is_beside { '\t' } else { '\n' });
+            }
+            out.extend(para.text.chars().filter(|c| *c != OBJECT));
+        }
+        out
+    }
+}
+
+/// What to look for.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Query {
+    pub text: String,
+    pub by_case: bool,
+    pub whole_words: bool,
+}
+
+impl Query {
+    /// Every place in a text that fits, from its first byte to the one after its last.
+    pub fn find(&self, text: &str) -> Vec<(usize, usize)> {
+        let wanted: Vec<char> = self.text.chars().map(|c| self.fold(c)).collect();
+        let Some(first) = wanted.first().copied() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        let mut least = 0;
+        for (at, c) in text.char_indices() {
+            if at < least || self.fold(c) != first {
+                continue;
+            }
+            let mut end = at;
+            let mut rest = text[at..].chars();
+            let fits = wanted.iter().all(|w| {
+                rest.next().map_or(false, |c| {
+                    end += c.len_utf8();
+                    self.fold(c) == *w
+                })
+            });
+            if !fits {
+                continue;
+            }
+            let is_letter = |c: Option<char>| c.map_or(false, |c| c.is_alphanumeric() || c == '_');
+            if self.whole_words && (is_letter(text[..at].chars().next_back()) || is_letter(text[end..].chars().next())) {
+                continue;
+            }
+            found.push((at, end));
+            least = end;
+        }
+        found
+    }
+
+    /// Straight quotes find curly ones too.
+    fn fold(&self, c: char) -> char {
+        let c = match c {
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            '\u{a0}' => ' ',
+            _ => c,
+        };
+        if self.by_case || c.is_ascii() { if self.by_case { c } else { c.to_ascii_lowercase() } } else { c.to_lowercase().next().unwrap_or(c) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::doc::tests::{Dice, some_format};
+    use super::*;
+
+    fn editor(lines: &[&str]) -> Editor {
+        Editor::new(Document::from(lines.iter().map(|l| Para::body(l)).collect(), Setup::default()))
+    }
+
+    fn texts(e: &Editor) -> Vec<String> {
+        e.doc.paras.iter().map(|p| p.text.clone()).collect()
+    }
+
+    fn typed(e: &mut Editor, text: &str) {
+        for c in text.chars() {
+            if c == '\n' { e.new_line() } else { e.type_char(c) }
+        }
+    }
+
+    /// The whole text as one string, where a paragraph's end is a character like any other: as simple as an editor gets.
+    #[test]
+    fn an_editor_does_as_its_model_does() {
+        for seed in 0..20 {
+            let mut dice = Dice::new(seed);
+            let mut e = editor(&[""]);
+            e.is_smart = false;
+            let mut wanted: Vec<char> = Vec::new();
+            let index = |e: &Editor, pos: Pos| -> usize {
+                e.doc.paras[..pos.para].iter().map(|p| p.text.chars().count() + 1).sum::<usize>() + e.para(pos.para).text[..pos.at].chars().count()
+            };
+            let place = |e: &Editor, index: usize| -> Pos {
+                let mut left = index;
+                for (i, para) in e.doc.paras.iter().enumerate() {
+                    let count = para.text.chars().count();
+                    if left <= count {
+                        return Pos::new(i, para.text.char_indices().nth(left).map_or(para.text.len(), |c| c.0));
+                    }
+                    left -= count + 1;
+                }
+                e.end()
+            };
+            for _ in 0..150 {
+                let (caret, anchor) = (index(&e, e.caret), index(&e, e.anchor));
+                let (from, to) = (caret.min(anchor), caret.max(anchor));
+                match dice.below(10) {
+                    0..=3 => {
+                        let c = ['a', 'é', ' ', '→'][dice.below(4)];
+                        e.type_char(c);
+                        wanted.splice(from..to, vec![c]);
+                    }
+                    4 => {
+                        e.new_line();
+                        wanted.splice(from..to, vec!['\n']);
+                    }
+                    5 => {
+                        e.backspace(false);
+                        let start = if from == to { from.saturating_sub(1) } else { from };
+                        wanted.drain(start..to);
+                    }
+                    6 => {
+                        e.delete(false);
+                        let end = if from == to { (to + 1).min(wanted.len()) } else { to };
+                        wanted.drain(from..end);
+                    }
+                    7 => {
+                        e.paste_text("x\nyz\n→");
+                        wanted.splice(from..to, "x\nyz\n→".chars());
+                    }
+                    _ => {
+                        let (a, b) = (dice.below(wanted.len() + 1), dice.below(wanted.len() + 1));
+                        let (a, b) = (place(&e, a), place(&e, b));
+                        e.place(a, false);
+                        e.place(b, dice.below(2) == 0);
+                    }
+                }
+                e.doc.check();
+                let all: String = texts(&e).join("\n");
+                assert_eq!(all, wanted.iter().collect::<String>(), "seed {seed}");
+            }
+        }
+    }
+
+    /// A document with all kinds of paragraphs, for tests that only look at what must always hold.
+    fn mixed(dice: &mut Dice) -> Document {
+        let mut paras = Vec::new();
+        for i in 0..14 {
+            if dice.below(4) == 0 {
+                let table = Table { id: 100 + i, widths: vec![80.0; 1 + dice.below(3)], has_head: dice.below(2) == 0, lines: Lines::All };
+                let mut grid = Grid::new(table, 1 + dice.below(4));
+                grid.rows[0][0] = vec![Para::body("cell"), Para::body("more")];
+                paras.extend(grid.paras());
+            } else {
+                let mut para = Para::body("some words ").with("here", some_format(dice));
+                para.list = if dice.below(3) == 0 { Some(List { id: 1, marker: Marker::Number, depth: 1 }) } else { None };
+                paras.push(para);
+            }
+        }
+        Document::from(paras, Setup::default())
+    }
+
+    fn any_place(e: &Editor, dice: &mut Dice) -> Pos {
+        let para = dice.below(e.doc.paras.len());
+        let mut at = dice.below(e.para(para).text.len() + 1);
+        while !e.para(para).text.is_char_boundary(at) {
+            at -= 1;
+        }
+        Pos::new(para, at)
+    }
+
+    fn any_command(e: &mut Editor, dice: &mut Dice) {
+        match dice.below(30) {
+            0 => e.type_char(['a', '"', '-', ' ', '\''][dice.below(5)]),
+            1 => e.new_line(),
+            2 => e.backspace(dice.below(2) == 0),
+            3 => e.delete(dice.below(2) == 0),
+            4 => e.set_bold(dice.below(2) == 0),
+            5 => e.set_style(super::super::doc::STYLES[dice.below(8)]),
+            6 => e.toggle_list(if dice.below(2) == 0 { Marker::Bullet } else { Marker::Number }),
+            7 => e.indent(dice.below(2) == 0),
+            8 => e.insert_table(1 + dice.below(3), 1 + dice.below(3)),
+            9 => e.add_row(dice.below(2) == 0),
+            10 => e.add_column(dice.below(2) == 0),
+            11 => e.delete_rows(),
+            12 => e.delete_columns(),
+            13 => e.delete_table(),
+            14 => {
+                e.next_cell(dice.below(2) == 0);
+            }
+            15 => e.break_page(),
+            16 => e.insert_rule(),
+            17 => {
+                let copied = e.copy();
+                let at = any_place(e, dice);
+                e.place(at, false);
+                let at = any_place(e, dice);
+                e.place(at, dice.below(3) == 0);
+                e.paste(&copied);
+            }
+            18 => e.clear_format(),
+            19 => e.change_case(),
+            20 => e.set_link("https://example.org", ""),
+            21 => {
+                let mut setup = (*e.doc.setup).clone();
+                setup.page.left = 40.0 + dice.below(60) as f32;
+                e.set_setup(setup);
+            }
+            22 => e.delete_selection(),
+            23 => e.step_size(dice.below(2) == 0),
+            _ => {
+                let at = any_place(e, dice);
+                e.place(at, dice.below(2) == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_gives_back_what_was_there() {
+        for seed in 0..60 {
+            let mut dice = Dice::new(seed * 7 + 1);
+            let mut e = Editor::new(mixed(&mut dice));
+            e.doc.check();
+            let first = e.doc.clone();
+            for _ in 0..120 {
+                any_command(&mut e, &mut dice);
+                e.doc.check();
+                assert!(e.caret.para < e.doc.paras.len() && e.para(e.caret.para).text.is_char_boundary(e.caret.at));
+                assert!(e.anchor.para < e.doc.paras.len() && e.para(e.anchor.para).text.is_char_boundary(e.anchor.at));
+                e.shown();
+            }
+            let last = e.doc.clone();
+            let same = |a: &Document, b: &Document| {
+                a.paras.len() == b.paras.len() && a.paras.iter().zip(&b.paras).all(|(x, y)| Rc::ptr_eq(x, y)) && Rc::ptr_eq(&a.setup, &b.setup)
+            };
+            while e.undo() {
+                e.doc.check();
+            }
+            assert!(same(&e.doc, &first) && e.is_saved(), "seed {seed}");
+            while e.redo() {}
+            assert!(same(&e.doc, &last), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_word_is_undone_at_once() {
+        let mut e = editor(&[""]);
+        typed(&mut e, "one two");
+        e.undo();
+        assert_eq!(texts(&e), vec!["one "]);
+        e.undo();
+        assert_eq!(texts(&e), vec![""]);
+        assert!(e.is_saved() && !e.can_undo());
+        e.redo();
+        e.redo();
+        assert_eq!(texts(&e), vec!["one two"]);
+        e.backspace(false);
+        e.backspace(false);
+        e.undo();
+        assert_eq!(texts(&e), vec!["one two"]);
+    }
+
+    #[test]
+    fn saving_is_known_through_undo() {
+        let mut e = editor(&[""]);
+        typed(&mut e, "ab");
+        e.mark_saved();
+        typed(&mut e, "c");
+        assert!(!e.is_saved());
+        e.undo();
+        assert_eq!((texts(&e), e.is_saved()), (vec!["ab".to_string()], true));
+        e.undo();
+        assert!(!e.is_saved());
+    }
+
+    #[test]
+    fn typing_makes_quotes_dashes_and_blocks() {
+        let mut e = editor(&[""]);
+        typed(&mut e, "\"It's 'fine'\" -- or---wait... (c)");
+        assert_eq!(texts(&e), vec!["“It’s ‘fine’” – or—wait… ©"]);
+        let mut e = editor(&[""]);
+        typed(&mut e, "- one\ntwo\n\n1. first\n\n## Head\nBody\n> said\n\n");
+        let kinds: Vec<_> = e.doc.paras.iter().map(|p| (p.text.as_str(), p.style, p.list.map(|l| l.marker))).collect();
+        assert_eq!(&kinds[..7], &[
+            ("one", StyleId::Body, Some(Marker::Bullet)),
+            ("two", StyleId::Body, Some(Marker::Bullet)),
+            ("first", StyleId::Body, Some(Marker::Number)),
+            ("Head", StyleId::Heading2, None),
+            ("Body", StyleId::Body, None),
+            ("said", StyleId::Quote, None),
+            ("", StyleId::Quote, None),
+        ]);
+        // Undo first takes back what was made of it.
+        let mut e = editor(&[""]);
+        typed(&mut e, "- ");
+        assert!(e.para(0).list.is_some());
+        e.undo();
+        assert_eq!((texts(&e), e.para(0).list), (vec!["- ".to_string()], None));
+        let mut e = editor(&[""]);
+        typed(&mut e, "---\nx");
+        assert!(e.para(0).is_rule());
+        assert_eq!(e.para(1).text, "x");
+    }
+
+    #[test]
+    fn an_address_becomes_a_link() {
+        let mut e = editor(&[""]);
+        typed(&mut e, "See https://example.org/a, and www.example.com\n");
+        let para = e.para(0);
+        let links: Vec<_> = para.runs.iter().filter_map(|r| r.format.link.clone().map(|l| l.to_string())).collect();
+        assert_eq!(links, vec!["https://example.org/a", "https://www.example.com"]);
+        assert_eq!(&para.text[4..para.runs[1].end], "https://example.org/a");
+        let (from, to, _) = e.link_at(Pos::new(0, 8)).unwrap();
+        assert_eq!((from.at, to.at), (4, 25));
+    }
+
+    #[test]
+    fn words_and_paragraphs() {
+        let e = editor(&["The cat’s mat, (red).", "Next"]);
+        let mut at = Pos::default();
+        let mut stops = Vec::new();
+        for _ in 0..8 {
+            at = e.word_right(at);
+            stops.push((at.para, at.at));
+        }
+        assert_eq!(stops, vec![(0, 4), (0, 12), (0, 15), (0, 17), (0, 18), (0, 21), (0, 23), (1, 0)]);
+        assert_eq!(e.word_left(Pos::new(0, 12)), Pos::new(0, 4));
+        assert_eq!(e.word_left(Pos::new(1, 0)), Pos::new(0, 23));
+        assert_eq!(e.word_at(Pos::new(0, 6)), (Pos::new(0, 4), Pos::new(0, 11)));
+        assert_eq!(e.word_at(Pos::new(0, 11)), (Pos::new(0, 4), Pos::new(0, 11)));
+    }
+
+    #[test]
+    fn tables_grow_and_shrink() {
+        let mut e = editor(&["above", "below"]);
+        e.place(Pos::new(0, 5), false);
+        e.insert_table(2, 2);
+        e.doc.check();
+        typed(&mut e, "a");
+        e.next_cell(false);
+        typed(&mut e, "b");
+        e.next_cell(false);
+        e.next_cell(false);
+        e.next_cell(false);
+        typed(&mut e, "c");
+        e.doc.check();
+        assert_eq!(texts(&e), vec!["above", "a", "b", "", "", "c", "", "", "below"]);
+        e.add_column(false);
+        typed(&mut e, "new");
+        e.doc.check();
+        assert_eq!(texts(&e)[1..10], ["", "a", "b", "", "", "", "new", "c", ""]);
+        assert!((e.cell(1).unwrap().table.widths.iter().sum::<f32>() - e.doc.setup.page.inner_width()).abs() < 0.1);
+        // From the second row to the third, in the last two columns.
+        e.select(Pos::new(5, 0), Pos::new(9, 0));
+        assert_eq!(e.spans().iter().map(|s| s.0).collect::<Vec<_>>(), vec![5, 6, 8, 9]);
+        assert_eq!(e.copy().text(), "\t\nc\t");
+        e.delete_columns();
+        e.doc.check();
+        assert_eq!(texts(&e), vec!["above", "", "", "new", "", "below"]);
+        e.select(Pos::new(0, 2), Pos::new(2, 0));
+        e.delete_selection();
+        assert_eq!(texts(&e), vec!["ab", "new", "", "below"]);
+        e.doc.check();
+        e.select_all();
+        e.delete_selection();
+        assert_eq!(texts(&e), vec![""]);
+    }
+
+    #[test]
+    fn what_is_copied_keeps_its_look() {
+        let mut e = editor(&["plain", "x"]);
+        e.select(Pos::new(0, 1), Pos::new(0, 3));
+        e.set_bold(true);
+        let copied = e.copy();
+        e.place(Pos::new(1, 1), false);
+        e.paste(&copied);
+        assert_eq!((e.para(1).text.as_str(), e.para(1).runs.len()), ("xla", 2));
+        assert_eq!(e.para(1).runs[1].format.bold, Some(true));
+        assert!(e.shown().bold);
+        e.place(Pos::new(1, 1), false);
+        assert!(!e.shown().bold);
+    }
+
+    #[test]
+    fn a_search_finds_and_replaces() {
+        let mut e = editor(&["The theme, then THE end", "don’t"]);
+        let query = |text: &str, by_case: bool, whole_words: bool| Query { text: text.to_string(), by_case, whole_words };
+        let text = e.para(0).text.clone();
+        assert_eq!(query("the", false, false).find(&text).len(), 4);
+        assert_eq!(query("the", true, false).find(&text), vec![(4, 7), (11, 14)]);
+        assert_eq!(query("the", false, true).find(&text), vec![(0, 3), (16, 19)]);
+        assert_eq!(query("don't", false, false).find("I don’t"), vec![(2, 9)]);
+        assert!(query("", false, false).find(&text).is_empty());
+        let found: Vec<_> = query("the", false, true).find(&text).into_iter().map(|(a, b)| (0, a, b)).collect();
+        e.replace_all(&found, "a long");
+        assert_eq!(e.para(0).text, "a long theme, then a long end");
+        e.undo();
+        assert_eq!(e.para(0).text, text);
+    }
+
+    #[test]
+    fn case_goes_around() {
+        let mut e = editor(&["one two"]);
+        e.select_all();
+        e.change_case();
+        assert_eq!(e.para(0).text, "One Two");
+        e.change_case();
+        assert_eq!(e.para(0).text, "ONE TWO");
+        e.change_case();
+        assert_eq!(e.para(0).text, "one two");
+    }
+}

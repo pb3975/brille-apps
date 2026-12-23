@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 mod doc;
+mod edit;
 mod faces;
 mod layout;
 mod type_;
