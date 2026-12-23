@@ -261,6 +261,14 @@ mod tests {
     }
 
     #[test]
+    fn text_is_unescaped_by_itself() {
+        let text = "a < b && \"c\" > 'd' é";
+        assert_eq!(unescape(&escape(text)), text);
+        assert_eq!(unescape("&#65;&#x42;&apos;"), "AB'");
+        assert_eq!(unescape("&&amp;; &none; &#x110000; &"), "&&; &none; &#x110000; &");
+    }
+
+    #[test]
     fn bad_xml_is_an_error() {
         for text in ["", "text", "<a>", "<a></b>", "</a>", "<a b>", "<a b=c>", "<a b='c>", "<a", "<", "<>", "<!", "<a><!--", "<é", "<a =''>"] {
             assert!(parse(text).is_err(), "{text}");
