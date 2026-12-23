@@ -1,0 +1,270 @@
+//! Reads XML into a tree, as much of it as documents use.
+//!
+//! Names keep their prefix, as in `w:p`. A document type and what it defines is skipped, so no text can grow out of
+//! a small file.
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Child {
+    Node(Node),
+    Text(String),
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Node {
+    pub name: String,
+    pub attributes: Vec<(String, String)>,
+    pub children: Vec<Child>,
+}
+
+impl Node {
+    /// An attribute's value.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.attributes.iter().find(|a| a.0 == name).map(|a| a.1.as_str())
+    }
+
+    /// The elements in it, in order.
+    pub fn nodes(&self) -> Vec<&Node> {
+        let mut nodes = Vec::new();
+        for child in &self.children {
+            if let Child::Node(node) = child {
+                nodes.push(node);
+            }
+        }
+        nodes
+    }
+
+    /// The first element in it with this name.
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.nodes().into_iter().find(|n| n.name == name)
+    }
+
+    /// The same several levels down, as in `find(&["w:body", "w:sectPr"])`.
+    pub fn find(&self, path: &[&str]) -> Option<&Node> {
+        let mut at = self;
+        for name in path {
+            at = at.child(name)?;
+        }
+        Some(at)
+    }
+
+    /// Every element in it with this name.
+    pub fn all(&self, name: &str) -> Vec<&Node> {
+        self.nodes().into_iter().filter(|n| n.name == name).collect()
+    }
+
+    /// All the text in it, at any depth.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.add_text(&mut out);
+        out
+    }
+
+    fn add_text(&self, out: &mut String) {
+        for child in &self.children {
+            match child {
+                Child::Text(text) => out.push_str(text),
+                Child::Node(node) => node.add_text(out),
+            }
+        }
+    }
+}
+
+/// How deep elements may be inside each other.
+const DEEPEST: usize = 256;
+
+/// Reads a whole document, and gives its outermost element. The error says what is wrong.
+pub fn parse(text: &str) -> Result<Node, String> {
+    let mut open: Vec<Node> = Vec::new();
+    let mut rest = text;
+    loop {
+        let Some(at) = rest.find('<') else {
+            return Err("the XML ends too early".to_string());
+        };
+        if let Some(node) = open.last_mut() {
+            if at > 0 {
+                node.children.push(Child::Text(unescape(&rest[..at])));
+            }
+        }
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            rest = past(after, "-->")?;
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>").ok_or("a CDATA section doesn't end")?;
+            if let Some(node) = open.last_mut() {
+                node.children.push(Child::Text(after[..end].to_string()));
+            }
+            rest = &after[end + 3..];
+        } else if rest.starts_with("<?") {
+            rest = past(rest, "?>")?;
+        } else if rest.starts_with("<!") {
+            rest = past_declaration(rest)?;
+        } else if let Some(after) = rest.strip_prefix("</") {
+            let end = after.find('>').ok_or("a tag doesn't end")?;
+            let node = open.pop().ok_or("an element ends that didn't start")?;
+            if after[..end].trim_end() != node.name {
+                return Err(format!("<{}> ends as </{}>", node.name, after[..end].trim_end()));
+            }
+            rest = &after[end + 1..];
+            match open.last_mut() {
+                Some(parent) => parent.children.push(Child::Node(node)),
+                None => return Ok(node),
+            }
+        } else {
+            let (node, is_empty, after) = read_tag(&rest[1..])?;
+            rest = after;
+            if !is_empty {
+                if open.len() >= DEEPEST {
+                    return Err("the XML is too deep".to_string());
+                }
+                open.push(node);
+            } else if let Some(parent) = open.last_mut() {
+                parent.children.push(Child::Node(node));
+            } else {
+                return Ok(node);
+            }
+        }
+    }
+}
+
+fn past<'a>(text: &'a str, end: &str) -> Result<&'a str, String> {
+    let at = text.find(end).ok_or(format!("there is no {end}"))?;
+    Ok(&text[at + end.len()..])
+}
+
+/// A document type may have more declarations in brackets.
+fn past_declaration(text: &str) -> Result<&str, String> {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            '>' if depth <= 0 => return Ok(&text[at + 1..]),
+            _ => {}
+        }
+    }
+    Err("a declaration doesn't end".to_string())
+}
+
+/// Reads a tag from after its `<`. It gives whether it is empty, as `<a/>` is, and what comes after.
+fn read_tag(text: &str) -> Result<(Node, bool, &str), String> {
+    let ends = |c: char| c.is_whitespace() || c == '>' || c == '/' || c == '=';
+    let end = text.find(ends).ok_or("a tag doesn't end")?;
+    if end == 0 {
+        return Err("a tag has no name".to_string());
+    }
+    let mut node = Node { name: text[..end].to_string(), ..Node::default() };
+    let mut rest = text[end..].trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("/>") {
+            return Ok((node, true, after));
+        }
+        if let Some(after) = rest.strip_prefix('>') {
+            return Ok((node, false, after));
+        }
+        let end = rest.find(ends).ok_or("a tag doesn't end")?;
+        if end == 0 {
+            return Err(format!("<{}> has a bad attribute", node.name));
+        }
+        let name = rest[..end].to_string();
+        let value = rest[end..].trim_start().strip_prefix('=').ok_or(format!("{name} has no value"))?.trim_start();
+        let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'').ok_or(format!("{name} has no quotes"))?;
+        let close = value[1..].find(quote).ok_or(format!("{name} doesn't end"))?;
+        node.attributes.push((name, unescape(&value[1..close + 1])));
+        rest = value[close + 2..].trim_start();
+    }
+}
+
+fn unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // The longest name is short, so what isn't one costs nothing.
+        let end = rest.char_indices().take(12).find(|c| c.1 == ';').map(|c| c.0);
+        let found = end.and_then(|end| {
+            let name = &rest[1..end];
+            match name {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => {
+                    let number = name.strip_prefix('#')?;
+                    let value = match number.strip_prefix('x') {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse::<u32>().ok()?,
+                    };
+                    char::from_u32(value)
+                }
+            }
+        });
+        match (found, end) {
+            (Some(c), Some(end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Text as it goes between tags or in an attribute. What XML can't hold is left out.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\t' | '\r' => out.push(c),
+            _ if c.is_control() => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document() {
+        let text = "<?xml version=\"1.0\"?><!DOCTYPE d [<!ENTITY a \"b>\">]><w:d a='1' b=\"&lt;&#65;&#x42;&amp;\">\
+            <!-- <no> --><w:p>One &amp; <b>two</b></w:p ><w:p/><![CDATA[<x>&amp;]]></w:d>";
+        let node = parse(text).unwrap();
+        assert_eq!((node.name.as_str(), node.get("a"), node.get("b"), node.get("c")), ("w:d", Some("1"), Some("<AB&"), None));
+        assert_eq!(node.all("w:p").len(), 2);
+        assert_eq!(node.child("w:p").unwrap().text(), "One & two");
+        assert_eq!(node.find(&["w:p", "b"]).unwrap().text(), "two");
+        assert_eq!(node.text(), "One & two<x>&amp;");
+    }
+
+    #[test]
+    fn what_is_escaped_comes_back() {
+        let text = "a < b && c > \"d\" 'é'\u{1}\n&amp;";
+        let node = parse(&format!("<a v=\"{0}\">{0}</a>", escape(text))).unwrap();
+        assert_eq!(node.text(), text.replace('\u{1}', ""));
+        assert_eq!(node.get("v"), Some(node.text().as_str()));
+    }
+
+    #[test]
+    fn bad_xml_is_an_error() {
+        for text in ["", "text", "<a>", "<a></b>", "</a>", "<a b>", "<a b=c>", "<a b='c>", "<a", "<", "<>", "<!", "<a><!--", "<é", "<a =''>"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+        assert!(parse(&"<a>".repeat(100_000)).is_err());
+        assert_eq!(parse("<a>&unknown; & &#xffffffff;</a>").unwrap().text(), "&unknown; & &#xffffffff;");
+    }
+}

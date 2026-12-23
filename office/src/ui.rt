@@ -1,0 +1,319 @@
+//! The parts that make Folio and Tally look like one suite.
+
+use brille::tok::{motion, radius, type_};
+use brille::{Align, Color, Cx, El, Font, Key, KeyPress, Side, Tx, col, el, row, spacer, text};
+use brille_kit::{Icon, button, danger, dialog, icon, primary};
+use std::rc::Rc;
+
+/// The height of the bars with menus, tools and the status.
+pub const MENU_BAR: f32 = 32.0;
+pub const TOOL_BAR: f32 = 44.0;
+pub const STATUS_BAR: f32 = 26.0;
+
+/// One line of a menu. With an empty label it is a line between two groups.
+#[derive(Clone)]
+pub struct Item {
+    pub label: String,
+    /// The keys that do the same, as in `Ctrl+S`.
+    pub keys: &'static str,
+    pub is_on: bool,
+    pub is_off: bool,
+}
+
+impl Item {
+    pub fn new(label: &str, keys: &'static str) -> Item {
+        Item { label: label.to_string(), keys, is_on: false, is_off: false }
+    }
+
+    pub fn line() -> Item {
+        Item::new("", "")
+    }
+
+    /// With a tick in front.
+    pub fn on(mut self, is_on: bool) -> Item {
+        self.is_on = is_on;
+        self
+    }
+
+    pub fn off(mut self, is_off: bool) -> Item {
+        self.is_off = is_off;
+        self
+    }
+}
+
+/// The list of a menu. Its keys are `KEY/0` and so on, counting the lines between groups too.
+fn open_menu<S: 'static>(
+    cx: &Cx,
+    key: &str,
+    items: &[Item],
+    go: Rc<dyn Fn(&mut S, bool, &mut Tx)>,
+    close: Rc<dyn Fn(&mut S)>,
+    run: Rc<dyn Fn(&mut S, usize, &mut Tx)>,
+) -> El<S> {
+    let t = cx.theme;
+    let usable: Vec<usize> = (0..items.len()).filter(|i| !items[*i].label.is_empty() && !items[*i].is_off).collect();
+    let mut list = col().key(&format!("{key}/list")).role("menu").p(5.0).min_w(216.0)
+        .radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow);
+    for (i, item) in items.iter().enumerate() {
+        if item.label.is_empty() {
+            list = list.child(row().py(4.0).px(4.0).child(el().h(1.0).grow(1.0).fill(t.border)));
+            continue;
+        }
+        let at = usable.iter().position(|u| *u == i);
+        let (all, name) = (usable.clone(), key.to_string());
+        let (go, run, close) = (go.clone(), run.clone(), close.clone());
+        let mut line = row().key(&format!("{key}/{i}")).role("menuitem").label(&item.label).h(28.0).pl(8.0).pr(10.0).gap(8.0)
+            .items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .disabled(item.is_off)
+            .child(row().size(14.0, 14.0).color(t.accent).maybe(item.is_on.then(|| icon(Icon::Check, 14.0))))
+            .child(text(&item.label).font(type_::SMALL))
+            .child(spacer().min_w(24.0))
+            .child(text(item.keys).font(type_::CAPTION).color(t.faint))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                close(s);
+                run(s, i, tx);
+            });
+        if let Some(at) = at {
+            line = line.on_key(move |s: &mut S, press: KeyPress, tx: &mut Tx| {
+                let count = all.len();
+                let to = match press.key {
+                    Key::Down => (at + 1) % count,
+                    Key::Up => (at + count - 1) % count,
+                    Key::Home => 0,
+                    Key::End => count - 1,
+                    Key::Left | Key::Right => {
+                        go(s, press.key == Key::Right, tx);
+                        return true;
+                    }
+                    _ => return false,
+                };
+                tx.focus(&format!("{name}/{}", all[to]));
+                true
+            });
+            if at == 0 {
+                line = line.autofocus();
+            }
+        }
+        list = list.child(line);
+    }
+    list
+}
+
+/// A bar of menus. `open` is the one that is open, `set_open` changes that, and `run` gets the menu and the line that
+/// was picked. With one open, the pointer opens another by going there, and so do Left and Right.
+///
+/// The names' keys are `menu/0` and so on, and the lines' are `menu/0/3` and so on.
+pub fn menu_bar<S: 'static, O, F>(cx: &Cx, menus: &[(&str, Vec<Item>)], open: Option<usize>, set_open: O, run: F) -> El<S>
+where
+    O: Fn(&mut S, Option<usize>) + 'static,
+    F: Fn(&mut S, usize, usize, &mut Tx) + 'static,
+{
+    let t = cx.theme;
+    let count = menus.len();
+    let set_open: Rc<dyn Fn(&mut S, Option<usize>)> = Rc::new(set_open);
+    let run: Rc<dyn Fn(&mut S, usize, usize, &mut Tx)> = Rc::new(run);
+    let mut bar = row().key("menu").role("menubar").h(MENU_BAR).px(6.0).gap(1.0).items_center();
+    for (m, (name, items)) in menus.iter().enumerate() {
+        let is_open = open == Some(m);
+        let (press, over) = (set_open.clone(), set_open.clone());
+        let mut face = row().key(&format!("menu/{m}")).role("menuitem").label(name).expanded(is_open).h(24.0).px(9.0)
+            .center().radius(radius::SMALL).fill(if is_open { t.control } else { t.control.fade(0.0) }).hover_fill(t.control)
+            .on_press(move |s: &mut S| press(s, if is_open { None } else { Some(m) }))
+            .child(text(name).font(type_::SMALL));
+        if open.is_some() && !is_open {
+            face = face.on_hover(move |s: &mut S, is_over: bool| {
+                if is_over {
+                    over(s, Some(m));
+                }
+            });
+        }
+        bar = bar.child(face);
+        if is_open {
+            let (side, shut, pick) = (set_open.clone(), set_open.clone(), run.clone());
+            let go = move |s: &mut S, is_right: bool, _: &mut Tx| {
+                side(s, Some(if is_right { (m + 1) % count } else { (m + count - 1) % count }))
+            };
+            let list = open_menu(
+                cx,
+                &format!("menu/{m}"),
+                items,
+                Rc::new(go),
+                Rc::new(move |s: &mut S| shut(s, None)),
+                Rc::new(move |s: &mut S, i: usize, tx: &mut Tx| pick(s, m, i, tx)),
+            );
+            // It isn't modal, so that the pointer can go on to the next menu.
+            bar = bar.child(list.anchored(&format!("menu/{m}"), Side::Below, Align::Start, 4.0));
+        }
+    }
+    if open.is_some() {
+        let shut = set_open.clone();
+        bar = bar.on_dismiss(move |s: &mut S| shut(s, None));
+    }
+    bar
+}
+
+/// A menu at a place in the window, for a click with the right button. Its lines' keys are `KEY/0` and so on. Add it
+/// to the root, after everything else.
+pub fn context_menu<S: 'static, C, F>(cx: &Cx, key: &str, at: (f32, f32), items: &[Item], close: C, run: F) -> El<S>
+where
+    C: Fn(&mut S) + 'static,
+    F: Fn(&mut S, usize, &mut Tx) + 'static,
+{
+    let close: Rc<dyn Fn(&mut S)> = Rc::new(close);
+    let dismiss = close.clone();
+    let lines = items.iter().filter(|i| !i.label.is_empty()).count() as f32;
+    let height = 10.0 + lines * 28.0 + (items.len() as f32 - lines) * 9.0;
+    let list = open_menu(cx, key, items, Rc::new(|_: &mut S, _: bool, _: &mut Tx| {}), close, Rc::new(run))
+        .on_dismiss(move |s: &mut S| dismiss(s)).modal().enter(0.0, -4.0, motion::QUICK);
+    let (x, y) = (at.0.min(cx.width - 280.0).max(4.0), at.1.min(cx.height - height - 6.0).max(4.0));
+    list.absolute(x, y)
+}
+
+/// The bar that tools are on.
+pub fn tool_bar<S>(cx: &Cx) -> El<S> {
+    let t = cx.theme;
+    row().role("toolbar").h(TOOL_BAR).px(10.0).gap(2.0).items_center().fill(t.surface).border(1.0, t.border)
+}
+
+/// A line between two groups of tools.
+pub fn tool_gap<S>(cx: &Cx) -> El<S> {
+    row().px(6.0).child(el().size(1.0, 20.0).fill(cx.theme.border))
+}
+
+/// A button on a tool bar around any small face, such as an `icon`. `help` says what it does, and its keys.
+pub fn tool<S>(cx: &Cx, key: &str, face: El<S>, help: &str, is_on: bool) -> El<S> {
+    let t = cx.theme;
+    let fill = if is_on { t.accent_soft } else { t.control.fade(0.0) };
+    row().key(key).role("button").label(help).help(help).h(28.0).min_w(28.0).px(6.0).center().radius(radius::SMALL + 1.0)
+        .fill(fill).hover_fill(if is_on { t.accent_soft } else { t.control }).press_fill(t.control_press)
+        .color(if is_on { t.accent } else { t.text }).child(face)
+}
+
+/// The same with a letter on it, such as a bold B.
+pub fn letter_tool<S>(cx: &Cx, key: &str, letter: &str, face: u8, help: &str, is_on: bool) -> El<S> {
+    tool(cx, key, text(letter).font(Font::new(face, 15.0, 20.0)), help, is_on)
+}
+
+/// Squares of color, some to a row. The one that is chosen has a ring. Their keys are `KEY/0` and so on.
+pub fn swatches<S: 'static, F: Fn(&mut S, usize) + 'static>(
+    cx: &Cx,
+    key: &str,
+    colors: &[(&str, Color)],
+    across: usize,
+    chosen: Option<Color>,
+    set: F,
+) -> El<S> {
+    let t = cx.theme;
+    let set = Rc::new(set);
+    let across = across.max(1);
+    col().gap(4.0).children(colors.chunks(across).enumerate().map(|(r, some)| {
+        row().gap(4.0).children(some.iter().enumerate().map(|(c, (name, color))| {
+            let i = r * across + c;
+            let set = set.clone();
+            let is_chosen = chosen == Some(*color);
+            row().key(&format!("{key}/{i}")).role("option").label(name).help(name).checked(is_chosen).size(22.0, 22.0)
+                .center().radius(radius::SMALL)
+                .fill(*color).border(if is_chosen { 2.0 } else { 1.0 }, if is_chosen { t.accent } else { t.border_strong })
+                .on_press(move |s: &mut S| set(s, i))
+        }))
+    }))
+}
+
+/// The bar at the bottom, for what is so now: the page, the words, the sum of what is selected.
+pub fn status_bar<S>(cx: &Cx) -> El<S> {
+    let t = cx.theme;
+    row().key("status").role("status").h(STATUS_BAR).px(12.0).gap(16.0).items_center().fill(t.surface).border(1.0, t.border)
+        .color(t.muted).font(type_::CAPTION)
+}
+
+/// Asks what to do with work that isn't saved. Its buttons' keys are `unsaved/save`, `unsaved/discard` and
+/// `unsaved/cancel`.
+pub fn ask_to_save<S: 'static, A, B, C>(cx: &Cx, name: &str, save: A, discard: B, cancel: C) -> El<S>
+where
+    A: Fn(&mut S, &mut Tx) + 'static,
+    B: Fn(&mut S, &mut Tx) + 'static,
+    C: Fn(&mut S) + Copy + 'static,
+{
+    let body = text("If you don't save them, your changes are lost.").font(type_::SMALL).color(cx.theme.muted).wrap();
+    let actions = vec![
+        danger(cx, "Don't save").key("unsaved/discard").on_press_tx(discard),
+        button(cx, "Cancel").key("unsaved/cancel").on_press(move |s: &mut S| cancel(s)),
+        primary(cx, "Save").key("unsaved/save").on_press_tx(save),
+    ];
+    dialog(cx, "unsaved", &format!("Save changes to {name}?"), body, actions, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brille::{Env, Mods, Runtime};
+
+    #[derive(Default)]
+    struct State {
+        open: Option<usize>,
+        place: Option<(f32, f32)>,
+        ran: Vec<String>,
+    }
+
+    fn view(s: &State, cx: &Cx) -> El<State> {
+        let menus = [
+            ("File", vec![Item::new("New", "Ctrl+N"), Item::line(), Item::new("Save", "").off(true), Item::new("Quit", "Ctrl+Q")]),
+            ("Edit", vec![Item::new("Undo", "Ctrl+Z").on(true)]),
+        ];
+        let bar = menu_bar(cx, &menus, s.open, |s: &mut State, open| s.open = open, |s: &mut State, m, i, _: &mut Tx| {
+            s.ran.push(format!("{m}/{i}"));
+        });
+        let items = [Item::new("Cut", ""), Item::new("Copy", "")];
+        col().full().child(bar).child(spacer().on_menu(|s: &mut State, x, y| s.place = Some((x, y))))
+            .maybe(s.place.map(|at| {
+                context_menu(cx, "here", at, &items, |s: &mut State| s.place = None, |s: &mut State, i, _: &mut Tx| {
+                    s.ran.push(format!("here/{i}"));
+                })
+            }))
+    }
+
+    fn key(r: &mut Runtime<State>, key: Key) {
+        r.key(KeyPress { key, mods: Mods::NONE });
+    }
+
+    #[test]
+    fn menus_by_pointer_and_by_keys() {
+        let mut r = Runtime::new(State::default(), view, (600.0, 400.0), Env { is_dark: true, scale: 1.0 });
+        r.click("menu/0");
+        assert!(r.find_text("New").is_some());
+        // The pointer goes on to the next menu.
+        let (x, y) = r.find("menu/1").unwrap();
+        r.pointer_move(x, y);
+        r.frame(0.0);
+        assert_eq!(r.state.open, Some(1));
+        key(&mut r, Key::Left);
+        assert_eq!(r.state.open, Some(0));
+        // Past the line and what is off, and around.
+        key(&mut r, Key::Down);
+        assert_eq!(r.focused().as_deref(), Some("menu/0/3"));
+        key(&mut r, Key::Down);
+        assert_eq!(r.focused().as_deref(), Some("menu/0/0"));
+        key(&mut r, Key::Up);
+        key(&mut r, Key::Enter);
+        assert_eq!((r.state.open, r.state.ran.clone()), (None, vec!["0/3".to_string()]));
+        r.click("menu/1");
+        key(&mut r, Key::Escape);
+        assert_eq!(r.state.open, None);
+        r.click("menu/1");
+        r.pointer_down(300.0, 300.0);
+        r.pointer_up(300.0, 300.0);
+        assert_eq!(r.state.open, None);
+    }
+
+    #[test]
+    fn a_menu_where_the_pointer_is() {
+        let mut r = Runtime::new(State::default(), view, (600.0, 400.0), Env { is_dark: true, scale: 1.0 });
+        r.button_down(brille::Button::Right, 590.0, 390.0);
+        r.button_up(brille::Button::Right, 590.0, 390.0);
+        r.finish_motion();
+        let place = r.rect("here/list").unwrap();
+        assert!(place.right() <= 600.0 && place.bottom() <= 400.0, "{place:?}");
+        r.click("here/1");
+        assert_eq!((r.state.place, r.state.ran.clone()), (None, vec!["here/1".to_string()]));
+    }
+}

@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "office",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/brille",
+        "//crates/kit:brille_kit",
+        "//crates/paint:brille_paint",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "test",
+    crate = ":office",
+)

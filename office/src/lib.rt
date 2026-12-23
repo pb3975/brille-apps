@@ -1,0 +1,7 @@
+//! What Folio and Tally share: the ZIP and XML that Word's and Excel's files are made of, and one look.
+
+#![dialect(Rust)]
+
+pub mod ui;
+pub mod xml;
+pub mod zip;
