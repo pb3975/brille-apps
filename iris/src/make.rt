@@ -1,0 +1,394 @@
+//! The nodes that make a picture from nothing.
+
+use super::evaluate::{Assets, Settings};
+use super::image::{Image, Part, Size, Source, View};
+use super::noise::{Cells, Look, Noise, Shape};
+use super::work::Plan;
+use brille_paint::font::Face;
+use std::f32::consts::{PI, TAU};
+use std::sync::{Arc, OnceLock};
+
+pub fn color(set: &Settings, plan: &mut Plan) -> Source {
+    flat(plan.size, &rgb(set.color("color")))
+}
+
+pub fn rgb(color: brille::Color) -> [f32; 3] {
+    [color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0]
+}
+
+pub fn flat(size: Size, levels: &[f32]) -> Source {
+    Source::whole(Arc::new(Image::flat(size, levels)))
+}
+
+/// Turns the plane, so that what was at an angle lies level. It gives the sine and the cosine.
+fn turned(degrees: f32) -> (f32, f32) {
+    (degrees.to_radians().sin(), degrees.to_radians().cos())
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.max(0.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Fills each pixel of a gray from its place, which is measured from here and turned by an angle.
+fn by_place<F: Fn(f32, f32) -> f32 + Send + Sync + 'static>(set: &Settings, plan: &mut Plan, draw: F) -> Source {
+    let (sin, cos) = turned(set.number("angle"));
+    let (left, top) = (set.number("x"), set.number("y"));
+    let columns = plan.size.columns();
+    plan.step(1, Vec::new(), Box::new(move |_: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let v = to.size.y(y) - top;
+            for (out, x) in to.row(0, y).iter_mut().zip(&columns) {
+                let u = *x - left;
+                *out = draw(u * cos + v * sin, v * cos - u * sin);
+            }
+        }
+    }))
+}
+
+pub fn gradient(set: &Settings, plan: &mut Plan) -> Source {
+    let (kind, beyond, is_smooth) = (set.choice("kind"), set.choice("repeat"), set.is_on("smooth"));
+    let scale = 1.0 / set.number("length").max(0.001);
+    let finish = move |t: f32| {
+        let t = match beyond {
+            0 => t.max(0.0).min(1.0),
+            1 => t - t.floor(),
+            _ => 1.0 - ((t * 0.5 - (t * 0.5).floor()) * 2.0 - 1.0).abs(),
+        };
+        if is_smooth { t * t * (3.0 - 2.0 * t) } else { t }
+    };
+    match kind {
+        0 => by_place(set, plan, move |u, _| finish(u * scale + 0.5)),
+        1 => by_place(set, plan, move |u, v| finish(1.0 - (u * u + v * v).sqrt() * 2.0 * scale)),
+        2 => by_place(set, plan, move |u, v| finish((v.atan2(u) / TAU + 0.5) * scale)),
+        _ => by_place(set, plan, move |u, v| finish(1.0 - (u.abs() + v.abs()) * 2.0 * scale)),
+    }
+}
+
+pub fn noise(set: &Settings, plan: &mut Plan) -> Source {
+    let look = match set.choice("kind") {
+        0 => Look::Soft,
+        1 => Look::Ridged,
+        _ => Look::Puffy,
+    };
+    let noise = Noise::new(plan.size, look, &Shape {
+        scale: set.number("scale").max(0.01),
+        detail: set.number("detail").max(1.0) as usize,
+        rough: set.number("rough"),
+        stretch: set.number("stretch"),
+        contrast: set.number("contrast"),
+        evolve: set.number("evolve"),
+        x: set.number("x"),
+        y: set.number("y"),
+        seed: set.number("seed") as u32,
+    });
+    plan.step(1, Vec::new(), Box::new(move |_: &[View], to: &mut Part| noise.draw(to)))
+}
+
+pub fn cells(set: &Settings, plan: &mut Plan) -> Source {
+    let cells = Cells::new(
+        plan.size,
+        set.number("scale").max(0.1),
+        set.number("jitter"),
+        set.choice("metric"),
+        set.number("evolve"),
+        set.number("seed") as u32,
+    );
+    plan.step(3, Vec::new(), Box::new(move |_: &[View], to: &mut Part| cells.draw(to)))
+}
+
+pub fn checker(set: &Settings, plan: &mut Plan) -> Source {
+    let count = set.number("count").max(0.1);
+    let unit = plan.size.unit();
+    // A wave from -1 to 1 whose steps are as wide as a pixel.
+    let wave = move |t: f32| {
+        let into = t - (t * 0.5).floor() * 2.0;
+        let edge = into.min((into - 1.0).abs()).min(2.0 - into);
+        let side = if into < 1.0 { 1.0 } else { -1.0 };
+        side * (edge * unit / count).min(0.5) * 2.0
+    };
+    by_place(set, plan, move |u, v| 0.5 - 0.5 * wave(u * count) * wave(v * count))
+}
+
+pub fn waves(set: &Settings, plan: &mut Plan, bend: Source) -> Source {
+    let (kind, pattern) = (set.choice("kind"), set.choice("pattern"));
+    let (sin, cos) = turned(set.number("angle"));
+    let (left, top, phase, count) = (set.number("x"), set.number("y"), set.number("phase"), set.number("count"));
+    let count = if pattern == 2 { count.round() } else { count };
+    let bending = set.number("bend");
+    let columns = plan.size.columns();
+    // The side of a square wave is as steep as a pixel lets it be.
+    let steep = plan.size.unit() / count.max(0.1);
+    let shape = move |t: f32| {
+        let into = t - t.floor();
+        match kind {
+            0 => 0.5 - 0.5 * (into * TAU).cos(),
+            1 => 1.0 - (into * 2.0 - 1.0).abs(),
+            2 => into,
+            _ => (((into - 0.5).abs() - 0.25) * steep + 0.5).max(0.0).min(1.0),
+        }
+    };
+    plan.step(1, vec![bend], Box::new(move |from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let v = to.size.y(y) - top;
+            for ((out, x), by) in to.row(0, y).iter_mut().zip(&columns).zip(from[0].row(0, y)) {
+                let u = *x - left;
+                let along = match pattern {
+                    0 => (u * cos + v * sin) * count,
+                    1 => (u * u + v * v).sqrt() * count,
+                    _ => ((v * cos - u * sin).atan2(u * cos + v * sin) / TAU + 0.5) * count,
+                };
+                *out = shape(along + phase + (*by - 0.5) * bending);
+            }
+        }
+    }))
+}
+
+// ---- Shapes by the distance to their edge, which is negative inside
+
+fn length(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
+fn to_box(x: f32, y: f32, w: f32, h: f32, round: f32) -> f32 {
+    let (qx, qy) = (x.abs() - w + round, y.abs() - h + round);
+    length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - round
+}
+
+/// A star with so many points. `sharp` goes from 2, where they are thin, to `points`, which makes a polygon.
+fn to_star(x: f32, y: f32, r: f32, points: f32, sharp: f32) -> f32 {
+    let (half, lean) = (PI / points, PI / sharp);
+    let (across, up) = (half.cos(), half.sin());
+    let (ex, ey) = (lean.cos(), lean.sin());
+    let turn = x.atan2(-y);
+    let turn = turn - (turn / (2.0 * half)).floor() * 2.0 * half - half;
+    let far = length(x, y);
+    let (px, py) = (far * turn.cos() - r * across, far * turn.sin().abs() - r * up);
+    let along = (-(px * ex + py * ey)).max(0.0).min(r * up / ey.max(1e-4));
+    let (px, py) = (px + ex * along, py + ey * along);
+    if px > 0.0 { length(px, py) } else { -length(px, py) }
+}
+
+fn to_heart(x: f32, y: f32) -> f32 {
+    let x = x.abs();
+    if x + y > 1.0 {
+        return length(x - 0.25, y - 0.75) - 0.35355338;
+    }
+    let along = 0.5 * (x + y).max(0.0);
+    let far = length(x, y - 1.0).min(length(x - along, y - along));
+    if x > y { far } else { -far }
+}
+
+pub fn shape(set: &Settings, plan: &mut Plan) -> Source {
+    let (kind, size) = (set.choice("kind"), set.number("size").max(0.0001));
+    let (sides, depth, round) = (set.number("sides").max(3.0), set.number("depth"), set.number("round"));
+    let (line, soft) = (set.number("line"), set.number("soft") * 0.5);
+    let (sin, cos) = turned(set.number("angle"));
+    let (left, top) = (set.number("x"), set.number("y"));
+    let wide = 2.0f32.powf(set.number("stretch") / 2.0);
+    let columns = plan.size.columns();
+    let unit = plan.size.unit();
+    let r = size / 2.0;
+    let distance = move |u: f32, v: f32| {
+        // A box is as wide as asked. The others are drawn even, on a plane that is stretched.
+        if kind == 1 {
+            let (w, h) = (r * wide, r / wide);
+            return to_box(u, v, w, h, round * w.min(h));
+        }
+        let (u, v) = (u / wide, v * wide);
+        let own = match kind {
+            0 => length(u, v) - r,
+            2 => to_star(u, v, r * (1.0 - round * 0.6), sides, sides) - r * round * 0.6 * (PI / sides).cos(),
+            3 => to_star(u, v, r * (1.0 - round * 0.5), sides, sides + (2.0 - sides) * (0.15 + depth * 0.8)) - r * round * 0.3,
+            4 => (length(u, v) - r * (1.0 - depth * 0.5)).abs() - r * depth * 0.5,
+            _ => to_heart(u / size * 1.1, 0.54 - v / size * 1.1) * size / 1.1 - r * round * 0.3,
+        };
+        own * wide.min(1.0 / wide)
+    };
+    let width = (soft).max(1.0 / unit);
+    plan.step(2, Vec::new(), Box::new(move |_: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let v = to.size.y(y) - top;
+            for (x, place) in columns.iter().enumerate() {
+                let u = *place - left;
+                let d = distance(u * cos + v * sin, v * cos - u * sin);
+                let own = if line > 0.0 { d.abs() - line / 2.0 } else { d };
+                let covered = 0.5 - own / width;
+                let covered = if soft > 0.0 { smooth(covered) } else { covered.max(0.0).min(1.0) };
+                to.put(x, y, &[covered, (0.5 - d / size).max(0.0).min(1.0)]);
+            }
+        }
+    }))
+}
+
+// ---- Text
+
+/// The four fonts that come with Brille.
+pub struct Faces(Vec<Face>);
+
+impl Faces {
+    pub fn new() -> Faces {
+        use brille_paint::faces;
+        let all = [faces::INTER_REGULAR, faces::INTER_MEDIUM, faces::INTER_SEMIBOLD, faces::JETBRAINS_MONO];
+        Faces(all.into_iter().filter_map(|data| Face::parse(data.to_vec())).collect())
+    }
+}
+
+/// Draws a line of text into one byte for each pixel.
+fn draw_text(face: &Face, text: &str, size: Size, height: f32, spacing: f32, left: f32, top: f32) -> Vec<u8> {
+    let mut pixels = vec![0u8; size.pixels()];
+    let mut places = Vec::new();
+    let mut x = 0.0;
+    let mut before = None;
+    for c in text.chars() {
+        let glyph = face.glyph(if c.is_control() { ' ' } else { c });
+        if let Some(before) = before {
+            x += face.kern(before, glyph, height) + spacing * height;
+        }
+        places.push((glyph, x));
+        x += face.advance(glyph, height);
+        before = Some(glyph);
+    }
+    let unit = size.unit();
+    let start = left * unit + size.w as f32 / 2.0 - x / 2.0;
+    let baseline = (top * unit + size.h as f32 / 2.0 + face.cap_height(height) / 2.0).round() as i64;
+    for (glyph, x) in places {
+        let at = start + x;
+        if at < -(size.w as f32) - height * 4.0 || at > size.w as f32 + height * 4.0 {
+            continue;
+        }
+        let Some(bitmap) = face.draw(glyph, height, at - at.floor()) else {
+            continue;
+        };
+        for row in 0..bitmap.height {
+            let y = baseline + bitmap.top as i64 + row as i64;
+            if y < 0 || y >= size.h as i64 {
+                continue;
+            }
+            for column in 0..bitmap.width {
+                let x = at.floor() as i64 + bitmap.left as i64 + column as i64;
+                if x >= 0 && x < size.w as i64 {
+                    let pixel = &mut pixels[y as usize * size.w + x as usize];
+                    *pixel = (*pixel).max(bitmap.coverage[row * bitmap.width + column]);
+                }
+            }
+        }
+    }
+    pixels
+}
+
+pub fn text(set: &Settings, plan: &mut Plan, assets: &Assets) -> Source {
+    let (size, faces) = (plan.size, assets.faces.clone());
+    let (words, font) = (set.text("text").to_string(), set.choice("font"));
+    let height = set.number("size") * size.unit() * 1.4;
+    let (spacing, left, top) = (set.number("spacing"), set.number("x"), set.number("y"));
+    // Whichever thread comes first draws all of it.
+    let drawn: OnceLock<Vec<u8>> = OnceLock::new();
+    plan.step(1, Vec::new(), Box::new(move |_: &[View], to: &mut Part| {
+        let pixels = drawn.get_or_init(|| match faces.0.get(font) {
+            Some(face) => draw_text(face, &words, size, height, spacing, left, top),
+            None => vec![0; size.pixels()],
+        });
+        for y in to.from..to.to {
+            for (out, level) in to.row(0, y).iter_mut().zip(&pixels[y * size.w..(y + 1) * size.w]) {
+                *out = *level as f32 / 255.0;
+            }
+        }
+    }))
+}
+
+// ---- Files
+
+/// A picture from a file. Each pixel is its red, green, blue and opacity.
+pub struct Photo {
+    pub size: Size,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+impl Photo {
+    pub fn read(path: &str) -> Result<Photo, String> {
+        let known = std::fs::metadata(path).map_err(|e| format!("can't read it: {e}"))?;
+        if known.is_dir() || known.len() > 256 << 20 {
+            return Err("this isn't a PNG that Iris can read".to_string());
+        }
+        let file = std::fs::read(path).map_err(|e| format!("can't read it: {e}"))?;
+        Photo::decode(&file).ok_or("this isn't a PNG that Iris can read".to_string())
+    }
+
+    /// The decoder puts a picture on a ground. On black and on white, it tells how see-through each pixel is.
+    pub fn decode(file: &[u8]) -> Option<Photo> {
+        let dark = brille_paint::png::decode(file, brille::Color::BLACK)?;
+        let has_alpha = matches!(file.get(25), Some(4 | 6)) || file.windows(4).any(|w| w == b"tRNS");
+        let light = if has_alpha { brille_paint::png::decode(file, brille::Color::WHITE) } else { None };
+        let size = Size::new(dark.width(), dark.height());
+        let mut pixels = Vec::with_capacity(size.pixels());
+        for (i, pixel) in dark.data().iter().enumerate() {
+            let c = [(pixel >> 16 & 255) as u8, (pixel >> 8 & 255) as u8, (pixel & 255) as u8];
+            let Some(light) = &light else {
+                pixels.push([c[0], c[1], c[2], 255]);
+                continue;
+            };
+            let green = (light.data()[i] >> 8 & 255) as u8;
+            let alpha = 255 - green.saturating_sub(c[1]);
+            let whole = |v: u8| if alpha == 0 { 0 } else { (v as u32 * 255 / alpha as u32).min(255) as u8 };
+            pixels.push([whole(c[0]), whole(c[1]), whole(c[2]), alpha]);
+        }
+        Some(Photo { size, pixels })
+    }
+}
+
+pub fn file(set: &Settings, plan: &mut Plan, assets: &Assets) -> Source {
+    let Some(photo) = assets.photos.get(set.text("path")).and_then(|p| p.as_ref().ok()).cloned() else {
+        return flat(plan.size, &[0.0, 0.0, 0.0, 0.0]);
+    };
+    let size = plan.size;
+    let (w, h) = (photo.size.w as f32, photo.size.h as f32);
+    let (across, down) = (w / size.w as f32, h / size.h as f32);
+    // Pixels of the file for each of the picture.
+    let (sx, sy) = match set.choice("fit") {
+        0 => (across.min(down), across.min(down)),
+        1 => (across.max(down), across.max(down)),
+        _ => (across, down),
+    };
+    let (left, top) = (w / 2.0 - size.w as f32 / 2.0 * sx, h / 2.0 - size.h as f32 / 2.0 * sy);
+    plan.step(4, Vec::new(), Box::new(move |_: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            for x in 0..size.w {
+                let (u, v) = (left + x as f32 * sx, top + y as f32 * sy);
+                to.put(x, y, &photo.mean(u, v, u + sx, v + sy));
+            }
+        }
+    }))
+}
+
+impl Photo {
+    /// The mean of an area, or a mix of the nearest pixels if it is smaller than one.
+    fn mean(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+        let (w, h) = (self.size.w as f32, self.size.h as f32);
+        let grow = |a: f32, b: f32| if b - a < 1.0 { ((a + b) / 2.0 - 0.5, (a + b) / 2.0 + 0.5) } else { (a, b) };
+        let ((x0, x1), (y0, y1)) = (grow(x0, x1), grow(y0, y1));
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        if cx < 0.0 || cy < 0.0 || cx > w || cy > h {
+            return [0.0; 4];
+        }
+        let mut sum = [0.0f32; 4];
+        let mut weight = 0.0;
+        for y in y0.floor() as i64..y1.ceil() as i64 {
+            let down = (y as f32 + 1.0).min(y1) - (y as f32).max(y0);
+            let row = y.max(0).min(self.size.h as i64 - 1) as usize * self.size.w;
+            for x in x0.floor() as i64..x1.ceil() as i64 {
+                let part = ((x as f32 + 1.0).min(x1) - (x as f32).max(x0)) * down;
+                let pixel = self.pixels[row + x.max(0).min(self.size.w as i64 - 1) as usize];
+                // What is see-through lends less of its color.
+                let seen = part * pixel[3] as f32;
+                for c in 0..3 {
+                    sum[c] += pixel[c] as f32 * seen;
+                }
+                sum[3] += seen;
+                weight += part;
+            }
+        }
+        let seen = sum[3].max(1e-6);
+        [sum[0] / seen / 255.0, sum[1] / seen / 255.0, sum[2] / seen / 255.0, sum[3] / weight.max(1e-6) / 255.0]
+    }
+}

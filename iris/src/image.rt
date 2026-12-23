@@ -1,0 +1,303 @@
+//! Pictures of floating-point pixels, between nodes.
+//!
+//! A picture is made of bands of rows, each filled once by some thread. Whoever reads waits until all of them are
+//! there. So threads share pictures with no copies and no locks. The channels of a band lie one after the other, so
+//! that a loop over a row works on many pixels at once.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Rows in a band.
+pub const BAND: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Size {
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Size {
+    pub const fn new(w: usize, h: usize) -> Size {
+        Size { w, h }
+    }
+
+    /// The largest with this shape whose longer side has so many pixels.
+    pub fn within(longest: usize, shape: (f32, f32)) -> Size {
+        let (w, h) = shape;
+        let side = |own: f32, other: f32| ((longest as f32 * (own / own.max(other))).round() as usize).max(1);
+        Size { w: side(w, h), h: side(h, w) }
+    }
+
+    /// The pixels in a length of 1, which is the shorter side.
+    pub fn unit(self) -> f32 {
+        self.w.min(self.h) as f32
+    }
+
+    pub fn pixels(self) -> usize {
+        self.w * self.h
+    }
+
+    /// Where a column is, from the middle. The shorter side goes from -0.5 to 0.5.
+    pub fn x(self, x: usize) -> f32 {
+        (x as f32 + 0.5 - self.w as f32 / 2.0) / self.unit()
+    }
+
+    pub fn y(self, y: usize) -> f32 {
+        (y as f32 + 0.5 - self.h as f32 / 2.0) / self.unit()
+    }
+
+    pub fn columns(self) -> Vec<f32> {
+        (0..self.w).map(|x| self.x(x)).collect()
+    }
+}
+
+pub struct Image {
+    pub size: Size,
+    pub channels: usize,
+    bands: Vec<OnceLock<Vec<f32>>>,
+    /// How many bands aren't there yet.
+    left: AtomicUsize,
+    /// Every band is like the first.
+    is_flat: bool,
+}
+
+impl Image {
+    pub fn new(size: Size, channels: usize) -> Image {
+        let count = size.h.div_ceil(BAND);
+        Image {
+            size,
+            channels,
+            bands: (0..count).map(|_| OnceLock::new()).collect(),
+            left: AtomicUsize::new(count),
+            is_flat: false,
+        }
+    }
+
+    /// The same everywhere, with a channel for each of these.
+    pub fn flat(size: Size, levels: &[f32]) -> Image {
+        let mut band = Vec::with_capacity(size.w * BAND * levels.len());
+        for level in levels {
+            band.resize(band.len() + size.w * BAND, *level);
+        }
+        let first = OnceLock::new();
+        let _ = first.set(band);
+        Image { size, channels: levels.len(), bands: vec![first], left: AtomicUsize::new(0), is_flat: true }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.left.load(Ordering::Acquire) == 0
+    }
+
+    pub fn band_count(&self) -> usize {
+        self.bands.len()
+    }
+
+    /// Makes room for a band, has it filled, and puts it in its place.
+    pub fn fill<F: FnOnce(&mut Part)>(&self, band: usize, draw: F) {
+        let mut data = vec![0.0; self.size.w * BAND * self.channels];
+        let from = band * BAND;
+        draw(&mut Part {
+            size: self.size,
+            channels: self.channels,
+            from,
+            to: (from + BAND).min(self.size.h),
+            data: &mut data,
+        });
+        if self.bands[band].set(data).is_ok() {
+            self.left.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn band(&self, y: usize) -> &[f32] {
+        let i = if self.is_flat { 0 } else { y / BAND };
+        self.bands.get(i).and_then(|b| b.get()).map_or(&[], |b| b.as_slice())
+    }
+
+    #[cfg(test)]
+    pub fn at(&self, channel: usize, x: usize, y: usize) -> f32 {
+        self.band(y)[(channel * BAND + y % BAND) * self.size.w + x]
+    }
+}
+
+/// The rows that one thread writes.
+pub struct Part<'a> {
+    pub size: Size,
+    pub channels: usize,
+    pub from: usize,
+    pub to: usize,
+    data: &'a mut [f32],
+}
+
+impl<'a> Part<'a> {
+    pub fn row(&mut self, channel: usize, y: usize) -> &mut [f32] {
+        let start = (channel * BAND + (y - self.from)) * self.size.w;
+        &mut self.data[start..start + self.size.w]
+    }
+
+    /// The same row of the first three channels.
+    pub fn colors(&mut self, y: usize) -> (&mut [f32], &mut [f32], &mut [f32]) {
+        let (w, start) = (self.size.w, (y - self.from) * self.size.w);
+        let whole = BAND * w;
+        let (red, rest) = self.data.split_at_mut(whole);
+        let (green, blue) = rest.split_at_mut(whole);
+        (&mut red[start..start + w], &mut green[start..start + w], &mut blue[start..start + w])
+    }
+
+    /// The same pixel of each channel.
+    pub fn put(&mut self, x: usize, y: usize, levels: &[f32]) {
+        let w = self.size.w;
+        for (channel, level) in levels.iter().enumerate() {
+            self.data[(channel * BAND + (y - self.from)) * w + x] = *level;
+        }
+    }
+}
+
+/// Some channels of a picture, as an input takes them.
+#[derive(Clone)]
+pub struct Source {
+    pub image: Arc<Image>,
+    pub first: usize,
+    /// 3 for a color and 1 for a gray.
+    pub count: usize,
+}
+
+impl Source {
+    pub fn whole(image: Arc<Image>) -> Source {
+        let count = image.channels;
+        Source { image, first: 0, count }
+    }
+
+    pub fn view(&self) -> View<'_> {
+        let count = self.image.size.h.div_ceil(BAND);
+        View {
+            size: self.image.size,
+            first: self.first,
+            step: if self.count >= 3 { 1 } else { 0 },
+            count: self.count,
+            bands: (0..count).map(|i| self.image.band(i * BAND)).collect(),
+        }
+    }
+}
+
+/// What lies beyond a picture's sides.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Beyond {
+    Empty,
+    Repeat,
+    Mirror,
+    Stretch,
+}
+
+impl Beyond {
+    pub fn of(choice: usize) -> Beyond {
+        match choice {
+            0 => Beyond::Empty,
+            1 => Beyond::Repeat,
+            2 => Beyond::Mirror,
+            _ => Beyond::Stretch,
+        }
+    }
+}
+
+/// A picture that is done, for reading.
+pub struct View<'a> {
+    pub size: Size,
+    first: usize,
+    /// 0 for a gray, each of whose colors is the same channel.
+    step: usize,
+    pub count: usize,
+    bands: Vec<&'a [f32]>,
+}
+
+/// The two pixels nearest to a place along one side, and how much each counts.
+#[inline]
+fn locate(at: f32, length: usize, beyond: Beyond) -> (usize, usize, f32, f32) {
+    let at = if at.abs() < 1.0e7 { at } else { 0.0 };
+    let low = at.floor();
+    let share = at - low;
+    let (i, n) = (low as i32, length as i32);
+    match beyond {
+        Beyond::Stretch => (i.max(0).min(n - 1) as usize, (i + 1).max(0).min(n - 1) as usize, 1.0 - share, share),
+        Beyond::Repeat => (i.rem_euclid(n) as usize, (i + 1).rem_euclid(n) as usize, 1.0 - share, share),
+        Beyond::Mirror => {
+            let fold = |i: i32| {
+                let m = i.rem_euclid(2 * n);
+                if m < n { m as usize } else { (2 * n - 1 - m) as usize }
+            };
+            (fold(i), fold(i + 1), 1.0 - share, share)
+        }
+        Beyond::Empty => {
+            let is_in = |i: i32| i >= 0 && i < n;
+            (
+                i.max(0).min(n - 1) as usize,
+                (i + 1).max(0).min(n - 1) as usize,
+                if is_in(i) { 1.0 - share } else { 0.0 },
+                if is_in(i + 1) { share } else { 0.0 },
+            )
+        }
+    }
+}
+
+impl<'a> View<'a> {
+    #[inline]
+    pub fn row(&self, channel: usize, y: usize) -> &'a [f32] {
+        let w = self.size.w;
+        let start = ((self.first + channel * self.step) * BAND + y % BAND) * w;
+        &self.bands[y / BAND][start..start + w]
+    }
+
+    /// The mix of the four pixels around a place. (0, 0) is the middle of the first pixel.
+    #[inline]
+    pub fn sample(&self, x: f32, y: f32, beyond: Beyond, out: &mut [f32]) {
+        let w = self.size.w;
+        let (x0, x1, a, b) = locate(x, w, beyond);
+        let (y0, y1, c, d) = locate(y, self.size.h, beyond);
+        let (above, below) = (self.bands[y0 / BAND], self.bands[y1 / BAND]);
+        let (row0, row1) = ((self.first * BAND + y0 % BAND) * w, (self.first * BAND + y1 % BAND) * w);
+        let mut shift = 0;
+        for level in out.iter_mut() {
+            let top = above[row0 + shift + x0] * a + above[row0 + shift + x1] * b;
+            let low = below[row1 + shift + x0] * a + below[row1 + shift + x1] * b;
+            *level = top * c + low * d;
+            shift += self.step * BAND * w;
+        }
+    }
+
+    /// One pixel, for the readout.
+    pub fn pixel(&self, x: usize, y: usize) -> [f32; 3] {
+        let get = |c: usize| self.row(c, y).get(x).copied().unwrap_or(0.0);
+        [get(0), get(1), get(2)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_keep_the_shape() {
+        assert_eq!(Size::within(512, (1.0, 1.0)), Size::new(512, 512));
+        assert_eq!(Size::within(600, (3.0, 2.0)), Size::new(600, 400));
+        assert_eq!(Size::within(160, (9.0, 16.0)), Size::new(90, 160));
+    }
+
+    #[test]
+    fn samples_beyond_the_sides() {
+        let image = Image::new(Size::new(4, 1), 1);
+        image.fill(0, |part| part.row(0, 0).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]));
+        let source = Source::whole(Arc::new(image));
+        let view = source.view();
+        let at = |x: f32, beyond: Beyond| {
+            let mut out = [0.0];
+            view.sample(x, 0.0, beyond, &mut out);
+            out[0]
+        };
+        assert_eq!([at(0.0, Beyond::Empty), at(1.5, Beyond::Empty), at(3.0, Beyond::Empty)], [1.0, 2.5, 4.0]);
+        assert_eq!([at(-0.5, Beyond::Empty), at(-1.0, Beyond::Empty), at(3.5, Beyond::Empty)], [0.5, 0.0, 2.0]);
+        assert_eq!([at(-1.0, Beyond::Repeat), at(4.0, Beyond::Repeat), at(-0.5, Beyond::Repeat)], [4.0, 1.0, 2.5]);
+        assert_eq!([at(-1.0, Beyond::Mirror), at(4.0, Beyond::Mirror), at(-2.0, Beyond::Mirror)], [1.0, 4.0, 2.0]);
+        assert_eq!([at(-9.0, Beyond::Stretch), at(99.0, Beyond::Stretch)], [1.0, 4.0]);
+        assert_eq!(at(f32::NAN, Beyond::Mirror), 1.0);
+        assert_eq!(at(f32::INFINITY, Beyond::Empty), 1.0);
+    }
+}

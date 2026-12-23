@@ -1,0 +1,264 @@
+//! The nodes that give each pixel a new brightness or color, whatever is around it.
+
+use super::evaluate::Settings;
+use super::graph::Stop;
+use super::image::{Part, Source, View};
+use super::make::rgb;
+use super::work::{Plan, Run};
+
+/// Changes every channel of every pixel in the same way.
+fn each<F: Fn(f32) -> f32 + Send + Sync + 'static>(change: F) -> Run {
+    Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                for (out, level) in to.row(channel, y).iter_mut().zip(from[0].row(channel, y)) {
+                    *out = change(*level);
+                }
+            }
+        }
+    })
+}
+
+/// A power that leaves what is below zero alone.
+fn power(level: f32, by: f32) -> f32 {
+    if level > 0.0 { level.powf(by) } else { level }
+}
+
+pub fn levels(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let (black, white) = (set.number("black"), set.number("white"));
+    let (low, high) = (set.number("low"), set.number("high"));
+    let (gamma, limit) = (1.0 / set.number("gamma").max(0.01), set.is_on("limit"));
+    let span = white - black;
+    let scale = 1.0 / if span.abs() < 1e-4 { 1e-4 } else { span };
+    let count = image.count;
+    let run = match (gamma == 1.0, limit) {
+        (true, false) => each(move |v| (v - black) * scale * (high - low) + low),
+        (true, true) => each(move |v| ((v - black) * scale).max(0.0).min(1.0) * (high - low) + low),
+        (false, false) => each(move |v| power((v - black) * scale, gamma) * (high - low) + low),
+        (false, true) => each(move |v| ((v - black) * scale).max(0.0).min(1.0).powf(gamma) * (high - low) + low),
+    };
+    plan.step(count, vec![image], run)
+}
+
+/// A smooth curve through points that never swings past them, as a table of its heights.
+pub fn curve_table(points: &[(f32, f32)], count: usize) -> Vec<f32> {
+    let n = points.len();
+    if n == 0 {
+        return vec![0.0; count];
+    }
+    let slope = |i: usize| {
+        let (a, b) = (points[i], points[i + 1]);
+        (b.1 - a.1) / (b.0 - a.0).max(1e-5)
+    };
+    // The slope at a point is a mean of those on its sides, or 0 at a peak.
+    let mut slopes = vec![0.0; n];
+    for i in 0..n {
+        slopes[i] = match i {
+            _ if n == 1 => 0.0,
+            0 => slope(0),
+            _ if i == n - 1 => slope(n - 2),
+            _ => {
+                let (before, after) = (slope(i - 1), slope(i));
+                if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
+            }
+        };
+    }
+    let mut table = Vec::with_capacity(count);
+    let mut i = 0;
+    for k in 0..count {
+        let x = k as f32 / (count - 1).max(1) as f32;
+        while i + 2 < n && x > points[i + 1].0 {
+            i += 1;
+        }
+        if n == 1 || x <= points[0].0 {
+            table.push(points[0].1);
+            continue;
+        }
+        if x >= points[n - 1].0 {
+            table.push(points[n - 1].1);
+            continue;
+        }
+        let (a, b) = (points[i], points[i + 1]);
+        let width = (b.0 - a.0).max(1e-5);
+        let t = (x - a.0) / width;
+        let (t2, t3) = (t * t, t * t * t);
+        table.push(
+            (2.0 * t3 - 3.0 * t2 + 1.0) * a.1
+                + (t3 - 2.0 * t2 + t) * width * slopes[i]
+                + (3.0 * t2 - 2.0 * t3) * b.1
+                + (t3 - t2) * width * slopes[i + 1],
+        );
+    }
+    table
+}
+
+const FINE: usize = 1024;
+
+/// Where a level is in a table with one more entry than `FINE`, and how far it is to the next.
+#[inline]
+fn place(level: f32) -> (usize, f32) {
+    let at = (level.max(0.0).min(1.0) * FINE as f32).min(FINE as f32 - 0.001);
+    let i = at as usize;
+    (i, at - i as f32)
+}
+
+pub fn curve(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let table = curve_table(set.curve("curve"), FINE + 1);
+    let count = image.count;
+    plan.step(count, vec![image], each(move |v| {
+        let (i, share) = place(v);
+        let pair = &table[i..i + 2];
+        pair[0] + (pair[1] - pair[0]) * share
+    }))
+}
+
+pub fn invert(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let amount = set.number("amount");
+    let count = image.count;
+    plan.step(count, vec![image], each(move |v| v + (1.0 - 2.0 * v) * amount))
+}
+
+pub fn threshold(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let (level, soft) = (set.number("level"), set.number("soft").max(0.001));
+    plan.step(1, vec![image], each(move |v| {
+        let t = ((v - level) / soft + 0.5).max(0.0).min(1.0);
+        t * t * (3.0 - 2.0 * t)
+    }))
+}
+
+pub fn posterize(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let steps = set.number("steps").max(2.0);
+    let count = image.count;
+    plan.step(count, vec![image], each(move |v| (v.max(0.0).min(1.0) * steps).floor().min(steps - 1.0) / (steps - 1.0)))
+}
+
+/// Turns the colors around the line from black to white, which leaves grays as they are.
+pub fn hue(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let (sin, cos) = (set.number("hue").to_radians().sin(), set.number("hue").to_radians().cos());
+    let (strength, bright) = (set.number("saturation"), set.number("brightness"));
+    let light = [0.2126f32, 0.7152, 0.0722];
+    let mut m = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let same = if i == j { 1.0 } else { 0.0 };
+            // The turn around (1, 1, 1), and then the pull toward the pixel's lightness.
+            let cross = if i == j { 0.0 } else if (j + 1) % 3 == i { 0.57735026 } else { -0.57735026 };
+            let turn = cos * same + (1.0 - cos) / 3.0 + sin * cross;
+            m[i][j] = turn;
+        }
+    }
+    let mut all = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let lightness = light[0] * m[0][j] + light[1] * m[1][j] + light[2] * m[2][j];
+            // The lightness of what comes out is that of what went in.
+            let kept = light[j] - lightness;
+            all[i][j] = (light[j] * (1.0 - strength) + (m[i][j] + kept) * strength) * bright;
+        }
+    }
+    plan.step(3, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let (a, b, c) = (from[0].row(0, y), from[0].row(1, y), from[0].row(2, y));
+            for channel in 0..3 {
+                let [p, q, r] = all[channel];
+                for (((out, a), b), c) in to.row(channel, y).iter_mut().zip(a).zip(b).zip(c) {
+                    *out = *a * p + *b * q + *c * r;
+                }
+            }
+        }
+    }))
+}
+
+// ---- Colors between others, in OKLab, where a straight line looks even
+
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(v: f32) -> f32 {
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn to_lab(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(to_linear);
+    let l = (0.41222147 * r + 0.53633254 * g + 0.051445995 * b).cbrt();
+    let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt();
+    let s = (0.08830246 * r + 0.28171884 * g + 0.6299787 * b).cbrt();
+    [
+        0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+    ]
+}
+
+fn from_lab(lab: [f32; 3]) -> [f32; 3] {
+    let l = lab[0] + 0.39633778 * lab[1] + 0.21580376 * lab[2];
+    let m = lab[0] - 0.105561346 * lab[1] - 0.06385417 * lab[2];
+    let s = lab[0] - 0.08948418 * lab[1] - 1.2914855 * lab[2];
+    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+    [
+        4.0767417 * l - 3.3077116 * m + 0.23096994 * s,
+        -1.268438 * l + 2.6097574 * m - 0.34131938 * s,
+        -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s,
+    ].map(|v| from_linear(v.max(0.0)))
+}
+
+/// The color of a ramp at a place. `way` is smooth, straight or in steps.
+pub fn ramp_color(stops: &[Stop], way: usize, at: f32) -> [f32; 3] {
+    let Some(after) = stops.iter().position(|s| s.at > at) else {
+        return stops.last().map_or([0.0; 3], |s| rgb(s.color));
+    };
+    if after == 0 {
+        return rgb(stops[0].color);
+    }
+    let (a, b) = (stops[after - 1], stops[after]);
+    if way == 2 {
+        return rgb(a.color);
+    }
+    let t = (at - a.at) / (b.at - a.at).max(1e-6);
+    let t = if way == 0 { t * t * (3.0 - 2.0 * t) } else { t };
+    let (x, y) = (to_lab(rgb(a.color)), to_lab(rgb(b.color)));
+    from_lab([x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t])
+}
+
+pub fn ramp(set: &Settings, plan: &mut Plan, value: Source) -> Source {
+    let (stops, way) = (set.ramp("colors"), set.choice("blend"));
+    let table: Vec<[f32; 3]> = (0..FINE + 1).map(|i| ramp_color(stops, way, i as f32 / FINE as f32)).collect();
+    let (repeat, shift) = (set.number("repeat"), set.number("shift"));
+    let goes_round = repeat != 1.0 || shift != 0.0;
+    plan.step(3, vec![value], Box::new(move |from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let (red, green, blue) = to.colors(y);
+            let all = red.iter_mut().zip(green.iter_mut()).zip(blue.iter_mut()).zip(from[0].row(0, y));
+            for (((red, green), blue), level) in all {
+                let level = if goes_round {
+                    let at = level * repeat + shift;
+                    at - at.floor()
+                } else {
+                    *level
+                };
+                let (i, share) = place(level);
+                let pair = &table[i..i + 2];
+                *red = pair[0][0] + (pair[1][0] - pair[0][0]) * share;
+                *green = pair[0][1] + (pair[1][1] - pair[0][1]) * share;
+                *blue = pair[0][2] + (pair[1][2] - pair[0][2]) * share;
+            }
+        }
+    }))
+}
+
+/// How light a color is, as a gray.
+pub fn gray(plan: &mut Plan, image: Source) -> Source {
+    if image.count == 1 {
+        return image;
+    }
+    let size = image.image.size;
+    plan.sized(size, 1, vec![image], Box::new(|from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let (a, b, c) = (from[0].row(0, y), from[0].row(1, y), from[0].row(2, y));
+            for (((out, a), b), c) in to.row(0, y).iter_mut().zip(a).zip(b).zip(c) {
+                *out = *a * 0.2126 + *b * 0.7152 + *c * 0.0722;
+            }
+        }
+    }))
+}

@@ -1,0 +1,451 @@
+//! Noise, and cells around scattered points.
+//!
+//! A row of a picture crosses few cells of the noise's lattice, and is level. So most of the work is done once for
+//! each cell of a row, and what is left for each pixel is a line and a blend.
+
+use super::image::{Part, Size};
+use std::f32::consts::TAU;
+
+/// Bits that look random, and are the same for the same place.
+#[inline]
+pub fn hash(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6b343)
+        ^ (y as u32).wrapping_mul(0xd8163841)
+        ^ (z as u32).wrapping_mul(0xcb1ab31f)
+        ^ seed.wrapping_mul(0x9e3779b1);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a2d39);
+    h ^ h >> 15
+}
+
+/// From 0 up to 1.
+#[inline]
+pub fn share(bits: u32) -> f32 {
+    (bits >> 8) as f32 / 16_777_216.0
+}
+
+/// Directions that are spread evenly over a ball.
+fn directions() -> Vec<[f32; 3]> {
+    (0..256)
+        .map(|i| {
+            let z = 1.0 - (i as f32 + 0.5) / 128.0;
+            let r = (1.0 - z * z).sqrt();
+            let a = i as f32 * 2.3999632;
+            [r * a.cos(), r * a.sin(), z]
+        })
+        .collect()
+}
+
+#[inline]
+fn ease(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Look {
+    Soft,
+    Ridged,
+    Puffy,
+}
+
+/// Noise of one size.
+struct Octave {
+    /// How much it adds, and what it adds where it is too fine to be seen.
+    weight: f32,
+    rest: f32,
+    /// Cells in a length of 1 downward, and where they start.
+    scale: f32,
+    shift: f32,
+    seed: u32,
+    z: i32,
+    /// How far between two layers, and that eased.
+    depth: f32,
+    ease: f32,
+    /// The first cell from the left, and how many corners there are.
+    first: i32,
+    corners: usize,
+    /// For each pixel of a row: its cell, how far into it, and that eased.
+    cells: Vec<(u32, f32, f32)>,
+}
+
+pub struct Noise {
+    size: Size,
+    look: Look,
+    octaves: Vec<Octave>,
+    directions: Vec<[f32; 3]>,
+    contrast: f32,
+}
+
+pub struct Shape {
+    pub scale: f32,
+    pub detail: usize,
+    pub rough: f32,
+    pub stretch: f32,
+    pub contrast: f32,
+    pub evolve: f32,
+    pub x: f32,
+    pub y: f32,
+    pub seed: u32,
+}
+
+/// The slope across at each corner of a lattice row, and what is left of the slopes down and into the depth.
+struct Corners {
+    row: i32,
+    across: Vec<f32>,
+    down: Vec<f32>,
+    deep: Vec<f32>,
+}
+
+impl Noise {
+    pub fn new(size: Size, look: Look, shape: &Shape) -> Noise {
+        let mut octaves = Vec::new();
+        let mut weight = 1.0;
+        let mut total = 0.0;
+        let wide = 2.0f32.powf(-shape.stretch / 2.0);
+        for i in 0..shape.detail.max(1).min(12) {
+            let scale = shape.scale * (1u32 << i) as f32;
+            let (across, down) = (scale * wide, scale / wide);
+            // Cells of less than two pixels are only dirt, so they fade away before that.
+            let pixels = size.unit() / across.max(down).max(1e-6);
+            let seen = ((pixels - 1.5) / 1.5).max(0.0).min(1.0);
+            total += weight;
+            let rest = match look {
+                Look::Soft => 0.0,
+                Look::Ridged => 0.42,
+                Look::Puffy => 0.24,
+            };
+            if seen == 0.0 {
+                octaves.push(Octave {
+                    weight: 0.0,
+                    rest: rest * weight,
+                    scale: 0.0,
+                    shift: 0.0,
+                    seed: 0,
+                    z: 0,
+                    depth: 0.0,
+                    ease: 0.0,
+                    first: 0,
+                    corners: 0,
+                    cells: Vec::new(),
+                });
+            } else {
+                // Each size starts elsewhere, so that their lattices don't meet at one point.
+                let own = i as f32 * 17.31;
+                let (sx, sy) = (shape.x * across + own + 0.37, shape.y * down + own * 1.7 + 0.61);
+                let start = size.x(0) * across + sx;
+                let first = start.floor();
+                let cells: Vec<(u32, f32, f32)> = (0..size.w)
+                    .map(|x| {
+                        let at = size.x(x) * across + sx - first;
+                        let cell = at.floor();
+                        (cell as u32, at - cell, ease(at - cell))
+                    })
+                    .collect();
+                let corners = cells.last().map_or(0, |c| c.0 as usize) + 2;
+                let z = shape.evolve * (1.0 + 0.6 * i as f32) + own;
+                octaves.push(Octave {
+                    weight: weight * seen,
+                    rest: rest * weight * (1.0 - seen),
+                    scale: down,
+                    shift: sy,
+                    seed: shape.seed.wrapping_mul(31).wrapping_add(i as u32),
+                    z: z.floor() as i32,
+                    depth: z - z.floor(),
+                    ease: ease(z - z.floor()),
+                    first: first as i32,
+                    corners,
+                    cells,
+                });
+            }
+            weight *= shape.rough;
+        }
+        for octave in &mut octaves {
+            octave.weight /= total;
+            octave.rest /= total;
+        }
+        Noise { size, look, octaves, directions: directions(), contrast: shape.contrast }
+    }
+
+    fn corners(&self, octave: &Octave, row: i32) -> Corners {
+        let mut corners = Corners {
+            row,
+            across: Vec::with_capacity(octave.corners),
+            down: Vec::with_capacity(octave.corners),
+            deep: Vec::with_capacity(octave.corners),
+        };
+        for i in 0..octave.corners as i32 {
+            let x = octave.first.wrapping_add(i);
+            let near = self.directions[(hash(x, row, octave.z, octave.seed) & 255) as usize];
+            let far = self.directions[(hash(x, row, octave.z.wrapping_add(1), octave.seed) & 255) as usize];
+            let mix = |a: f32, b: f32| a + (b - a) * octave.ease;
+            corners.across.push(mix(near[0], far[0]));
+            corners.down.push(mix(near[1], far[1]));
+            corners.deep.push(mix(near[2] * octave.depth, far[2] * (octave.depth - 1.0)));
+        }
+        corners
+    }
+
+    pub fn draw(&self, to: &mut Part) {
+        for y in to.from..to.to {
+            to.row(0, y).fill(0.0);
+        }
+        let mut lines: Vec<(f32, f32)> = Vec::new();
+        let mut rest = 0.0;
+        for octave in &self.octaves {
+            rest += octave.rest;
+            if octave.weight == 0.0 {
+                continue;
+            }
+            let mut above = self.corners(octave, i32::MIN);
+            let mut below = self.corners(octave, i32::MIN);
+            for y in to.from..to.to {
+                let at = self.size.y(y) * octave.scale + octave.shift;
+                let cell = at.floor();
+                let row = cell as i32;
+                if above.row != row {
+                    above = if below.row == row { below } else { self.corners(octave, row) };
+                    below = self.corners(octave, row.wrapping_add(1));
+                }
+                let (part, eased) = (at - cell, ease(at - cell));
+                lines.clear();
+                for i in 0..octave.corners {
+                    let slope = above.across[i] + (below.across[i] - above.across[i]) * eased;
+                    let (top, low) = (above.down[i] * part + above.deep[i], below.down[i] * (part - 1.0) + below.deep[i]);
+                    lines.push((slope, top + (low - top) * eased));
+                }
+                let row = to.row(0, y);
+                let weight = octave.weight;
+                match self.look {
+                    Look::Soft => {
+                        for (out, cell) in row.iter_mut().zip(&octave.cells) {
+                            *out += between(&lines, cell) * weight;
+                        }
+                    }
+                    Look::Ridged => {
+                        for (out, cell) in row.iter_mut().zip(&octave.cells) {
+                            let ridge = (1.0 - between(&lines, cell).abs() * 1.9).max(0.0);
+                            *out += ridge * ridge * weight;
+                        }
+                    }
+                    Look::Puffy => {
+                        for (out, cell) in row.iter_mut().zip(&octave.cells) {
+                            *out += between(&lines, cell).abs() * weight;
+                        }
+                    }
+                }
+            }
+        }
+        let (gain, base) = match self.look {
+            Look::Soft => (self.contrast * 0.95, 0.5),
+            Look::Ridged => (self.contrast * 1.3, 0.5 - 0.7 * self.contrast),
+            Look::Puffy => (self.contrast * 1.9, 0.5 - 0.5 * self.contrast),
+        };
+        let base = base + rest * gain;
+        for y in to.from..to.to {
+            for out in to.row(0, y).iter_mut() {
+                *out = *out * gain + base;
+            }
+        }
+    }
+}
+
+#[inline]
+fn between(lines: &[(f32, f32)], cell: &(u32, f32, f32)) -> f32 {
+    let (i, part, eased) = (cell.0 as usize, cell.1, cell.2);
+    let pair = &lines[i..i + 2];
+    let left = pair[0].0 * part + pair[0].1;
+    let right = pair[1].0 * (part - 1.0) + pair[1].1;
+    left + (right - left) * eased
+}
+
+/// Points of which each cell of a lattice has one. The picture is cut into the areas that are nearest to each.
+pub struct Cells {
+    size: Size,
+    scale: f32,
+    metric: usize,
+    /// The first cell, and how many there are across.
+    left: i32,
+    top: i32,
+    across: usize,
+    /// Where each cell's point is, and the cell's own gray.
+    points: Vec<(f32, f32, f32)>,
+}
+
+impl Cells {
+    pub fn new(size: Size, scale: f32, jitter: f32, metric: usize, evolve: f32, seed: u32) -> Cells {
+        let place = |v: f32| (v * scale + 0.5).floor() as i32;
+        let (left, right) = (place(size.x(0)) - 1, place(size.x(size.w - 1)) + 2);
+        let (top, bottom) = (place(size.y(0)) - 1, place(size.y(size.h - 1)) + 2);
+        let mut points = Vec::new();
+        for y in top..bottom {
+            for x in left..right {
+                let bits = hash(x, y, 7, seed);
+                let swing = |bits: u32| (0.45 * jitter) * ((share(bits) + evolve) * TAU).sin();
+                let (dx, dy) = (swing(bits), swing(hash(x, y, 11, seed)));
+                points.push((x as f32 + 0.5 + dx, y as f32 + 0.5 + dy, share(hash(x, y, 13, seed))));
+            }
+        }
+        Cells { size, scale, metric, left, top, across: (right - left) as usize, points }
+    }
+
+    /// Fills three channels: how far the nearest point is, how near the next cell is, and the cell's own gray.
+    pub fn draw(&self, to: &mut Part) {
+        let w = self.size.w;
+        let columns: Vec<f32> = (0..w).map(|x| self.size.x(x) * self.scale + 0.5).collect();
+        let (mut first, mut second, mut own) = (vec![0.0f32; w], vec![0.0f32; w], vec![0.0f32; w]);
+        for y in to.from..to.to {
+            let at = self.size.y(y) * self.scale + 0.5;
+            let row = (at.floor() as i32 - self.top) as usize;
+            first.fill(1.0e9);
+            second.fill(1.0e9);
+            let mut from = 0;
+            while from < w {
+                // All pixels of a run are in one cell, and so near to the same nine points.
+                let cell = columns[from].floor();
+                let mut end = from + 1;
+                while end < w && columns[end] < cell + 1.0 {
+                    end += 1;
+                }
+                let column = (cell as i32 - self.left) as usize;
+                for i in 0..9 {
+                    let place = (row + i / 3).saturating_sub(1) * self.across + (column + i % 3).saturating_sub(1);
+                    let Some((px, py, gray)) = self.points.get(place).copied() else {
+                        continue;
+                    };
+                    let dy = (at - py).abs();
+                    let xs = &columns[from..end];
+                    let all = first[from..end].iter_mut().zip(&mut second[from..end]).zip(&mut own[from..end]).zip(xs);
+                    match self.metric {
+                        0 => {
+                            for (((near, next), gray_of), x) in all {
+                                let dx = *x - px;
+                                nearer(dx * dx + dy * dy, gray, near, next, gray_of);
+                            }
+                        }
+                        1 => {
+                            for (((near, next), gray_of), x) in all {
+                                nearer((*x - px).abs().max(dy), gray, near, next, gray_of);
+                            }
+                        }
+                        _ => {
+                            for (((near, next), gray_of), x) in all {
+                                nearer((*x - px).abs() + dy, gray, near, next, gray_of);
+                            }
+                        }
+                    }
+                }
+                from = end;
+            }
+            if self.metric == 0 {
+                for v in first.iter_mut().chain(second.iter_mut()) {
+                    *v = v.sqrt();
+                }
+            }
+            let (distance, edges, cells) = to.colors(y);
+            distance.copy_from_slice(&first);
+            for ((out, near), next) in edges.iter_mut().zip(&first).zip(&second) {
+                *out = 1.0 - (*next - *near).min(1.0);
+            }
+            cells.copy_from_slice(&own);
+        }
+    }
+}
+
+#[inline]
+fn nearer(distance: f32, gray: f32, near: &mut f32, next: &mut f32, own: &mut f32) {
+    let is_first = distance < *near;
+    *next = if is_first { *near } else { next.min(distance) };
+    *own = if is_first { gray } else { *own };
+    *near = near.min(distance);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::image::{Image, Source};
+    use super::*;
+    use std::sync::Arc;
+
+    fn shape(scale: f32, detail: usize) -> Shape {
+        Shape { scale, detail, rough: 0.5, stretch: 0.0, contrast: 1.0, evolve: 0.3, x: 0.0, y: 0.0, seed: 3 }
+    }
+
+    fn draw(size: Size, look: Look, shape: &Shape) -> Source {
+        let noise = Noise::new(size, look, shape);
+        let image = Image::new(size, 1);
+        for band in 0..image.band_count() {
+            image.fill(band, |part| noise.draw(part));
+        }
+        Source::whole(Arc::new(image))
+    }
+
+    fn mean(source: &Source) -> (f32, f32, f32) {
+        let view = source.view();
+        let all: Vec<f32> = (0..view.size.h).flat_map(|y| view.row(0, y).to_vec()).collect();
+        let sum: f32 = all.iter().sum();
+        (sum / all.len() as f32, all.iter().copied().fold(9.0, f32::min), all.iter().copied().fold(-9.0, f32::max))
+    }
+
+    #[test]
+    fn it_has_no_seams_between_cells() {
+        let source = draw(Size::new(400, 400), Look::Soft, &shape(10.0, 1));
+        let view = source.view();
+        for y in 1..400 {
+            for x in 1..400 {
+                let here = view.row(0, y)[x];
+                assert!((here - view.row(0, y)[x - 1]).abs() < 0.08 && (here - view.row(0, y - 1)[x]).abs() < 0.08, "{x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn it_fills_the_range() {
+        for look in [Look::Soft, Look::Ridged, Look::Puffy] {
+            let (mean, least, most) = mean(&draw(Size::new(256, 256), look, &shape(8.0, 5)));
+            assert!(mean > 0.2 && mean < 0.6, "{look:?} {mean}");
+            assert!(least > -0.15 && least < 0.25 && most > 0.7 && most < 1.2, "{look:?} {least} {most}");
+        }
+    }
+
+    /// A small picture has to look like a large one, or the first look at a change would lie.
+    #[test]
+    fn it_is_the_same_at_every_size() {
+        let (small, large) = (draw(Size::new(64, 64), Look::Soft, &shape(4.0, 3)), draw(Size::new(256, 256), Look::Soft, &shape(4.0, 3)));
+        let (small, large) = (small.view(), large.view());
+        for y in 0..64 {
+            for x in 0..64 {
+                let mut there = [0.0];
+                large.sample(x as f32 * 4.0 + 1.5, y as f32 * 4.0 + 1.5, super::super::image::Beyond::Stretch, &mut there);
+                assert!((small.row(0, y)[x] - there[0]).abs() < 0.02, "{x} {y}");
+            }
+        }
+    }
+
+    /// Against looking at every point there is.
+    #[test]
+    fn cells_find_the_nearest_point() {
+        let size = Size::new(90, 60);
+        for metric in 0..3 {
+            let cells = Cells::new(size, 5.0, 1.0, metric, 0.2, 9);
+            let image = Image::new(size, 3);
+            for band in 0..image.band_count() {
+                image.fill(band, |part| cells.draw(part));
+            }
+            for y in 0..60 {
+                for x in 0..90 {
+                    let (px, py) = (size.x(x) * 5.0 + 0.5, size.y(y) * 5.0 + 0.5);
+                    let best = cells.points.iter().map(|p| {
+                        let (dx, dy) = ((px - p.0).abs(), (py - p.1).abs());
+                        match metric {
+                            0 => (dx * dx + dy * dy).sqrt(),
+                            1 => dx.max(dy),
+                            _ => dx + dy,
+                        }
+                    }).fold(99.0f32, f32::min);
+                    assert!((image.at(0, x, y) - best).abs() < 1e-4, "{metric} {x} {y} {} {best}", image.at(0, x, y));
+                }
+            }
+        }
+    }
+}

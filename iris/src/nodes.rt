@@ -1,0 +1,860 @@
+//! Every kind of node: what it is called, what goes in and out of it, and what can be set.
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Kind {
+    Color,
+    Gradient,
+    Noise,
+    Cells,
+    Checker,
+    Shape,
+    Waves,
+    File,
+    Text,
+    Time,
+    Math,
+    Levels,
+    Curve,
+    Hue,
+    Ramp,
+    Invert,
+    Threshold,
+    Posterize,
+    Transform,
+    Warp,
+    Polar,
+    Tile,
+    Mirror,
+    Kaleidoscope,
+    Twirl,
+    Sphere,
+    Blur,
+    Sharpen,
+    Edges,
+    Relief,
+    Glow,
+    Pixelate,
+    Grain,
+    Blend,
+    Mask,
+    Split,
+    Join,
+    Output,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Source,
+    Adjust,
+    Space,
+    Filter,
+    Combine,
+    Output,
+}
+
+pub const GROUPS: [Group; 5] = [Group::Source, Group::Adjust, Group::Space, Group::Filter, Group::Combine];
+
+impl Group {
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Source => "Sources",
+            Group::Adjust => "Adjust",
+            Group::Space => "Space",
+            Group::Filter => "Filters",
+            Group::Combine => "Combine",
+            Group::Output => "Output",
+        }
+    }
+}
+
+/// What goes along a wire.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Type {
+    Color,
+    Gray,
+    Number,
+}
+
+impl Type {
+    pub fn name(self) -> &'static str {
+        match self {
+            Type::Color => "Color",
+            Type::Gray => "Gray",
+            Type::Number => "Number",
+        }
+    }
+}
+
+/// What an input takes. A color picture and a gray one both fit, and are turned into what is wanted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wants {
+    Color,
+    Gray,
+    /// Either, as it comes.
+    Any,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gives {
+    Color,
+    Gray,
+    Number,
+    /// Color if one of its first so many inputs is, and otherwise gray.
+    Same(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Input {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub wants: Wants,
+    /// The gray that an input without a wire stands for.
+    pub empty: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Output {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub gives: Gives,
+}
+
+/// What a setting holds, and its first value.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Form {
+    /// The slider goes from `from` to `to`. If `is_open`, what is typed or comes along a wire may lie outside.
+    Number { from: f32, to: f32, start: f32, step: f32, is_open: bool, unit: &'static str },
+    Choice { names: &'static [&'static str], start: usize },
+    Switch { start: bool },
+    Color { start: u32 },
+    Ramp,
+    Curve,
+    Text { start: &'static str },
+    Path,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Param {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub form: Form,
+}
+
+/// The largest number that a setting without limits takes.
+pub const FAR: f32 = 100_000.0;
+
+impl Param {
+    /// The least and the greatest value.
+    pub fn limits(&self) -> (f32, f32) {
+        match self.form {
+            Form::Number { is_open: true, .. } => (-FAR, FAR),
+            Form::Number { from, to, .. } => (from, to),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    pub fn is_number(&self) -> bool {
+        matches!(self.form, Form::Number { .. })
+    }
+
+    /// The nearest value that it can have.
+    pub fn hold(&self, value: f32) -> f32 {
+        let (from, to) = self.limits();
+        let value = if value.is_finite() { value } else { 0.0 };
+        let value = match self.form {
+            Form::Number { step, .. } if step >= 1.0 => (value / step).round() * step,
+            _ => value,
+        };
+        value.max(from).min(to)
+    }
+}
+
+pub struct Spec {
+    pub kind: Kind,
+    /// Its name in files.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub group: Group,
+    pub about: &'static str,
+    /// More words that find it.
+    pub words: &'static str,
+    pub inputs: &'static [Input],
+    pub outputs: &'static [Output],
+    pub params: &'static [Param],
+}
+
+impl Spec {
+    /// How many places it has for wires: its inputs, and then its settings.
+    pub fn slots(&self) -> usize {
+        self.inputs.len() + self.params.len()
+    }
+
+    pub fn param(&self, id: &str) -> Option<usize> {
+        self.params.iter().position(|p| p.id == id)
+    }
+
+    /// Whether it makes a picture.
+    pub fn is_picture(&self) -> bool {
+        !self.outputs.iter().any(|o| o.gives == Gives::Number)
+    }
+}
+
+pub fn spec(kind: Kind) -> &'static Spec {
+    &SPECS[kind as usize]
+}
+
+pub fn named(id: &str) -> Option<&'static Spec> {
+    SPECS.iter().find(|s| s.id == id)
+}
+
+// ---- Short forms for the table
+
+const fn input(id: &'static str, name: &'static str, wants: Wants, empty: f32) -> Input {
+    Input { id, name, wants, empty }
+}
+
+const fn output(id: &'static str, name: &'static str, gives: Gives) -> Output {
+    Output { id, name, gives }
+}
+
+/// A number within limits.
+const fn num(id: &'static str, name: &'static str, from: f32, to: f32, start: f32) -> Param {
+    Param { id, name, form: Form::Number { from, to, start, step: 0.0, is_open: false, unit: "" } }
+}
+
+/// A number whose slider covers only the usual range.
+const fn free(id: &'static str, name: &'static str, from: f32, to: f32, start: f32) -> Param {
+    Param { id, name, form: Form::Number { from, to, start, step: 0.0, is_open: true, unit: "" } }
+}
+
+const fn whole(id: &'static str, name: &'static str, from: f32, to: f32, start: f32) -> Param {
+    Param { id, name, form: Form::Number { from, to, start, step: 1.0, is_open: false, unit: "" } }
+}
+
+const fn angle(id: &'static str, name: &'static str, start: f32) -> Param {
+    Param { id, name, form: Form::Number { from: -180.0, to: 180.0, start, step: 0.0, is_open: true, unit: "\u{b0}" } }
+}
+
+const fn choice(id: &'static str, name: &'static str, names: &'static [&'static str], start: usize) -> Param {
+    Param { id, name, form: Form::Choice { names, start } }
+}
+
+const fn on_off(id: &'static str, name: &'static str, start: bool) -> Param {
+    Param { id, name, form: Form::Switch { start } }
+}
+
+const IMAGE: Input = input("image", "Image", Wants::Any, 0.0);
+const VALUE: Input = input("value", "Value", Wants::Gray, 0.0);
+const SAME: &[Output] = &[output("image", "Image", Gives::Same(1))];
+const GRAY: &[Output] = &[output("value", "Value", Gives::Gray)];
+const COLOR: &[Output] = &[output("color", "Color", Gives::Color)];
+const X: Param = free("x", "Across", -1.0, 1.0, 0.0);
+const Y: Param = free("y", "Down", -1.0, 1.0, 0.0);
+const SEED: Param = whole("seed", "Seed", 0.0, 999.0, 1.0);
+const EVOLVE: Param = free("evolve", "Evolve", 0.0, 10.0, 0.0);
+const EDGES: &[&str] = &["Empty", "Repeat", "Mirror", "Stretch"];
+
+pub const MODES: &[&str] = &[
+    "Normal", "Add", "Subtract", "Multiply", "Screen", "Overlay", "Soft light", "Hard light", "Darken", "Lighten",
+    "Difference", "Dodge", "Burn",
+];
+
+/// The shapes that a picture can have, and how wide each is for its height.
+pub const FORMATS: &[&str] = &["Square", "4:3", "3:2", "16:9", "2:1", "3:4", "2:3", "9:16"];
+pub const RATIOS: [(f32, f32); 8] =
+    [(1.0, 1.0), (4.0, 3.0), (3.0, 2.0), (16.0, 9.0), (2.0, 1.0), (3.0, 4.0), (2.0, 3.0), (9.0, 16.0)];
+
+/// In the order of `Kind`.
+pub static SPECS: &[Spec] = &[
+    Spec {
+        kind: Kind::Color,
+        id: "color",
+        name: "Color",
+        group: Group::Source,
+        about: "One color everywhere",
+        words: "solid fill constant flat",
+        inputs: &[],
+        outputs: COLOR,
+        params: &[Param { id: "color", name: "Color", form: Form::Color { start: 0xe8963c } }],
+    },
+    Spec {
+        kind: Kind::Gradient,
+        id: "gradient",
+        name: "Gradient",
+        group: Group::Source,
+        about: "From black to white, along a line or around a point",
+        words: "linear radial angle fade light",
+        inputs: &[],
+        outputs: GRAY,
+        params: &[
+            choice("kind", "Kind", &["Linear", "Radial", "Angle", "Diamond"], 0),
+            angle("angle", "Angle", 0.0),
+            num("length", "Length", 0.02, 3.0, 1.0),
+            X,
+            Y,
+            choice("repeat", "Beyond", &["Stop", "Repeat", "Mirror"], 0),
+            on_off("smooth", "Smooth ends", false),
+        ],
+    },
+    Spec {
+        kind: Kind::Noise,
+        id: "noise",
+        name: "Noise",
+        group: Group::Source,
+        about: "Soft clouds, ridges or puffs, in as many sizes as wanted",
+        words: "perlin fractal fbm clouds turbulence ridged octaves",
+        inputs: &[],
+        outputs: GRAY,
+        params: &[
+            choice("kind", "Kind", &["Soft", "Ridged", "Puffy"], 0),
+            num("scale", "Scale", 0.5, 64.0, 4.0),
+            whole("detail", "Detail", 1.0, 10.0, 5.0),
+            num("rough", "Roughness", 0.0, 1.0, 0.5),
+            num("stretch", "Stretch", -4.0, 4.0, 0.0),
+            num("contrast", "Contrast", 0.0, 4.0, 1.0),
+            EVOLVE,
+            free("x", "Across", -10.0, 10.0, 0.0),
+            free("y", "Down", -10.0, 10.0, 0.0),
+            SEED,
+        ],
+    },
+    Spec {
+        kind: Kind::Cells,
+        id: "cells",
+        name: "Cells",
+        group: Group::Source,
+        about: "Cells around scattered points",
+        words: "voronoi worley stones cracks cellular",
+        inputs: &[],
+        outputs: &[
+            output("distance", "Distance", Gives::Gray),
+            output("edges", "Edges", Gives::Gray),
+            output("cells", "Cells", Gives::Gray),
+        ],
+        params: &[
+            num("scale", "Scale", 1.0, 64.0, 6.0),
+            num("jitter", "Scatter", 0.0, 1.0, 1.0),
+            choice("metric", "Distance", &["Round", "Square", "Diamond"], 0),
+            EVOLVE,
+            SEED,
+        ],
+    },
+    Spec {
+        kind: Kind::Checker,
+        id: "checker",
+        name: "Checker",
+        group: Group::Source,
+        about: "Black and white squares",
+        words: "chess board grid squares",
+        inputs: &[],
+        outputs: GRAY,
+        params: &[num("count", "Count", 1.0, 64.0, 8.0), angle("angle", "Angle", 0.0), X, Y],
+    },
+    Spec {
+        kind: Kind::Shape,
+        id: "shape",
+        name: "Shape",
+        group: Group::Source,
+        about: "A circle, a box, a star and more, and the distance to its edge",
+        words: "circle box square polygon star ring heart sdf distance field",
+        inputs: &[],
+        outputs: &[output("shape", "Shape", Gives::Gray), output("distance", "Distance", Gives::Gray)],
+        params: &[
+            choice("kind", "Kind", &["Circle", "Box", "Polygon", "Star", "Ring", "Heart"], 0),
+            num("size", "Size", 0.0, 2.0, 0.6),
+            num("stretch", "Stretch", -3.0, 3.0, 0.0),
+            whole("sides", "Sides", 3.0, 16.0, 5.0),
+            num("depth", "Depth", 0.0, 1.0, 0.5),
+            num("round", "Rounding", 0.0, 1.0, 0.0),
+            num("line", "Outline", 0.0, 0.2, 0.0),
+            num("soft", "Softness", 0.0, 1.0, 0.0),
+            angle("angle", "Angle", 0.0),
+            X,
+            Y,
+        ],
+    },
+    Spec {
+        kind: Kind::Waves,
+        id: "waves",
+        name: "Waves",
+        group: Group::Source,
+        about: "Stripes or rings, which a picture can bend",
+        words: "sine stripes lines rings saw triangle bands wood marble",
+        inputs: &[input("by", "Bend by", Wants::Gray, 0.5)],
+        outputs: GRAY,
+        params: &[
+            choice("kind", "Kind", &["Sine", "Triangle", "Saw", "Square"], 0),
+            choice("pattern", "Pattern", &["Lines", "Rings", "Spokes"], 0),
+            num("count", "Count", 0.0, 64.0, 8.0),
+            num("bend", "Bending", 0.0, 20.0, 4.0),
+            free("phase", "Phase", -1.0, 1.0, 0.0),
+            angle("angle", "Angle", 0.0),
+            X,
+            Y,
+        ],
+    },
+    Spec {
+        kind: Kind::File,
+        id: "file",
+        name: "Picture file",
+        group: Group::Source,
+        about: "A PNG from the disk",
+        words: "png image photo load open",
+        inputs: &[],
+        outputs: &[output("color", "Color", Gives::Color), output("alpha", "Alpha", Gives::Gray)],
+        params: &[
+            Param { id: "path", name: "File", form: Form::Path },
+            choice("fit", "Fit", &["Cover", "Contain", "Stretch"], 0),
+        ],
+    },
+    Spec {
+        kind: Kind::Text,
+        id: "text",
+        name: "Text",
+        group: Group::Source,
+        about: "A line of text, white on black",
+        words: "letters words type font",
+        inputs: &[],
+        outputs: GRAY,
+        params: &[
+            Param { id: "text", name: "Text", form: Form::Text { start: "Iris" } },
+            choice("font", "Font", &["Regular", "Medium", "Bold", "Mono"], 2),
+            num("size", "Size", 0.01, 1.5, 0.3),
+            num("spacing", "Spacing", -0.2, 1.0, 0.0),
+            X,
+            Y,
+        ],
+    },
+    Spec {
+        kind: Kind::Time,
+        id: "time",
+        name: "Time",
+        group: Group::Source,
+        about: "A number that changes while the picture plays",
+        words: "animate clock play loop seconds",
+        inputs: &[],
+        outputs: &[output("number", "Number", Gives::Number)],
+        params: &[
+            choice("kind", "Kind", &["Steady", "Loop", "Swing"], 0),
+            free("from", "From", -10.0, 10.0, 0.0),
+            free("to", "To", -10.0, 10.0, 1.0),
+            num("seconds", "Seconds", 0.1, 60.0, 4.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Math,
+        id: "math",
+        name: "Math",
+        group: Group::Source,
+        about: "Adds, multiplies or otherwise joins two numbers",
+        words: "add subtract multiply divide power number sine",
+        inputs: &[],
+        outputs: &[output("number", "Number", Gives::Number)],
+        params: &[
+            choice("kind", "Kind", &["Add", "Subtract", "Multiply", "Divide", "Power", "Least", "Most", "Sine", "Wrap"], 0),
+            free("a", "First", -10.0, 10.0, 0.0),
+            free("b", "Second", -10.0, 10.0, 1.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Levels,
+        id: "levels",
+        name: "Levels",
+        group: Group::Adjust,
+        about: "Moves black, white and the middle",
+        words: "contrast brightness gamma range exposure",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            free("black", "Black", 0.0, 1.0, 0.0),
+            free("white", "White", 0.0, 1.0, 1.0),
+            num("gamma", "Middle", 0.1, 5.0, 1.0),
+            free("low", "Lowest", 0.0, 1.0, 0.0),
+            free("high", "Highest", 0.0, 1.0, 1.0),
+            on_off("limit", "Keep within range", false),
+        ],
+    },
+    Spec {
+        kind: Kind::Curve,
+        id: "curve",
+        name: "Curve",
+        group: Group::Adjust,
+        about: "Gives each brightness a new one, along a curve that you draw",
+        words: "curves tone contrast gamma",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[Param { id: "curve", name: "Curve", form: Form::Curve }],
+    },
+    Spec {
+        kind: Kind::Hue,
+        id: "hue",
+        name: "Hue and saturation",
+        group: Group::Adjust,
+        about: "Turns the hue, and makes colors stronger or weaker",
+        words: "color hsv saturation brightness vibrance",
+        inputs: &[input("image", "Image", Wants::Color, 0.0)],
+        outputs: &[output("image", "Image", Gives::Color)],
+        params: &[
+            angle("hue", "Hue", 0.0),
+            num("saturation", "Saturation", 0.0, 3.0, 1.0),
+            num("brightness", "Brightness", 0.0, 3.0, 1.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Ramp,
+        id: "ramp",
+        name: "Color ramp",
+        group: Group::Adjust,
+        about: "Gives each gray a color",
+        words: "gradient map palette colorize stops lookup",
+        inputs: &[VALUE],
+        outputs: COLOR,
+        params: &[
+            Param { id: "colors", name: "Colors", form: Form::Ramp },
+            choice("blend", "Between", &["Smooth", "Straight", "Steps"], 1),
+            num("repeat", "Repeat", 1.0, 32.0, 1.0),
+            free("shift", "Shift", -1.0, 1.0, 0.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Invert,
+        id: "invert",
+        name: "Invert",
+        group: Group::Adjust,
+        about: "Makes dark light and light dark",
+        words: "negative opposite",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[num("amount", "Amount", 0.0, 1.0, 1.0)],
+    },
+    Spec {
+        kind: Kind::Threshold,
+        id: "threshold",
+        name: "Threshold",
+        group: Group::Adjust,
+        about: "White above a level, and black below it",
+        words: "cut binary black white mask",
+        inputs: &[VALUE],
+        outputs: GRAY,
+        params: &[free("level", "Level", 0.0, 1.0, 0.5), num("soft", "Softness", 0.0, 1.0, 0.02)],
+    },
+    Spec {
+        kind: Kind::Posterize,
+        id: "posterize",
+        name: "Posterize",
+        group: Group::Adjust,
+        about: "Leaves only a few levels of each color",
+        words: "steps quantize levels terrace",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[whole("steps", "Steps", 2.0, 32.0, 5.0)],
+    },
+    Spec {
+        kind: Kind::Transform,
+        id: "transform",
+        name: "Transform",
+        group: Group::Space,
+        about: "Moves, turns and scales",
+        words: "translate rotate zoom position offset",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[X, Y, angle("angle", "Angle", 0.0), num("scale", "Scale", 0.05, 10.0, 1.0), choice("edges", "Beyond", EDGES, 0)],
+    },
+    Spec {
+        kind: Kind::Warp,
+        id: "warp",
+        name: "Warp",
+        group: Group::Space,
+        about: "Pushes a picture about by the brightness of another",
+        words: "distort displace bend flow liquid",
+        inputs: &[IMAGE, input("by", "By", Wants::Gray, 0.5)],
+        outputs: SAME,
+        params: &[
+            choice("kind", "Push", &["One way", "Down its slope"], 0),
+            free("amount", "Amount", -1.0, 1.0, 0.1),
+            angle("angle", "Angle", 0.0),
+            choice("edges", "Beyond", EDGES, 2),
+        ],
+    },
+    Spec {
+        kind: Kind::Polar,
+        id: "polar",
+        name: "Polar",
+        group: Group::Space,
+        about: "Bends a picture into a circle, or unrolls one",
+        words: "circle round tunnel coordinates radial",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            choice("kind", "Kind", &["Into a circle", "Unroll"], 0),
+            whole("repeat", "Repeat", 1.0, 16.0, 1.0),
+            free("shift", "Shift", -1.0, 1.0, 0.0),
+            free("pull", "Pull", -1.0, 1.0, 0.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Tile,
+        id: "tile",
+        name: "Tile",
+        group: Group::Space,
+        about: "Repeats a picture in rows",
+        words: "repeat pattern bricks grid array",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            whole("across", "Across", 1.0, 64.0, 3.0),
+            whole("down", "Down", 1.0, 64.0, 3.0),
+            free("shift", "Row shift", 0.0, 1.0, 0.0),
+            choice("flip", "Flip", &["None", "Every other", "Both ways"], 0),
+        ],
+    },
+    Spec {
+        kind: Kind::Mirror,
+        id: "mirror",
+        name: "Mirror",
+        group: Group::Space,
+        about: "Makes one side the image of the other",
+        words: "reflect symmetry flip",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            choice("kind", "Kind", &["Left to right", "Top to bottom", "Four ways"], 0),
+            free("at", "Place", -0.5, 0.5, 0.0),
+        ],
+    },
+    Spec {
+        kind: Kind::Kaleidoscope,
+        id: "kaleidoscope",
+        name: "Kaleidoscope",
+        group: Group::Space,
+        about: "Repeats one slice around the middle, in mirrors",
+        words: "symmetry mandala snowflake radial",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            whole("slices", "Slices", 1.0, 32.0, 6.0),
+            angle("angle", "Angle", 0.0),
+            angle("turn", "Turn inside", 0.0),
+            num("zoom", "Zoom", 0.1, 8.0, 1.0),
+            X,
+            Y,
+        ],
+    },
+    Spec {
+        kind: Kind::Twirl,
+        id: "twirl",
+        name: "Twirl",
+        group: Group::Space,
+        about: "Turns the middle further than the edge",
+        words: "swirl spiral vortex galaxy",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            free("turns", "Turns", -3.0, 3.0, 0.5),
+            num("radius", "Radius", 0.01, 2.0, 0.7),
+            X,
+            Y,
+            choice("edges", "Beyond", EDGES, 2),
+        ],
+    },
+    Spec {
+        kind: Kind::Sphere,
+        id: "sphere",
+        name: "Sphere",
+        group: Group::Space,
+        about: "Puts a picture around a ball, and lights it",
+        words: "ball planet globe 3d light",
+        inputs: &[input("image", "Image", Wants::Color, 0.7)],
+        outputs: &[output("color", "Color", Gives::Color), output("mask", "Mask", Gives::Gray), output("light", "Light", Gives::Gray)],
+        params: &[
+            num("size", "Size", 0.01, 2.0, 0.8),
+            free("turn", "Turn", -1.0, 1.0, 0.0),
+            angle("tilt", "Tilt", 20.0),
+            angle("angle", "Light from", -140.0),
+            num("height", "Light height", -90.0, 90.0, 25.0),
+            num("shade", "Shade", 0.0, 1.0, 1.0),
+            X,
+            Y,
+        ],
+    },
+    Spec {
+        kind: Kind::Blur,
+        id: "blur",
+        name: "Blur",
+        group: Group::Filter,
+        about: "Makes it soft, along a bell curve",
+        words: "gaussian soft smooth defocus",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[num("radius", "Radius", 0.0, 0.5, 0.03), choice("kind", "Direction", &["Both", "Across", "Down"], 0)],
+    },
+    Spec {
+        kind: Kind::Sharpen,
+        id: "sharpen",
+        name: "Sharpen",
+        group: Group::Filter,
+        about: "Makes edges stronger",
+        words: "unsharp crisp detail clarity",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[num("amount", "Amount", 0.0, 5.0, 1.0), num("radius", "Radius", 0.0, 0.1, 0.006)],
+    },
+    Spec {
+        kind: Kind::Edges,
+        id: "edges",
+        name: "Edges",
+        group: Group::Filter,
+        about: "White where the brightness changes",
+        words: "sobel outline contour detect",
+        inputs: &[VALUE],
+        outputs: GRAY,
+        params: &[num("strength", "Strength", 0.0, 20.0, 2.0)],
+    },
+    Spec {
+        kind: Kind::Relief,
+        id: "relief",
+        name: "Relief",
+        group: Group::Filter,
+        about: "Takes gray for height, and lights it from one side",
+        words: "emboss bump normal light height 3d",
+        inputs: &[input("height", "Height", Wants::Gray, 0.0)],
+        outputs: GRAY,
+        params: &[num("depth", "Depth", 0.0, 10.0, 2.0), angle("angle", "Light from", -135.0), num("shine", "Shine", 0.0, 1.0, 0.0)],
+    },
+    Spec {
+        kind: Kind::Glow,
+        id: "glow",
+        name: "Glow",
+        group: Group::Filter,
+        about: "Lets what is bright shine over what is around it",
+        words: "bloom light neon halo",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[
+            num("strength", "Strength", 0.0, 5.0, 1.0),
+            num("radius", "Radius", 0.0, 0.5, 0.06),
+            num("level", "Above", 0.0, 2.0, 0.5),
+        ],
+    },
+    Spec {
+        kind: Kind::Pixelate,
+        id: "pixelate",
+        name: "Pixelate",
+        group: Group::Filter,
+        about: "Large squares, or dots as in print",
+        words: "mosaic blocks halftone dots retro",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[whole("count", "Count", 2.0, 256.0, 32.0), choice("kind", "Kind", &["Squares", "Dots"], 0)],
+    },
+    Spec {
+        kind: Kind::Grain,
+        id: "grain",
+        name: "Grain",
+        group: Group::Filter,
+        about: "Adds fine noise, as of film",
+        words: "film noise dust texture",
+        inputs: &[IMAGE],
+        outputs: SAME,
+        params: &[num("amount", "Amount", 0.0, 1.0, 0.1), num("size", "Size", 1.0, 20.0, 2.0), free("frame", "Frame", 0.0, 100.0, 0.0), SEED],
+    },
+    Spec {
+        kind: Kind::Blend,
+        id: "blend",
+        name: "Blend",
+        group: Group::Combine,
+        about: "Puts one picture over another, in one of many ways",
+        words: "mix layer add multiply screen overlay composite over",
+        inputs: &[
+            input("below", "Below", Wants::Any, 0.0),
+            input("above", "Above", Wants::Any, 0.0),
+            input("mask", "Mask", Wants::Gray, 1.0),
+        ],
+        outputs: &[output("image", "Image", Gives::Same(2))],
+        params: &[choice("mode", "Mode", MODES, 0), num("amount", "Amount", 0.0, 1.0, 1.0)],
+    },
+    Spec {
+        kind: Kind::Mask,
+        id: "mask",
+        name: "Mask",
+        group: Group::Combine,
+        about: "Keeps a picture only where another is white",
+        words: "cut stencil matte alpha",
+        inputs: &[IMAGE, input("mask", "Mask", Wants::Gray, 1.0)],
+        outputs: SAME,
+        params: &[
+            free("low", "From", 0.0, 1.0, 0.0),
+            free("high", "To", 0.0, 1.0, 1.0),
+            on_off("invert", "Invert", false),
+            Param { id: "ground", name: "Behind", form: Form::Color { start: 0x000000 } },
+        ],
+    },
+    Spec {
+        kind: Kind::Split,
+        id: "split",
+        name: "Split channels",
+        group: Group::Combine,
+        about: "Takes the red, the green and the blue apart",
+        words: "rgb separate channel red green blue lightness",
+        inputs: &[input("image", "Image", Wants::Color, 0.0)],
+        outputs: &[
+            output("red", "Red", Gives::Gray),
+            output("green", "Green", Gives::Gray),
+            output("blue", "Blue", Gives::Gray),
+            output("light", "Lightness", Gives::Gray),
+        ],
+        params: &[],
+    },
+    Spec {
+        kind: Kind::Join,
+        id: "join",
+        name: "Join channels",
+        group: Group::Combine,
+        about: "Makes a color of three grays",
+        words: "rgb combine merge channel red green blue",
+        inputs: &[
+            input("red", "Red", Wants::Gray, 0.0),
+            input("green", "Green", Wants::Gray, 0.0),
+            input("blue", "Blue", Wants::Gray, 0.0),
+        ],
+        outputs: COLOR,
+        params: &[],
+    },
+    Spec {
+        kind: Kind::Output,
+        id: "output",
+        name: "Output",
+        group: Group::Output,
+        about: "The finished picture",
+        words: "result final export",
+        inputs: &[input("image", "Image", Wants::Color, 0.0)],
+        outputs: &[],
+        params: &[choice("format", "Format", FORMATS, 0)],
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_is_in_order_and_names_are_used_once() {
+        for (i, one) in SPECS.iter().enumerate() {
+            assert_eq!(one.kind as usize, i, "{}", one.id);
+            assert_eq!(SPECS.iter().filter(|s| s.id == one.id).count(), 1, "{}", one.id);
+            let mut ids: Vec<&str> = one.params.iter().map(|p| p.id).chain(one.inputs.iter().map(|i| i.id)).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), one.slots(), "{}", one.id);
+            for param in one.params {
+                if let Form::Number { from, to, start, .. } = param.form {
+                    assert!(from < to && start >= from && start <= to, "{} {}", one.id, param.id);
+                }
+                if let Form::Choice { names, start } = param.form {
+                    assert!(start < names.len(), "{} {}", one.id, param.id);
+                }
+            }
+        }
+        assert_eq!(FORMATS.len(), RATIOS.len());
+    }
+}

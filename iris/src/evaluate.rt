@@ -1,0 +1,628 @@
+//! Computes pictures: only what changed, and never for longer than a frame has time for.
+//!
+//! Every result is kept with a mark, a number that is made of all that it depends on: the node's kind, its settings,
+//! the size, and the marks of what goes in. As long as a mark stays the same, so does the picture.
+//!
+//! There are three sets of results. The small ones are for the nodes on the sheet, the large ones for the preview, and
+//! drafts stand in for the large ones when those take too long.
+
+use super::adjust;
+use super::combine;
+use super::filter;
+use super::graph::{Graph, Node, Stop, Tap, Value};
+use super::image::{Size, Source, View};
+use super::make::{self, Faces, Photo, flat};
+use super::nodes::{Gives, Kind, Wants};
+use super::space;
+use super::work::{Job, MOST_THREADS, Plan, Step};
+use brille::Color;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// A node's settings as they are now.
+pub struct Settings<'a> {
+    graph: &'a Graph,
+    node: &'a Node,
+    numbers: &'a HashMap<u32, f32>,
+}
+
+impl<'a> Settings<'a> {
+    pub fn number(&self, id: &str) -> f32 {
+        self.graph.setting(self.node, id, self.numbers)
+    }
+
+    pub fn choice(&self, id: &str) -> usize {
+        self.node.value(id).choice()
+    }
+
+    pub fn is_on(&self, id: &str) -> bool {
+        self.node.value(id).is_on()
+    }
+
+    pub fn color(&self, id: &str) -> Color {
+        self.node.value(id).color()
+    }
+
+    pub fn text(&self, id: &str) -> &'a str {
+        self.node.value(id).text()
+    }
+
+    pub fn ramp(&self, id: &str) -> &'a [Stop] {
+        match self.node.value(id) {
+            Value::Ramp(stops) => stops,
+            _ => &[],
+        }
+    }
+
+    pub fn curve(&self, id: &str) -> &'a [(f32, f32)] {
+        match self.node.value(id) {
+            Value::Curve(points) => points,
+            _ => &[],
+        }
+    }
+}
+
+// ---- What nodes need from outside
+
+pub type Loaded = Result<Arc<Photo>, String>;
+
+#[derive(Clone)]
+pub struct Assets {
+    pub faces: Arc<Faces>,
+    /// By the path that a node has.
+    pub photos: HashMap<String, Loaded>,
+}
+
+impl Assets {
+    pub fn new() -> Assets {
+        Assets { faces: Arc::new(Faces::new()), photos: HashMap::new() }
+    }
+
+    /// Reads all files that a graph needs, now.
+    pub fn load_all(&mut self, graph: &Graph) {
+        for path in paths(graph) {
+            self.photos.entry(path.clone()).or_insert_with(|| Photo::read(&path).map(Arc::new));
+        }
+    }
+}
+
+fn paths(graph: &Graph) -> Vec<String> {
+    let files = graph.nodes.iter().filter(|n| n.kind == Kind::File);
+    files.map(|n| n.value("path").text().to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+// ---- One node
+
+/// The channels of one output.
+fn output_of(graph: &Graph, whole: &Source, tap: Tap) -> Source {
+    let Some(node) = graph.get(tap.node) else {
+        return whole.clone();
+    };
+    if node.is_off {
+        return whole.clone();
+    }
+    let outputs = node.spec().outputs;
+    if outputs.len() < 2 {
+        return whole.clone();
+    }
+    let width = |gives: Gives| if gives == Gives::Color { 3 } else { 1 };
+    let before: usize = outputs[..tap.out.min(outputs.len())].iter().map(|o| width(o.gives)).sum();
+    Source { image: whole.image.clone(), first: whole.first + before, count: outputs.get(tap.out).map_or(1, |o| width(o.gives)) }
+}
+
+/// Adds the steps that make a node's picture. Its outputs lie in it one after the other. `made` gives the pictures of
+/// the nodes that it needs.
+fn steps_of<'a, F>(graph: &Graph, node: &Node, set: &Settings, plan: &mut Plan, assets: &Assets, made: F) -> Source
+where
+    F: Fn(u32) -> Option<&'a Source>,
+{
+    let mut inputs: Vec<Source> = Vec::new();
+    for (slot, input) in node.spec().inputs.iter().enumerate() {
+        let wire = node.wires[slot].and_then(|tap| made(tap.node).map(|whole| output_of(graph, whole, tap)));
+        let source = wire.unwrap_or_else(|| flat(plan.size, &[input.empty]));
+        inputs.push(if input.wants == Wants::Gray && !node.is_off { adjust::gray(plan, source) } else { source });
+    }
+    let mut inputs = inputs.into_iter();
+    let mut next = || inputs.next().unwrap_or_else(|| flat(Size::new(1, 1), &[0.0]));
+    if node.is_off {
+        return if node.spec().inputs.is_empty() { flat(plan.size, &[0.0]) } else { next() };
+    }
+    match node.kind {
+        Kind::Color => make::color(set, plan),
+        Kind::Gradient => make::gradient(set, plan),
+        Kind::Noise => make::noise(set, plan),
+        Kind::Cells => make::cells(set, plan),
+        Kind::Checker => make::checker(set, plan),
+        Kind::Shape => make::shape(set, plan),
+        Kind::Waves => make::waves(set, plan, next()),
+        Kind::File => make::file(set, plan, assets),
+        Kind::Text => make::text(set, plan, assets),
+        Kind::Time | Kind::Math => flat(plan.size, &[0.0]),
+        Kind::Levels => adjust::levels(set, plan, next()),
+        Kind::Curve => adjust::curve(set, plan, next()),
+        Kind::Hue => adjust::hue(set, plan, next()),
+        Kind::Ramp => adjust::ramp(set, plan, next()),
+        Kind::Invert => adjust::invert(set, plan, next()),
+        Kind::Threshold => adjust::threshold(set, plan, next()),
+        Kind::Posterize => adjust::posterize(set, plan, next()),
+        Kind::Transform => space::transform(set, plan, next()),
+        Kind::Warp => {
+            let image = next();
+            space::warp(set, plan, image, next())
+        }
+        Kind::Polar => space::polar(set, plan, next()),
+        Kind::Tile => space::tile(set, plan, next()),
+        Kind::Mirror => space::mirror(set, plan, next()),
+        Kind::Kaleidoscope => space::kaleidoscope(set, plan, next()),
+        Kind::Twirl => space::twirl(set, plan, next()),
+        Kind::Sphere => space::sphere(set, plan, next()),
+        Kind::Blur => filter::blur(set, plan, next()),
+        Kind::Sharpen => filter::sharpen(set, plan, next()),
+        Kind::Edges => filter::edges(set, plan, next()),
+        Kind::Relief => filter::relief(set, plan, next()),
+        Kind::Glow => filter::glow(set, plan, next()),
+        Kind::Pixelate => filter::pixelate(set, plan, next()),
+        Kind::Grain => filter::grain(set, plan, next()),
+        Kind::Blend => {
+            let (below, above) = (next(), next());
+            combine::blend(set, plan, below, above, next())
+        }
+        Kind::Mask => {
+            let image = next();
+            combine::mask(set, plan, image, next())
+        }
+        Kind::Split => combine::split(plan, next()),
+        Kind::Join => {
+            let (red, green) = (next(), next());
+            combine::join(plan, red, green, next())
+        }
+        Kind::Output => next(),
+    }
+}
+
+/// The mark of every node, in an order in which each can be made.
+fn marks(graph: &Graph, numbers: &HashMap<u32, f32>, assets: &Assets, order: &[usize]) -> HashMap<u32, u64> {
+    let mut marks: HashMap<u32, u64> = HashMap::with_capacity(order.len());
+    for i in order {
+        let node = &graph.nodes[*i];
+        let mut hasher = DefaultHasher::new();
+        (node.kind as u32, node.is_off).hash(&mut hasher);
+        for (i, value) in node.values.iter().enumerate() {
+            match value {
+                Value::Number(_) => graph.setting_at(node, i, numbers).to_bits().hash(&mut hasher),
+                Value::Choice(choice) => {
+                    // The output's shape is that of the size.
+                    if node.kind != Kind::Output {
+                        choice.hash(&mut hasher);
+                    }
+                }
+                Value::Switch(is_on) => is_on.hash(&mut hasher),
+                Value::Color(c) => (c.r, c.g, c.b).hash(&mut hasher),
+                Value::Ramp(stops) => {
+                    for stop in stops {
+                        (stop.at.to_bits(), stop.color.r, stop.color.g, stop.color.b).hash(&mut hasher);
+                    }
+                }
+                Value::Curve(points) => {
+                    for (x, y) in points {
+                        (x.to_bits(), y.to_bits()).hash(&mut hasher);
+                    }
+                }
+                Value::Text(text) => {
+                    text.hash(&mut hasher);
+                    if node.kind == Kind::File {
+                        matches!(assets.photos.get(text), Some(Ok(_))).hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        for wire in &node.wires[..node.spec().inputs.len()] {
+            wire.and_then(|tap| marks.get(&tap.node).map(|mark| (*mark, tap.out))).hash(&mut hasher);
+        }
+        marks.insert(node.id, hasher.finish());
+    }
+    marks
+}
+
+/// Computes one picture with no use of earlier results, and lets go of each as soon as nothing needs it. `tell` hears
+/// how far it is, from 0 to 1, and stops it by giving false.
+pub fn whole<F>(graph: &Graph, assets: &Assets, tap: Tap, size: Size, time: f32, mut tell: F) -> Option<Source>
+where
+    F: FnMut(f32) -> bool,
+{
+    let numbers = graph.numbers(time);
+    let needed = graph.above(tap.node);
+    let order: Vec<usize> = graph.order().into_iter().filter(|i| needed.contains(&graph.nodes[*i].id)).collect();
+    let mut left: HashMap<u32, usize> = HashMap::new();
+    for i in &order {
+        for wire in graph.nodes[*i].wires.iter().flatten() {
+            *left.entry(wire.node).or_insert(0) += 1;
+        }
+    }
+    let mut made: HashMap<u32, Source> = HashMap::new();
+    for (done, i) in order.iter().enumerate() {
+        let node = &graph.nodes[*i];
+        let mut plan = Plan::new(size);
+        let set = Settings { graph, node, numbers: &numbers };
+        let source = steps_of(graph, node, &set, &mut plan, assets, |id| made.get(&id));
+        let job = Job::new(plan.steps);
+        while !job.run(Some(Duration::from_millis(40))) {
+            if !tell((done as f32 + job.progress()) / order.len() as f32) {
+                return None;
+            }
+        }
+        made.insert(node.id, source);
+        for wire in node.wires.iter().flatten() {
+            let count = left.entry(wire.node).or_insert(1);
+            *count -= 1;
+            if *count == 0 {
+                made.remove(&wire.node);
+            }
+        }
+    }
+    made.get(&tap.node).map(|whole| output_of(graph, whole, tap))
+}
+
+// ---- Results that are kept
+
+#[derive(Clone)]
+struct Kept {
+    mark: u64,
+    size: Size,
+    source: Source,
+    /// Nanoseconds that it took.
+    cost: u64,
+}
+
+/// A picture on its way: which steps belong to which node.
+struct Way {
+    job: Job,
+    size: Size,
+    nodes: Vec<Leg>,
+    /// The mark of what it is for.
+    mark: u64,
+}
+
+struct Leg {
+    id: u32,
+    kind: Kind,
+    mark: u64,
+    source: Source,
+    from: usize,
+    to: usize,
+}
+
+#[derive(Default)]
+struct Store {
+    kept: HashMap<u32, Kept>,
+}
+
+impl Store {
+    fn get(&self, id: u32, mark: u64, size: Size) -> Option<&Source> {
+        self.kept.get(&id).filter(|k| k.mark == mark && k.size == size).map(|k| &k.source)
+    }
+
+    /// Lets go of what is quickest to make again, until the rest takes no more than this many bytes.
+    fn shrink(&mut self, most: usize) {
+        let bytes = |k: &Kept| k.size.pixels() * k.source.image.channels * 4;
+        let mut sum: usize = self.kept.values().map(bytes).sum();
+        if sum <= most {
+            return;
+        }
+        let mut all: Vec<(u64, u32, usize)> =
+            self.kept.iter().map(|(id, k)| (k.cost * 1000 / bytes(k).max(1) as u64, *id, bytes(k))).collect();
+        all.sort();
+        for (_, id, size) in all {
+            if sum <= most {
+                break;
+            }
+            self.kept.remove(&id);
+            sum -= size;
+        }
+    }
+}
+
+/// The picture in the preview.
+#[derive(Clone)]
+pub struct Shown {
+    pub source: Source,
+    pub is_draft: bool,
+    mark: u64,
+    /// A new number for each picture.
+    pub serial: u64,
+}
+
+/// What is wanted right now.
+pub struct Wish<'a> {
+    pub graph: &'a Graph,
+    /// What the preview shows, and how large it is.
+    pub tap: Tap,
+    pub size: Size,
+    /// The size of the pictures on nodes.
+    pub small: Size,
+    pub time: f32,
+    /// How long it may take.
+    pub limit: Duration,
+}
+
+/// How much the large results may take.
+const MOST_KEPT: usize = 900 << 20;
+
+pub struct Engine {
+    pub assets: Assets,
+    loads: Vec<(String, Arc<OnceLock<Loaded>>)>,
+    large: Store,
+    drafts: Store,
+    small: Store,
+    way: Option<Way>,
+    small_way: Option<Way>,
+    pub shown: Option<Shown>,
+    /// The small picture of each node, as good as it is so far.
+    pub pictures: HashMap<u32, Source>,
+    /// Nanoseconds for a pixel of each kind of node.
+    speeds: HashMap<Kind, f32>,
+    serial: u64,
+    /// How many nodes were computed so far, for tests.
+    pub made: u64,
+    pub numbers: HashMap<u32, f32>,
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine {
+            assets: Assets::new(),
+            loads: Vec::new(),
+            large: Store::default(),
+            drafts: Store::default(),
+            small: Store::default(),
+            way: None,
+            small_way: None,
+            shown: None,
+            pictures: HashMap::new(),
+            speeds: HashMap::new(),
+            serial: 0,
+            made: 0,
+            numbers: HashMap::new(),
+        }
+    }
+
+    /// Forgets everything about the graph from before.
+    pub fn clear(&mut self) {
+        let (assets, speeds, serial) = (self.assets.clone(), std::mem::take(&mut self.speeds), self.serial);
+        *self = Engine { assets, speeds, serial, ..Engine::new() };
+    }
+
+    /// Reads a file again, for when it changed.
+    pub fn reload(&mut self, path: &str) {
+        self.assets.photos.remove(path);
+        for store in [&mut self.large, &mut self.drafts, &mut self.small] {
+            store.kept.clear();
+        }
+        self.shown = None;
+    }
+
+    /// Reads files on threads of their own.
+    fn load(&mut self, graph: &Graph) -> bool {
+        for path in paths(graph) {
+            if self.assets.photos.contains_key(&path) || self.loads.iter().any(|l| l.0 == path) {
+                continue;
+            }
+            let place = Arc::new(OnceLock::new());
+            let (name, to) = (path.clone(), place.clone());
+            std::thread::spawn(move || {
+                let _ = to.set(Photo::read(&name).map(Arc::new));
+            });
+            self.loads.push((path, place));
+        }
+        if !self.loads.is_empty() {
+            // There is nothing to wait on, so look again soon.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let assets = &mut self.assets;
+        self.loads.retain(|(path, place)| match place.get() {
+            Some(loaded) => {
+                assets.photos.insert(path.clone(), loaded.clone());
+                false
+            }
+            None => true,
+        });
+        !self.loads.is_empty()
+    }
+
+    /// Goes on with what is wanted, and gives whether more is left to do.
+    pub fn update(&mut self, wish: &Wish) -> bool {
+        let start = std::time::Instant::now();
+        let is_loading = self.load(wish.graph);
+        self.numbers = wish.graph.numbers(wish.time);
+        let order = wish.graph.order();
+        let marks = marks(wish.graph, &self.numbers, &self.assets, &order);
+        let is_late = self.update_large(wish, &order, &marks);
+        let left = wish.limit.saturating_sub(start.elapsed()).max(Duration::from_micros(1200));
+        let are_late = self.update_small(wish, &order, &marks, left);
+        is_loading || is_late || are_late
+    }
+
+    fn update_large(&mut self, wish: &Wish, order: &[usize], marks: &HashMap<u32, u64>) -> bool {
+        let Some(own) = marks.get(&wish.tap.node) else {
+            self.shown = None;
+            return false;
+        };
+        let mark = own.rotate_left(7) ^ (wish.tap.out as u64);
+        let is_new = !self.shown.as_ref().is_some_and(|s| s.mark == mark);
+        let fits = self.shown.as_ref().is_some_and(|s| !s.is_draft && s.source.image.size == wish.size);
+        if !is_new && fits {
+            self.stop();
+            return false;
+        }
+        let needed = wish.graph.above(wish.tap.node);
+        let order: Vec<usize> = order.iter().copied().filter(|i| needed.contains(&wish.graph.nodes[*i].id)).collect();
+        if !self.way.as_ref().is_some_and(|w| w.mark == mark && w.size == wish.size) {
+            self.stop();
+            let way = self.plan(wish.graph, &self.large, &order, marks, wish.size, mark);
+            let time = self.guess(&way);
+            self.way = Some(way);
+            if time > wish.limit.as_secs_f32() * 1.0e9 && is_new {
+                self.draft(wish, &order, marks, mark, time);
+                return true;
+            }
+            if time <= wish.limit.as_secs_f32() * 1.0e9 {
+                self.go_on(wish, None);
+                return self.way.is_some();
+            }
+        }
+        self.go_on(wish, Some(wish.limit));
+        self.way.is_some()
+    }
+
+    /// Works on the large picture, and shows it once it is done.
+    fn go_on(&mut self, wish: &Wish, limit: Option<Duration>) {
+        let Some(way) = &self.way else {
+            return;
+        };
+        if way.job.run(limit) {
+            let mark = way.mark;
+            let source = way.nodes.last().map(|l| l.source.clone());
+            let source = source.or_else(|| self.large.kept.get(&wish.tap.node).map(|k| k.source.clone()));
+            self.stop();
+            if let Some(source) = source {
+                self.show(output_of(wish.graph, &source, wish.tap), false, mark);
+            }
+        }
+    }
+
+    fn show(&mut self, source: Source, is_draft: bool, mark: u64) {
+        self.serial += 1;
+        self.shown = Some(Shown { source, is_draft, mark, serial: self.serial });
+    }
+
+    /// Ends what is on its way, and keeps the results that it has.
+    fn stop(&mut self) {
+        if let Some(way) = self.way.take() {
+            self.keep(way, 0);
+            self.large.shrink(MOST_KEPT);
+        }
+    }
+
+    /// Shows a smaller picture until the large one is there.
+    fn draft(&mut self, wish: &Wish, order: &[usize], marks: &HashMap<u32, u64>, mark: u64, time: f32) {
+        // The time goes with the area. Sizes stay the same from one draft to the next if they can, for the results' sake.
+        let share = wish.limit.as_secs_f32() * 1.0e9 / time.max(1.0);
+        let scale = if share > 0.3 { 2 } else { if share > 0.08 { 3 } else { 5 } };
+        let size = Size::new(wish.size.w.div_ceil(scale), wish.size.h.div_ceil(scale));
+        let way = self.plan(wish.graph, &self.drafts, order, marks, size, mark);
+        way.job.run(None);
+        let source = way.nodes.last().map(|l| l.source.clone());
+        let source = source.or_else(|| self.drafts.kept.get(&wish.tap.node).map(|k| k.source.clone()));
+        self.keep(way, 1);
+        if let Some(source) = source {
+            self.show(output_of(wish.graph, &source, wish.tap), true, mark);
+        }
+    }
+
+    fn update_small(&mut self, wish: &Wish, order: &[usize], marks: &HashMap<u32, u64>, limit: Duration) -> bool {
+        // What was begun is finished first, or else the last nodes would never have their turn while all moves.
+        if self.small_way.is_none() {
+            self.pictures.retain(|id, _| marks.contains_key(id));
+            let order: Vec<usize> = order.iter().copied().filter(|i| wish.graph.nodes[*i].spec().is_picture()).collect();
+            let way = self.plan(wish.graph, &self.small, &order, marks, wish.small, 0);
+            if way.nodes.is_empty() {
+                // Undo may bring back a node whose picture is still here.
+                for i in order {
+                    let id = wish.graph.nodes[i].id;
+                    if let Some(kept) = self.small.kept.get(&id) {
+                        self.pictures.entry(id).or_insert_with(|| kept.source.clone());
+                    }
+                }
+                return false;
+            }
+            self.small_way = Some(way);
+        }
+        let is_done = self.small_way.as_ref().is_some_and(|w| w.job.run(Some(limit)));
+        if let (true, Some(way)) = (is_done, self.small_way.take_if(|_| is_done)) {
+            for leg in &way.nodes {
+                let source = output_of(wish.graph, &leg.source, Tap { node: leg.id, out: 0 });
+                self.pictures.insert(leg.id, source);
+            }
+            self.keep(way, 2);
+            self.small.kept.retain(|id, _| marks.contains_key(id));
+        }
+        // There may be something newer to begin with.
+        true
+    }
+
+    /// The steps for every node that has no result yet.
+    fn plan(&self, graph: &Graph, store: &Store, order: &[usize], marks: &HashMap<u32, u64>, size: Size, mark: u64) -> Way {
+        let mut plan = Plan::new(size);
+        let mut made: HashMap<u32, Source> = HashMap::new();
+        let mut nodes = Vec::new();
+        for i in order {
+            let node = &graph.nodes[*i];
+            let own = marks.get(&node.id).copied().unwrap_or(0);
+            if let Some(source) = store.get(node.id, own, size) {
+                made.insert(node.id, source.clone());
+                continue;
+            }
+            let from = plan.steps.len();
+            let set = Settings { graph, node, numbers: &self.numbers };
+            let source = steps_of(graph, node, &set, &mut plan, &self.assets, |id| made.get(&id));
+            made.insert(node.id, source.clone());
+            nodes.push(Leg { id: node.id, kind: node.kind, mark: own, source, from, to: plan.steps.len() });
+        }
+        Way { job: Job::new(plan.steps), size, nodes, mark }
+    }
+
+    /// About how many nanoseconds it takes, with all threads.
+    fn guess(&self, way: &Way) -> f32 {
+        let mut sum = 0.0;
+        for leg in &way.nodes {
+            if leg.to > leg.from {
+                sum += self.speeds.get(&leg.kind).copied().unwrap_or(12.0) * way.size.pixels() as f32;
+            }
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(MOST_THREADS) as f32;
+        // Threads wait for each other now and then, and starting them takes a while too.
+        let used = (way.size.pixels() as f32 * way.nodes.len() as f32 / 24_000.0).max(1.0).min(threads * 0.7);
+        sum / used + 150_000.0
+    }
+
+    /// Keeps the results that are done, and learns how long they took.
+    fn keep(&mut self, way: Way, level: usize) {
+        let store = match level {
+            0 => &mut self.large,
+            1 => &mut self.drafts,
+            _ => &mut self.small,
+        };
+        for leg in way.nodes {
+            let steps: &[Step] = &way.job.steps[leg.from..leg.to];
+            if !leg.source.image.is_done() || !steps.iter().all(|s| s.to.is_done()) {
+                continue;
+            }
+            let cost: u64 = steps.iter().map(|s| s.spent.load(Ordering::Relaxed)).sum();
+            if !steps.is_empty() {
+                self.made += 1;
+                let own = cost as f32 / way.size.pixels().max(1) as f32;
+                // Tiny pictures say little about large ones.
+                if level < 2 || !self.speeds.contains_key(&leg.kind) {
+                    let speed = self.speeds.entry(leg.kind).or_insert(own);
+                    *speed = *speed * 0.7 + own * 0.3;
+                }
+            }
+            store.kept.insert(leg.id, Kept { mark: leg.mark, size: way.size, source: leg.source, cost });
+        }
+    }
+
+    /// The levels at a place of the shown picture, from 0 to 1 along each side.
+    pub fn pixel(&self, x: f32, y: f32) -> Option<[f32; 3]> {
+        let shown = self.shown.as_ref()?;
+        let size = shown.source.image.size;
+        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+            return None;
+        }
+        let view: View = shown.source.view();
+        Some(view.pixel((x * size.w as f32) as usize, (y * size.h as f32) as usize))
+    }
+}

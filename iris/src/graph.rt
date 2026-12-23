@@ -1,0 +1,738 @@
+//! The graph: nodes, their settings and the wires between them.
+//!
+//! A wire is kept at the end that takes it, so no input can have two. Every change goes through here, and none can
+//! make a cycle.
+
+use super::nodes::{Form, Gives, Kind, Param, Spec, Type, spec};
+use brille::{Color, rgb};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// A color at a place of a ramp, from 0 to 1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Stop {
+    pub at: f32,
+    pub color: Color,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Number(f32),
+    Choice(usize),
+    Switch(bool),
+    Color(Color),
+    /// In order, and never empty.
+    Ramp(Vec<Stop>),
+    /// Points that the curve goes through, in order from left to right, and never fewer than two.
+    Curve(Vec<(f32, f32)>),
+    Text(String),
+}
+
+impl Value {
+    pub fn first(param: &Param) -> Value {
+        match param.form {
+            Form::Number { start, .. } => Value::Number(start),
+            Form::Choice { start, .. } => Value::Choice(start),
+            Form::Switch { start } => Value::Switch(start),
+            Form::Color { start } => Value::Color(rgb(start)),
+            Form::Ramp => Value::Ramp(vec![
+                Stop { at: 0.0, color: rgb(0x14213d) },
+                Stop { at: 0.5, color: rgb(0xe07a3f) },
+                Stop { at: 1.0, color: rgb(0xfdf1d6) },
+            ]),
+            Form::Curve => Value::Curve(vec![(0.0, 0.0), (1.0, 1.0)]),
+            Form::Text { start } => Value::Text(start.to_string()),
+            Form::Path => Value::Text(String::new()),
+        }
+    }
+
+    pub fn number(&self) -> f32 {
+        match self {
+            Value::Number(n) => *n,
+            _ => 0.0,
+        }
+    }
+
+    pub fn choice(&self) -> usize {
+        match self {
+            Value::Choice(i) => *i,
+            _ => 0,
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        matches!(self, Value::Switch(true))
+    }
+
+    pub fn color(&self) -> Color {
+        match self {
+            Value::Color(c) => *c,
+            _ => Color::BLACK,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Value::Text(t) => t,
+            _ => "",
+        }
+    }
+}
+
+/// Where a wire starts: an output of a node.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Tap {
+    pub node: u32,
+    pub out: usize,
+}
+
+/// Where a wire ends. The slots of a node are its inputs, and after them its settings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct End {
+    pub node: u32,
+    pub slot: usize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Node {
+    pub id: u32,
+    pub kind: Kind,
+    /// Its upper left corner on the sheet.
+    pub x: f32,
+    pub y: f32,
+    /// One for each setting.
+    pub values: Vec<Value>,
+    /// One for each slot.
+    pub wires: Vec<Option<Tap>>,
+    /// Which settings have a socket.
+    pub open: Vec<bool>,
+    /// It hands on its first input, and does nothing.
+    pub is_off: bool,
+}
+
+impl Node {
+    pub fn new(id: u32, kind: Kind, x: f32, y: f32) -> Node {
+        let spec = spec(kind);
+        Node {
+            id,
+            kind,
+            x,
+            y,
+            values: spec.params.iter().map(Value::first).collect(),
+            wires: vec![None; spec.slots()],
+            open: vec![false; spec.params.len()],
+            is_off: false,
+        }
+    }
+
+    pub fn spec(&self) -> &'static Spec {
+        spec(self.kind)
+    }
+
+    /// The setting that a slot is, if it isn't an input.
+    pub fn param_of(&self, slot: usize) -> Option<usize> {
+        let inputs = self.spec().inputs.len();
+        if slot >= inputs && slot < self.spec().slots() { Some(slot - inputs) } else { None }
+    }
+
+    /// The slots that have a socket, from top to bottom.
+    pub fn sockets(&self) -> Vec<usize> {
+        let inputs = self.spec().inputs.len();
+        (0..self.spec().slots()).filter(|s| *s < inputs || self.open[*s - inputs] || self.wires[*s].is_some()).collect()
+    }
+
+    pub fn value(&self, id: &str) -> &Value {
+        &self.values[self.spec().param(id).unwrap_or(0)]
+    }
+}
+
+/// Why a wire can't go where it was led.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Refusal {
+    /// A number for a picture, or a picture for a number.
+    Unlike,
+    Cycle,
+    Missing,
+}
+
+impl Refusal {
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::Unlike => "A number and a picture don't fit each other",
+            Refusal::Cycle => "That would make a circle",
+            Refusal::Missing => "There is nothing to connect",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Line {
+    Left,
+    Center,
+    Right,
+    Top,
+    Middle,
+    Bottom,
+    /// Even gaps from left to right, and from top to bottom.
+    Across,
+    Down,
+}
+
+/// More than anyone draws, and few enough that a bad file can't take all the memory.
+pub const MOST_NODES: usize = 1000;
+
+#[derive(Clone, Default, Debug)]
+pub struct Graph {
+    /// The last one is on top.
+    pub nodes: Vec<Arc<Node>>,
+    next: u32,
+}
+
+impl PartialEq for Graph {
+    fn eq(&self, other: &Graph) -> bool {
+        self.nodes.len() == other.nodes.len()
+            && self.nodes.iter().zip(other.nodes.iter()).all(|(a, b)| Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+    }
+}
+
+impl Graph {
+    /// With nothing but the output.
+    pub fn new() -> Graph {
+        let mut graph = Graph { nodes: Vec::new(), next: 1 };
+        graph.add(Kind::Output, 0.0, 0.0);
+        graph
+    }
+
+    /// For what is read from a file or a clipboard, which may have no output.
+    pub fn of(nodes: Vec<Node>) -> Graph {
+        let next = nodes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
+        Graph { nodes: nodes.into_iter().map(Arc::new).collect(), next }
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id).map(|n| n.as_ref())
+    }
+
+    /// The node to change. Older copies of the graph keep the one from before.
+    pub fn edit(&mut self, id: u32) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.id == id).map(|n| Arc::make_mut(n))
+    }
+
+    pub fn output(&self) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.kind == Kind::Output).map(|n| n.as_ref())
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.nodes.len() >= MOST_NODES
+    }
+
+    pub fn add(&mut self, kind: Kind, x: f32, y: f32) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        self.nodes.push(Arc::new(Node::new(id, kind, x, y)));
+        id
+    }
+
+    /// Takes nodes away with their wires. The output stays.
+    pub fn remove(&mut self, ids: &[u32]) {
+        let gone: HashSet<u32> =
+            self.nodes.iter().filter(|n| ids.contains(&n.id) && n.kind != Kind::Output).map(|n| n.id).collect();
+        self.nodes.retain(|n| !gone.contains(&n.id));
+        for node in &mut self.nodes {
+            if node.wires.iter().any(|w| w.is_some_and(|w| gone.contains(&w.node))) {
+                for wire in &mut Arc::make_mut(node).wires {
+                    if wire.is_some_and(|w| gone.contains(&w.node)) {
+                        *wire = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, but what came in at a node goes on to where its output went.
+    pub fn dissolve(&mut self, ids: &[u32]) {
+        for id in ids {
+            let Some(node) = self.get(*id) else {
+                continue;
+            };
+            let first = if node.spec().inputs.is_empty() { None } else { node.wires[0] };
+            if let (Some(tap), true) = (first, node.kind != Kind::Output) {
+                for end in self.ends_of(*id) {
+                    let _ = self.connect(tap, end);
+                }
+            }
+            self.remove(&[*id]);
+        }
+    }
+
+    /// Every place that a node's outputs go to.
+    pub fn ends_of(&self, id: u32) -> Vec<End> {
+        let mut ends = Vec::new();
+        for node in &self.nodes {
+            for (slot, wire) in node.wires.iter().enumerate() {
+                if wire.is_some_and(|w| w.node == id) {
+                    ends.push(End { node: node.id, slot });
+                }
+            }
+        }
+        ends
+    }
+
+    pub fn wire(&self, end: End) -> Option<Tap> {
+        self.get(end.node)?.wires.get(end.slot).copied().flatten()
+    }
+
+    // ---- What fits
+
+    /// Whether something that is made of `from` goes into `to`, however far away.
+    pub fn reaches(&self, from: u32, to: u32) -> bool {
+        let place: HashMap<u32, &Node> = self.nodes.iter().map(|n| (n.id, n.as_ref())).collect();
+        let mut seen = HashSet::new();
+        let mut left = vec![to];
+        while let Some(id) = left.pop() {
+            if id == from {
+                return true;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = place.get(&id) {
+                for wire in node.wires.iter().flatten() {
+                    left.push(wire.node);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a wire from here may go there.
+    pub fn fits(&self, tap: Tap, end: End) -> Result<(), Refusal> {
+        let (Some(from), Some(to)) = (self.get(tap.node), self.get(end.node)) else {
+            return Err(Refusal::Missing);
+        };
+        let Some(output) = from.spec().outputs.get(tap.out) else {
+            return Err(Refusal::Missing);
+        };
+        if end.slot >= to.spec().slots() {
+            return Err(Refusal::Missing);
+        }
+        let takes_number = match to.param_of(end.slot) {
+            Some(param) if to.spec().params[param].is_number() => true,
+            Some(_) => return Err(Refusal::Missing),
+            None => false,
+        };
+        if takes_number != (output.gives == Gives::Number) {
+            return Err(Refusal::Unlike);
+        }
+        if self.reaches(end.node, tap.node) { Err(Refusal::Cycle) } else { Ok(()) }
+    }
+
+    pub fn connect(&mut self, tap: Tap, end: End) -> Result<(), Refusal> {
+        self.fits(tap, end)?;
+        if let Some(node) = self.edit(end.node) {
+            if let Some(param) = node.param_of(end.slot) {
+                node.open[param] = true;
+            }
+            node.wires[end.slot] = Some(tap);
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, end: End) -> Option<Tap> {
+        self.wire(end)?;
+        self.edit(end.node)?.wires[end.slot].take()
+    }
+
+    /// The first output of a node that fits an end, and the first input of a node that fits a tap.
+    pub fn output_for(&self, id: u32, end: End) -> Option<Tap> {
+        let count = self.get(id)?.spec().outputs.len();
+        (0..count).map(|out| Tap { node: id, out }).find(|tap| self.fits(*tap, end).is_ok())
+    }
+
+    pub fn input_for(&self, id: u32, tap: Tap) -> Option<End> {
+        let node = self.get(id)?;
+        let free = node.sockets().into_iter().filter(|s| node.wires[*s].is_none());
+        free.map(|slot| End { node: id, slot }).find(|end| self.fits(tap, *end).is_ok())
+    }
+
+    /// Whether a node could go into a wire.
+    pub fn can_insert(&self, id: u32, end: End) -> bool {
+        let Some(tap) = self.wire(end) else {
+            return false;
+        };
+        let is_free = self.get(id).is_some_and(|n| n.wires.iter().all(|w| w.is_none())) && self.ends_of(id).is_empty();
+        is_free && tap.node != id && end.node != id && self.input_for(id, tap).is_some() && self.output_for(id, end).is_some()
+    }
+
+    /// Puts a node into the wire that ends here.
+    pub fn insert(&mut self, id: u32, end: End) -> bool {
+        if !self.can_insert(id, end) {
+            return false;
+        }
+        let (Some(tap), Some(output)) = (self.wire(end), self.output_for(id, end)) else {
+            return false;
+        };
+        let Some(input) = self.input_for(id, tap) else {
+            return false;
+        };
+        self.connect(tap, input).is_ok() && self.connect(output, end).is_ok()
+    }
+
+    // ---- What it all comes to
+
+    /// Every node after those that it is made of. What stands further up in the list comes first where it can.
+    pub fn order(&self) -> Vec<usize> {
+        let place: HashMap<u32, usize> = self.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        let mut waits = vec![0usize; self.nodes.len()];
+        let mut goes_to: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            for wire in node.wires.iter().flatten() {
+                if let Some(from) = place.get(&wire.node) {
+                    waits[i] += 1;
+                    goes_to[*from].push(i);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..self.nodes.len()).filter(|i| waits[*i] == 0).collect();
+        let mut at = 0;
+        while at < order.len() {
+            for next in &goes_to[order[at]] {
+                waits[*next] -= 1;
+                if waits[*next] == 0 {
+                    order.push(*next);
+                }
+            }
+            at += 1;
+        }
+        order
+    }
+
+    /// The type of every output.
+    pub fn types(&self) -> HashMap<Tap, Type> {
+        let mut types: HashMap<Tap, Type> = HashMap::new();
+        for i in self.order() {
+            let node = &self.nodes[i];
+            for (out, output) in node.spec().outputs.iter().enumerate() {
+                let of = |slot: usize| node.wires.get(slot).copied().flatten().and_then(|w| types.get(&w)).copied();
+                let own = match output.gives {
+                    Gives::Color => Type::Color,
+                    Gives::Gray => Type::Gray,
+                    Gives::Number => Type::Number,
+                    Gives::Same(count) => {
+                        if (0..count).any(|slot| of(slot) == Some(Type::Color)) { Type::Color } else { Type::Gray }
+                    }
+                };
+                types.insert(Tap { node: node.id, out }, own);
+            }
+        }
+        types
+    }
+
+    /// The nodes that this one is made of, and itself.
+    pub fn above(&self, id: u32) -> HashSet<u32> {
+        let mut seen = HashSet::new();
+        let mut left = vec![id];
+        while let Some(id) = left.pop() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
+            if seen.insert(id) {
+                left.extend(node.wires.iter().flatten().map(|w| w.node));
+            }
+        }
+        seen
+    }
+
+    // ---- Many at once
+
+    /// These nodes with the wires among them.
+    pub fn part(&self, ids: &[u32]) -> Vec<Node> {
+        let mut part: Vec<Node> = Vec::new();
+        for node in &self.nodes {
+            if !ids.contains(&node.id) || node.kind == Kind::Output {
+                continue;
+            }
+            let mut copy = node.as_ref().clone();
+            for wire in &mut copy.wires {
+                if wire.is_some_and(|w| !ids.contains(&w.node)) {
+                    *wire = None;
+                }
+            }
+            part.push(copy);
+        }
+        part
+    }
+
+    /// Adds copies of nodes, moved by this much, and gives their ids. A wire from a node that isn't among them is
+    /// kept if that one is here, as for a duplicate.
+    pub fn paste(&mut self, part: &[Node], dx: f32, dy: f32) -> Vec<u32> {
+        let room = MOST_NODES.saturating_sub(self.nodes.len());
+        let part: Vec<&Node> = part.iter().filter(|n| n.kind != Kind::Output).take(room).collect();
+        let mut names: HashMap<u32, u32> = HashMap::new();
+        for node in &part {
+            names.insert(node.id, self.next);
+            self.next += 1;
+        }
+        let here: HashSet<u32> = self.nodes.iter().map(|n| n.id).collect();
+        let mut added = Vec::new();
+        for node in part {
+            let mut copy = node.clone();
+            copy.id = names[&node.id];
+            copy.x += dx;
+            copy.y += dy;
+            for wire in &mut copy.wires {
+                *wire = match wire {
+                    Some(tap) => match names.get(&tap.node) {
+                        Some(name) => Some(Tap { node: *name, out: tap.out }),
+                        None if here.contains(&tap.node) => Some(*tap),
+                        None => None,
+                    },
+                    None => None,
+                };
+            }
+            added.push(copy.id);
+            self.nodes.push(Arc::new(copy));
+        }
+        added
+    }
+
+    /// Puts nodes above all others, in the order that they have.
+    pub fn raise(&mut self, ids: &[u32]) {
+        let (top, rest): (Vec<Arc<Node>>, Vec<Arc<Node>>) = self.nodes.drain(..).partition(|n| ids.contains(&n.id));
+        self.nodes = rest;
+        self.nodes.extend(top);
+    }
+
+    /// Lines nodes up, or spaces them evenly. `size` gives how large each is.
+    pub fn align<F: Fn(&Node) -> (f32, f32)>(&mut self, ids: &[u32], line: Line, size: F) {
+        let mut all: Vec<(u32, f32, f32, f32, f32)> = Vec::new();
+        for node in self.nodes.iter().filter(|n| ids.contains(&n.id)) {
+            let (w, h) = size(node);
+            all.push((node.id, node.x, node.y, w, h));
+        }
+        if all.len() < 2 {
+            return;
+        }
+        let least = |f: fn(&(u32, f32, f32, f32, f32)) -> f32| all.iter().map(f).fold(f32::MAX, f32::min);
+        let most = |f: fn(&(u32, f32, f32, f32, f32)) -> f32| all.iter().map(f).fold(f32::MIN, f32::max);
+        let (left, right) = (least(|n| n.1), most(|n| n.1 + n.3));
+        let (top, bottom) = (least(|n| n.2), most(|n| n.2 + n.4));
+        let is_across = line == Line::Across;
+        if is_across || line == Line::Down {
+            let mut sorted = all.clone();
+            sorted.sort_by(|a, b| if is_across { a.1.total_cmp(&b.1) } else { a.2.total_cmp(&b.2) });
+            let taken: f32 = sorted.iter().map(|n| if is_across { n.3 } else { n.4 }).sum();
+            let whole = if is_across { right - left } else { bottom - top };
+            let gap = ((whole - taken) / (sorted.len() - 1) as f32).max(16.0);
+            let mut at = if is_across { left } else { top };
+            for (id, _, _, w, h) in sorted {
+                if let Some(node) = self.edit(id) {
+                    if is_across { node.x = at } else { node.y = at }
+                }
+                at += gap + if is_across { w } else { h };
+            }
+            return;
+        }
+        for (id, _, _, w, h) in all {
+            let Some(node) = self.edit(id) else {
+                continue;
+            };
+            match line {
+                Line::Left => node.x = left,
+                Line::Center => node.x = (left + right - w) / 2.0,
+                Line::Right => node.x = right - w,
+                Line::Top => node.y = top,
+                Line::Middle => node.y = (top + bottom - h) / 2.0,
+                Line::Bottom => node.y = bottom - h,
+                Line::Across | Line::Down => {}
+            }
+        }
+    }
+
+    // ---- Numbers
+
+    /// What each node that gives a number gives at this time.
+    pub fn numbers(&self, time: f32) -> HashMap<u32, f32> {
+        let mut numbers: HashMap<u32, f32> = HashMap::new();
+        for i in self.order() {
+            let node = &self.nodes[i];
+            if node.spec().is_picture() {
+                continue;
+            }
+            let get = |id: &str| self.setting(node, id, &numbers);
+            let kind = node.value("kind").choice();
+            let result = if node.kind == Kind::Time {
+                let (from, to) = (get("from"), get("to"));
+                let turns = time / get("seconds").max(0.01);
+                let share = match kind {
+                    0 => turns,
+                    1 => turns - turns.floor(),
+                    _ => 0.5 - 0.5 * (turns * std::f32::consts::TAU).cos(),
+                };
+                from + (to - from) * share
+            } else {
+                let (a, b) = (get("a"), get("b"));
+                match kind {
+                    0 => a + b,
+                    1 => a - b,
+                    2 => a * b,
+                    3 => if b == 0.0 { 0.0 } else { a / b },
+                    4 => a.powf(b),
+                    5 => a.min(b),
+                    6 => a.max(b),
+                    7 => (a * std::f32::consts::TAU).sin() * b,
+                    _ => if b == 0.0 { 0.0 } else { a - (a / b).floor() * b },
+                }
+            };
+            numbers.insert(node.id, if result.is_finite() { result } else { 0.0 });
+        }
+        numbers
+    }
+
+    /// A number as it is now: what comes along its wire, or else what was set.
+    pub fn setting(&self, node: &Node, id: &str, numbers: &HashMap<u32, f32>) -> f32 {
+        let Some(param) = node.spec().param(id) else {
+            return 0.0;
+        };
+        self.setting_at(node, param, numbers)
+    }
+
+    pub fn setting_at(&self, node: &Node, param: usize, numbers: &HashMap<u32, f32>) -> f32 {
+        let slot = node.spec().inputs.len() + param;
+        let own = node.values[param].number();
+        match node.wires[slot] {
+            Some(tap) => node.spec().params[param].hold(numbers.get(&tap.node).copied().unwrap_or(own)),
+            None => own,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn end(node: u32, slot: usize) -> End {
+        End { node, slot }
+    }
+
+    fn tap(node: u32) -> Tap {
+        Tap { node, out: 0 }
+    }
+
+    #[test]
+    fn a_wire_that_closes_a_circle_is_refused() {
+        let mut g = Graph::new();
+        let (a, b, c) = (g.add(Kind::Blur, 0.0, 0.0), g.add(Kind::Blend, 0.0, 0.0), g.add(Kind::Invert, 0.0, 0.0));
+        assert_eq!(g.connect(tap(a), end(b, 0)), Ok(()));
+        assert_eq!(g.connect(tap(b), end(c, 0)), Ok(()));
+        assert_eq!(g.connect(tap(c), end(a, 0)), Err(Refusal::Cycle));
+        assert_eq!(g.connect(tap(a), end(a, 0)), Err(Refusal::Cycle));
+        assert_eq!(g.connect(tap(c), end(b, 1)), Err(Refusal::Cycle));
+        assert_eq!(g.connect(tap(a), end(b, 2)), Ok(()));
+        assert_eq!(g.wire(end(a, 0)), None);
+    }
+
+    #[test]
+    fn numbers_and_pictures_do_not_mix() {
+        let mut g = Graph::new();
+        let (time, noise, blur) = (g.add(Kind::Time, 0.0, 0.0), g.add(Kind::Noise, 0.0, 0.0), g.add(Kind::Blur, 0.0, 0.0));
+        assert_eq!(g.connect(tap(time), end(blur, 0)), Err(Refusal::Unlike));
+        let radius = spec(Kind::Blur).inputs.len() + spec(Kind::Blur).param("radius").unwrap();
+        assert_eq!(g.connect(tap(noise), end(blur, radius)), Err(Refusal::Unlike));
+        assert_eq!(g.connect(tap(time), end(blur, radius)), Ok(()));
+        assert!(g.get(blur).unwrap().open[0]);
+        // A list of choices takes no wire.
+        assert_eq!(g.connect(tap(time), end(blur, radius + 1)), Err(Refusal::Missing));
+        assert_eq!(g.connect(tap(time), end(blur, 99)), Err(Refusal::Missing));
+        assert_eq!(g.connect(Tap { node: noise, out: 5 }, end(blur, 0)), Err(Refusal::Missing));
+    }
+
+    #[test]
+    fn a_node_goes_into_a_wire_and_out_again() {
+        let mut g = Graph::new();
+        let out = g.output().unwrap().id;
+        let (noise, blur) = (g.add(Kind::Noise, 0.0, 0.0), g.add(Kind::Blur, 0.0, 0.0));
+        g.connect(tap(noise), end(out, 0)).unwrap();
+        let before = g.clone();
+        assert!(g.insert(blur, end(out, 0)));
+        assert_eq!(g.wire(end(out, 0)), Some(tap(blur)));
+        assert_eq!(g.wire(end(blur, 0)), Some(tap(noise)));
+        assert!(!g.insert(blur, end(out, 0)));
+        g.dissolve(&[blur]);
+        assert_eq!(g.wire(end(out, 0)), Some(tap(noise)));
+        assert!(before.get(blur).is_some());
+        // A source has no input, and a number doesn't fit.
+        let (cells, time) = (g.add(Kind::Cells, 0.0, 0.0), g.add(Kind::Time, 0.0, 0.0));
+        assert!(!g.insert(cells, end(out, 0)) && !g.insert(time, end(out, 0)));
+    }
+
+    #[test]
+    fn the_output_stays_and_wires_go_with_their_node() {
+        let mut g = Graph::new();
+        let out = g.output().unwrap().id;
+        let noise = g.add(Kind::Noise, 0.0, 0.0);
+        g.connect(tap(noise), end(out, 0)).unwrap();
+        g.remove(&[out, noise]);
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(g.wire(end(out, 0)), None);
+    }
+
+    #[test]
+    fn types_follow_what_comes_in() {
+        let mut g = Graph::new();
+        let (noise, color, blend, blur) =
+            (g.add(Kind::Noise, 0.0, 0.0), g.add(Kind::Color, 0.0, 0.0), g.add(Kind::Blend, 0.0, 0.0), g.add(Kind::Blur, 0.0, 0.0));
+        g.connect(tap(noise), end(blend, 0)).unwrap();
+        g.connect(tap(blend), end(blur, 0)).unwrap();
+        assert_eq!(g.types()[&tap(blur)], Type::Gray);
+        g.connect(tap(color), end(blend, 1)).unwrap();
+        assert_eq!(g.types()[&tap(blur)], Type::Color);
+        // The mask doesn't count.
+        g.connect(tap(noise), end(blend, 1)).unwrap();
+        g.connect(tap(color), end(blend, 2)).unwrap();
+        assert_eq!(g.types()[&tap(blur)], Type::Gray);
+    }
+
+    #[test]
+    fn copies_keep_their_wires() {
+        let mut g = Graph::new();
+        let (noise, blur, warp) = (g.add(Kind::Noise, 0.0, 0.0), g.add(Kind::Blur, 10.0, 0.0), g.add(Kind::Warp, 20.0, 5.0));
+        g.connect(tap(noise), end(blur, 0)).unwrap();
+        g.connect(tap(blur), end(warp, 0)).unwrap();
+        let part = g.part(&[blur, warp]);
+        assert_eq!(part[0].wires[0], None);
+        let new = g.paste(&part, 100.0, 50.0);
+        assert_eq!(g.wire(end(new[1], 0)), Some(tap(new[0])));
+        assert_eq!((g.get(new[1]).unwrap().x, g.get(new[1]).unwrap().y), (120.0, 55.0));
+        let whole: Vec<Node> = vec![g.get(blur).unwrap().clone()];
+        let twin = g.paste(&whole, 0.0, 0.0);
+        assert_eq!(g.wire(end(twin[0], 0)), Some(tap(noise)));
+    }
+
+    #[test]
+    fn lines_and_even_gaps() {
+        let mut g = Graph::new();
+        let (a, b, c) = (g.add(Kind::Noise, 0.0, 7.0), g.add(Kind::Blur, 300.0, 0.0), g.add(Kind::Warp, 120.0, 90.0));
+        let size = |_: &Node| (100.0, 50.0);
+        g.align(&[a, b, c], Line::Top, size);
+        assert!([a, b, c].iter().all(|i| g.get(*i).unwrap().y == 0.0));
+        g.align(&[a, b, c], Line::Across, size);
+        assert_eq!([a, c, b].map(|i| g.get(i).unwrap().x), [0.0, 150.0, 300.0]);
+        g.align(&[a, b], Line::Right, size);
+        assert_eq!(g.get(a).unwrap().x, 300.0);
+    }
+
+    #[test]
+    fn numbers_go_along_wires() {
+        let mut g = Graph::new();
+        let (time, math) = (g.add(Kind::Time, 0.0, 0.0), g.add(Kind::Math, 0.0, 0.0));
+        g.edit(math).unwrap().values[0] = Value::Choice(2);
+        g.edit(math).unwrap().values[2] = Value::Number(3.0);
+        g.connect(tap(time), end(math, 1)).unwrap();
+        // The clock goes from 0 to 1 in 4 seconds.
+        assert_eq!(g.numbers(2.0)[&math], 1.5);
+        g.edit(math).unwrap().values[0] = Value::Choice(3);
+        g.edit(math).unwrap().values[2] = Value::Number(0.0);
+        assert_eq!(g.numbers(2.0)[&math], 0.0);
+    }
+}

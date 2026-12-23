@@ -1,0 +1,392 @@
+//! The nodes whose pixels depend on those around them.
+
+use super::evaluate::Settings;
+use super::image::{Beyond, Part, Size, Source, View};
+use super::make::flat;
+use super::noise::{hash, share};
+use super::work::Plan;
+
+// ---- Blur
+
+/// Half the size, across, down or both. Each pixel is the mean of those that it takes the place of.
+pub fn halved(plan: &mut Plan, image: Source, across: bool, down: bool) -> Source {
+    let old = image.image.size;
+    let half = |length: usize, is_halved: bool| if is_halved { length.div_ceil(2) } else { length };
+    let size = Size::new(half(old.w, across), half(old.h, down));
+    let count = image.count;
+    plan.sized(size, count, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let (a, b) = if down {
+                    (from[0].row(channel, y * 2), from[0].row(channel, (y * 2 + 1).min(old.h - 1)))
+                } else {
+                    (from[0].row(channel, y), from[0].row(channel, y))
+                };
+                let out = to.row(channel, y);
+                if across {
+                    for ((out, a), b) in out.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+                        *out = (a[0] + a[1] + b[0] + b[1]) * 0.25;
+                    }
+                    if old.w % 2 == 1 {
+                        out[size.w - 1] = (a[old.w - 1] + b[old.w - 1]) * 0.5;
+                    }
+                } else {
+                    for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
+                        *out = (*a + *b) * 0.5;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// One side of a bell curve, from its middle. All of its pixels together weigh 1.
+pub fn bell(sigma: f32) -> Vec<f32> {
+    if sigma < 0.05 {
+        return vec![1.0];
+    }
+    let reach = (sigma * 3.0).ceil() as usize;
+    let mut side: Vec<f32> = (0..reach + 1).map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum = side[0] + 2.0 * side[1..].iter().sum::<f32>();
+    for weight in &mut side {
+        *weight /= sum;
+    }
+    side
+}
+
+fn blurred_across(plan: &mut Plan, image: Source, side: Vec<f32>) -> Source {
+    let (size, count) = (image.image.size, image.count);
+    let reach = side.len() - 1;
+    plan.sized(size, count, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        let mut wide = vec![0.0f32; size.w + reach * 2];
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let row = from[0].row(channel, y);
+                wide[..reach].fill(row[0]);
+                wide[reach..reach + size.w].copy_from_slice(row);
+                wide[reach + size.w..].fill(row[size.w - 1]);
+                let out = to.row(channel, y);
+                for (out, level) in out.iter_mut().zip(&wide[reach..]) {
+                    *out = *level * side[0];
+                }
+                for (i, weight) in side.iter().enumerate().skip(1) {
+                    for ((out, left), right) in out.iter_mut().zip(&wide[reach - i..]).zip(&wide[reach + i..]) {
+                        *out += (*left + *right) * weight;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn blurred_down(plan: &mut Plan, image: Source, side: Vec<f32>) -> Source {
+    let (size, count) = (image.image.size, image.count);
+    plan.sized(size, count, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let out = to.row(channel, y);
+                for (out, level) in out.iter_mut().zip(from[0].row(channel, y)) {
+                    *out = *level * side[0];
+                }
+                for (i, weight) in side.iter().enumerate().skip(1) {
+                    let above = from[0].row(channel, y.saturating_sub(i));
+                    let below = from[0].row(channel, (y + i).min(size.h - 1));
+                    for ((out, above), below) in out.iter_mut().zip(above).zip(below) {
+                        *out += (*above + *below) * weight;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// The four pixels of a coarse row that a fine one is a smooth mix of.
+fn mixes(fine: usize, coarse: usize, scale: usize) -> Vec<([u32; 4], [f32; 4])> {
+    (0..fine)
+        .map(|i| {
+            let at = (i as f32 + 0.5) / scale as f32 - 0.5;
+            let low = at.floor();
+            let t = at - low;
+            let s = 1.0 - t;
+            let near = |by: i32| (low as i32 + by).max(0).min(coarse as i32 - 1) as u32;
+            let weights = [
+                s * s * s / 6.0,
+                (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0,
+                (3.0 * s * s * s - 6.0 * s * s + 4.0) / 6.0,
+                t * t * t / 6.0,
+            ];
+            ([near(-1), near(0), near(1), near(2)], weights)
+        })
+        .collect()
+}
+
+/// Back to the full size, along a curve with no corners.
+fn enlarged(plan: &mut Plan, image: Source, size: Size, across: usize, down: usize) -> Source {
+    let (old, count) = (image.image.size, image.count);
+    let (columns, rows) = (mixes(size.w, old.w, across), mixes(size.h, old.h, down));
+    plan.sized(size, count, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        let mut line = vec![0.0f32; old.w];
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                if down == 1 {
+                    line.copy_from_slice(from[0].row(channel, y));
+                } else {
+                    line.fill(0.0);
+                    let (places, weights) = &rows[y];
+                    for (place, weight) in places.iter().zip(weights) {
+                        for (out, level) in line.iter_mut().zip(from[0].row(channel, *place as usize)) {
+                            *out += *level * weight;
+                        }
+                    }
+                }
+                let out = to.row(channel, y);
+                if across == 1 {
+                    out.copy_from_slice(&line);
+                } else {
+                    for (out, (p, w)) in out.iter_mut().zip(&columns) {
+                        *out = line[p[0] as usize] * w[0] + line[p[1] as usize] * w[1] + line[p[2] as usize] * w[2]
+                            + line[p[3] as usize] * w[3];
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// Blurs by a bell curve of this width in pixels. A wide one works on a smaller picture, which looks the same.
+pub fn blurred(plan: &mut Plan, image: Source, across: f32, down: f32) -> Source {
+    let size = image.image.size;
+    let halvings = |sigma: f32, length: usize| {
+        let mut count = 0;
+        while sigma / (1u32 << count) as f32 > 5.0 && length >> count > 8 {
+            count += 1;
+        }
+        count
+    };
+    let (hx, hy) = (halvings(across, size.w), halvings(down, size.h));
+    let mut small = image;
+    for i in 0..hx.max(hy) {
+        small = halved(plan, small, i < hx, i < hy);
+    }
+    // Making it smaller and larger again blurs it too, and that much less is left to do.
+    let left = |sigma: f32, halvings: u32| {
+        if halvings == 0 {
+            return sigma;
+        }
+        let scale = (1u32 << halvings) as f32;
+        ((sigma / scale) * (sigma / scale) - 1.0 / 3.0 - (1.0 - 1.0 / (scale * scale)) / 12.0).max(0.01).sqrt()
+    };
+    if across > 0.05 {
+        small = blurred_across(plan, small, bell(left(across, hx)));
+    }
+    if down > 0.05 {
+        small = blurred_down(plan, small, bell(left(down, hy)));
+    }
+    if hx + hy > 0 { enlarged(plan, small, size, 1 << hx, 1 << hy) } else { small }
+}
+
+pub fn blur(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let sigma = set.number("radius") * plan.size.unit() / 2.0;
+    let kind = set.choice("kind");
+    blurred(plan, image, if kind != 2 { sigma } else { 0.0 }, if kind != 1 { sigma } else { 0.0 })
+}
+
+pub fn sharpen(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let (amount, sigma) = (set.number("amount"), set.number("radius") * plan.size.unit() / 2.0);
+    let soft = blurred(plan, image.clone(), sigma, sigma);
+    let count = image.count;
+    plan.step(count, vec![image, soft], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let (sharp, soft) = (from[0].row(channel, y), from[1].row(channel, y));
+                for ((out, a), b) in to.row(channel, y).iter_mut().zip(sharp).zip(soft) {
+                    *out = *a + (*a - *b) * amount;
+                }
+            }
+        }
+    }))
+}
+
+pub fn glow(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let (level, strength) = (set.number("level"), set.number("strength"));
+    let sigma = set.number("radius") * plan.size.unit() / 2.0;
+    let count = image.count;
+    let bright = plan.step(count, vec![image.clone()], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                for (out, v) in to.row(channel, y).iter_mut().zip(from[0].row(channel, y)) {
+                    *out = (*v - level).max(0.0);
+                }
+            }
+        }
+    }));
+    // A narrow light and a wide one, as a lens would make.
+    let near = blurred(plan, bright.clone(), sigma * 0.5, sigma * 0.5);
+    let far = blurred(plan, bright, sigma * 1.8, sigma * 1.8);
+    plan.step(count, vec![image, near, far], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let (own, near, far) = (from[0].row(channel, y), from[1].row(channel, y), from[2].row(channel, y));
+                for (((out, own), near), far) in to.row(channel, y).iter_mut().zip(own).zip(near).zip(far) {
+                    *out = *own + (*near * 0.6 + *far * 0.8) * strength;
+                }
+            }
+        }
+    }))
+}
+
+// ---- Slopes
+
+/// Calls `draw` with how much a gray rises to the right and downward at each pixel. A sharp edge from black to white
+/// rises by 1.
+fn by_slope<F: Fn(f32, f32) -> f32 + Send + Sync + 'static>(plan: &mut Plan, image: Source, draw: F) -> Source {
+    let size = plan.size;
+    // The same length at every size, once a pixel is small enough.
+    let reach = (size.unit() / 512.0).round().max(1.0) as usize;
+    plan.step(1, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        let w = size.w;
+        for y in to.from..to.to {
+            let above = from[0].row(0, y.saturating_sub(reach));
+            let here = from[0].row(0, y);
+            let below = from[0].row(0, (y + reach).min(size.h - 1));
+            let out = to.row(0, y);
+            let slope = |l: usize, x: usize, r: usize| {
+                let across = above[r] - above[l] + 2.0 * (here[r] - here[l]) + below[r] - below[l];
+                let down = below[l] - above[l] + 2.0 * (below[x] - above[x]) + below[r] - above[r];
+                draw(across * 0.25, down * 0.25)
+            };
+            for x in 0..w {
+                out[x] = slope(x.saturating_sub(reach), x, (x + reach).min(w - 1));
+            }
+        }
+    }))
+}
+
+pub fn edges(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let strength = set.number("strength");
+    by_slope(plan, image, move |across, down| (across * across + down * down).sqrt() * strength)
+}
+
+pub fn relief(set: &Settings, plan: &mut Plan, height: Source) -> Source {
+    let unit = plan.size.unit();
+    let reach = (unit / 512.0).round().max(1.0);
+    // From a difference between two pixels to how steep the ground is.
+    let depth = set.number("depth") * unit / (2.0 * reach) * 0.1;
+    let shine = set.number("shine");
+    let angle = set.number("angle").to_radians();
+    let up = std::f32::consts::FRAC_1_SQRT_2;
+    let (lx, ly) = (angle.cos() * up, angle.sin() * up);
+    // Halfway between the light and the eye.
+    let half = ((lx * lx + ly * ly + (1.0 + up) * (1.0 + up)).sqrt()).max(0.001);
+    let (hx, hy, hz) = (lx / half, ly / half, (1.0 + up) / half);
+    by_slope(plan, height, move |across, down| {
+        let (nx, ny) = (-across * depth, -down * depth);
+        let scale = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+        let light = (nx * lx + ny * ly + up) * scale / up * 0.5;
+        if shine == 0.0 {
+            return light.max(0.0);
+        }
+        let facing = ((nx * hx + ny * hy + hz) * scale).max(0.0);
+        let spot = facing * facing;
+        let spot = spot * spot * spot;
+        let spot = spot * spot * spot;
+        light.max(0.0) + spot * spot * shine
+    })
+}
+
+// ---- Blocks and grain
+
+pub fn pixelate(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let size = plan.size;
+    let count = set.number("count").max(1.0);
+    let side = size.w.max(size.h) as f32 / count;
+    if side <= 1.0 {
+        return image;
+    }
+    let (across, down) = ((size.w as f32 / side).ceil().max(1.0) as usize, (size.h as f32 / side).ceil().max(1.0) as usize);
+    let channels = image.count;
+    let blocks = plan.sized(Size::new(across, down), channels, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        let span = |i: usize, length: usize| {
+            let start = ((i as f32 * side) as usize).min(length - 1);
+            (start, (((i + 1) as f32 * side) as usize).max(start + 1).min(length))
+        };
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                let (top, bottom) = span(y, size.h);
+                for x in 0..across {
+                    let (left, right) = span(x, size.w);
+                    let mut sum = 0.0;
+                    for row in top..bottom {
+                        sum += from[0].row(channel, row)[left..right].iter().sum::<f32>();
+                    }
+                    to.row(channel, y)[x] = sum / ((right - left) * (bottom - top)) as f32;
+                }
+            }
+        }
+    }));
+    let is_dots = set.choice("kind") == 1;
+    plan.step(channels, vec![blocks], Box::new(move |from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let row = ((y as f32 / side) as usize).min(down - 1);
+            let dy = (y as f32 + 0.5) / side - row as f32 - 0.5;
+            for x in 0..size.w {
+                let column = ((x as f32 / side) as usize).min(across - 1);
+                let mut covered = 1.0;
+                if is_dots {
+                    let dx = (x as f32 + 0.5) / side - column as f32 - 0.5;
+                    let light = (0..channels).map(|c| from[0].row(c, row)[column]).fold(0.0f32, f32::max);
+                    // The dot's area is as large as the block is light.
+                    let radius = (light.max(0.0).min(1.0) / std::f32::consts::PI).sqrt() * 1.15;
+                    covered = ((radius - (dx * dx + dy * dy).sqrt()) * side + 0.5).max(0.0).min(1.0);
+                }
+                for channel in 0..channels {
+                    let level = from[0].row(channel, row)[column];
+                    to.row(channel, y)[x] = level * covered;
+                }
+            }
+        }
+    }))
+}
+
+pub fn grain(set: &Settings, plan: &mut Plan, image: Source) -> Source {
+    let size = plan.size;
+    let (amount, seed) = (set.number("amount"), set.number("seed") as u32);
+    let frame = (set.number("frame") * 12.0).floor() as i32;
+    // A grain is so many thousandths of the picture, but never less than a pixel.
+    let side = (set.number("size") * size.unit() / 1000.0).max(1.0);
+    let small = Size::new((size.w as f32 / side).ceil() as usize + 1, (size.h as f32 / side).ceil() as usize + 1);
+    let grains = plan.sized(small, 1, Vec::new(), Box::new(move |_: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            for (x, out) in to.row(0, y).iter_mut().enumerate() {
+                let bits = hash(x as i32, y as i32, frame, seed);
+                *out = share(bits) + share(bits.wrapping_mul(0x9e3779b1)) - 1.0;
+            }
+        }
+    }));
+    let count = image.count;
+    plan.step(count, vec![image, grains], Box::new(move |from: &[View], to: &mut Part| {
+        let mut line = vec![0.0f32; size.w];
+        for y in to.from..to.to {
+            if side == 1.0 {
+                line.copy_from_slice(&from[1].row(0, y)[..size.w]);
+            } else {
+                let mut one = [0.0];
+                for (x, out) in line.iter_mut().enumerate() {
+                    from[1].sample(x as f32 / side, y as f32 / side, Beyond::Stretch, &mut one);
+                    *out = one[0];
+                }
+            }
+            for channel in 0..to.channels {
+                let own = from[0].row(channel, y);
+                for ((out, level), grain) in to.row(channel, y).iter_mut().zip(own).zip(&line) {
+                    *out = *level + *grain * amount;
+                }
+            }
+        }
+    }))
+}
+
+/// What a node gives that has nothing to show.
+pub fn nothing(plan: &mut Plan) -> Source {
+    flat(plan.size, &[0.0])
+}

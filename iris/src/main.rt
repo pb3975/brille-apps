@@ -1,0 +1,22 @@
+//! Iris: pictures made by wiring nodes together.
+
+#![dialect(Rust)]
+
+mod adjust;
+mod combine;
+mod evaluate;
+mod file;
+mod filter;
+mod graph;
+mod history;
+mod image;
+mod make;
+mod nodes;
+mod noise;
+mod pack;
+mod space;
+#[cfg(test)]
+mod tests_picture;
+mod work;
+
+fn main() {}

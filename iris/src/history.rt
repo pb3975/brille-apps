@@ -1,0 +1,140 @@
+//! What can be undone. A step is the whole graph from before it, which is cheap, since graphs share their nodes.
+
+use super::graph::Graph;
+
+/// All that undo brings back.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Moment {
+    pub graph: Graph,
+    pub selected: Vec<u32>,
+    /// The node that the large picture shows.
+    pub shown: u32,
+}
+
+struct Step {
+    moment: Moment,
+    /// What was done after it.
+    name: String,
+    mark: u64,
+}
+
+const MOST_STEPS: usize = 500;
+
+#[derive(Default)]
+pub struct History {
+    past: Vec<Step>,
+    future: Vec<Step>,
+    /// Two states of the graph with one mark are the same.
+    mark: u64,
+    last_mark: u64,
+    saved: u64,
+    /// Changes in a row with the same name of this kind are one step, as when an arrow key is held.
+    joins: Option<String>,
+}
+
+impl History {
+    /// Notes a change. `before` is how all was until then.
+    pub fn note(&mut self, before: Moment, name: &str, joins: Option<String>) {
+        self.future.clear();
+        self.last_mark += 1;
+        if joins.is_some() && joins == self.joins && self.mark != self.saved {
+            self.mark = self.last_mark;
+            return;
+        }
+        self.past.push(Step { moment: before, name: name.to_string(), mark: self.mark });
+        if self.past.len() > MOST_STEPS {
+            self.past.remove(0);
+        }
+        self.mark = self.last_mark;
+        self.joins = joins;
+    }
+
+    /// The next change is a step of its own, whatever its name.
+    pub fn part(&mut self) {
+        self.joins = None;
+    }
+
+    pub fn undo(&mut self, now: &Moment) -> Option<(Moment, String)> {
+        let step = self.past.pop()?;
+        self.future.push(Step { moment: now.clone(), name: step.name.clone(), mark: self.mark });
+        self.mark = step.mark;
+        self.joins = None;
+        Some((step.moment, step.name))
+    }
+
+    pub fn redo(&mut self, now: &Moment) -> Option<(Moment, String)> {
+        let step = self.future.pop()?;
+        self.past.push(Step { moment: now.clone(), name: step.name.clone(), mark: self.mark });
+        self.mark = step.mark;
+        self.joins = None;
+        Some((step.moment, step.name))
+    }
+
+    pub fn undoes(&self) -> Option<&str> {
+        self.past.last().map(|s| s.name.as_str())
+    }
+
+    pub fn redoes(&self) -> Option<&str> {
+        self.future.last().map(|s| s.name.as_str())
+    }
+
+    /// What there is now is what the file has.
+    pub fn save(&mut self) {
+        self.saved = self.mark;
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.saved == self.mark
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nodes::Kind;
+    use super::*;
+
+    #[test]
+    fn steps_go_back_and_forth() {
+        let mut history = History::default();
+        let mut now = Moment { graph: Graph::new(), selected: Vec::new(), shown: 1 };
+        let mut all = vec![now.clone()];
+        for i in 0..5 {
+            let before = now.clone();
+            now.graph.add(Kind::Noise, i as f32, 0.0);
+            history.note(before, "Add", None);
+            all.push(now.clone());
+        }
+        assert!(!history.is_saved());
+        for i in (0..5).rev() {
+            now = history.undo(&now).unwrap().0;
+            assert!(now == all[i]);
+        }
+        assert!(history.undo(&now).is_none() && history.is_saved());
+        for i in 1..4 {
+            now = history.redo(&now).unwrap().0;
+            assert!(now == all[i]);
+        }
+        history.save();
+        history.note(now.clone(), "Move", None);
+        assert!(history.redo(&now).is_none() && !history.is_saved());
+        history.undo(&now);
+        assert!(history.is_saved());
+    }
+
+    #[test]
+    fn small_changes_join() {
+        let mut history = History::default();
+        let now = Moment::default();
+        for _ in 0..9 {
+            history.note(now.clone(), "Scale", Some("1.scale".to_string()));
+        }
+        history.note(now.clone(), "Detail", Some("1.detail".to_string()));
+        history.part();
+        history.note(now.clone(), "Detail", Some("1.detail".to_string()));
+        let mut count = 0;
+        while history.undo(&now).is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 3);
+    }
+}

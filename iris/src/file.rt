@@ -1,0 +1,455 @@
+//! Pictures as text, for files and for the clipboard.
+//!
+//! ```text
+//! iris 1
+//! node 2 noise 40 80
+//!   scale 6
+//!   evolve < 5.number
+//! node 1 output 300 80
+//!   image < 2.value
+//! show 1
+//! ```
+//!
+//! A setting that still has its first value isn't written. A `<` with nothing after it is a setting with a socket and
+//! no wire. A file may be damaged or made to do harm, so reading gives an error that names the line, and never panics.
+
+use super::graph::{End, Graph, MOST_NODES, Node, Refusal, Stop, Tap, Value};
+use super::nodes::{FAR, Form, Kind, Param, named, spec};
+use brille::{Color, rgb};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+const VERSION: u32 = 1;
+pub const MOST_BYTES: usize = 4 << 20;
+pub const MOST_STOPS: usize = 32;
+pub const MOST_POINTS: usize = 16;
+pub const MOST_LETTERS: usize = 400;
+
+/// How a choice is written: in small letters, and with no spaces.
+fn choice_id(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
+}
+
+pub fn hex(color: Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
+/// Reads `#3c8` or `#33cc88`, with or without its first character.
+pub fn read_hex(text: &str) -> Option<Color> {
+    let digits = text.trim().trim_start_matches('#');
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    match digits.len() {
+        3 => Some(rgb((value >> 8 & 15) * 0x110000 + (value >> 4 & 15) * 0x1100 + (value & 15) * 0x11)),
+        6 => Some(rgb(value)),
+        _ => None,
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unquoted(text: &str) -> Option<String> {
+    let inner = text.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut letters = inner.chars();
+    while let Some(c) = letters.next() {
+        match c {
+            '\\' => match letters.next()? {
+                'n' => out.push('\n'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                _ => return None,
+            },
+            '"' => return None,
+            c if c.is_control() => return None,
+            c => out.push(c),
+        }
+    }
+    if out.chars().count() > MOST_LETTERS { None } else { Some(out) }
+}
+
+fn write_value(param: &Param, value: &Value) -> String {
+    match (value, param.form) {
+        (Value::Number(n), _) => n.to_string(),
+        (Value::Choice(i), Form::Choice { names, .. }) => choice_id(names.get(*i).copied().unwrap_or("")),
+        (Value::Choice(i), _) => i.to_string(),
+        (Value::Switch(on), _) => if *on { "yes".to_string() } else { "no".to_string() },
+        (Value::Color(c), _) => hex(*c),
+        (Value::Ramp(stops), _) => {
+            stops.iter().map(|s| format!("{} {}", s.at, hex(s.color))).collect::<Vec<String>>().join(", ")
+        }
+        (Value::Curve(points), _) => points.iter().map(|(x, y)| format!("{x} {y}")).collect::<Vec<String>>().join(", "),
+        (Value::Text(text), _) => quoted(text),
+    }
+}
+
+/// Some nodes as text. A wire from a node that isn't among them is left out.
+pub fn write_nodes<'a, I: Iterator<Item = &'a Node>>(nodes: I, shown: Option<u32>) -> String {
+    let all: Vec<&Node> = nodes.collect();
+    let kinds: HashMap<u32, Kind> = all.iter().map(|n| (n.id, n.kind)).collect();
+    let mut out = format!("iris {VERSION}\n");
+    for node in &all {
+        let spec = node.spec();
+        let _ = writeln!(out, "node {} {} {} {}{}", node.id, spec.id, node.x, node.y, if node.is_off { " off" } else { "" });
+        for (i, param) in spec.params.iter().enumerate() {
+            if node.values[i] != Value::first(param) {
+                let _ = writeln!(out, "  {} {}", param.id, write_value(param, &node.values[i]));
+            }
+        }
+        for slot in node.sockets() {
+            let id = match node.param_of(slot) {
+                Some(param) => spec.params[param].id,
+                None => spec.inputs[slot].id,
+            };
+            let from = node.wires[slot].and_then(|tap| {
+                let output = super::nodes::spec(*kinds.get(&tap.node)?).outputs.get(tap.out)?;
+                Some(format!(" {}.{}", tap.node, output.id))
+            });
+            if from.is_some() || node.param_of(slot).is_some() {
+                let _ = writeln!(out, "  {id} <{}", from.unwrap_or(String::new()));
+            }
+        }
+    }
+    if let Some(shown) = shown {
+        let _ = writeln!(out, "show {shown}");
+    }
+    out
+}
+
+pub fn write(graph: &Graph, shown: u32) -> String {
+    write_nodes(graph.nodes.iter().map(|n| n.as_ref()), Some(shown))
+}
+
+fn read_number(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(n) if n.is_finite() && n.abs() <= FAR => Ok(n),
+        Ok(_) => Err(format!("{text} is too large")),
+        Err(_) => Err(format!("{} isn't a number", short(text))),
+    }
+}
+
+/// What a file has may be long, and a message is not.
+fn short(text: &str) -> String {
+    if text.is_empty() {
+        return "nothing".to_string();
+    }
+    let start: String = text.chars().filter(|c| !c.is_control()).take(24).collect();
+    if text.chars().count() > 24 { format!("{start}\u{2026}") } else { start }
+}
+
+fn pairs(text: &str) -> Result<Vec<(f32, &str)>, String> {
+    let mut all = Vec::new();
+    for part in text.split(',') {
+        let (at, rest) = part.trim().split_once(' ').ok_or(format!("{} isn't a pair", short(part)))?;
+        let at = read_number(at)?;
+        if !(at >= 0.0 && at <= 1.0) {
+            return Err(format!("{at} isn't between 0 and 1"));
+        }
+        if all.last().is_some_and(|last: &(f32, &str)| last.0 > at) {
+            return Err("these aren't in order".to_string());
+        }
+        all.push((at, rest.trim()));
+    }
+    Ok(all)
+}
+
+fn read_value(param: &Param, text: &str) -> Result<Value, String> {
+    let wrong = || format!("{} can't be {}", param.name, short(text));
+    Ok(match param.form {
+        Form::Number { .. } => {
+            let number = read_number(text)?;
+            let (from, to) = param.limits();
+            if number < from || number > to {
+                return Err(format!("{} goes from {from} to {to}, and this is {number}", param.name));
+            }
+            Value::Number(param.hold(number))
+        }
+        Form::Choice { names, .. } => Value::Choice(names.iter().position(|n| choice_id(n) == text).ok_or_else(wrong)?),
+        Form::Switch { .. } => match text {
+            "yes" => Value::Switch(true),
+            "no" => Value::Switch(false),
+            _ => return Err(wrong()),
+        },
+        Form::Color { .. } => Value::Color(read_hex(text).ok_or_else(wrong)?),
+        Form::Ramp => {
+            let mut stops = Vec::new();
+            for (at, color) in pairs(text)? {
+                stops.push(Stop { at, color: read_hex(color).ok_or(format!("{} isn't a color", short(color)))? });
+            }
+            if stops.is_empty() || stops.len() > MOST_STOPS {
+                return Err(format!("a ramp has 1 to {MOST_STOPS} colors"));
+            }
+            Value::Ramp(stops)
+        }
+        Form::Curve => {
+            let mut points = Vec::new();
+            for (x, y) in pairs(text)? {
+                points.push((x, read_number(y)?.max(0.0).min(1.0)));
+            }
+            if points.len() < 2 || points.len() > MOST_POINTS {
+                return Err(format!("a curve has 2 to {MOST_POINTS} points"));
+            }
+            Value::Curve(points)
+        }
+        Form::Text { .. } | Form::Path => Value::Text(unquoted(text).ok_or_else(wrong)?),
+    })
+}
+
+/// What a text holds. A piece from the clipboard may have no output and nothing to show.
+pub struct Read {
+    pub nodes: Vec<Node>,
+    pub shown: Option<u32>,
+}
+
+pub fn read_nodes(text: &str) -> Result<Read, String> {
+    if text.len() > MOST_BYTES {
+        return Err("This is too large to be a picture of Iris.".to_string());
+    }
+    let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+    let head = lines.next().map_or("", |l| l.1);
+    match head.strip_prefix("iris ").map(|v| v.trim().parse::<u32>()) {
+        Some(Ok(VERSION)) => {}
+        Some(Ok(v)) if v > VERSION => return Err("This picture was made by a newer Iris.".to_string()),
+        _ => return Err("This isn't a picture of Iris.".to_string()),
+    }
+
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut ids = HashSet::new();
+    let mut shown = None;
+    // Wires go in last, since they may come from nodes further down.
+    let mut wires: Vec<(usize, End, u32, String)> = Vec::new();
+    for (at, line) in lines {
+        let wrong = |message: String| format!("Line {at}: {message}.");
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = rest.trim();
+        match word {
+            "node" => {
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let [id, kind, x, y, more @ ..] = &words[..] else {
+                    return Err(wrong("a node needs a number, a kind and a place".to_string()));
+                };
+                let id = id.parse::<u32>().ok().filter(|i| *i < u32::MAX / 2).ok_or(wrong(format!("{} isn't a node's number", short(id))))?;
+                let kind = named(kind).ok_or(wrong(format!("there is no kind of node called {}", short(kind))))?.kind;
+                let (x, y) = (read_number(x).map_err(&wrong)?, read_number(y).map_err(&wrong)?);
+                if !ids.insert(id) {
+                    return Err(wrong(format!("there are two nodes {id}")));
+                }
+                if nodes.len() >= MOST_NODES {
+                    return Err(wrong(format!("there are more than {MOST_NODES} nodes")));
+                }
+                if kind == Kind::Output && nodes.iter().any(|n| n.kind == Kind::Output) {
+                    return Err(wrong("there are two outputs".to_string()));
+                }
+                let mut node = Node::new(id, kind, x, y);
+                node.is_off = more.first() == Some(&"off");
+                nodes.push(node);
+            }
+            "show" => shown = Some(rest.parse::<u32>().map_err(|_| wrong(format!("{} isn't a node's number", short(rest))))?),
+            _ => {
+                let Some(node) = nodes.last_mut() else {
+                    return Err(wrong("this belongs to no node".to_string()));
+                };
+                let spec = spec(node.kind);
+                let slot = match (spec.inputs.iter().position(|i| i.id == word), spec.param(word)) {
+                    (Some(slot), _) => slot,
+                    (None, Some(param)) => spec.inputs.len() + param,
+                    _ => return Err(wrong(format!("{} has no {}", spec.name, short(word)))),
+                };
+                let param = node.param_of(slot);
+                if let Some(from) = rest.strip_prefix('<') {
+                    if let Some(param) = param {
+                        if !spec.params[param].is_number() {
+                            return Err(wrong(format!("{} takes no wire", spec.params[param].name)));
+                        }
+                        node.open[param] = true;
+                    }
+                    let from = from.trim();
+                    if !from.is_empty() {
+                        let parts = from.split_once('.').and_then(|(id, out)| Some((id.parse::<u32>().ok()?, out)));
+                        let (id, out) = parts.ok_or(wrong(format!("{} isn't an output", short(from))))?;
+                        wires.push((at, End { node: node.id, slot }, id, out.to_string()));
+                    }
+                } else {
+                    let Some(param) = param else {
+                        return Err(wrong(format!("{} takes only a wire", spec.inputs[slot].name)));
+                    };
+                    node.values[param] = read_value(&spec.params[param], rest).map_err(&wrong)?;
+                }
+            }
+        }
+    }
+
+    let mut graph = Graph::of(nodes);
+    for (at, end, id, out) in wires {
+        let wrong = |message: String| format!("Line {at}: {message}.");
+        let from = graph.get(id).ok_or(wrong(format!("there is no node {id}")))?;
+        let out = from.spec().outputs.iter().position(|o| o.id == out)
+            .ok_or(wrong(format!("{} has no output {}", from.spec().name, short(&out))))?;
+        graph.connect(Tap { node: id, out }, end).map_err(|refusal| {
+            wrong(match refusal {
+                Refusal::Cycle => "this wire makes a circle".to_string(),
+                _ => "this wire doesn't fit".to_string(),
+            })
+        })?;
+    }
+    let shown = shown.filter(|id| graph.get(*id).is_some_and(|n| n.spec().is_picture()));
+    Ok(Read { nodes: graph.nodes.iter().map(|n| n.as_ref().clone()).collect(), shown })
+}
+
+/// A whole picture, and the node that it shows.
+pub fn read(text: &str) -> Result<(Graph, u32), String> {
+    let read = read_nodes(text)?;
+    let graph = Graph::of(read.nodes);
+    let output = graph.output().ok_or("This picture has no output.")?.id;
+    Ok((graph, read.shown.unwrap_or(output)))
+}
+
+/// A graph that is as good as any other for a test.
+#[cfg(test)]
+pub fn random_graph(seed: u32, count: usize) -> Graph {
+    use super::nodes::SPECS;
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(12345);
+    let mut next = |most: usize| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as usize % most.max(1)
+    };
+    let mut graph = Graph::new();
+    for _ in 0..count {
+        let kind = SPECS[next(SPECS.len() - 1)].kind;
+        let id = graph.add(kind, next(9000) as f32 / 7.0 - 300.0, next(9000) as f32 / 9.0);
+        let one = spec(kind);
+        for (i, param) in one.params.iter().enumerate() {
+            if next(3) > 0 {
+                continue;
+            }
+            let value = match param.form {
+                Form::Number { from, to, .. } => Value::Number(param.hold(from + (to - from) * next(1000) as f32 / 999.0)),
+                Form::Choice { names, .. } => Value::Choice(next(names.len())),
+                Form::Switch { .. } => Value::Switch(next(2) == 0),
+                Form::Color { .. } => Value::Color(rgb(next(0x1000000) as u32)),
+                Form::Ramp => Value::Ramp((0..1 + next(6)).map(|i| Stop { at: i as f32 / 6.0, color: rgb(next(0x1000000) as u32) }).collect()),
+                Form::Curve => Value::Curve((0..2 + next(5)).map(|i| (i as f32 / 6.0, next(100) as f32 / 99.0)).collect()),
+                Form::Text { .. } => Value::Text(["a \"b\" \\", "", "\u{e9}t\u{e9}\nx", "#1 < 2"][next(4)].to_string()),
+                Form::Path => Value::Text("no such file.png".to_string()),
+            };
+            if let Some(node) = graph.edit(id) {
+                node.values[i] = value;
+                node.is_off = next(9) == 0;
+                node.open[i] = param.is_number() && next(4) == 0;
+            }
+        }
+    }
+    let ids: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
+    for _ in 0..count * 3 {
+        let (from, to) = (ids[next(ids.len())], ids[next(ids.len())]);
+        let slots = graph.get(to).map_or(1, |n| n.spec().slots());
+        let _ = graph.connect(Tap { node: from, out: next(3) }, End { node: to, slot: next(slots) });
+    }
+    graph
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_graphs_come_back() {
+        for seed in 0..60 {
+            let graph = random_graph(seed, 3 + seed as usize);
+            let output = graph.output().unwrap().id;
+            let text = write(&graph, output);
+            let (back, shown) = read(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert!(back == graph, "{seed}\n{text}\n{}", write(&back, shown));
+            assert_eq!(shown, output);
+        }
+    }
+
+    #[test]
+    fn numbers_keep_every_bit() {
+        for n in [0.1f32, 1.0 / 3.0, 1e-7, 12345.678, -0.0, 99999.99] {
+            assert_eq!(n.to_string().parse::<f32>().unwrap().to_bits(), n.to_bits(), "{n}");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let wrong = |text: &str| read(text).err().unwrap_or("none".to_string());
+        assert_eq!(wrong(""), "This isn't a picture of Iris.");
+        assert_eq!(wrong("iris 9\n"), "This picture was made by a newer Iris.");
+        assert_eq!(wrong("iris 1\n"), "This picture has no output.");
+        assert_eq!(wrong("iris 1\nnode 1 nose 0 0\n"), "Line 2: there is no kind of node called nose.");
+        assert_eq!(wrong("iris 1\n\nnode 1 noise 0 x\n"), "Line 3: x isn't a number.");
+        assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n  scale 900\n"), "Line 3: Scale goes from 0.5 to 64, and this is 900.");
+        assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n  kind hard\n"), "Line 3: Kind can't be hard.");
+        assert_eq!(wrong("iris 1\nscale 3\n"), "Line 2: this belongs to no node.");
+        assert_eq!(wrong("iris 1\nnode 1 blur 0 0\n image < 7.value\n"), "Line 3: there is no node 7.");
+        assert_eq!(wrong("iris 1\nnode 1 blur 0 0\n image < 1.image\n"), "Line 3: this wire makes a circle.");
+        assert_eq!(wrong("iris 1\nnode 1 blur 0 0\n image < 2.number\nnode 2 time 0 0\n"), "Line 3: this wire doesn't fit.");
+        assert_eq!(wrong("iris 1\nnode 1 ramp 0 0\n colors 0.5 #fff, 0.2 #000\n"), "Line 3: these aren't in order.");
+        assert_eq!(wrong("iris 1\nnode 1 noise 0 0\n scale inf\n"), "Line 3: inf is too large.");
+    }
+
+    /// Whatever is done to a file, reading it gives a picture or an error.
+    #[test]
+    fn damage_never_panics() {
+        let good = write(&random_graph(7, 25), 1);
+        let mut state: u32 = 11;
+        let mut next = |most: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % most
+        };
+        let bits = ["\"", "<", " ", "-", ".", "#", "\n", "9999999999999", "nan", ",", "\u{e9}", "node 1 blur 0 0\n", "\\"];
+        let mut read_well = 0;
+        for _ in 0..3000 {
+            let mut bad: Vec<char> = good.chars().collect();
+            for _ in 0..1 + next(3) {
+                let at = next(bad.len());
+                match next(3) {
+                    0 => {
+                        bad.remove(at);
+                    }
+                    1 => {
+                        let end = (at + next(60)).min(bad.len());
+                        bad.drain(at..end);
+                    }
+                    _ => {
+                        for c in bits[next(bits.len())].chars().rev() {
+                            bad.insert(at, c);
+                        }
+                    }
+                }
+            }
+            let text: String = bad.into_iter().collect();
+            if let Ok((graph, shown)) = read(&text) {
+                read_well += 1;
+                assert_eq!(graph.order().len(), graph.nodes.len());
+                assert!(graph.get(shown).is_some());
+            }
+        }
+        assert!(read_well > 100);
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(read_hex("#3c8"), Some(rgb(0x33cc88)));
+        assert_eq!(read_hex("33cc88"), Some(rgb(0x33cc88)));
+        assert_eq!(read_hex("#33cc8"), None);
+        assert_eq!(read_hex("#+3cc88"), None);
+        assert_eq!(hex(rgb(0x0a0b0c)), "#0a0b0c");
+    }
+}

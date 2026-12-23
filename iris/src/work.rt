@@ -1,0 +1,222 @@
+//! Splits work over threads.
+//!
+//! A job is a list of steps. Each makes a picture from others, a band at a time, once those are done. Threads take the
+//! first band that can be made, so that steps that don't need each other overlap. A job can stop at a deadline and go
+//! on later, which is how a long one leaves time for the interface.
+
+use super::image::{Image, Part, Size, Source, View};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MOST_THREADS: usize = 12;
+
+/// Fills some rows from the inputs.
+pub type Run = Box<dyn Fn(&[View], &mut Part) + Send + Sync>;
+
+pub struct Step {
+    pub to: Arc<Image>,
+    from: Vec<Source>,
+    run: Run,
+    /// The next band that no thread has taken.
+    next: AtomicUsize,
+    /// Nanoseconds that all threads spent on it.
+    pub spent: AtomicU64,
+}
+
+impl Step {
+    fn is_ready(&self) -> bool {
+        self.from.iter().all(|s| s.image.is_done())
+    }
+}
+
+/// Collects the steps that make one picture after the other.
+pub struct Plan {
+    pub size: Size,
+    pub steps: Vec<Step>,
+}
+
+impl Plan {
+    pub fn new(size: Size) -> Plan {
+        Plan { size, steps: Vec::new() }
+    }
+
+    /// A picture of any size.
+    pub fn sized(&mut self, size: Size, channels: usize, from: Vec<Source>, run: Run) -> Source {
+        let to = Arc::new(Image::new(size, channels));
+        self.steps.push(Step { to: to.clone(), from, run, next: AtomicUsize::new(0), spent: AtomicU64::new(0) });
+        Source::whole(to)
+    }
+
+    /// A picture of the size of the whole.
+    pub fn step(&mut self, channels: usize, from: Vec<Source>, run: Run) -> Source {
+        self.sized(self.size, channels, from, run)
+    }
+}
+
+pub struct Job {
+    pub steps: Vec<Step>,
+    /// All steps before this one are done.
+    first: AtomicUsize,
+}
+
+impl Job {
+    pub fn new(steps: Vec<Step>) -> Job {
+        Job { steps, first: AtomicUsize::new(0) }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.first.load(Ordering::Acquire) >= self.steps.len()
+    }
+
+    /// How much is done, from 0 to 1.
+    pub fn progress(&self) -> f32 {
+        let done = self.steps.iter().filter(|s| s.to.is_done()).count();
+        done as f32 / self.steps.len().max(1) as f32
+    }
+
+    fn pixels(&self) -> usize {
+        self.steps.iter().filter(|s| !s.to.is_done()).map(|s| s.to.size.pixels() * s.to.channels).sum()
+    }
+
+    /// Works until all is done or the time is over, and gives whether all is.
+    pub fn run(&self, limit: Option<Duration>) -> bool {
+        if self.is_done() {
+            return true;
+        }
+        let end = limit.map(|limit| Instant::now() + limit);
+        // Starting a thread takes about as long as a few thousand pixels do.
+        let threads = (self.pixels() / 24_000 + 1).min(MOST_THREADS);
+        if threads == 1 {
+            self.work(end);
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    scope.spawn(|| self.work(end));
+                }
+                self.work(end);
+            });
+        }
+        self.is_done()
+    }
+
+    fn work(&self, end: Option<Instant>) {
+        loop {
+            if end.is_some_and(|end| Instant::now() >= end) {
+                return;
+            }
+            let mut first = self.first.load(Ordering::Acquire);
+            while first < self.steps.len() && self.steps[first].to.is_done() {
+                first += 1;
+            }
+            self.first.fetch_max(first, Ordering::AcqRel);
+            if first >= self.steps.len() {
+                return;
+            }
+            let has_worked = self.steps[first..].iter().any(take_band);
+            if !has_worked {
+                // Others are at the last bands of what the rest needs.
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Fills a band of this step, if there is one left that can be.
+fn take_band(step: &Step) -> bool {
+    let count = step.to.band_count();
+    if step.next.load(Ordering::Relaxed) >= count || !step.is_ready() {
+        return false;
+    }
+    let band = step.next.fetch_add(1, Ordering::Relaxed);
+    if band >= count {
+        return false;
+    }
+    let start = Instant::now();
+    let views: Vec<View> = step.from.iter().map(|s| s.view()).collect();
+    step.to.fill(band, |part| (step.run)(&views, part));
+    step.spent.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    true
+}
+
+/// Calls `run` for each row of pixels, on a few threads.
+pub fn rows<F: Fn(usize, &mut [u32]) + Sync>(pixels: &mut [u32], width: usize, run: F) {
+    if width == 0 || pixels.is_empty() {
+        return;
+    }
+    let threads = (pixels.len() / 150_000 + 1).min(MOST_THREADS);
+    if threads == 1 {
+        for (y, row) in pixels.chunks_mut(width).enumerate() {
+            run(y, row);
+        }
+        return;
+    }
+    let share = (pixels.len() / width).div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (i, part) in pixels.chunks_mut(width * share).enumerate() {
+            let run = &run;
+            scope.spawn(move || {
+                for (y, row) in part.chunks_mut(width).enumerate() {
+                    run(i * share + y, row);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(size: Size) -> Job {
+        let mut plan = Plan::new(size);
+        let mut last = plan.step(1, Vec::new(), Box::new(|_: &[View], to: &mut Part| {
+            for y in to.from..to.to {
+                to.row(0, y).fill(y as f32);
+            }
+        }));
+        for _ in 0..20 {
+            last = plan.step(1, vec![last.clone(), last], Box::new(|from: &[View], to: &mut Part| {
+                for y in to.from..to.to {
+                    // The other end of the picture, so that a step has to wait for all of the one before.
+                    let far = from[1].row(0, from[1].size.h - 1 - y)[0];
+                    for (out, a) in to.row(0, y).iter_mut().zip(from[0].row(0, y)) {
+                        *out = (*a + far) / 2.0 + 1.0;
+                    }
+                }
+            }));
+        }
+        Job::new(plan.steps)
+    }
+
+    #[test]
+    fn steps_wait_for_each_other() {
+        let size = Size::new(300, 203);
+        let job = chain(size);
+        assert!(job.run(None));
+        // The first step's mean, and one more for each after it.
+        let last = &job.steps[20].to;
+        for y in 0..203 {
+            assert_eq!(last.at(0, 299, y), 121.0);
+        }
+    }
+
+    #[test]
+    fn a_job_goes_on_after_its_time_is_over() {
+        let job = chain(Size::new(900, 903));
+        let mut turns = 0;
+        while !job.run(Some(Duration::from_micros(200))) {
+            turns += 1;
+            assert!(turns < 100_000);
+        }
+        assert_eq!(job.steps[20].to.at(0, 5, 5), 471.0);
+        assert_eq!(job.progress(), 1.0);
+    }
+
+    #[test]
+    fn rows_are_all_there() {
+        let mut pixels = vec![0u32; 700 * 999];
+        rows(&mut pixels, 700, |y, row| row.fill(y as u32));
+        assert!((0..999).all(|y| pixels[y * 700] == y as u32 && pixels[y * 700 + 699] == y as u32));
+    }
+}

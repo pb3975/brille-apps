@@ -1,0 +1,134 @@
+//! The nodes that make one picture of several.
+
+use super::evaluate::Settings;
+use super::image::{Part, Source, View};
+use super::make::rgb;
+use super::work::Plan;
+
+fn screen(a: f32, b: f32) -> f32 {
+    a + b - a * b
+}
+
+fn hard(a: f32, b: f32) -> f32 {
+    if b < 0.5 { 2.0 * a * b } else { screen(a, 2.0 * b - 1.0) }
+}
+
+/// The light that shines through both, as it is usually defined for pictures.
+fn soft(a: f32, b: f32) -> f32 {
+    if b < 0.5 {
+        a - (1.0 - 2.0 * b) * a * (1.0 - a)
+    } else {
+        let root = if a <= 0.25 { ((16.0 * a - 12.0) * a + 4.0) * a } else { a.max(0.0).sqrt() };
+        a + (2.0 * b - 1.0) * (root - a)
+    }
+}
+
+/// One brightness over another. `mode` is a place in `nodes::MODES`.
+pub fn mixed(mode: usize, a: f32, b: f32) -> f32 {
+    match mode {
+        1 => a + b,
+        2 => a - b,
+        3 => a * b,
+        4 => screen(a, b),
+        5 => hard(b, a),
+        6 => soft(a, b),
+        7 => hard(a, b),
+        8 => a.min(b),
+        9 => a.max(b),
+        10 => (a - b).abs(),
+        11 => if a <= 0.0 { 0.0 } else if b >= 1.0 { 1.0f32.max(a) } else { (a / (1.0 - b)).min(1.0f32.max(a)) },
+        12 => if a >= 1.0 { a } else if b <= 0.0 { 0.0 } else { 1.0 - ((1.0 - a) / b).min(1.0) },
+        _ => b,
+    }
+}
+
+fn rows<F: Fn(f32, f32) -> f32>(from: &[View], to: &mut Part, amount: f32, mix: F) {
+    for channel in 0..to.channels {
+        for y in to.from..to.to {
+            let (a, b, mask) = (from[0].row(channel, y), from[1].row(channel, y), from[2].row(0, y));
+            for (((out, a), b), mask) in to.row(channel, y).iter_mut().zip(a).zip(b).zip(mask) {
+                *out = *a + (mix(*a, *b) - *a) * *mask * amount;
+            }
+        }
+    }
+}
+
+pub fn blend(set: &Settings, plan: &mut Plan, below: Source, above: Source, mask: Source) -> Source {
+    let (mode, amount) = (set.choice("mode"), set.number("amount"));
+    let count = below.count.max(above.count);
+    plan.step(count, vec![below, above, mask], Box::new(move |from: &[View], to: &mut Part| {
+        // A loop of its own for each of the usual ones is much quicker.
+        match mode {
+            0 => rows(from, to, amount, |_, b| b),
+            1 => rows(from, to, amount, |a, b| a + b),
+            2 => rows(from, to, amount, |a, b| a - b),
+            3 => rows(from, to, amount, |a, b| a * b),
+            4 => rows(from, to, amount, screen),
+            5 => rows(from, to, amount, |a, b| hard(b, a)),
+            6 => rows(from, to, amount, soft),
+            7 => rows(from, to, amount, hard),
+            8 => rows(from, to, amount, |a, b| a.min(b)),
+            9 => rows(from, to, amount, |a, b| a.max(b)),
+            10 => rows(from, to, amount, |a, b| (a - b).abs()),
+            _ => rows(from, to, amount, |a, b| mixed(mode, a, b)),
+        }
+    }))
+}
+
+pub fn mask(set: &Settings, plan: &mut Plan, image: Source, mask: Source) -> Source {
+    let (low, high) = (set.number("low"), set.number("high"));
+    let scale = 1.0 / if (high - low).abs() < 1e-4 { 1e-4 } else { high - low };
+    let is_turned = set.is_on("invert");
+    let ground = rgb(set.color("ground"));
+    // A gray picture stays gray, on a ground as light as the color.
+    let gray = ground[0] * 0.2126 + ground[1] * 0.7152 + ground[2] * 0.0722;
+    let count = image.count;
+    plan.step(count, vec![image, mask], Box::new(move |from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            let behind = if count == 1 { gray } else { ground[channel] };
+            for y in to.from..to.to {
+                let (own, mask) = (from[0].row(channel, y), from[1].row(0, y));
+                for ((out, own), mask) in to.row(channel, y).iter_mut().zip(own).zip(mask) {
+                    let seen = ((*mask - low) * scale).max(0.0).min(1.0);
+                    let seen = if is_turned { 1.0 - seen } else { seen };
+                    *out = behind + (*own - behind) * seen;
+                }
+            }
+        }
+    }))
+}
+
+pub fn split(plan: &mut Plan, image: Source) -> Source {
+    plan.step(4, vec![image], Box::new(|from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            let all = [from[0].row(0, y), from[0].row(1, y), from[0].row(2, y)];
+            for channel in 0..3 {
+                to.row(channel, y).copy_from_slice(all[channel]);
+            }
+            for (((out, a), b), c) in to.row(3, y).iter_mut().zip(all[0]).zip(all[1]).zip(all[2]) {
+                *out = *a * 0.2126 + *b * 0.7152 + *c * 0.0722;
+            }
+        }
+    }))
+}
+
+pub fn join(plan: &mut Plan, red: Source, green: Source, blue: Source) -> Source {
+    plan.step(3, vec![red, green, blue], Box::new(|from: &[View], to: &mut Part| {
+        for y in to.from..to.to {
+            for channel in 0..3 {
+                to.row(channel, y).copy_from_slice(from[channel].row(0, y));
+            }
+        }
+    }))
+}
+
+/// The same picture again.
+pub fn copied(plan: &mut Plan, image: Source, channels: usize) -> Source {
+    plan.step(channels, vec![image], Box::new(|from: &[View], to: &mut Part| {
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                to.row(channel, y).copy_from_slice(from[0].row(channel, y));
+            }
+        }
+    }))
+}

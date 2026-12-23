@@ -1,0 +1,421 @@
+//! The filters against values worked out by hand, and kept results against fresh ones.
+
+use super::evaluate::{Assets, Engine, Wish, whole};
+use super::file::random_graph;
+use super::graph::{End, Graph, Stop, Tap, Value};
+use super::image::{Image, Size, Source};
+use super::nodes::{Kind, SPECS};
+use brille::rgb;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A graph with one node after the other, each into the first input of the next. It gives their ids.
+fn chain(kinds: &[Kind]) -> (Graph, Vec<u32>) {
+    let mut graph = Graph::new();
+    let mut ids: Vec<u32> = Vec::new();
+    for kind in kinds {
+        let id = graph.add(*kind, 0.0, 0.0);
+        if let Some(before) = ids.last() {
+            assert!(graph.connect(Tap { node: *before, out: 0 }, End { node: id, slot: 0 }).is_ok());
+        }
+        ids.push(id);
+    }
+    (graph, ids)
+}
+
+fn set(graph: &mut Graph, node: u32, id: &str, value: Value) {
+    if let Some(node) = graph.edit(node) {
+        let param = node.spec().param(id).expect(id);
+        node.values[param] = value;
+    }
+}
+
+fn number(graph: &mut Graph, node: u32, id: &str, value: f32) {
+    set(graph, node, id, Value::Number(value));
+}
+
+fn draw(graph: &Graph, node: u32, size: Size) -> Source {
+    whole(graph, &Assets::new(), Tap { node, out: 0 }, size, 0.0, |_| true).expect("a picture")
+}
+
+fn level(source: &Source, channel: usize, x: usize, y: usize) -> f32 {
+    source.view().row(channel, y)[x]
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 2e-3
+}
+
+const SMALL: Size = Size::new(64, 64);
+
+/// A gray that is `value` everywhere, as a gradient that ended long ago.
+fn gray(graph: &mut Graph, value: f32) -> u32 {
+    let source = graph.add(Kind::Gradient, 0.0, 0.0);
+    // It is 0.5 on the line through the middle, and this long there is hardly any other.
+    number(graph, source, "x", 5000.0);
+    let levels = graph.add(Kind::Levels, 0.0, 0.0);
+    let _ = graph.connect(Tap { node: source, out: 0 }, End { node: levels, slot: 0 });
+    number(graph, levels, "low", value);
+    levels
+}
+
+#[test]
+fn a_gradient_goes_from_black_to_white() {
+    let (graph, ids) = chain(&[Kind::Gradient]);
+    let picture = draw(&graph, ids[0], SMALL);
+    assert!(near(level(&picture, 0, 0, 0), 0.5 / 64.0) && near(level(&picture, 0, 63, 9), 63.5 / 64.0));
+    assert!(near(level(&picture, 0, 16, 63), 16.5 / 64.0));
+}
+
+#[test]
+fn levels_move_black_white_and_the_middle() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Levels]);
+    number(&mut graph, ids[1], "black", 0.25);
+    number(&mut graph, ids[1], "white", 0.75);
+    let picture = draw(&graph, ids[1], SMALL);
+    // At a quarter it is black. Beyond that it goes on, below zero.
+    assert!(near(level(&picture, 0, 15, 0), (15.5 / 64.0 - 0.25) * 2.0));
+    assert!(near(level(&picture, 0, 63, 0), (63.5 / 64.0 - 0.25) * 2.0));
+    set(&mut graph, ids[1], "limit", Value::Switch(true));
+    number(&mut graph, ids[1], "gamma", 2.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!(near(level(&picture, 0, 63, 0), 1.0) && near(level(&picture, 0, 3, 0), 0.0));
+    assert!(near(level(&picture, 0, 23, 0), ((23.5f32 / 64.0 - 0.25) * 2.0).sqrt()));
+}
+
+#[test]
+fn a_curve_goes_through_its_points() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Curve]);
+    let same = draw(&graph, ids[1], SMALL);
+    assert!(near(level(&same, 0, 20, 0), 20.5 / 64.0));
+    set(&mut graph, ids[1], "curve", Value::Curve(vec![(0.0, 1.0), (0.5, 0.2), (1.0, 0.8)]));
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!((level(&picture, 0, 0, 0) - 1.0).abs() < 0.03 && (level(&picture, 0, 63, 0) - 0.8).abs() < 0.03);
+    // The lowest point is the one that was asked for.
+    let view = picture.view();
+    let least = view.row(0, 0).iter().copied().fold(9.0f32, f32::min);
+    assert!(least >= 0.2 - 1e-4 && least < 0.21, "{least}");
+}
+
+#[test]
+fn a_threshold_cuts_and_steps_are_even() {
+    let (graph, ids) = chain(&[Kind::Gradient, Kind::Threshold]);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert_eq!((level(&picture, 0, 30, 0), level(&picture, 0, 33, 0)), (0.0, 1.0));
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Posterize]);
+    number(&mut graph, ids[1], "steps", 4.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    let view = picture.view();
+    let at = |x: usize| view.row(0, 0)[x];
+    assert!(near(at(15), 0.0) && near(at(16), 1.0 / 3.0) && near(at(47), 2.0 / 3.0) && near(at(48), 1.0));
+}
+
+#[test]
+fn a_half_turn_of_the_hue_keeps_gray_and_lightness() {
+    let (mut graph, ids) = chain(&[Kind::Color, Kind::Hue]);
+    let light = |p: &Source| level(p, 0, 3, 3) * 0.2126 + level(p, 1, 3, 3) * 0.7152 + level(p, 2, 3, 3) * 0.0722;
+    number(&mut graph, ids[1], "hue", 180.0);
+    set(&mut graph, ids[0], "color", Value::Color(rgb(0x808080)));
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!((0..3).all(|c| near(level(&picture, c, 5, 5), 128.0 / 255.0)));
+    set(&mut graph, ids[0], "color", Value::Color(rgb(0xff0000)));
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!(near(light(&picture), 0.2126), "{}", light(&picture));
+    assert!(level(&picture, 0, 5, 5) < level(&picture, 1, 5, 5));
+    number(&mut graph, ids[1], "saturation", 0.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!((0..3).all(|c| near(level(&picture, c, 5, 5), 0.2126)));
+}
+
+#[test]
+fn a_ramp_has_the_colors_of_its_stops() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Ramp]);
+    let stop = |at: f32, color: u32| Stop { at, color: rgb(color) };
+    set(&mut graph, ids[1], "colors", Value::Ramp(vec![stop(0.0, 0xff0000), stop(0.5, 0x00ff00), stop(1.0, 0x0000ff)]));
+    let picture = draw(&graph, ids[1], Size::new(512, 8));
+    let at = |x: usize| [0, 1, 2].map(|c| level(&picture, c, x, 0));
+    // The picture is wide, and so its gradient covers only the middle.
+    assert!(near(at(0)[0], 1.0) && near(at(0)[1], 0.0));
+    assert!(near(at(511)[2], 1.0) && near(at(511)[0], 0.0));
+    set(&mut graph, ids[1], "blend", Value::Choice(2));
+    let picture = draw(&graph, ids[1], SMALL);
+    assert_eq!([0, 1, 2].map(|c| level(&picture, c, 40, 0)), [0.0, 1.0, 0.0]);
+}
+
+/// A column of white, one pixel wide.
+fn line() -> (Graph, u32) {
+    let (mut graph, ids) = chain(&[Kind::Shape]);
+    set(&mut graph, ids[0], "kind", Value::Choice(1));
+    // Twice as high as the picture, and a pixel wide: a box of size s is s times 2^(t/2) wide and s / 2^(t/2) high.
+    number(&mut graph, ids[0], "size", (2.0f32 / 64.0).sqrt());
+    number(&mut graph, ids[0], "stretch", (1.0f32 / 128.0).log2());
+    number(&mut graph, ids[0], "x", 0.5 / 64.0);
+    (graph, ids[0])
+}
+
+#[test]
+fn a_blurred_line_is_a_bell() {
+    let (mut graph, source) = line();
+    let sharp = draw(&graph, source, SMALL);
+    assert!(near(level(&sharp, 0, 32, 20), 1.0) && near(level(&sharp, 0, 31, 20), 0.0) && near(level(&sharp, 0, 33, 20), 0.0));
+    let blur = graph.add(Kind::Blur, 0.0, 0.0);
+    let _ = graph.connect(Tap { node: source, out: 0 }, End { node: blur, slot: 0 });
+    // A width of 2 pixels.
+    number(&mut graph, blur, "radius", 4.0 / 64.0);
+    let picture = draw(&graph, blur, SMALL);
+    let bell = |i: i32| (-(i * i) as f32 / 8.0).exp();
+    let sum: f32 = (-6..=6).map(bell).sum();
+    for i in 0..6 {
+        let (left, right) = (level(&picture, 0, 32 - i, 30), level(&picture, 0, 32 + i, 30));
+        assert!((left - right).abs() < 1e-5 && (left - bell(i as i32) / sum).abs() < 1e-4, "{i} {left}");
+    }
+}
+
+/// A wide blur works on a smaller picture. It has to come to the same.
+#[test]
+fn a_wide_blur_is_as_wide_as_asked() {
+    let size = Size::new(400, 400);
+    let (mut graph, ids) = chain(&[Kind::Shape, Kind::Blur]);
+    number(&mut graph, ids[0], "size", 0.05);
+    for radius in [0.06f32, 0.11, 0.2] {
+        number(&mut graph, ids[1], "radius", radius);
+        let (sharp, soft) = (draw(&graph, ids[0], size), draw(&graph, ids[1], size));
+        let spread = |source: &Source| {
+            let view = source.view();
+            let (mut sum, mut far) = (0.0f64, 0.0f64);
+            for y in 0..400 {
+                for (x, v) in view.row(0, y).iter().enumerate() {
+                    sum += *v as f64;
+                    far += *v as f64 * (x as f64 - 199.5) * (x as f64 - 199.5);
+                }
+            }
+            (sum, far / sum)
+        };
+        let ((before, own), (after, wide)) = (spread(&sharp), spread(&soft));
+        assert!((after / before - 1.0).abs() < 0.01, "{radius} {before} {after}");
+        let sigma = (wide - own).sqrt();
+        let asked = radius as f64 * 200.0;
+        assert!((sigma / asked - 1.0).abs() < 0.03, "{radius} {sigma} {asked}");
+    }
+}
+
+#[test]
+fn edges_and_relief_of_a_slope() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Edges]);
+    number(&mut graph, ids[1], "strength", 1.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    // From one pixel to the one after the next it rises by 2/64.
+    assert!(near(level(&picture, 0, 30, 30), 2.0 / 64.0));
+    // Flat ground is a middle gray. What faces the light is lighter.
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Relief]);
+    number(&mut graph, ids[1], "angle", 180.0);
+    let lit = level(&draw(&graph, ids[1], SMALL), 0, 30, 30);
+    number(&mut graph, ids[1], "angle", 0.0);
+    let dark = level(&draw(&graph, ids[1], SMALL), 0, 30, 30);
+    number(&mut graph, ids[1], "depth", 0.0);
+    let flat = level(&draw(&graph, ids[1], SMALL), 0, 30, 30);
+    assert!(near(flat, 0.5) && lit > 0.52 && dark < 0.48, "{lit} {dark} {flat}");
+}
+
+#[test]
+fn blends_are_as_defined() {
+    let mut graph = Graph::new();
+    let (below, above) = (gray(&mut graph, 0.25), gray(&mut graph, 0.5));
+    let blend = graph.add(Kind::Blend, 0.0, 0.0);
+    let _ = graph.connect(Tap { node: below, out: 0 }, End { node: blend, slot: 0 });
+    let _ = graph.connect(Tap { node: above, out: 0 }, End { node: blend, slot: 1 });
+    let expected = [
+        0.5, 0.75, -0.25, 0.125, 0.625, 0.25, 0.25, 0.25, 0.25, 0.5, 0.25, 0.5, 0.0,
+    ];
+    for (mode, expected) in expected.into_iter().enumerate() {
+        set(&mut graph, blend, "mode", Value::Choice(mode));
+        number(&mut graph, blend, "amount", 1.0);
+        let all = level(&draw(&graph, blend, SMALL), 0, 9, 9);
+        assert!(near(all, expected), "{mode} {all}");
+        number(&mut graph, blend, "amount", 0.5);
+        let half = level(&draw(&graph, blend, SMALL), 0, 9, 9);
+        assert!(near(half, (0.25 + expected) / 2.0), "{mode} {half}");
+    }
+}
+
+#[test]
+fn moves_turns_and_mirrors_go_the_right_way() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Transform]);
+    set(&mut graph, ids[1], "edges", Value::Choice(3));
+    number(&mut graph, ids[1], "x", 0.25);
+    assert!(near(level(&draw(&graph, ids[1], SMALL), 0, 40, 0), 24.5 / 64.0));
+    number(&mut graph, ids[1], "x", 0.0);
+    // A quarter turn to the right: what was on the right is at the bottom.
+    number(&mut graph, ids[1], "angle", 90.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!(near(level(&picture, 0, 20, 60), 60.5 / 64.0) && near(level(&picture, 0, 50, 3), 3.5 / 64.0));
+    let (graph, ids) = chain(&[Kind::Gradient, Kind::Mirror]);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!(near(level(&picture, 0, 10, 0), 10.5 / 64.0) && near(level(&picture, 0, 53, 0), 10.5 / 64.0));
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Tile]);
+    number(&mut graph, ids[1], "across", 2.0);
+    number(&mut graph, ids[1], "down", 2.0);
+    let picture = draw(&graph, ids[1], SMALL);
+    assert!((level(&picture, 0, 8, 0) - level(&picture, 0, 40, 0)).abs() < 1e-3);
+    assert!((level(&picture, 0, 8, 0) - 17.0 / 64.0).abs() < 0.01);
+}
+
+#[test]
+fn channels_come_apart_and_together_again() {
+    let mut graph = Graph::new();
+    let color = graph.add(Kind::Color, 0.0, 0.0);
+    set(&mut graph, color, "color", Value::Color(rgb(0x336699)));
+    let (split, join) = (graph.add(Kind::Split, 0.0, 0.0), graph.add(Kind::Join, 0.0, 0.0));
+    let _ = graph.connect(Tap { node: color, out: 0 }, End { node: split, slot: 0 });
+    for out in 0..3 {
+        // The other way round.
+        let _ = graph.connect(Tap { node: split, out }, End { node: join, slot: 2 - out });
+    }
+    let picture = draw(&graph, join, SMALL);
+    assert!(near(level(&picture, 0, 1, 1), 0.6) && near(level(&picture, 1, 1, 1), 0.4) && near(level(&picture, 2, 1, 1), 0.2));
+}
+
+/// Settings of every node as far out as they go, on tiny, thin and usual pictures.
+#[test]
+fn no_setting_makes_a_panic() {
+    let mut seed = 1u32;
+    for spec in SPECS {
+        for size in [Size::new(1, 1), Size::new(37, 3), Size::new(5, 70)] {
+            for round in 0..6 {
+                let mut graph = Graph::new();
+                let id = graph.add(spec.kind, 0.0, 0.0);
+                for slot in 0..spec.inputs.len() {
+                    let source = graph.add(if (slot + round) % 2 == 0 { Kind::Noise } else { Kind::Color }, 0.0, 0.0);
+                    let _ = graph.connect(Tap { node: source, out: 0 }, End { node: id, slot });
+                }
+                for param in spec.params {
+                    if param.is_number() {
+                        seed = super::noise::hash(seed as i32, 1, 2, 3);
+                        let (from, to) = param.limits();
+                        let value = match seed % 4 {
+                            0 => from,
+                            1 => to,
+                            2 => 0.0,
+                            _ => from + (to - from) * super::noise::share(seed),
+                        };
+                        number(&mut graph, id, param.id, param.hold(value));
+                    }
+                }
+                let picture = draw(&graph, id, size);
+                assert_eq!(picture.image.size, size, "{}", spec.id);
+            }
+        }
+    }
+}
+
+fn is_same(a: &Source, b: &Source) -> bool {
+    let (a, b) = (a.view(), b.view());
+    a.size == b.size && (0..a.size.h).all(|y| (0..3).all(|c| {
+        a.row(c, y).iter().zip(b.row(c, y)).all(|(a, b)| a.to_bits() == b.to_bits())
+    }))
+}
+
+/// Changes a random graph again and again. What is kept has to give the same picture as computing all of it does.
+#[test]
+fn kept_results_are_those_of_a_fresh_start() {
+    for seed in 0..12u32 {
+        let mut graph = random_graph(seed + 100, 24);
+        let mut engine = Engine::new();
+        let size = Size::new(48, 40);
+        for step in 0..8 {
+            let output = graph.output().expect("an output").id;
+            let tap = Tap { node: output, out: 0 };
+            let time = step as f32 * 0.3;
+            let limit = Duration::from_micros(if step % 2 == 0 { 1 } else { 4000 });
+            let wish = |graph| Wish { graph, tap, size, small: Size::new(16, 16), time, limit };
+            let mut turns = 0;
+            while engine.update(&wish(&graph)) {
+                turns += 1;
+                assert!(turns < 20_000);
+            }
+            let shown = engine.shown.clone().expect("a picture");
+            assert!(!shown.is_draft && shown.source.image.size == size);
+            let fresh = whole(&graph, &engine.assets, tap, size, time, |_| true).expect("a picture");
+            assert!(is_same(&shown.source, &fresh), "seed {seed}, step {step}");
+            // The pictures on the nodes too.
+            for node in graph.nodes.iter().filter(|n| n.spec().is_picture()) {
+                let own = engine.pictures.get(&node.id).expect("a small picture");
+                let tap = Tap { node: node.id, out: 0 };
+                let fresh = whole(&graph, &engine.assets, tap, Size::new(16, 16), time, |_| true).expect("a picture");
+                assert!(is_same(own, &fresh), "seed {seed}, step {step}, {}", node.spec().id);
+            }
+            let ids: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
+            let id = ids[super::noise::hash(seed as i32, step, 7, 1) as usize % ids.len()];
+            if let Some(node) = graph.edit(id) {
+                match step % 3 {
+                    0 => node.is_off = !node.is_off,
+                    _ => {
+                        for (i, param) in node.spec().params.iter().enumerate() {
+                            if param.is_number() {
+                                node.values[i] = Value::Number(param.hold(node.values[i].number() * 0.7 + 0.1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_what_changed_is_computed_again() {
+    let (mut graph, ids) = chain(&[Kind::Noise, Kind::Blur, Kind::Levels, Kind::Invert, Kind::Ramp]);
+    let mut engine = Engine::new();
+    let settle = |engine: &mut Engine, graph: &Graph| {
+        let before = engine.made;
+        let tap = Tap { node: ids[4], out: 0 };
+        let wish = Wish { graph, tap, size: SMALL, small: Size::new(32, 32), time: 0.0, limit: Duration::from_secs(9) };
+        while engine.update(&wish) {}
+        engine.made - before
+    };
+    // Each is made twice, once large and once small.
+    assert_eq!(settle(&mut engine, &graph), 10);
+    assert_eq!(settle(&mut engine, &graph), 0);
+    number(&mut graph, ids[3], "amount", 0.4);
+    assert_eq!(settle(&mut engine, &graph), 4);
+    // A node that nothing uses changes nothing but its own small picture.
+    graph.add(Kind::Checker, 0.0, 0.0);
+    assert_eq!(settle(&mut engine, &graph), 1);
+    // Where a node lies has no part in it.
+    if let Some(node) = graph.edit(ids[0]) {
+        node.x = 90.0;
+    }
+    assert_eq!(settle(&mut engine, &graph), 0);
+}
+
+/// A scene that is a little off its center shows whether a draft lies where the finished picture does.
+#[test]
+fn a_draft_looks_like_the_picture() {
+    let (mut graph, ids) = chain(&[Kind::Shape, Kind::Transform, Kind::Blur, Kind::Levels]);
+    number(&mut graph, ids[1], "x", 0.13);
+    let (large, small) = (draw(&graph, ids[3], Size::new(200, 200)), draw(&graph, ids[3], Size::new(100, 100)));
+    let (large, small) = (large.view(), small.view());
+    for y in 0..100 {
+        for x in 0..100 {
+            let mean = (large.row(0, y * 2)[x * 2] + large.row(0, y * 2)[x * 2 + 1] + large.row(0, y * 2 + 1)[x * 2]
+                + large.row(0, y * 2 + 1)[x * 2 + 1]) / 4.0;
+            assert!((mean - small.row(0, y)[x]).abs() < 0.05, "{x} {y}");
+        }
+    }
+}
+
+#[test]
+fn a_png_keeps_its_colors_and_what_is_see_through() {
+    let mut map = brille::Pixmap::new(4, 4, rgb(0x204060));
+    map.data_mut()[0] = 0xffff0000;
+    let photo = super::make::Photo::decode(&brille_paint::png::encode(&map)).expect("a photo");
+    assert_eq!((photo.pixels[0], photo.pixels[5]), ([255, 0, 0, 255], [0x20, 0x40, 0x60, 255]));
+    assert!(super::make::Photo::decode(b"not a png").is_none());
+    let mut assets = Assets::new();
+    assets.photos.insert("a".to_string(), Ok(Arc::new(photo)));
+    let (mut graph, ids) = chain(&[Kind::File]);
+    set(&mut graph, ids[0], "path", Value::Text("a".to_string()));
+    let picture = whole(&graph, &assets, Tap { node: ids[0], out: 0 }, Size::new(4, 4), 0.0, |_| true).expect("a picture");
+    assert!(near(level(&picture, 0, 0, 0), 1.0) && near(level(&picture, 1, 1, 1), 64.0 / 255.0));
+    let _ = Image::flat(SMALL, &[0.0]);
+}
