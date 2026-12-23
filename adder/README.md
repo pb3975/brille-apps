@@ -12,7 +12,7 @@ tools/build.sh --o3 apps/adder && build/o3/adder
 - **It reads what people write**: `2πr`, `sin² 30`, `√(3² + 4²)`, `200 + 10%`, `15% of 80`, `5!`, `1,249.50`, `root(32, 5)`. Brackets at the end can be left out. `r = 6.5` keeps a number under a name.
 - **The tape** keeps what you worked out. Click a sum or a result to use it again, or press Up.
 - **Bits** calculates as a processor does, in words of 8 to 64 bits, signed or not. It shows sixteen, ten, eight and two at once, and each bit can be flipped. Changing the base rewrites what you have typed.
-- **Graph** draws up to six curves of `x`. Drag to move and turn the wheel to zoom. Zeros, highest and lowest places, and crossings are marked with their values. Angles are in radians there.
+- **Graph** draws up to six curves of `x`. Each is what `y` is, so a line such as `x = 3` isn't one. Drag to move and turn the wheel to zoom. Zeros, highest and lowest places, and crossings are marked with their values. Angles are in radians there.
 
 | Key | |
 |---|---|

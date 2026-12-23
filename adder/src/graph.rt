@@ -176,17 +176,23 @@ fn spacing(unit: f64) -> (f64, i32) {
     }
 }
 
+/// Of how many lines that are `apart` points from each other one can have a number that is so wide.
+fn every(wide: f32, apart: f64) -> f64 {
+    ((wide as f64 + 12.0) / apart).ceil().max(1.0)
+}
+
 /// A number with so many digits behind the point as `step` needs, and no zeros at the end.
 fn label(value: f64, step: f64) -> String {
-    let places = (-step.log10().floor()).max(0.0).min(15.0) as usize;
+    let places = |power: f64| (power - step.log10().floor()).max(0.0).min(15.0) as usize;
     let size = value.abs();
     let text = if size >= 1e7 || size > 0.0 && size < 1e-5 {
-        let text = format!("{value:.4e}");
+        // Digits enough to tell it from the next one.
+        let text = format!("{value:.*e}", places(size.log10().floor()));
         let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
         let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
         format!("{digits}e{power}")
     } else {
-        let text = format!("{value:.places$}");
+        let text = format!("{value:.*}", places(0.0));
         if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
     };
     if text == "-0" { "0".to_string() } else { text.replace('-', "−") }
@@ -338,39 +344,50 @@ pub struct Mark {
 
 const MOST_MARKS: usize = 60;
 
+/// Whether the function lies on 0 at the column before `i` and also next to it. That is a stretch, and not a zero.
+fn lies_on_zero(ys: &[f64], i: usize) -> bool {
+    ys[i - 1] == 0.0 && (ys[i] == 0.0 || i > 1 && ys[i - 2] == 0.0)
+}
+
 /// The places on the curves that people ask for: zeros, the highest and lowest, and where two of them meet.
 fn marks(programs: &[(usize, &Program)], place: Place, width: f64, height: f64) -> Vec<Mark> {
-    let mut found: Vec<Mark> = Vec::new();
     let count = width.ceil() as usize + 1;
     // A bit off the columns, so that neat values are between them.
     let xs: Vec<f64> = (0..count).map(|i| place.x + (i as f64 + 0.137 - width / 2.0) / place.unit).collect();
     let reach = height / 2.0 / place.unit;
+    let is_shown = |y: f64| (y - place.y).abs() <= reach;
     let mut values: Vec<Vec<f64>> = Vec::new();
+    // Those of each curve, and of each two that meet.
+    let mut groups: Vec<Vec<Mark>> = Vec::new();
     for (curve, program) in programs {
         let stack = std::cell::RefCell::new(Vec::new());
         let of = |x: f64| program.run(x, &mut *stack.borrow_mut());
         let ys: Vec<f64> = xs.iter().map(|x| of(*x)).collect();
+        let mut found = Vec::new();
         for i in 1..count {
-            if let Some(x) = crossing(&of, xs[i - 1], xs[i]) {
-                found.push(Mark { x, y: 0.0, what: "zero", curve: *curve });
+            if is_shown(0.0) && !lies_on_zero(&ys, i) {
+                if let Some(x) = crossing(&of, xs[i - 1], xs[i]) {
+                    found.push(Mark { x, y: 0.0, what: "zero", curve: *curve });
+                }
             }
             if i + 1 < count {
                 let (a, b, c) = (ys[i - 1], ys[i], ys[i + 1]);
                 let least = 1e-10 * (b.abs() + 1.0 / place.unit);
                 let up = if b - a > least && b - c > least { 1.0 } else if a - b > least && c - b > least { -1.0 } else { 0.0 };
-                if up != 0.0 && (b - place.y).abs() < reach {
+                if up != 0.0 && is_shown(b) {
                     let x = summit(&of, xs[i - 1], xs[i + 1], up);
                     let y = of(x);
                     // At a jump it only looks like one.
-                    if (y - b).abs() <= 2.0 * (b - a).abs().max((b - c).abs()) {
+                    if is_shown(y) && (y - b).abs() <= 2.0 * (b - a).abs().max((b - c).abs()) {
                         found.push(Mark { x, y, what: if up > 0.0 { "highest" } else { "lowest" }, curve: *curve });
                     }
                 }
             }
-            if found.len() > MOST_MARKS * 3 {
-                return Vec::new();
+            if found.len() > MOST_MARKS {
+                break;
             }
         }
+        groups.push(found);
         values.push(ys);
     }
     for (i, (curve, first)) in programs.iter().enumerate() {
@@ -381,19 +398,31 @@ fn marks(programs: &[(usize, &Program)], place: Place, width: f64, height: f64) 
                 let y = first.run(x, stack);
                 y - second.run(x, stack)
             };
-            let apart_at = |k: usize| values[i][k] - values[j][k];
+            let gaps: Vec<f64> = values[i].iter().zip(&values[j]).map(|(a, b)| a - b).collect();
+            let mut found = Vec::new();
             for k in 1..count {
-                if apart_at(k - 1).signum() != apart_at(k).signum() || apart_at(k - 1) == 0.0 && apart_at(k) != 0.0 {
-                    if let Some(x) = crossing(&apart, xs[k - 1], xs[k]) {
-                        let y = first.run(x, &mut *stack.borrow_mut());
+                if gaps[k - 1].signum() == gaps[k].signum() && gaps[k - 1] != 0.0 || lies_on_zero(&gaps, k) {
+                    continue;
+                }
+                if let Some(x) = crossing(&apart, xs[k - 1], xs[k]) {
+                    let y = first.run(x, &mut *stack.borrow_mut());
+                    if is_shown(y) {
                         found.push(Mark { x, y, what: "meet", curve: *curve });
                     }
                 }
+                if found.len() > MOST_MARKS {
+                    break;
+                }
             }
+            groups.push(found);
         }
     }
-    found.retain(|mark| (mark.y - place.y).abs() <= reach);
-    if found.len() > MOST_MARKS { Vec::new() } else { found }
+    // Too many can't be told apart. The most crowded curve loses its own first, so that the others keep theirs.
+    while groups.iter().map(|group| group.len()).sum::<usize>() > MOST_MARKS {
+        let most = (0..groups.len()).max_by_key(|i| groups[*i].len()).unwrap_or(0);
+        groups.remove(most);
+    }
+    groups.into_iter().flatten().collect()
 }
 
 const LABEL: Font = type_::MONO_SMALL;
@@ -448,13 +477,13 @@ pub fn draw(p: &mut Painter, graph: &Graph, t: &Theme) {
     let (axis_x, axis_y) = (to_x(0.0), to_y(0.0));
     let row = (axis_y + 4.0).max(4.0).min(p.height - 20.0);
     let first = (left / step).ceil();
-    for i in 0..((right - left) / step) as usize + 1 {
-        let n = first + i as f64;
-        if n != 0.0 {
-            let text = label(n * step, step);
-            let half = p.width_of(LABEL, &text) / 2.0;
-            number(p, t, &text, to_x(n * step) - half, row);
-        }
+    let across: Vec<(f64, String)> = (0..((right - left) / step) as usize + 1).map(|i| first + i as f64)
+        .map(|n| (n, label(n * step, step))).collect();
+    // Far from 0 they are long, and then only every second line has room for one, or fewer.
+    let widest = across.iter().map(|(_, text)| p.width_of(LABEL, text)).fold(0.0, f32::max);
+    let every = every(widest, step * place.unit);
+    for (n, text) in across.iter().filter(|(n, _)| *n != 0.0 && n % every == 0.0) {
+        number(p, t, text, to_x(n * step) - p.width_of(LABEL, text) / 2.0, row);
     }
     let first = (low / step).ceil();
     for i in 0..((high - low) / step) as usize + 1 {
@@ -559,6 +588,22 @@ mod tests {
         assert_eq!(found(&["1 ÷ x"], 40.0), vec![]);
         assert_eq!(found(&["tan x"], 40.0).iter().filter(|m| m.2 != "zero").count(), 0);
         assert_eq!(found(&["sin(100x)"], 10.0), vec![]);
+        assert_eq!(found(&["x³"], 40.0), vec![(0.0, 0.0, "zero")]);
+        assert_eq!(found(&["abs x"], 40.0).iter().filter(|m| m.2 == "lowest").count(), 1);
+    }
+
+    #[test]
+    fn a_curve_along_the_axis_leaves_the_others_their_marks() {
+        assert_eq!(found(&["floor x"], 40.0), vec![]);
+        assert_eq!(found(&["max(0, x)"], 40.0), vec![]);
+        let alone = found(&["x² − 4"], 40.0);
+        for other in ["0", "max(0, x) − max(0, x)", "sin(100x)", "sin(x)^2 + cos(x)^2 − 1"] {
+            let both = found(&["x² − 4", other], 40.0);
+            assert!(alone.iter().all(|mark| both.contains(mark)), "{other}: {both:?}");
+        }
+        assert_eq!(found(&["x² − 4", "0"], 40.0).len(), 5);
+        // Two that are the same for a while don't meet at some place there.
+        assert_eq!(found(&["max(1, x)", "1"], 40.0).iter().filter(|m| m.2 == "meet").count(), 0);
     }
 
     fn lines(text: &str, unit: f64) -> Vec<Vec<Point>> {
@@ -588,6 +633,10 @@ mod tests {
         assert_eq!(label(1500.0, 500.0).as_str(), "1500");
         assert_eq!(label(2e9, 1e9).as_str(), "2e9");
         assert_eq!(label(-0.0, 1.0).as_str(), "0");
+        assert_eq!((every(30.0, 76.0), every(64.0, 76.0), every(65.0, 76.0), every(200.0, 76.0)), (1.0, 1.0, 2.0, 3.0));
+        // Far from 0 and close to it, two neighbors read differently.
+        assert_eq!((label(12592640.0, 20.0).as_str(), label(12592660.0, 20.0).as_str()), ("1.259264e7", "1.259266e7"));
+        assert_eq!((label(-1.25e-6, 5e-8).as_str(), label(-1.3e-6, 5e-8).as_str()), ("−1.25e−6", "−1.3e−6"));
     }
 
     #[test]

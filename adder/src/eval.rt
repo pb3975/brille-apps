@@ -66,6 +66,10 @@ impl Setting {
     /// The same as a function of `x`, for a graph.
     pub fn compile(&self, text: &str) -> Result<Program, Problem> {
         let entry = self.read(text, Some("x"))?;
+        // Without this, x = 3 would be the line y = 3.
+        if entry.name.is_some() {
+            return Err(Problem { text: "Only y = can be drawn".to_string(), at: 0, is_unfinished: false });
+        }
         let mut program = Program { steps: Vec::new(), is_degrees: self.is_degrees };
         self.steps(&entry.node, &mut program.steps).map_err(|why| Problem { text: why, at: 0, is_unfinished: false })?;
         Ok(program)
@@ -171,8 +175,18 @@ impl Setting {
                     return Err("Operations on bits can't be drawn".to_string());
                 }
                 self.steps(left, out)?;
-                self.steps(right, out)?;
-                out.push(Step::Pair(*op));
+                match (op, &**right) {
+                    // The same as in `value`: x + 10% is x × (1 + 10 × 0.01).
+                    (Op::Plus | Op::Minus, Node::Percent(share)) => {
+                        out.push(Step::Number(1.0));
+                        self.steps(share, out)?;
+                        out.extend([Step::Number(0.01), Step::Pair(Op::Times), Step::Pair(*op), Step::Pair(Op::Times)]);
+                    }
+                    _ => {
+                        self.steps(right, out)?;
+                        out.push(Step::Pair(*op));
+                    }
+                }
             }
             Node::Call(func, given) => {
                 if matches!(func, Func::Gcd | Func::Lcm | Func::Choose | Func::Arrange) {
@@ -449,10 +463,20 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_is_only_what_y_is() {
+        let why = |text: &str| Setting::new().compile(text).map(|_| ()).map_err(|problem| (problem.text, problem.is_unfinished));
+        assert_eq!(why("x = 3"), Err(("Only y = can be drawn".to_string(), false)));
+        assert_eq!(why("g = x²"), Err(("Only y = can be drawn".to_string(), false)));
+        assert_eq!(why("x²"), Ok(()));
+        // While it is typed there is nothing to say yet.
+        assert!(why("x =").unwrap_err().1);
+    }
+
+    #[test]
     fn programs_agree_with_values() {
         let mut setting = Setting { is_degrees: false, ..Setting::new() };
         let mut stack = Vec::new();
-        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x",
+        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x", "x + 10%", "x − 5% + 2", "3 − x%", "2^(x + 50%)",
             "log(x + 4, x)", "log(x + 4, x − 1)", "root(x, x − 1)", "root(x, 3)", "root(x, −3)", "root(x + 4, x − 2)"] {
             let Ok(program) = setting.compile(text) else {
                 assert_eq!(text, "|");
