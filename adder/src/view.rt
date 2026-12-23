@@ -186,13 +186,11 @@ fn tape(s: &State, cx: &Cx) -> El<State> {
     }
     let part = || row().role("button").justify(Justify::End).px(8.0).radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control);
     for (i, line) in s.tape.iter().enumerate() {
-        let words = line.text.clone();
         lines = lines.child(
             col().key(&format!("line/{}", line.id)).role("listitem").py(3.0)
                 .child(part().key(&format!("sum/{}", line.id)).label(&format!("Use {} again", line.text))
                     .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                        s.clear();
-                        s.put(&words);
+                        s.take(i);
                         tx.focus("entry");
                     })
                     .child(text(&line.text).font(type_::BODY).color(t.muted).truncate()))
@@ -210,8 +208,7 @@ fn tape(s: &State, cx: &Cx) -> El<State> {
 
 fn display(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
-    let last = s.tape.last().map(|line| &line.answer);
-    let answer = if s.entry.is_empty() { last } else { s.preview.as_ref() };
+    let answer = s.result.as_ref();
     let room = (cx.size("result").0 - 44.0).max(100.0);
     let mut line = row().key("result").h(48.0).gap(8.0).items_center().justify(Justify::End);
     if let Some(answer) = answer.filter(|_| s.problem.is_none()) {
@@ -248,7 +245,7 @@ fn programmer(s: &State, cx: &Cx, has_bits: bool) -> El<State> {
                 tx.focus("entry");
             })
             .child(text(name).font(type_::CAPTION).color(if is_on { t.accent } else { t.muted }).w(30.0))
-            .child(text(&s.in_base(number, base, true)).font(type_::MONO).truncate().grow(1.0)));
+            .child(text(&s.word.write(number, base, true)).font(type_::MONO).truncate().grow(1.0)));
     }
     let word = s.word;
     let size = SIZES.iter().position(|bits| *bits == word.bits).unwrap_or(2);

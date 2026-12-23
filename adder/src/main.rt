@@ -14,7 +14,6 @@ mod whole;
 
 use brille::{App, Key, KeyPress, TextEdit, Tx};
 use eval::{Setting, Word};
-use expr::digits;
 use graph::Graph;
 use value::Value;
 
@@ -44,8 +43,13 @@ pub struct Answer {
 /// Something that was worked out before.
 pub struct Line {
     pub id: usize,
+    /// The sum and its answer, as they are written in the base of now.
     pub text: String,
     pub answer: Answer,
+    /// What was typed, and what its answer depended on: the mode, and a setting with the names that are in it.
+    typed: String,
+    mode: Mode,
+    setting: Setting,
 }
 
 pub struct State {
@@ -55,8 +59,8 @@ pub struct State {
     /// What the programmer mode uses. `setting` has them only while that is on.
     pub word: Word,
     pub base: u32,
-    /// What the entry is worth so far. `is_partial` says that its end was left out.
-    pub preview: Option<Answer>,
+    /// What the entry is worth so far, or the last answer while it is empty. `is_partial` says that its end was left out.
+    pub result: Option<Answer>,
     pub is_partial: bool,
     /// Why the entry has no value. It shows after Enter only.
     pub problem: Option<String>,
@@ -64,6 +68,10 @@ pub struct State {
     next_id: usize,
     /// How many lines back the entry was taken from.
     recalled: usize,
+    /// What was being typed before that, and where.
+    draft: Option<(String, Mode, Setting)>,
+    /// The entry as it was written for the base of now, what was typed before that, and the setting of then.
+    retold: Option<(String, String, Setting)>,
     was_empty: bool,
     pub graph: Graph,
 }
@@ -94,16 +102,14 @@ fn tidy(text: &str) -> String {
     out
 }
 
-/// Digits in groups, which are easier to read.
-pub fn grouped(digits: &str, size: usize, between: char) -> String {
-    let mut out = String::with_capacity(digits.len() * 2);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % size == 0 {
-            out.push(between);
-        }
-        out.push(c);
-    }
-    out
+/// How a value is shown in Bits, or to people if there is no word.
+fn look(value: Value, word: Option<Word>, base: u32) -> Answer {
+    let Some(word) = word else {
+        let shown = value.show();
+        return Answer { text: shown.text, is_rounded: shown.is_rounded, fraction: value.fraction(), plain: value.plain(), value };
+    };
+    let number = word.cut(&value).unwrap_or(0);
+    Answer { value, text: word.write(number, base, true), is_rounded: false, fraction: None, plain: word.write(number, base, false) }
 }
 
 impl State {
@@ -114,46 +120,26 @@ impl State {
             setting: Setting::new(),
             word: Word { bits: 32, is_signed: true },
             base: 10,
-            preview: None,
+            result: None,
             is_partial: false,
             problem: None,
             tape: Vec::new(),
             next_id: 0,
             recalled: 0,
+            draft: None,
+            retold: None,
             was_empty: true,
             graph: Graph::new(),
         }
     }
 
-    pub fn answer(&self, value: Value) -> Answer {
-        if self.mode == Mode::Programmer {
-            let number = value.to_i128().unwrap_or(0);
-            let (text, plain) = (self.in_base(number, self.base, true), self.in_base(number, self.base, false));
-            return Answer { value, text, is_rounded: false, fraction: None, plain };
-        }
-        let shown = value.show();
-        Answer { text: shown.text, is_rounded: shown.is_rounded, fraction: value.fraction(), plain: value.plain(), value }
-    }
-
-    /// A number as the programmer mode shows it. In bases other than ten, one below zero is shown by its bits.
-    pub fn in_base(&self, number: i128, base: u32, is_grouped: bool) -> String {
-        if base == 10 {
-            let digits = digits(number.unsigned_abs(), 10);
-            return match (number < 0, is_grouped) {
-                (true, true) => format!("−{}", grouped(&digits, 3, ',')),
-                (false, true) => grouped(&digits, 3, ','),
-                (true, false) => format!("-{digits}"),
-                (false, false) => digits,
-            };
-        }
-        let digits = digits(self.word.pattern(number) as u128, base);
-        if is_grouped { grouped(&digits, if base == 8 { 3 } else { 4 }, ' ') } else { digits }
+    fn answer(&self, value: Value) -> Answer {
+        look(value, self.setting.word, self.setting.base)
     }
 
     /// The number that the programmer mode's panels show.
     pub fn number(&self) -> i128 {
-        let answer = if self.entry.is_empty() { self.tape.last().map(|l| &l.answer) } else { self.preview.as_ref() };
-        self.word.wrap(answer.and_then(|a| a.value.to_i128()).unwrap_or(0))
+        self.result.as_ref().and_then(|answer| self.word.cut(&answer.value).ok()).unwrap_or(0)
     }
 
     // ---- The entry
@@ -163,6 +149,14 @@ impl State {
         let (before, after) = self.entry.text().split_at(self.entry.caret());
         let (before, after) = (tidy(before), tidy(after));
         let text = format!("{before}{after}");
+        // At the end, = works the sum out, as the key of the window does. Behind a name it waits for a value.
+        if let Some(sum) = text.strip_suffix('=').filter(|sum| after.is_empty() && !expr::is_name(sum.trim(), self.setting.base)) {
+            self.entry.amend(sum, sum.len());
+            self.recalled = 0;
+            self.refresh();
+            self.submit();
+            return;
+        }
         if self.was_empty && !self.tape.is_empty() && AFTER_A_VALUE.contains(&text.as_str()) {
             self.entry.amend(&format!("ans{text}"), text.len() + 3);
         } else if text.as_str() != self.entry.text() {
@@ -175,8 +169,10 @@ impl State {
     fn refresh(&mut self) {
         self.was_empty = self.entry.is_empty();
         self.problem = None;
-        self.preview = None;
         self.is_partial = false;
+        // In Bits too large a float has no bits to show.
+        let last = self.tape.last().map(|line| &line.answer.value).filter(|_| self.was_empty);
+        self.result = last.filter(|value| self.setting.word.map_or(true, |word| word.cut(value).is_ok())).map(|value| self.answer(value.clone()));
         let mut text = self.entry.text().trim();
         // While the end isn't typed yet, what comes before it already has a value.
         for _ in 0..24 {
@@ -185,7 +181,7 @@ impl State {
             }
             match self.setting.work_out(text) {
                 Ok((_, value)) => {
-                    self.preview = Some(self.answer(value));
+                    self.result = Some(self.answer(value));
                     break;
                 }
                 Err(problem) if problem.is_unfinished => {
@@ -216,14 +212,9 @@ impl State {
         let Some(line) = self.tape.get(i) else {
             return;
         };
-        let answer = &line.answer;
-        let what = match &answer.fraction {
-            // In thirds, say, the digits aren't all of it.
-            Some(fraction) if answer.is_rounded => format!("({fraction})"),
-            _ if answer.plain.starts_with('-') => format!("({})", answer.plain),
-            _ => answer.plain.clone(),
-        };
-        self.put(&what);
+        let value = &line.answer.value;
+        let what = if self.setting.word.is_some() { tidy(&self.answer(value.clone()).plain) } else { value.written(false) };
+        self.put(&if what.starts_with('−') || what.contains('÷') { format!("({what})") } else { what });
     }
 
     /// Opens a bracket, or closes the last one if there is something in it.
@@ -253,14 +244,21 @@ impl State {
         self.typed();
     }
 
-    pub fn clear(&mut self) {
-        self.entry.set("");
+    /// Puts other text in the entry, in a way that can be undone.
+    fn replace(&mut self, text: &str) {
+        self.entry.select_all();
+        self.entry.insert(text);
         self.recalled = 0;
         self.refresh();
     }
 
+    pub fn clear(&mut self) {
+        self.replace("");
+    }
+
     pub fn clear_tape(&mut self) {
         self.tape.clear();
+        self.recalled = 0;
         self.setting.names.remove("ans");
         self.refresh();
     }
@@ -273,6 +271,8 @@ impl State {
         match self.setting.work_out(&text) {
             Ok((name, value)) => {
                 let answer = self.answer(value.clone());
+                let names = self.setting.names.iter().filter(|(name, _)| text.contains(name.as_str()));
+                let setting = Setting { names: names.map(|(name, value)| (name.clone(), value.clone())).collect(), ..self.setting.clone() };
                 self.setting.names.insert("ans".to_string(), value.clone());
                 if let Some(name) = name {
                     self.setting.names.insert(name, value);
@@ -283,9 +283,11 @@ impl State {
                 if self.tape.len() >= MOST_LINES {
                     self.tape.remove(0);
                 }
-                self.tape.push(Line { id: self.next_id, text, answer });
-                self.clear();
+                self.tape.push(Line { id: self.next_id, text: text.clone(), answer, typed: text, mode: self.mode, setting });
                 self.next_id += 1;
+                self.entry.set("");
+                self.recalled = 0;
+                self.refresh();
             }
             Err(problem) => {
                 let lead = self.entry.text().len() - self.entry.text().trim_start().len();
@@ -295,20 +297,61 @@ impl State {
         }
     }
 
-    /// Takes an earlier line into the entry. More steps go further back, and 0 is none.
+    /// Takes a line of the tape into the entry, so that it gives the same answer again.
+    ///
+    /// Its text may mean something else by now. A name can have another value, and `ans` nearly always has, so then the
+    /// value of before stands there. Where that isn't enough, the angles, the mode and the word of before come back.
+    pub fn take(&mut self, i: usize) {
+        let Some(line) = self.tape.get(i) else {
+            return;
+        };
+        let own = &line.setting;
+        let here = self.setting.clone();
+        let there = Setting { names: here.names.clone(), ..own.clone() };
+        let places = [
+            (self.mode, here.clone()),
+            (self.mode, Setting { is_degrees: own.is_degrees, ..here }),
+            (line.mode, Setting { base: if own.word.is_some() { self.base } else { 10 }, ..there.clone() }),
+            (line.mode, there.clone()),
+        ];
+        let shown = line.answer.value.show();
+        let mut found = None;
+        'all: for (mode, setting) in places {
+            for (all, is_exact) in [(false, false), (true, false), (true, true)] {
+                let text = own.write_for(&line.typed, &setting, all, is_exact).0;
+                let is_same = setting.gives(&text, &shown);
+                if is_same == Some(true) || is_same == Some(false) && found.is_none() {
+                    found = Some((mode, setting.clone(), text));
+                }
+                if is_same == Some(true) {
+                    break 'all;
+                }
+            }
+        }
+        let (mode, setting, text) = found.unwrap_or((line.mode, there, line.typed.clone()));
+        self.go(mode, &setting);
+        self.replace(&text);
+    }
+
+    /// Takes an earlier line into the entry. More steps go further back, and 0 is what was being typed.
     fn recall(&mut self, steps: usize) {
         if steps > self.tape.len() {
             return;
         }
-        let text = if steps == 0 { String::new() } else { self.tape[self.tape.len() - steps].text.clone() };
-        self.entry.set(&text);
-        self.refresh();
+        if self.recalled == 0 {
+            self.draft = Some((self.entry.text().to_string(), self.mode, self.setting.clone()));
+        }
+        if steps > 0 {
+            self.take(self.tape.len() - steps);
+        } else if let Some((text, mode, setting)) = self.draft.take() {
+            self.go(mode, &setting);
+            self.replace(&text);
+        }
         self.recalled = steps;
     }
 
     pub fn copy(&self, tx: &mut Tx) {
-        let answer = if self.entry.is_empty() { self.tape.last().map(|l| &l.answer) } else { self.preview.as_ref() };
-        if let Some(answer) = answer {
+        if let Some(answer) = &self.result {
             tx.copy(&answer.plain);
         }
     }
@@ -323,18 +366,40 @@ impl State {
         self.rebase(base);
     }
 
+    /// Goes to the mode of something from before, with all but the names of its setting.
+    fn go(&mut self, mode: Mode, setting: &Setting) {
+        self.mode = mode;
+        if let Some(word) = setting.word {
+            (self.word, self.base) = (word, setting.base);
+        }
+        self.setting.word = setting.word;
+        self.setting.is_degrees = setting.is_degrees;
+        self.rebase(setting.base);
+    }
+
     fn rebase(&mut self, base: u32) {
         if base != self.setting.base {
-            let text = self.setting.rebase(self.entry.text(), base);
+            // From what was typed, so that there and back again changes nothing.
+            let (typed, from) = match self.retold.take() {
+                Some((text, typed, from)) if text.as_str() == self.entry.text() => (typed, from),
+                _ => (self.entry.text().to_string(), self.setting.clone()),
+            };
+            self.setting.base = base;
+            let text = from.write_for(&typed, &self.setting, false, false).0;
             self.entry.set(&text);
+            self.retold = Some((text, typed, from));
         }
-        let values: Vec<Value> = self.tape.iter().map(|line| line.answer.value.clone()).collect();
-        for (i, value) in values.into_iter().enumerate() {
-            // The other modes' lines keep their own look, unless it is a whole number.
-            if value.to_i128().is_some() {
-                let answer = self.answer(value);
-                self.tape[i].answer = answer;
-            }
+        let word = self.setting.word.filter(|_| base != 10);
+        for line in &mut self.tape {
+            let value = line.answer.value.clone();
+            let (text, is_all) = line.setting.write_for(&line.typed, &Setting { base, ..line.setting.clone() }, false, false);
+            // What this base or this word has no digits for keeps the look that it had.
+            let is_shown = word.map_or(true, |word| is_all && value.to_i128().map_or(false, |number| word.holds(number)));
+            (line.text, line.answer) = if is_shown {
+                (text, look(value, word, base))
+            } else {
+                (line.typed.clone(), look(value, line.setting.word, line.setting.base))
+            };
         }
         self.refresh();
     }
@@ -352,8 +417,7 @@ impl State {
 
     pub fn flip_bit(&mut self, bit: u32) {
         let number = self.word.wrap(self.number() ^ (1i128 << bit));
-        self.entry.set(&tidy(&self.in_base(number, self.base, false)));
-        self.refresh();
+        self.replace(&tidy(&self.word.write(number, self.base, false)));
     }
 
     pub fn turn_angles(&mut self) {

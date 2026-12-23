@@ -207,6 +207,14 @@ impl Value {
         }
     }
 
+    /// The whole part, if it isn't too long.
+    pub fn to_whole(&self) -> Option<i128> {
+        match self.trunc().ok()? {
+            Value::Exact(r) => r.to_i128(),
+            Value::Real(x) => (x.abs() < 1e37).then(|| x as i128),
+        }
+    }
+
     /// The exact fraction, if both are exact and not too long.
     fn join<F: Fn(&Ratio, &Ratio) -> Ratio>(&self, other: &Value, exact: F) -> Option<Result<Value, String>> {
         let (Value::Exact(a), Value::Exact(b)) = (self, other) else {
@@ -557,6 +565,25 @@ impl Value {
             return None;
         }
         Some(format!("{}{}/{}", if r.is_negative { "−" } else { "" }, r.top.write(), r.bottom.write()))
+    }
+
+    /// As it can stand in a sum: digits, or a fraction where they aren't all of it. Dots behind the digits say that more
+    /// follow, so that √2 is read as the same float again, and not as an exact number that is close to it.
+    ///
+    /// A fraction that is long to read only stands there if `is_exact` asks for it, and dots behind a few digits too.
+    pub fn written(&self, is_exact: bool) -> String {
+        let text = match self {
+            Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && (is_exact || self.fraction().is_some()) => {
+                format!("{}{}÷{}", if r.is_negative { "−" } else { "" }, r.top.write(), r.bottom.write())
+            }
+            Value::Real(_) => {
+                let digits = self.plain();
+                let count = digits.trim_start_matches(|c: char| !('1'..='9').contains(&c)).len();
+                if is_exact || count > DIGITS - 3 { format!("{digits}…") } else { digits }
+            }
+            _ => self.plain(),
+        };
+        text.replace('-', "−")
     }
 
     /// Every digit that there is, for the clipboard, with nothing but digits, a sign and a point. It has a power of ten, as

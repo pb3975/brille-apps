@@ -266,6 +266,11 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
                     return Err(Problem { is_unfinished: true, ..problem("Digits are missing here", at(end)) });
                 }
             }
+            // As in 1.4142…, which is how a result that isn't exact is written.
+            if peek(i) == '…' {
+                value = Value::from_real(value.to_real()).map_err(|text| problem(&text, at(start)))?;
+                i += 1;
+            }
             out.push((Token::Number(value), at(start)));
             continue;
         }
@@ -365,32 +370,68 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
     Ok(out)
 }
 
-/// The same expression with its digits in another base. Numbers that say their own base stay as they are.
-pub fn rebase(text: &str, reading: &Reading, base: u32) -> String {
+/// A value in the digits of a base other than ten, and whether that is all of it. Only whole numbers can be written so, and
+/// the rest is dropped, as Bits does. `None` if it is too long.
+pub fn in_digits(value: &Value, base: u32) -> Option<(String, bool)> {
+    let text = digits(value.to_whole()?.unsigned_abs(), base);
+    Some((if value.is_negative() { format!("−{text}") } else { text }, value.trunc().as_ref() == Ok(value)))
+}
+
+/// The same sum with its digits in another base, and whether no number lost anything by that. Those that say their own base
+/// stay as they are. `instead` gives what to write in place of a name, if not the name itself.
+pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) -> Option<(String, bool)>) -> (String, bool) {
     let Ok(all) = tokens(text, reading) else {
-        return text.to_string();
+        return (text.to_string(), false);
     };
-    let mut out = String::with_capacity(text.len());
+    let mut out = text[..all.first().map_or(0, |t| t.1)].to_string();
+    let mut is_all = true;
+    let gives_name = matches!(all.get(1), Some((Token::Equals, _)));
     for (i, (token, at)) in all.iter().enumerate() {
         let end = all.get(i + 1).map_or(text.len(), |next| next.1);
         let part = &text[*at..end];
-        if i == 0 {
-            out.push_str(&text[..*at]);
-        }
         // It has to say its base in the new one too. There 0b11 may be a number of its own.
-        let own = own_base(part, reading.base).is_some() && own_base(part, base).is_some();
-        match token {
-            Token::Number(value) if !own => match value.to_i128() {
-                Some(value) => {
-                    out.push_str(&digits(value.unsigned_abs(), base));
-                    out.push_str(&part[part.trim_end().len()..]);
-                }
-                None => out.push_str(part),
-            },
-            _ => out.push_str(part),
+        let says_base = own_base(part, reading.base).is_some() && own_base(part, base).is_some();
+        let new = match token {
+            Token::Number(_) if base == reading.base || says_base => None,
+            Token::Number(value) => {
+                let new = if base == 10 { Some((value.written(true), true)) } else { in_digits(value, base) };
+                is_all &= new.is_some();
+                new
+            }
+            Token::Name(name) if i > 0 || !gives_name => instead(name).map(|(new, all_of_it)| (between(&all, i, &out, new), all_of_it)),
+            _ => None,
+        };
+        match new {
+            Some((new, all_of_it)) => {
+                out.push_str(&new);
+                out.push_str(&part[part.trim_end().len()..]);
+                is_all &= all_of_it;
+            }
+            None => out.push_str(part),
         }
     }
-    out
+    (out, is_all)
+}
+
+/// A number that takes the place of the name at `i`, with brackets if it needs them there to stay one.
+fn between(all: &[(Token, usize)], i: usize, before: &str, new: String) -> String {
+    let last = i.checked_sub(1).and_then(|i| all.get(i)).map(|t| &t.0);
+    let next = all.get(i + 1).map_or(&Token::End, |t| &t.0);
+    // A function without brackets takes what follows, perhaps with a power of its own before that. With −5 for r, sin r² can't
+    // become sin (−5)², which is the square of a sine. A plus keeps the brackets from being the function's own.
+    let mut from = i;
+    while from > 0 && matches!(all[from - 1].0, Token::Raised(_) | Token::Number(_) | Token::Op(Op::Power | Op::Minus)) {
+        from -= 1;
+    }
+    let is_taken = from > 0 && matches!(all[from - 1].0, Token::Func(_)) && !matches!(all[from].0, Token::Number(_));
+    let starts = matches!(next, Token::Number(_) | Token::Name(_) | Token::Func(_) | Token::Open | Token::Not);
+    let goes_on = starts || matches!(next, Token::Raised(_) | Token::Bang | Token::Percent | Token::Op(Op::Power));
+    let is_plain = !new.starts_with('−') && !new.contains('÷');
+    if is_plain && !starts && (is_taken || matches!(last, None | Some(Token::Op(_) | Token::Not | Token::Open | Token::Comma | Token::Equals))) {
+        // With a space, or logr would become log2.
+        return if before.ends_with(|c: char| c.is_alphanumeric()) { format!(" {new}") } else { new };
+    }
+    if is_taken && goes_on { format!("+({new})") } else { format!("({new})") }
 }
 
 pub fn digits(value: u128, base: u32) -> String {

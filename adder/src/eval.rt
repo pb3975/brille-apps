@@ -1,8 +1,8 @@
 //! Works out what a tree is worth, exactly where it can, or in floats where it has to be quick.
 
-use super::expr::{self, Entry, Node, Op, Problem, Reading, constant, read, rebase};
+use super::expr::{self, Entry, Node, Op, Problem, Reading, constant, read};
 use super::func::Func;
-use super::value::Value;
+use super::value::{Shown, Value};
 use std::collections::BTreeMap;
 
 /// The numbers of a processor, for when a calculation should go as it does there.
@@ -20,10 +20,57 @@ impl Word {
         if self.is_signed && low >> (self.bits - 1) != 0 { low - (1i128 << self.bits) } else { low }
     }
 
+    /// What a processor keeps of any number: the lowest bits, without what is behind the point.
+    pub fn cut(&self, value: &Value) -> Result<i128, String> {
+        let whole = match &value.trunc()? {
+            Value::Real(x) if x.abs() < 1e37 => *x as i128,
+            Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
+            Value::Exact(r) => {
+                // The lowest 100 bits of a long one.
+                let low = r.top.divide(&super::whole::Whole::from(1 << 100)).1.to_u128().unwrap_or(0) as i128;
+                if r.is_negative { -low } else { low }
+            }
+        };
+        Ok(self.wrap(whole))
+    }
+
+    /// Whether a number has all its bits here, with a sign or without one.
+    pub fn holds(&self, value: i128) -> bool {
+        value >= -(1i128 << (self.bits - 1)) && value < 1i128 << self.bits
+    }
+
+    /// A number in digits. In bases other than ten, one below zero is written by its bits.
+    pub fn write(&self, number: i128, base: u32, is_grouped: bool) -> String {
+        let digits = expr::digits(if base == 10 { number.unsigned_abs() } else { self.pattern(number) as u128 }, base);
+        let digits = match base {
+            _ if !is_grouped => digits,
+            10 => grouped(&digits, 3, ','),
+            8 => grouped(&digits, 3, ' '),
+            _ => grouped(&digits, 4, ' '),
+        };
+        match (base == 10 && number < 0, is_grouped) {
+            (true, true) => format!("−{digits}"),
+            (true, false) => format!("-{digits}"),
+            _ => digits,
+        }
+    }
+
     /// The bits of a number.
     pub fn pattern(&self, value: i128) -> u64 {
         (value & ((1i128 << self.bits) - 1)) as u64
     }
+}
+
+/// Digits in groups, which are easier to read.
+fn grouped(digits: &str, size: usize, between: char) -> String {
+    let mut out = String::with_capacity(digits.len() * 2);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % size == 0 {
+            out.push(between);
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What the value of an expression depends on, besides its text.
@@ -45,11 +92,25 @@ impl Setting {
         read(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) || Some(name) == free })
     }
 
-    /// Reads digits in another base from now on, and gives the text as it is written then.
-    pub fn rebase(&mut self, text: &str, base: u32) -> String {
-        let text = rebase(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) }, base);
-        self.base = base;
-        text
+    /// What was typed with this setting, as it has to be written for another one to mean the same, and whether no number
+    /// lost anything by that. A name is replaced by its value here if it has another one there, or if its letters are
+    /// digits there. With `all` that goes for every name, and with `is_exact` for every digit of their values.
+    pub fn write_for(&self, text: &str, other: &Setting, all: bool, is_exact: bool) -> (String, bool) {
+        let instead = |name: &str| {
+            let is_kept = self.names.get(name) == other.names.get(name) && !expr::is_digits(name, other.base);
+            if is_kept && !(all && self.names.contains_key(name)) {
+                return None;
+            }
+            let value = self.named(name).ok()?;
+            if other.base == 10 { Some((value.written(is_exact), true)) } else { expr::in_digits(&value, other.base) }
+        };
+        expr::rewrite(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) }, other.base, &instead)
+    }
+
+    /// Whether a text has the value that is shown so. `Some(false)` says that only the ≈ differs.
+    pub fn gives(&self, text: &str, shown: &Shown) -> Option<bool> {
+        let found = self.work_out(text).ok()?.1.show();
+        (found.text == shown.text).then(|| found.is_rounded == shown.is_rounded)
     }
 
     pub fn ends_in_digits(&self, text: &str) -> bool {
@@ -114,17 +175,7 @@ impl Setting {
         let Some(word) = self.word else {
             return Ok(value);
         };
-        // A processor keeps the lowest bits of a whole number, and drops what is behind the point.
-        let whole = match &value.trunc()? {
-            Value::Real(x) if x.abs() < 1e37 => *x as i128,
-            Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
-            Value::Exact(r) => {
-                // The lowest 128 bits of a long one.
-                let low = r.top.divide(&super::whole::Whole::from(1 << 100)).1.to_u128().unwrap_or(0) as i128;
-                if r.is_negative { -low } else { low }
-            }
-        };
-        Ok(Value::whole(word.wrap(whole)))
+        Ok(Value::whole(word.cut(&value)?))
     }
 
     fn pair(&self, op: Op, a: &Value, b: &Value) -> Result<Value, String> {
@@ -321,8 +372,8 @@ mod tests {
         let radians = Setting { is_degrees: false, ..Setting::new() };
         all(&radians, &[
             ("sin 99.9", "≈−0.589924161317407"), ("cos(3331.34)", "≈0.313625839322976"), ("tan(−68982.667)", "≈0.451965849135203"), ("acos 1", "0"),
-            // An answer from the tape is as good a π as the float that it was.
-            ("sin 3.141592653589793", "0"), ("cos 1.5707963267948966", "0"), ("sin 3.14159265358979", "≈3.23846264338328×10⁻¹⁵"),
+            // Digits are exact, and with dots behind them they are what was worked out.
+            ("sin 3.141592653589793", "≈2.3846264338328×10⁻¹⁶"), ("sin 3.141592653589793…", "0"), ("cos 1.5707963267948966…", "0"),
         ]);
     }
 
@@ -446,20 +497,28 @@ mod tests {
         all(&binary, &[("101 + 1", "6"), ("12", "! “12” isn't a number in base 2")]);
     }
 
+    /// Goes to another base, and gives the text as it is written there.
+    fn rebased(setting: &mut Setting, text: &str, base: u32) -> String {
+        let there = Setting { base, ..setting.clone() };
+        let text = setting.write_for(text, &there, false, false).0;
+        *setting = there;
+        text
+    }
+
     #[test]
     fn another_base_keeps_the_sum() {
         let mut setting = Setting::new();
-        let text = setting.rebase(" 12 + (255 and 0x0f) × ans", 16);
+        let text = rebased(&mut setting, " 12 + (255 and 0x0f) × ans", 16);
         assert_eq!(text.as_str(), " C + (FF and 0x0f) × ans");
-        let text = setting.rebase(&text, 2);
+        let text = rebased(&mut setting, &text, 2);
         assert_eq!(text.as_str(), " 1100 + (11111111 and 0x0f) × ans");
-        assert_eq!(setting.rebase("1100 +", 10).as_str(), "12 +");
+        assert_eq!(rebased(&mut setting, "1100 +", 10).as_str(), "12 +");
         // Signs, roots and raised digits are longer than a byte.
-        assert_eq!(setting.rebase("9−4 × √16 + 3² × 2⁻¹", 16).as_str(), "9−4 × √10 + 3² × 2⁻¹");
+        assert_eq!(rebased(&mut setting, "9−4 × √16 + 3² × 2⁻¹", 16).as_str(), "9−4 × √10 + 3² × 2⁻¹");
         // In base 16, 0b is two digits. In the others it says that base 2 follows.
-        assert_eq!(setting.rebase("0B11 + 0b11", 10).as_str(), "2833 + 2833");
-        assert_eq!(setting.rebase("0b11 + 0B1", 16).as_str(), "3 + 1");
-        assert_eq!(setting.rebase("5 $", 8).as_str(), "5 $");
+        assert_eq!(rebased(&mut setting, "0B11 + 0b11", 10).as_str(), "2833 + 2833");
+        assert_eq!(rebased(&mut setting, "0b11 + 0B1", 16).as_str(), "3 + 1");
+        assert_eq!(rebased(&mut setting, "5 $", 8).as_str(), "5 $");
     }
 
     #[test]
@@ -470,6 +529,45 @@ mod tests {
         assert_eq!(why("x²"), Ok(()));
         // While it is typed there is nothing to say yet.
         assert!(why("x =").unwrap_err().1);
+    }
+
+    #[test]
+    fn dots_keep_a_number_as_inexact_as_it_was() {
+        let setting = Setting::new();
+        for (text, wanted) in [("√2", "1.4142135623730951…"), ("−π", "−3.141592653589793…"), ("√2 × √2 ÷ 4", "0.5000000000000001…"), ("√0.3 ÷ √1.2", "0.5"), ("1 ÷ 3", "1÷3")] {
+            let value = setting.work_out(text).unwrap().1;
+            assert_eq!(value.written(false).as_str(), wanted);
+            assert_eq!(setting.work_out(&value.written(true)).unwrap().1, value, "{text}");
+        }
+        all(&setting, &[("1.4142135623730951…²", "2"), ("1.4142135623730951²", "≈2"), ("1e400…", "! That is too large"), ("5 …", "! “…” means nothing here")]);
+    }
+
+    #[test]
+    fn names_become_their_values_where_they_have_others() {
+        let named = |names: &[(&str, &str)]| {
+            let value = |text: &str| Setting::new().work_out(text).unwrap().1;
+            Setting { names: names.iter().map(|(name, text)| (name.to_string(), value(text))).collect(), ..Setting::new() }
+        };
+        let now = named(&[("r", "1"), ("s", "4"), ("ans", "0"), ("a", "2"), ("rs", "9")]);
+        for (then, text, wanted) in [
+            ("5", "r + s", "5 + s"), ("5", "2r", "2(5)"), ("5", "πr²", "π(5)²"), ("5", "r²", "5²"), ("5", "sin r", "sin 5"), ("5", "logr", "log 5"),
+            ("−5", "r − 1", "(−5) − 1"), ("−5", "2^r", "2^(−5)"), ("1 ÷ 3", "r × 3", "(1÷3) × 3"), ("0.25", "√r", "√0.25"), ("5", "r = r + 1", "r = 5 + 1"),
+            // These would be the square of the function with plain brackets.
+            ("−5", "abs r²", "abs +(−5)²"), ("−5", "abs² r²", "abs² +(−5)²"), ("−5", "abs^2 r²", "abs^2 +(−5)²"), ("5", "log r s", "log +(5) s"),
+        ] {
+            let setting = named(&[("r", then), ("s", "4"), ("ans", "7"), ("a", "2")]);
+            let (written, is_all) = setting.write_for(text, &now, false, false);
+            assert_eq!((written.as_str(), is_all), (wanted, true), "{text}");
+            assert_eq!(now.work_out(&written), setting.work_out(text), "{text}");
+        }
+        // rs was r × s, and is a name of its own now.
+        let then = named(&[("r", "1"), ("s", "4")]);
+        assert_eq!(now.gives(&then.write_for("rs", &now, false, false).0, &Value::whole(4).show()), None);
+        assert_eq!(then.write_for("rs", &now, true, false).0.as_str(), "(1)(4)");
+        // In base 16, a is a digit.
+        let hex = Setting { base: 16, word: Some(Word { bits: 32, is_signed: true }), ..now.clone() };
+        assert_eq!(now.write_for("12a + e + r", &hex, false, false), ("C(2) + 2 + r".to_string(), false));
+        assert_eq!(now.write_for("1.5 + 12", &hex, false, false), ("1 + C".to_string(), false));
     }
 
     #[test]

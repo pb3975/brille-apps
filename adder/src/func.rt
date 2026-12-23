@@ -279,11 +279,12 @@ impl Func {
         } else if x.is_zero() {
             0
         } else {
-            // One that was worked out from π may be such a multiple. Of an angle that was typed, all the digits of a float
-            // have to be right, as they are when an answer goes from the tape into the entry. 3.14159 isn't π.
-            let most = if let Value::Real(_) = x { 1e-14 } else { 4e-16 };
-            let steps = x.to_real() / (std::f64::consts::PI / 12.0);
-            if steps.abs() > 1e9 || (steps - steps.round()).abs() > most * steps.abs().max(1.0) {
+            // An angle that was typed as digits isn't a multiple of π. One that was worked out from π may be.
+            let Value::Real(x) = x else {
+                return None;
+            };
+            let steps = x / (std::f64::consts::PI / 12.0);
+            if steps.abs() > 1e9 || (steps - steps.round()).abs() > 1e-14 * steps.abs().max(1.0) {
                 return None;
             }
             (steps.round() as i128).rem_euclid(24)

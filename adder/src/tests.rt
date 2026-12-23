@@ -5,6 +5,11 @@ fn start() -> Runtime<State> {
     Runtime::new(State::new(), view::view, (420.0, 700.0), Env { is_dark: true, scale: 1.0 })
 }
 
+/// With the tape at the side, in every mode.
+fn start_wide() -> Runtime<State> {
+    Runtime::new(State::new(), view::view, (1000.0, 640.0), Env { is_dark: true, scale: 1.0 })
+}
+
 fn press(r: &mut Runtime<State>, key: Key) {
     r.key(KeyPress { key, mods: Mods::NONE });
 }
@@ -81,7 +86,7 @@ fn pressed(r: &mut Runtime<State>, keys: &str) -> String {
     for name in keys.split(' ') {
         assert!(r.click(&format!("cap/{}", if name == "()" { "( )" } else { name })), "{name}");
     }
-    r.state.preview.as_ref().map_or(String::new(), |answer| answer.text.clone())
+    r.state.result.as_ref().map_or(String::new(), |answer| answer.text.clone())
 }
 
 #[test]
@@ -156,6 +161,222 @@ fn a_very_long_answer_can_be_used_again() {
         press(&mut r, Key::Enter);
         assert_eq!(last(&r), answer, "{copied}");
     }
+}
+
+fn enter(r: &mut Runtime<State>, text: &str) {
+    r.click("cap/AC");
+    r.type_text(text);
+    press(r, Key::Enter);
+    // The tape glides to its end.
+    r.finish_motion();
+}
+
+/// What the display shows for the entry.
+fn shown(r: &Runtime<State>) -> String {
+    r.state.result.as_ref().map_or(String::new(), |answer| answer.text.clone())
+}
+
+#[test]
+fn the_tape_goes_along_to_another_base() {
+    let mut r = start();
+    enter(&mut r, "1,249 + 8.1%");
+    enter(&mut r, "1e3 + 24");
+    control(&mut r, '3');
+    r.click("base/16");
+    enter(&mut r, "10+10");
+    let sums = |r: &Runtime<State>| r.state.tape.iter().map(|line| format!("{} = {}", line.text, line.answer.text)).collect::<Vec<_>>();
+    // What can't be written in base 16 stays as it was.
+    assert_eq!(sums(&r), ["1,249 + 8.1% = 1,350.169", "3E8 + 18 = 400", "10+10 = 20"]);
+    control(&mut r, '1');
+    assert_eq!(sums(&r), ["1,249 + 8.1% = 1,350.169", "1e3 + 24 = 1,024", "16+16 = 32"]);
+    r.click("sum/2");
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("16+16", "32"));
+    r.click("sum/0");
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("1,249 + 8.1%", "1,350.169"));
+}
+
+#[test]
+fn a_sum_comes_back_with_the_names_that_it_had() {
+    let mut r = start();
+    for text in ["1/3", "ans × 3", "r = 5", "2r + ans", "r = 7"] {
+        enter(&mut r, text);
+    }
+    for (line, text, answer) in [(1, "(1÷3) × 3", "1"), (2, "r = 5", "5"), (3, "2(5) + 5", "15"), (4, "r = 7", "7")] {
+        r.click(&format!("sum/{line}"));
+        assert_eq!((r.state.entry.text(), shown(&r).as_str()), (text, answer));
+    }
+    // The names keep what they have now.
+    enter(&mut r, "r");
+    assert_eq!(last(&r).as_str(), "7");
+}
+
+#[test]
+fn a_sum_comes_back_with_the_mode_that_it_needs() {
+    let mut r = start_wide();
+    enter(&mut r, "sin 30");
+    r.click("mode/1");
+    r.click("cap/Deg");
+    enter(&mut r, "cos 0");
+    enter(&mut r, "sin 1");
+    r.click("sum/1");
+    assert!(!r.state.setting.is_degrees);
+    r.click("sum/0");
+    assert!(r.state.setting.is_degrees && r.find_text("0.5").is_some() && r.state.mode == Mode::Scientific);
+    // In Bits, 200 + 100 of 8 bits is 44, and 7 ÷ 2 is 3.
+    control(&mut r, '3');
+    r.click("bits/0");
+    r.click("base/16");
+    enter(&mut r, "C8 + 64");
+    enter(&mut r, "7 + 1");
+    r.click("bits/2");
+    control(&mut r, '1');
+    r.click("sum/4");
+    assert_eq!((r.state.entry.text(), r.state.mode), ("7 + 1", Mode::Basic));
+    r.click("sum/3");
+    assert_eq!((r.state.entry.text(), shown(&r).as_str(), r.state.mode), ("C8 + 64", "2C", Mode::Programmer));
+    assert_eq!(r.state.word.bits, 8);
+}
+
+#[test]
+fn looking_through_the_tape_loses_nothing() {
+    let mut r = start();
+    enter(&mut r, "5+5");
+    control(&mut r, '3');
+    enter(&mut r, "7/2");
+    control(&mut r, '1');
+    r.type_text("123456+789");
+    press(&mut r, Key::Up);
+    // It belongs to Bits.
+    assert_eq!((r.state.entry.text(), r.state.mode), ("7÷2", Mode::Programmer));
+    press(&mut r, Key::Up);
+    assert_eq!(r.state.entry.text(), "5+5");
+    press(&mut r, Key::Down);
+    press(&mut r, Key::Down);
+    assert_eq!((r.state.entry.text(), r.state.mode), ("123456+789", Mode::Basic));
+    // Undo brings back what an earlier sum took the place of, and what Escape or a bit did.
+    r.click("sum/0");
+    control(&mut r, 'z');
+    assert_eq!(r.state.entry.text(), "123456+789");
+    press(&mut r, Key::Escape);
+    control(&mut r, 'z');
+    assert_eq!(r.state.entry.text(), "123456+789");
+    control(&mut r, '3');
+    r.click("bit/0");
+    r.click("entry");
+    control(&mut r, 'z');
+    assert_eq!(r.state.entry.text(), "123456+789");
+}
+
+#[test]
+fn another_base_and_back_changes_nothing() {
+    let mut r = start();
+    enter(&mut r, "a = 3");
+    r.type_text("1,249.5 × a");
+    control(&mut r, '3');
+    r.click("base/16");
+    // As Bits reads it, without what is behind the point. An a would be ten.
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("4E1 × 3", "EA3"));
+    r.click("base/2");
+    control(&mut r, '1');
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("1,249.5 × a", "3,748.5"));
+}
+
+/// Whatever is on the tape gives the same answer when it is taken again, no matter what has changed since.
+#[test]
+fn every_line_of_the_tape_gives_its_answer_again() {
+    let sums = [
+        "1/3", "ans*3", "a = 5-9", "a = ans+1", "2a^2", "b = 0.125", "ab", "abs a^2", "abs^2 a^2", "10+10", "c = a*b/3", "c*3", "sin a", "sin 30 cos a", "20%",
+        "100+a%", "e+1", "7/2", "-a mod 3", "not 5", "1<<9", "ans", "ans^2", "sqrt2", "ans*ans", "1,249+1", "1.5e3*a", "fe = 12", "fe+1", "100+11",
+        "2^70+a", "a!", "log10 100", "logb", "max(1,234)*b", "4atan1", "sin ans", "3-ans", "a b c", "1/7^30", "ans*7^30", "10^400/3", "ans/10^399", "200+100",
+    ];
+    let mut seed = 7u32;
+    let mut pick = |most: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize % most
+    };
+    let mut lines = 0;
+    for _ in 0..40 {
+        let mut r = start_wide();
+        for _ in 0..40 {
+            let change = pick(14);
+            match change {
+                0..=2 => control(&mut r, ['1', '2', '3'][change]),
+                3 => r.state.turn_angles(),
+                4 if r.state.mode == Mode::Programmer => r.state.set_base([2, 8, 10, 16][pick(4)]),
+                5 if r.state.mode == Mode::Programmer => r.state.set_word(Word { bits: SIZES[pick(4)], is_signed: pick(2) == 0 }),
+                _ => enter(&mut r, sums[pick(sums.len())]),
+            }
+            if r.state.tape.is_empty() {
+                continue;
+            }
+            let i = pick(r.state.tape.len());
+            let (value, typed) = (r.state.tape[i].answer.value.clone(), r.state.tape[i].typed.clone());
+            r.state.take(i);
+            let got = &r.state.result.as_ref().expect(&typed).value;
+            assert!(got.show() == value.show(), "{typed} gave {value:?}, and as {} it gives {got:?}", r.state.entry.text());
+            lines += 1;
+        }
+    }
+    assert!(lines > 1000);
+}
+
+#[test]
+fn the_equals_sign_works_the_sum_out() {
+    let mut r = start();
+    r.type_text("5+3=");
+    assert_eq!((r.state.entry.text(), last(&r).as_str()), ("", "8"));
+    // Behind a name it waits for the value.
+    r.type_text("r=");
+    assert_eq!((r.state.entry.text(), r.state.tape.len()), ("r=", 1));
+    r.type_text("5=");
+    assert_eq!((r.state.entry.text(), last(&r).as_str()), ("", "5"));
+    r.type_text("2r=");
+    assert_eq!(last(&r).as_str(), "10");
+    r.type_text("ans=");
+    assert_eq!((last(&r).as_str(), r.state.tape.len()), ("10", 4));
+    r.type_text("=");
+    assert_eq!((r.state.entry.text(), r.state.tape.len()), ("", 4));
+    r.type_text("5+$3=");
+    assert_eq!((r.state.entry.text(), r.state.entry.caret()), ("5+$3", 2));
+    assert!(r.state.problem.is_some());
+    press(&mut r, Key::Escape);
+    // In the middle it is only a letter.
+    r.type_text("5");
+    press(&mut r, Key::Home);
+    r.type_text("r=");
+    assert_eq!((r.state.entry.text(), r.state.tape.len()), ("r=5", 4));
+    press(&mut r, Key::Escape);
+    control(&mut r, '3');
+    r.click("base/16");
+    r.click("entry");
+    r.type_text("FF=");
+    assert_eq!((r.state.entry.text(), r.state.number()), ("", 255));
+}
+
+#[test]
+fn the_last_answer_is_the_same_everywhere_in_bits() {
+    let mut r = start();
+    enter(&mut r, "12.5*3");
+    control(&mut r, '3');
+    // 37.5 without what is behind the point.
+    assert_eq!((shown(&r).as_str(), r.state.number()), ("37", 37));
+    r.click("bits/0");
+    r.click("signed");
+    enter(&mut r, "200");
+    r.click("signed");
+    assert_eq!((shown(&r).as_str(), r.state.number()), ("−56", -56));
+    assert!(r.find_text("200").is_none());
+    control(&mut r, 'c');
+    assert_eq!(r.take_copied().as_deref(), Some("-56"));
+    r.click("base/16");
+    assert_eq!(shown(&r).as_str(), "C8");
+    control(&mut r, '1');
+    assert_eq!(shown(&r).as_str(), "200");
+    enter(&mut r, "2^40");
+    control(&mut r, '3');
+    r.click("bits/2");
+    r.click("base/10");
+    assert_eq!((shown(&r).as_str(), r.state.number()), ("0", 0));
 }
 
 #[test]
@@ -256,6 +477,8 @@ fn every_key_has_its_letters() {
     let fonts = brille::Fonts::new();
     for i in 0..3 {
         r.click(&format!("mode/{i}"));
+        enter(&mut r, "√2");
+        r.click(&format!("answer/{i}"));
         for c in r.tree().chars().filter(|c| !c.is_whitespace()) {
             assert!(fonts.has(brille::tok::type_::BODY, c), "{c}");
         }
