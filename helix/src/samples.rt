@@ -15,7 +15,7 @@ pub struct SampleMeta {
 }
 
 pub const SAMPLES: [SampleMeta; 18] = [
-    SampleMeta { id: "dna",         name: "B-DNA Double Helix",   category: "Biomolecules",    subtitle: "12 bp duplex (custom sequence)" },
+    SampleMeta { id: "dna",         name: "B-DNA Double Helix",   category: "Biomolecules",    subtitle: "Duplex of your own sequence" },
     SampleMeta { id: "protein",     name: "Crambin",              category: "Biomolecules",    subtitle: "46-residue protein (PDB 1CRN)" },
     SampleMeta { id: "alpha_helix", name: "Alpha Helix",          category: "Biomolecules",    subtitle: "24-residue amphipathic peptide" },
     SampleMeta { id: "caffeine",    name: "Caffeine",             category: "Small molecules", subtitle: "C8H10N4O2 · stimulant alkaloid" },

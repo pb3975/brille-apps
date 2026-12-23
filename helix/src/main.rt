@@ -804,6 +804,10 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
         format!("{:.2} Da", mol.mass)
     };
 
+    // Most structures of proteins and DNA come without the hydrogens that the real ones have.
+    let lacks_hydrogen = mol.chains.iter().any(|c| !c.sequence.is_empty()) && mol.atoms.iter().all(|a| a.z != 1);
+    let (formula, mass, share) = if lacks_hydrogen { ("Formula without H", "Mass without H", 1.2) } else { ("Formula", "Mass", 1.45) };
+
     let mut facts = col()
         .gap(6.0)
         .child(text("Molecule").font(type_::LABEL).color(t.muted))
@@ -816,8 +820,8 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
         .child(
             row()
                 .gap(6.0)
-                .child(stat("Formula", lowered(&mol.formula)).grow(1.45))
-                .child(stat("Mass", mass_str).grow(1.0)),
+                .child(stat(formula, lowered(&mol.formula)).grow(share))
+                .child(stat(mass, mass_str).grow(1.0)),
         )
         .child(
             row()
@@ -1422,13 +1426,15 @@ fn help_dialog(cx: &Cx) -> El<State> {
         .key("help_list")
         .gap(4.0)
         .max_h(cx.height - 170.0)
-        .pr(if cx.height < 590.0 { 12.0 } else { 0.0 })
+        .pr(if cx.height < 677.0 { 12.0 } else { 0.0 })
         .scroll()
-        .child(item("Turn molecule", &["Drag", "Arrows"]))
-        .child(item("Pan view", &["Right-drag", "Shift+Arrows"]))
-        .child(item("Zoom toward pointer", &["Wheel", "+", "-"]))
+        .child(item("Turn molecule", &["Drag", "Arrows", "WASD"]))
+        .child(item("Pan view", &["Right-drag", "Shift+drag", "Shift+Arrows"]))
+        .child(item("Zoom toward pointer", &["Wheel"]))
+        .child(item("Zoom", &["+", "-"]))
         .child(item("Center on atom", &["Double-click"]))
         .child(item("Measure (2 / 3 / 4 atoms)", &["Click"]))
+        .child(item("Clear measurement", &["Esc"]))
         .child(item("Auto-spin", &["Space"]))
         .child(item("Reset camera", &["R"]))
         .child(item("View styles", &["1", "2", "3", "4"]))
@@ -1437,7 +1443,8 @@ fn help_dialog(cx: &Cx) -> El<State> {
         .child(item("Light or dark theme", &["T"]))
         .child(item("Search samples", &["/"]))
         .child(item("Toggle panels", &["[", "]", "F"]))
-        .child(item("Open / Export PNG", &["Ctrl+O", "Ctrl+E"]));
+        .child(item("Open / Export PNG", &["Ctrl+O", "Ctrl+E"]))
+        .child(item("Quit", &["Ctrl+Q"]));
     let close = |s: &mut State| s.show_help = false;
     dialog(
         cx,

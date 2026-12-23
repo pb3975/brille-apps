@@ -1560,6 +1560,19 @@ fn every_part_is_reachable_in_a_narrow_window() {
 }
 
 #[test]
+fn a_formula_without_hydrogens_says_so() {
+    let mut r = Runtime::new(State::new(), view, (1160.0, 740.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    // Carbon alone has none to miss.
+    for (sample, is_told) in [("protein", true), ("dna", true), ("alpha_helix", true), ("caffeine", false), ("buckyball", false), ("nacl", false)] {
+        r.state.load_sample(sample);
+        r.touch();
+        r.render();
+        assert_eq!((r.find_text("Formula without H").is_some() && r.find_text("Mass without H").is_some()), is_told, "{sample}");
+    }
+}
+
+#[test]
 fn the_controls_fit_in_the_smallest_window() {
     let mut r = Runtime::new(State::new(), view, (520.0, 400.0), Env { is_dark: true, scale: 1.0 });
     r.on_frame(State::step);
