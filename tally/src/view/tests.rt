@@ -1513,6 +1513,91 @@ fn dialogs_fit_the_smallest_window() {
 }
 
 #[test]
+fn a_click_keeps_the_name_of_a_sheet_and_does_its_work() {
+    let names = |app: &App| app.state.doc.book.sheets.iter().map(|s| s.name.clone()).collect::<Vec<String>>().join(" ");
+    let rename = |name: &str| {
+        let mut app = sheet(TABLE);
+        run(&mut app, Do::AddSheet);
+        app.state.show_sheet(0);
+        app.touch();
+        choose(&mut app, "Sheet", "Rename\u{2026}");
+        write(&mut app, name);
+        app.frame(1.0);
+        app
+    };
+    // A cell, a tool, a tool that opens a list, a menu, and the tab of another sheet.
+    let mut app = rename("Tea");
+    click(&mut app, "B3");
+    assert_eq!((names(&app).as_str(), cursor(&app).as_str(), key_of(&mut app).as_str()), ("Tea Sheet2", "B3", SHEET_KEY));
+    let mut app = rename("Tea");
+    assert!(app.click("tool/bold"));
+    assert_eq!((names(&app).as_str(), app.state.look().bold), ("Tea Sheet2", true));
+    let mut app = rename("Tea");
+    assert!(app.click("tool/pattern"));
+    assert_eq!((names(&app).as_str(), app.state.popup), ("Tea Sheet2", Some(Popup::Patterns)));
+    let mut app = rename("Tea");
+    assert!(app.click("menu/1"));
+    // The menu has the focus once it is there.
+    app.frame(0.1);
+    assert_eq!((names(&app).as_str(), app.state.menu, app.state.tab_name.is_some()), ("Tea Sheet2", Some(1), false));
+    for name in ["Tea", "A name that moves the tabs"] {
+        let mut app = rename(name);
+        assert!(app.click("tab/1"));
+        assert_eq!((names(&app), app.state.doc.sheet), (format!("{name} Sheet2"), 1));
+        assert!(app.click("tab/add"));
+        assert_eq!((names(&app), app.state.doc.sheet), (format!("{name} Sheet2 Sheet1"), 2));
+    }
+    // A double click is about the tab of its first click, though another one is under the pointer by the second.
+    let mut app = rename("T");
+    run(&mut app, Do::AddSheet);
+    assert_eq!(names(&app), "T Sheet1 Sheet2");
+    app.state.show_sheet(0);
+    app.touch();
+    choose(&mut app, "Sheet", "Rename\u{2026}");
+    app.frame(1.0);
+    let field = app.rect("rename").unwrap();
+    let place = app.find("tab/1").unwrap();
+    press(&mut app, place);
+    app.finish_motion();
+    assert!(app.rect("tab/0").unwrap().w < field.w && app.rect("tab/1").unwrap().right() < place.0);
+    press(&mut app, place);
+    app.render();
+    assert_eq!((app.state.doc.sheet, app.state.tab_name.as_ref().map(|n| n.text().to_string())), (1, Some("Sheet1".to_string())));
+    // A name that can't be is given up. What the click does leaves the note about that.
+    let mut app = rename("a/b");
+    assert!(app.click("tool/bold"));
+    assert_eq!((names(&app).as_str(), app.state.look().bold, app.state.note.is_some()), ("Sheet1 Sheet2", true, true));
+    assert!(app.click("tool/bold"));
+    assert!(app.state.note.is_none());
+}
+
+#[test]
+fn a_click_out_of_the_box_for_a_cell_selects_what_it_is_on() {
+    let mut app = sheet(TABLE);
+    key(&mut app, Key::Char('g'), CTRL);
+    write(&mut app, "C4");
+    click(&mut app, "B2");
+    assert_eq!((app.state.in_name_box, cursor(&app).as_str()), (false, "B2"));
+    key(&mut app, Key::Char('g'), CTRL);
+    keys(&mut app, &[Key::Escape]);
+    assert_eq!((app.state.in_name_box, cursor(&app).as_str(), key_of(&mut app).as_str()), (false, "B2", SHEET_KEY));
+}
+
+#[test]
+fn a_window_that_closes_keeps_the_name_that_is_typed() {
+    let mut app = sheet("");
+    choose(&mut app, "Sheet", "Rename\u{2026}");
+    write(&mut app, "a/b");
+    let close = |s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx);
+    assert!(!app.may_close(close) && !app.quits());
+    assert!(app.state.asks.is_none() && app.state.note.is_some());
+    key(&mut app, Key::Char('a'), CTRL);
+    write(&mut app, "Tea");
+    assert!(!app.may_close(close) && !app.quits());
+    assert_eq!((app.state.doc.now().name.as_str(), app.state.asks.is_some()), ("Tea", true));
+}
+
+#[test]
 fn a_key_that_leads_out_of_a_name_ends_it() {
     let mut app = sheet(TABLE);
     let names = |app: &App| app.state.doc.book.sheets.iter().map(|s| s.name.clone()).collect::<Vec<String>>().join(" ");

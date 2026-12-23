@@ -193,6 +193,8 @@ pub struct State {
     pub find: Option<Find>,
     pub note: Option<(Tone, String)>,
     note_left: f32,
+    /// The click that left a field with a bad name goes on with a command, which has to leave the note about that.
+    keeps_note: bool,
     pub name_box: TextEdit,
     pub in_name_box: bool,
     pub tab_name: Option<TextEdit>,
@@ -256,6 +258,7 @@ impl State {
             find: None,
             note: None,
             note_left: 0.0,
+            keeps_note: false,
             name_box: TextEdit::new(""),
             in_name_box: false,
             tab_name: None,
@@ -797,6 +800,13 @@ impl State {
         if self.editor.is_some() && !self.commit(false) {
             return false;
         }
+        // The same for a name in a tab: it is kept, or the person sees why it can't be.
+        if self.tab_name.is_some() {
+            self.finish_rename(false, tx);
+            if self.tab_name.is_some() {
+                return false;
+            }
+        }
         if self.doc.is_unsaved() {
             self.asks = Some(after);
             return false;
@@ -1130,8 +1140,11 @@ impl State {
     pub fn run(&mut self, what: Do, tx: &mut Tx) {
         self.menu = None;
         self.context = None;
-        self.note = None;
+        if !std::mem::replace(&mut self.keeps_note, false) {
+            self.note = None;
+        }
         self.leave_names();
+        self.keeps_note = false;
         // These go on with what is typed. Everything else ends it first.
         let keeps_editor = matches!(what, Do::Nothing | Do::Zoom(_) | Do::ZoomStep(_) | Do::Colors | Do::Keys | Do::Paste | Do::Function);
         if !keeps_editor {
@@ -1441,7 +1454,9 @@ impl State {
     pub fn leave_names(&mut self) {
         self.in_name_box = false;
         if self.tab_name.is_some() {
+            self.note = None;
             self.finish_rename(true, &mut Tx::new());
+            self.keeps_note = self.note.is_some();
         }
     }
 

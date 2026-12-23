@@ -486,8 +486,16 @@ fn formula_bar(s: &State, cx: &Cx) -> El<State> {
     let name: El<State> = if s.in_name_box {
         brille_kit::input(cx, NAME_KEY, &s.name_box, name_edit).h(24.0).px(7.0).py(2.0).font(ui::SMALL).grow(1.0)
             .on_submit(|s: &mut State, tx: &mut Tx| s.finish_name_box(tx))
-            .on_dismiss(|s: &mut State| s.in_name_box = false)
+            // No `on_dismiss`, which would use up the click that goes on with something else.
             .on_blur(|s: &mut State| s.leave_names())
+            .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
+                let is_over = press.key == Key::Escape;
+                if is_over {
+                    s.in_name_box = false;
+                    tx.focus(SHEET_KEY);
+                }
+                is_over
+            })
     } else {
         let shown = match &s.editor {
             Some(editor) => editor.at.name(),
@@ -946,6 +954,7 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
                 bar = bar.child(brille_kit::input(cx, "rename", name, tab_name).h(26.0).px(9.0).py(3.0).font(ui::LABEL).w((width(i) + 20.0).max(110.0))
                     .label("Name of the sheet")
                     .on_submit(|s: &mut State, tx: &mut Tx| s.finish_rename(false, tx))
+                    // A click elsewhere runs this before it does its work, and so the name goes to this sheet.
                     .on_blur(|s: &mut State| s.leave_names())
                     .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
                         let is_over = press.key == Key::Escape;
@@ -953,8 +962,7 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
                             s.cancel_rename(tx);
                         }
                         is_over
-                    })
-                    .on_dismiss_tx(|s: &mut State, tx: &mut Tx| s.finish_rename(true, tx)));
+                    }));
                 continue;
             }
         }
@@ -996,10 +1004,13 @@ impl State {
                     return;
                 }
                 self.popup = None;
-                self.show_sheet(i);
                 tx.focus(SHEET_KEY);
+                // The first click showed the sheet that is meant. By the second, the tabs may have moved, since a field
+                // for another name closed.
                 if p.clicks == 2 && self.editor.is_none() {
                     self.run(Do::RenameSheet, tx);
+                } else {
+                    self.show_sheet(i);
                 }
             }
             // Dragged past half of its neighbor, it changes places with it.
