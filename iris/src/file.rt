@@ -28,6 +28,8 @@ pub const MOST_LETTERS: usize = 400;
 const MOST_PATH: usize = 4096;
 /// How far out a node can lie. Up to here, whole points are still told apart.
 const MOST_AWAY: f32 = 10_000_000.0;
+/// If a node's number is higher, all get new ones. New nodes count on from the highest, and may not run out of numbers.
+const MOST_NUMBER: u32 = 1_000_000;
 
 /// How a choice is written: in small letters, and with no spaces.
 fn choice_id(name: &str) -> String {
@@ -326,7 +328,17 @@ pub fn read_nodes(text: &str) -> Result<Read, String> {
 
 /// A whole picture, and the node that it shows.
 pub fn read(text: &str) -> Result<(Graph, u32), String> {
-    let read = read_nodes(text)?;
+    let mut read = read_nodes(text)?;
+    if read.nodes.iter().any(|n| n.id > MOST_NUMBER) {
+        let new: HashMap<u32, u32> = read.nodes.iter().zip(1..).map(|(n, number)| (n.id, number)).collect();
+        for node in &mut read.nodes {
+            node.id = new[&node.id];
+            for tap in node.wires.iter_mut().flatten() {
+                tap.node = new[&tap.node];
+            }
+        }
+        read.shown = read.shown.map(|id| new[&id]);
+    }
     let graph = Graph::of(read.nodes);
     let output = graph.output().ok_or("This picture has no output.")?.id;
     Ok((graph, read.shown.unwrap_or(output)))
@@ -419,6 +431,21 @@ mod tests {
         // Drawing the words of a text takes longer the more there are.
         let words = |count: usize| read(&format!("iris 1\nnode 1 output 0 0\nnode 2 text 0 0\n text \"{}\"\n", "a".repeat(count)));
         assert!(words(MOST_LETTERS).is_ok() && words(MOST_LETTERS + 1).is_err());
+    }
+
+    #[test]
+    fn there_is_always_a_number_for_one_more_node() {
+        let text = "iris 1\nnode 5 output 0 0\n image < 2147483646.value\nnode 2147483646 noise 0 0\n scale < 7.number\nnode 7 time 0 0\nshow 2147483646\n";
+        let (mut graph, shown) = read(text).unwrap();
+        let noise = graph.nodes[1].clone();
+        assert_eq!((noise.kind, shown), (Kind::Noise, noise.id));
+        assert_eq!(graph.nodes[0].wires[0], Some(Tap { node: noise.id, out: 0 }));
+        assert_eq!(noise.wires[1], Some(Tap { node: graph.nodes[2].id, out: 0 }));
+        graph.add(Kind::Blur, 0.0, 0.0);
+        assert!(read(&write(&graph, shown)).unwrap() == (graph, shown));
+        // The usual numbers stay as they are.
+        let (graph, shown) = read("iris 1\nnode 90 output 0 0\nnode 1000000 noise 0 0\nshow 1000000\n").unwrap();
+        assert_eq!((graph.nodes[0].id, graph.nodes[1].id, shown), (90, 1_000_000, 1_000_000));
     }
 
     #[test]
