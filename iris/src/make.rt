@@ -228,9 +228,7 @@ pub struct Faces(Vec<Face>);
 
 impl Faces {
     pub fn new() -> Faces {
-        use brille_paint::faces;
-        let all = [faces::INTER_REGULAR, faces::INTER_MEDIUM, faces::INTER_SEMIBOLD, faces::JETBRAINS_MONO];
-        Faces(all.into_iter().filter_map(|data| Face::parse(data.to_vec())).collect())
+        Faces(Face::all())
     }
 }
 
