@@ -2,7 +2,7 @@
 
 use super::doc::{Align, Document, Marker, Object, Para, Setup, StyleId, look};
 use super::edit::{Editor, Fragment, Query};
-use super::files;
+use super::files::{self, Kind};
 use super::layout::{Layout, Pos, Spot};
 use super::page;
 use brille::{Act, Button, Color, Fonts, Key, KeyPress, Mods, Pointer, Rect, TextEdit, Tx, Wheel};
@@ -394,7 +394,9 @@ impl State {
     pub fn open_path(&mut self, path: &str) {
         match files::open(path) {
             Ok((doc, lost)) => {
-                self.show(doc, Some(path.to_string()));
+                // A template and a document with programs in it become a new document.
+                let is_own = !matches!(files::ending(path).as_str(), "dotx" | "docm" | "dotm");
+                self.show(doc, is_own.then(|| path.to_string()));
                 if !lost.is_empty() {
                     self.say(Tone::Warning, &format!("Folio can't keep all of this file: {}", lost.join(", ")));
                     self.note_left = 24;
@@ -902,12 +904,13 @@ impl State {
     fn save_to(&mut self, path: &str, tx: &mut Tx) {
         match files::save(path, &self.editor.doc) {
             Ok(()) => {
+                // It is said once what a file can't keep.
+                let is_new = self.path.as_deref() != Some(path);
                 self.path = Some(path.to_string());
                 self.editor.mark_saved();
-                let ending = files::ending(path);
-                match ending.as_str() {
-                    "md" => self.say(Tone::Success, "Saved as Markdown, which keeps no fonts, colors or page setup"),
-                    "txt" => self.say(Tone::Success, "Saved as plain text, which keeps only the words"),
+                match files::kind(path) {
+                    Kind::Markdown if is_new => self.say(Tone::Success, "Saved as Markdown, which keeps no fonts, colors or page setup"),
+                    Kind::Text if is_new => self.say(Tone::Success, "Saved as plain text, which keeps only the words"),
                     _ => self.say(Tone::Success, &format!("Saved {}", files::file_name(path))),
                 }
                 let after = self.after;

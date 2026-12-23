@@ -21,13 +21,44 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// How a document is written.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Word,
+    Markdown,
+    Text,
+}
+
+/// What a file is saved as: what its name says, or else what it was, so that a script stays the text that it is.
+pub fn kind(path: &str) -> Kind {
+    match ending(path).as_str() {
+        "docx" => return Kind::Word,
+        "md" | "markdown" => return Kind::Markdown,
+        "txt" => return Kind::Text,
+        _ => {}
+    }
+    match read_bytes(path) {
+        Ok(bytes) if !bytes.starts_with(b"PK") => Kind::Text,
+        _ => Kind::Word,
+    }
+}
+
+/// What went wrong with a file, in words.
+fn why(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "there is no such file or folder".to_string(),
+        std::io::ErrorKind::PermissionDenied => "it isn't allowed".to_string(),
+        _ => error.to_string(),
+    }
+}
+
 /// The folder of a file, with the slash at its end, or nothing for the current one.
 fn folder(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..at + 1])
 }
 
 pub fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
-    let fail = |e: std::io::Error| format!("Can't open {}: {e}", file_name(path));
+    let fail = |e: std::io::Error| format!("Can't open {}: {}", file_name(path), why(e));
     let found = fs::metadata(path).map_err(fail)?;
     if found.is_dir() {
         return Err(format!("{} is a folder", file_name(path)));
@@ -56,7 +87,7 @@ pub fn open(path: &str) -> Result<(Document, Vec<&'static str>), String> {
             let load = |to: &str| picture_beside(path, to);
             Ok((markdown::read(&decode(&bytes), &load), Vec::new()))
         }
-        "docx" | "docm" | "dotx" => {
+        "docx" | "docm" | "dotx" | "dotm" => {
             let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
             Ok((opened.doc, opened.lost))
         }
@@ -148,26 +179,26 @@ pub fn write_text(doc: &Document) -> String {
 /// Saves a document. A new file is written beside the old one and then takes its place, so that nothing is lost if
 /// that fails halfway.
 pub fn save(path: &str, doc: &Document) -> Result<(), String> {
-    match ending(path).as_str() {
-        "md" | "markdown" => {
+    match kind(path) {
+        Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let (text, pictures) = markdown::write(doc, &format!("{stem}-pictures"));
             if !pictures.is_empty() {
                 let into = format!("{}{stem}-pictures", folder(path));
-                fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {stem}-pictures: {e}"))?;
+                fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {stem}-pictures: {}", why(e)))?;
             }
             for picture in pictures {
                 write(&format!("{}{}", folder(path), picture.path), &picture.bytes.bytes)?;
             }
             write(path, text.as_bytes())
         }
-        "txt" => write(path, write_text(doc).as_bytes()),
-        _ => write(path, &docx_write::write(doc)),
+        Kind::Text => write(path, write_text(doc).as_bytes()),
+        Kind::Word => write(path, &docx_write::write(doc)),
     }
 }
 
 fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
-    let fail = |e: std::io::Error| format!("Can't save {}: {e}", file_name(path));
+    let fail = |e: std::io::Error| format!("Can't save {}: {}", file_name(path), why(e));
     // A link stays one, and what it points to is replaced.
     let whole = fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path.to_string());
     let beside = format!("{}.{}.part", folder(&whole), file_name(&whole));
@@ -224,6 +255,12 @@ mod tests {
         // The kind is known by what is in a file, too.
         fs::copy(path("a.docx"), path("b")).unwrap();
         assert_eq!(open(&path("b")).unwrap().0.paras[0].text, "Head");
+        save(&path("b"), &doc).unwrap();
+        assert!(read_bytes(&path("b")).unwrap().starts_with(b"PK"));
+        // Text with an ending of its own stays text.
+        fs::write(path("b"), "a = 1\n").unwrap();
+        save(&path("b"), &open(&path("b")).unwrap().0).unwrap();
+        assert_eq!(read_bytes(&path("b")).unwrap(), b"a = 1\n");
         fs::write(path("c.txt"), [1u8, 0, 0, 7]).unwrap();
         assert!(open(&path("c.txt")).is_err() && open(&path("none.docx")).is_err() && open(&path("")).is_err());
         assert!(save(&path("no/such/folder.docx"), &doc).is_err());
