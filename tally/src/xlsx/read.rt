@@ -742,7 +742,8 @@ impl Reader {
                     let cursor = raw(a, "activeCell").and_then(Area::read).map(|c| c.first());
                     if let Some(cursor) = cursor.filter(|_| raw(a, "pane").unwrap_or("topLeft") == pane) {
                         let areas = raw(a, "sqref").unwrap_or("").split(' ').take(200).filter_map(Area::read).collect();
-                        self.selections.push((id, Selection::read(cursor, areas)));
+                        let own = number(a, "activeCellId").unwrap_or(0.0) as usize;
+                        self.selections.push((id, Selection::read(cursor, areas, own)));
                     }
                 }
                 "pane" => {

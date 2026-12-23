@@ -582,7 +582,7 @@ impl Engine {
     }
 
     fn finish(&mut self, book: &mut Book, place: Place, value: Value, flags: u8) {
-        let value = if value.is_empty() { Value::Number(0.0) } else { value };
+        let value = kept(value);
         if let Some(sheet) = book.by_id_mut(place.sheet()) {
             sheet.touch(place.at(), |cell| {
                 cell.value = value;
@@ -618,7 +618,7 @@ impl Engine {
         let mut changed = Vec::new();
         if let Some((area, values)) = &new {
             for (own, value) in cells(*area).zip(values.iter()).skip(1) {
-                let value = if value.is_empty() { Value::Number(0.0) } else { value.clone() };
+                let value = kept(value.clone());
                 let is_same = before.remove(&own).is_some_and(|old| same_value(&old, &value));
                 if !is_same {
                     changed.push(own);
@@ -652,6 +652,15 @@ impl Engine {
             self.spread(book, queue);
         }
         is_free
+    }
+}
+
+/// What a cell keeps of a result: 0 for nothing, and no zero with a sign, such as the sum of no numbers has.
+fn kept(value: Value) -> Value {
+    match value {
+        Value::Empty => Value::Number(0.0),
+        Value::Number(n) => Value::Number(n + 0.0),
+        other => other,
     }
 }
 
@@ -742,6 +751,16 @@ mod tests {
         // A branch that isn't taken doesn't count.
         test.set("A7", "=IF(TRUE,1,A7)");
         assert_eq!(test.get("A7"), "1");
+    }
+
+    #[test]
+    fn no_result_is_a_zero_with_a_sign() {
+        let mut test = Test::new(&[("A1", "0"), ("B1", "=SUBTOTAL(9,C1:C3)"), ("B2", "=-A1"), ("D1", "=A1:A2*-1")]);
+        test.engine.run_all(&mut test.book, 45_000.0);
+        for name in ["B1", "B2", "D1", "D2"] {
+            let value = test.book.sheets[0].value(crate::cell::read_at(name).unwrap()).clone();
+            assert!(same_value(&value, &Value::Number(0.0)), "{name}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Files that are written and read again, and files that are damaged.
 
 use super::*;
-use crate::cell::{Area, At, Value, read_at};
+use crate::cell::{Area, At, COLUMNS, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
 use crate::doc::{Doc, Selection};
 use crate::filter::Pick;
@@ -155,6 +155,10 @@ fn what_is_saved_comes_back() {
     doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9")], cursor: At::new(8, 2), tip: At::new(2, 3) };
     let back = read(&write(&doc, false).unwrap()).unwrap().doc();
     assert_eq!((back.sheet, back.selection.clone()), (0, doc.selection.clone()));
+    // The cursor may be in two of the areas.
+    doc.selection = Selection { areas: vec![area("A1:B2"), area("C3:D9"), area("4:5")], cursor: At::new(3, 2), tip: At::new(4, COLUMNS - 1) };
+    let back = read(&write(&doc, false).unwrap()).unwrap().doc();
+    assert_eq!(back.selection.areas, doc.selection.areas);
 }
 
 /// Every kind of damage has to give an error or a workbook, and never a panic.

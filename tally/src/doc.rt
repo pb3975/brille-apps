@@ -46,9 +46,9 @@ impl Selection {
         Selection { areas: vec![area], cursor: area.first(), tip: area.last() }
     }
 
-    /// As a file has it: the areas in any order, and the cell with the cursor.
-    pub fn read(cursor: At, mut areas: Vec<Area>) -> Selection {
-        let own = areas.iter().position(|a| a.has(cursor));
+    /// As a file has it: the areas in any order, the cell with the cursor, and which of the areas it is in. Areas may overlap.
+    pub fn read(cursor: At, mut areas: Vec<Area>, own: usize) -> Selection {
+        let own = if areas.get(own).is_some_and(|a| a.has(cursor)) { Some(own) } else { areas.iter().position(|a| a.has(cursor)) };
         let last = own.map_or(Area::one(cursor), |i| areas.remove(i));
         if own.is_none() {
             areas.clear();
