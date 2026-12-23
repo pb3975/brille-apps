@@ -15,6 +15,10 @@ use std::rc::Rc;
 /// The cell is being computed, and waits for others.
 const OPEN: u8 = 8;
 
+/// How many may wait on the stack before each formula adds only the first of those that it waits for. Without it a column
+/// where each formula adds up all below it would need gigabytes.
+const MOST_WAITING: usize = 4_000_000;
+
 /// How often each result that fills other cells may start what is computed already once more.
 const MOST_ROUNDS: u32 = 200;
 
@@ -389,7 +393,7 @@ impl Engine {
         sheet.touch(place.at(), |cell| cell.flags |= DIRTY);
         self.work.push(place);
         if !sheet.spills.is_empty() {
-            if let Some(area) = sheet.spills.iter().find(|s| s.first() == place.at()).copied() {
+            if let Some(area) = sheet.spill(place.at()) {
                 for at in cells(area) {
                     sheet.touch(at, |cell| cell.flags |= if cell.is_spilled() { DIRTY } else { 0 });
                 }
@@ -426,7 +430,7 @@ impl Engine {
                 }
                 queue.push(*reader);
                 // The cells that it fills change with it.
-                let area = book.by_id(reader.sheet()).and_then(|s| s.spills.iter().find(|s| s.first() == reader.at()).copied());
+                let area = book.by_id(reader.sheet()).and_then(|s| s.spill(reader.at()));
                 if let Some(area) = area {
                     queue.extend(cells(area).skip(1).map(|at| Place::new(reader.sheet(), at)));
                 }
@@ -472,24 +476,36 @@ impl Engine {
                     continue;
                 }
                 set_flags(book, place, OPEN, 0);
-                let mut circle = None;
-                for wait in waits.iter().rev() {
+                let end = stack.len();
+                let mut open: HashSet<Place> = HashSet::new();
+                let most = if end > MOST_WAITING { 100 } else { waits.len() };
+                for (i, wait) in waits.iter().enumerate().rev() {
                     match book.cell(*wait) {
-                        Some(cell) if cell.flags & OPEN != 0 => circle = Some(*wait),
+                        Some(cell) if cell.flags & OPEN != 0 => {
+                            open.insert(*wait);
+                        }
                         // A cell that says it is filled by a formula which isn't there.
                         Some(cell) if cell.formula.is_none() => set_flags(book, *wait, 0, DIRTY | SPILLED),
-                        _ => stack.push(*wait),
+                        _ if i < most => stack.push(*wait),
+                        _ => {}
                     }
                 }
-                let Some(first) = circle else {
+                if open.is_empty() {
                     continue;
-                };
-                // Everything on the stack that is being computed, from that one on, waits for itself.
-                let from = stack.iter().position(|p| *p == first).unwrap_or(0);
-                let mut circle = stack[from..].to_vec();
+                }
+                // Everything on the stack that is being computed, from the first of those on, waits for itself. What only
+                // waits there is left to `work`, since the stack could grow with every formula of a circle.
+                let mut from = end;
+                while !open.is_empty() && from > 0 {
+                    from -= 1;
+                    open.remove(&stack[from]);
+                }
+                let first = stack[from];
+                let mut circle = stack[from..end].to_vec();
+                stack.truncate(from);
                 circle.retain(|p| book.cell(*p).is_some_and(|c| c.flags & OPEN != 0));
                 let mut filled = circle.clone();
-                filled.retain(|p| book.by_id(p.sheet()).is_some_and(|s| s.spills.iter().any(|a| a.first() == p.at())));
+                filled.retain(|p| book.by_id(p.sheet()).is_some_and(|s| s.spill(p.at()).is_some()));
                 // Perhaps only cells that one of them filled before lead back to it. They all start again without those.
                 let mut is_again = false;
                 for own in &filled {
@@ -499,7 +515,6 @@ impl Engine {
                     }
                 }
                 if is_again {
-                    stack.truncate(from);
                     for own in &circle {
                         set_flags(book, *own, 0, OPEN);
                     }
@@ -582,7 +597,7 @@ impl Engine {
         let Some(sheet) = book.by_id_mut(place.sheet()) else {
             return false;
         };
-        let old = sheet.spills.iter().find(|s| s.first() == at).copied();
+        let old = sheet.spill(at);
         if old.is_none() && new.is_none() {
             return true;
         }
@@ -623,12 +638,8 @@ impl Engine {
             });
         }
         let spills = Rc::make_mut(&mut sheet.spills);
-        spills.retain(|s| s.first() != at);
-        if let Some((area, _)) = &new {
-            // In order, so that the same cells always give the same list.
-            let place = spills.partition_point(|s| s.first() < at);
-            spills.insert(place, *area);
-        }
+        let i = spills.partition_point(|s| s.first() < at);
+        spills.splice(i..i + old.is_some() as usize, new.iter().map(|n| n.0));
         if changed.is_empty() {
             return is_free;
         }
@@ -876,6 +887,56 @@ mod tests {
         }
         test.engine.run(&mut test.book, 45_000.0);
         assert_eq!(test.all("A1 A2 A3 B3"), "3  1 2");
+    }
+
+    /// Each row waits for all others, so this ends only if circles are found without looking at everything each time.
+    #[test]
+    fn circles_through_a_whole_column() {
+        for (first, second) in [("A1/SUM(B:B)", "1"), ("1", "SUM(C:C)"), ("SUM(C:C)", "B1"), ("SUM(B:B)", "SUM(B:C)")] {
+            let mut test = Test::new(&[("A1", "1"), ("A2", "2")]);
+            for (col, text) in [(1, first), (2, second)] {
+                let formula = Rc::new(Formula::read(text, At::new(0, col), &test.book).unwrap());
+                for row in 0..3000 {
+                    test.book.sheet(0).put(At::new(row, col), Cell { formula: Some(formula.clone()), ..Cell::new(0) });
+                }
+            }
+            test.engine.read(&test.book);
+            test.engine.run_all(&mut test.book, 45_000.0);
+            let wanted = if second == "1" { "#CIRC! 1 #CIRC! 1" } else if first == "1" { "1 #CIRC! 1 #CIRC!" } else { "#CIRC! #CIRC! #CIRC! #CIRC!" };
+            assert_eq!(test.all("B1 C1 B3000 C3000"), wanted, "{first} {second}");
+            assert!(test.engine.circle.is_some());
+        }
+    }
+
+    /// Together they wait for millions of cells, most of them more than once.
+    #[test]
+    fn sums_of_all_that_is_below() {
+        let mut test = Test::new(&[("A1", "1")]);
+        for row in 0..5000 {
+            let text = if row >= 4998 { "A1".to_string() } else { format!("SUM(B{}:B$5000)-SUM(B{}:B$5000)", row + 2, row + 3) };
+            let formula = Some(Rc::new(Formula::read(&text, At::new(row, 1), &test.book).unwrap()));
+            test.book.sheet(0).put(At::new(row, 1), Cell { formula, ..Cell::new(0) });
+        }
+        test.engine.read(&test.book);
+        test.engine.run_all(&mut test.book, 45_000.0);
+        assert_eq!(test.all("B1 B2500 B4999 B5000"), "1 1 1 1");
+        test.set("A1", "7");
+        assert_eq!(test.all("B1 B2500 B4999 B5000"), "7 7 7 7");
+    }
+
+    #[test]
+    fn names_that_stand_on_many_others() {
+        let mut test = Test::new(&[("A1", "3")]);
+        let mut names = Vec::new();
+        for i in 0..90 {
+            // Each uses several before it, and the last is as deep as there are names.
+            let text = if i == 0 { "Sheet1!$A$1".to_string() } else { format!("n_{}+n_{}-n_{}", i - 1, i / 2, i / 3) };
+            let formula = Rc::new(Formula::read(&text, At::default(), &test.book).unwrap());
+            names.push(crate::sheet::Name { name: format!("n_{i}"), sheet: 0, formula });
+        }
+        test.book.names = Rc::new(names);
+        test.set("B1", "=n_89");
+        assert_eq!(test.get("B1"), "3");
     }
 
     #[test]

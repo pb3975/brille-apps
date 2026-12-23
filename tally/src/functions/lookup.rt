@@ -31,7 +31,7 @@ pub static ALL: &'static [Function] = &[
     f("CHOOSEROWS", "r*s", 2, 254, "array, row1, [row2], …", "Some rows of a table.", |m, a| pick_lines(m, a, true)),
     f("COLUMN", "r", 0, 1, "[reference]", "The number of a column.", |m, a| match a.first() {
         None => number(m.host.col as f64 + 1.0),
-        Some(Arg::Area(_, area)) => numbers(area.left, area.cols(), false),
+        Some(Arg::Area(_, area)) => numbers(area.left, m.counted(*area).cols(), false),
         _ => Err(Error::Value),
     }),
     f("COLUMNS", "r", 1, 1, "array", "How many columns there are.", |_, a| match &a[0] {
@@ -202,7 +202,7 @@ pub static ALL: &'static [Function] = &[
     })),
     f("ROW", "r", 0, 1, "[reference]", "The number of a row.", |m, a| match a.first() {
         None => number(m.host.row as f64 + 1.0),
-        Some(Arg::Area(_, area)) => numbers(area.top, area.rows(), true),
+        Some(Arg::Area(_, area)) => numbers(area.top, m.counted(*area).rows(), true),
         _ => Err(Error::Value),
     }),
     f("ROWS", "r", 1, 1, "array", "How many rows there are.", |_, a| match &a[0] {

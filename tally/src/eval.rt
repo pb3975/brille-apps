@@ -30,8 +30,8 @@ pub type Answer = Result<Arg, Error>;
 /// The most values that a formula may give or have at once.
 pub const MOST: u64 = 4_000_000;
 
-/// How deep names may stand for each other.
-const DEEPEST: u32 = 16;
+/// How deep names may stand for each other, since each needs some of the program's stack.
+const DEEPEST: u32 = 100;
 
 /// How often one formula may work out names. Only those with random numbers in them count more than once.
 const MOST_NAMES: u32 = 10_000;
@@ -69,8 +69,9 @@ pub struct Cache {
     places: HashMap<(u32, Area), (u32, Rc<HashMap<Wanted, u32>>)>,
     /// Areas that the last formula doesn't name, but found by itself.
     pub sought: Vec<(u32, Area)>,
-    /// What names are, once they were used in the formula. A name that is still being worked out is a circle.
-    names: Vec<(Rc<Formula>, Answer)>,
+    /// What names are, once they were used in the formula. A name that is still being worked out has no result, and to
+    /// use it is a circle.
+    names: Vec<(Rc<Formula>, Option<Answer>)>,
 }
 
 impl Cache {
@@ -100,13 +101,15 @@ pub struct Machine<'a> {
     running: Option<&'a Formula>,
     depth: u32,
     names_left: u32,
+    /// How often a name was a circle.
+    circles: u32,
 }
 
 impl<'a> Machine<'a> {
     pub fn new(book: &'a Book, cache: &'a mut Cache, seed: &'a mut u64, now: f64) -> Machine<'a> {
         Machine {
             book, cache, sheet: 1, host: At::default(), now, seed, waits: Vec::new(), uses_arrays: false,
-            running: None, depth: 0, names_left: 0,
+            running: None, depth: 0, names_left: 0, circles: 0,
         }
     }
 
@@ -156,9 +159,20 @@ impl<'a> Machine<'a> {
             return;
         }
         let mut waits: Vec<Place> = Vec::new();
+        // One that waits for itself needs no others, and there may be very many.
+        let own = Place::new(self.sheet, self.host);
+        let mut is_circle = false;
         cells.each_lasting(area, &mut |at: At, cell: &'a crate::sheet::Cell| {
+            if is_circle {
+                return;
+            }
             if cell.is_dirty() {
-                waits.push(Place::new(sheet, if cell.is_spilled() { cells.source(at).unwrap_or(at) } else { at }));
+                let wait = Place::new(sheet, if cell.is_spilled() { cells.source(at).unwrap_or(at) } else { at });
+                is_circle = wait == own;
+                if is_circle {
+                    waits.clear();
+                }
+                waits.push(wait);
             } else if !cell.value.is_empty() {
                 f(at, &cell.value);
             }
@@ -167,27 +181,65 @@ impl<'a> Machine<'a> {
         self.waits = waits;
     }
 
-    /// The part of an area that can have values. At least its first cell.
+    /// The last row of all whole columns that the formula reads, and the last column of all whole rows.
     ///
-    /// It goes as far as the cells of any sheet that the formula names, so that columns of different ones fit together.
-    pub fn trimmed(&self, sheet: u32, area: Area) -> Area {
-        let mut sheets = vec![sheet];
+    /// All of them go that far, so that those of different sheets fit together. What is elsewhere on a sheet doesn't count:
+    /// it could be what the formula has filled, and then the result would grow each time.
+    fn reach(&self) -> (Option<u32>, Option<u32>) {
+        let (mut row, mut col): (Option<u32>, Option<u32>) = (None, None);
+        let mut add = |sheet: u32, area: Area| {
+            let (is_down, is_across) = (area.is_whole_columns(), area.is_whole_rows());
+            if is_down || is_across {
+                let last = self.last_in(sheet, area);
+                row = if is_down { row.max(Some(last.row)) } else { row };
+                col = if is_across { col.max(Some(last.col)) } else { col };
+            }
+        };
         if let Some(formula) = self.running {
             let names = self.book.named(formula, self.sheet);
-            for op in names.iter().map(|n| &**n).chain([formula]).flat_map(|f| &f.ops) {
-                if let Op::Cell(sheet, _) | Op::Area(sheet, ..) = op {
-                    sheets.push(if *sheet == HERE { self.sheet } else { *sheet });
+            for formula in names.iter().map(|n| &**n).chain([formula]) {
+                for (i, op) in formula.ops.iter().enumerate() {
+                    let Op::Area(sheet, from, to) = op else {
+                        continue;
+                    };
+                    // `ROW(A:A)` doesn't read any cells.
+                    let is_read = !matches!(formula.ops.get(i + 1), Some(Op::Call(id, 1)) if matches!(functions::get(*id).name, "ROW" | "COLUMN"));
+                    if let (true, Some(a), Some(b)) = (is_read, from.at(self.host), to.at(self.host)) {
+                        add(if *sheet == HERE { self.sheet } else { *sheet }, Area::between(a, b));
+                    }
                 }
             }
-            sheets.sort();
-            sheets.dedup();
         }
-        let mut result = Area::one(area.first());
-        for used in sheets.iter().filter_map(|id| self.book.by_id(*id)?.used()) {
-            let last = At::new(used.bottom.min(area.bottom).max(area.top), used.right.min(area.right).max(area.left));
-            result = result.with(Area::one(last));
+        for (sheet, area) in &self.cache.sought {
+            add(*sheet, *area);
         }
-        result
+        (row, col)
+    }
+
+    fn last_in(&self, sheet: u32, area: Area) -> At {
+        self.book.by_id(sheet).and_then(|s| s.last_in(area)).unwrap_or(area.first())
+    }
+
+    /// The part of whole rows or columns that can have values. At least their first cell.
+    fn trimmed(&self, sheet: u32, area: Area) -> Area {
+        let (row, col) = self.reach();
+        let own = self.last_in(sheet, area);
+        let bottom = if area.is_whole_columns() { row.unwrap_or(0).max(own.row) } else { area.bottom };
+        let right = if area.is_whole_rows() { col.unwrap_or(0).max(own.col) } else { area.right };
+        let all = Area { bottom, right, ..area };
+        // Empty columns count too, so that those after them stay in their places, but not if there are too many.
+        if all.count() <= MOST { all } else { Area { bottom: bottom.min(own.row), right: right.min(own.col), ..area } }
+    }
+
+    /// The lines that `ROW` and `COLUMN` count. There are as many as in whole ones that the formula reads, if it does, as
+    /// `MAX(ROW(A:A)*(A:A<>""))` needs it.
+    pub fn counted(&self, area: Area) -> Area {
+        let (row, col) = self.reach();
+        Area {
+            bottom: row.filter(|_| area.is_whole_columns()).unwrap_or(area.bottom),
+            right: col.filter(|_| area.is_whole_rows()).unwrap_or(area.right),
+            ..area
+        }
     }
 
     /// Any argument as a table of values. Whole columns end where the cells do.
@@ -487,7 +539,7 @@ impl<'a> Machine<'a> {
                 Op::Spilled => match stack.pop() {
                     Some(Arg::Area(sheet, area)) => {
                         self.cell(sheet, area.first());
-                        let found = self.book.by_id(sheet).and_then(|s| s.spills.iter().find(|s| s.first() == area.first()).copied());
+                        let found = self.book.by_id(sheet).and_then(|s| s.spill(area.first()));
                         match found {
                             Some(all) => Arg::Area(sheet, all),
                             None => Arg::Value(Value::Error(Error::Ref)),
@@ -579,28 +631,32 @@ impl<'a> Machine<'a> {
         let Some(found) = book.name(name, self.sheet) else {
             return Ok(Arg::Value(Value::Error(Error::Name)));
         };
-        if let Some(known) = self.cache.names.iter().find(|n| Rc::ptr_eq(&n.0, &found.formula)) {
-            return known.1.clone();
+        let known = self.cache.names.iter().find(|n| Rc::ptr_eq(&n.0, &found.formula)).map(|n| n.1.clone());
+        if let Some(Some(known)) = known {
+            return known;
         }
-        let circle = Ok(Arg::Value(Value::Error(Error::Circle)));
-        if self.depth >= DEEPEST || self.names_left == 0 {
-            return circle;
+        if known.is_some() || self.depth >= DEEPEST || self.names_left == 0 {
+            self.circles += 1;
+            return Ok(Arg::Value(Value::Error(Error::Circle)));
         }
         self.names_left -= 1;
         self.depth += 1;
         let i = self.cache.names.len();
-        self.cache.names.push((found.formula.clone(), circle));
-        let seed = *self.seed;
+        self.cache.names.push((found.formula.clone(), None));
+        let (seed, circles) = (*self.seed, self.circles);
         let mut stack = Vec::new();
         let result = self.steps(&found.formula, self.host, &mut stack);
         self.depth -= 1;
-        self.cache.names.truncate(i + 1);
-        if *self.seed == seed {
-            self.cache.names[i].1 = result.clone();
-        } else {
+        if *self.seed != seed {
             // Each use of a name for a random number is another number.
-            self.cache.names.pop();
+            self.cache.names.truncate(i);
+            return result;
         }
+        if self.circles != circles {
+            // The names in it may be something else where they aren't in a circle.
+            self.cache.names.truncate(i + 1);
+        }
+        self.cache.names[i].1 = Some(result.clone());
         result
     }
 

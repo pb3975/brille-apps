@@ -803,6 +803,13 @@ fn lookups() {
         ("SUMPRODUCT((A:A=\"Apple\")*('Other page'!A:A=\"\"))", "2"),
         ("ROWS('Other page'!A:A&\"\")", "1"),
         ("SUM((1:1<>\"\")*(2:2<>\"\"))", "5"),
+        ("SUMPRODUCT('Other page'!A:A*(INDIRECT(\"D:D\")=\"Region\"))", "42"),
+        ("MAX(ROW(A:A)*(A:A=\"Apple\"))", "7"),
+        ("MAX((2:2<>\"\")*COLUMN(2:2))", "5"),
+        ("SMALL(IF(D:D=\"North\",ROW(D:D)),2)", "4"),
+        ("ROWS(ROW(A:A))", "1048576"),
+        ("COLUMNS(HSTACK(H:H,A:C))", "4"),
+        ("ROWS(HSTACK(H:H,A:C))", "13"),
         ("FORMULATEXT(A1)", "#N/A"),
     ]);
 }

@@ -302,7 +302,7 @@ pub struct Sheet {
     pub filter: Option<Rc<Filter>>,
     pub rules: Rc<Vec<Rule>>,
     pub charts: Rc<Vec<Chart>>,
-    /// The formulas that fill more cells than their own, with all of those.
+    /// The formulas that fill more cells than their own, with all of those, in the order of their first cells.
     pub spills: Rc<Vec<Area>>,
     pub is_hidden: bool,
     pub shows_grid: bool,
@@ -467,6 +467,23 @@ impl Sheet {
         found
     }
 
+    /// The last row and the last column in which an area has a cell.
+    pub fn last_in(&self, area: Area) -> Option<At> {
+        let mut last: Option<At> = None;
+        for col in area.left..(area.right + 1).min(self.columns.len() as u32) {
+            let column = &self.columns[col as usize];
+            let mut row = column.last();
+            if row.is_some_and(|r| r > area.bottom) {
+                row = None;
+                column.each(area.top, area.bottom, &mut |r: u32, _: &Cell| row = Some(r));
+            }
+            if let Some(row) = row.filter(|r| *r >= area.top) {
+                last = Some(At::new(last.map_or(row, |l| l.row.max(row)), col));
+            }
+        }
+        last
+    }
+
     /// The part of an area in which there can be cells.
     pub fn within_used(&self, area: Area) -> Option<Area> {
         self.used().and_then(|used| used.common(area))
@@ -512,7 +529,15 @@ impl Sheet {
         if !self.cell(at)?.is_spilled() {
             return None;
         }
-        self.spills.iter().find(|s| s.has(at)).map(|s| s.first())
+        // Nearly always it is the last one that starts before this cell.
+        let end = self.spills.partition_point(|s| s.first() <= at);
+        self.spills[..end].iter().rev().find(|s| s.has(at)).map(|s| s.first())
+    }
+
+    /// All cells that the formula in a cell fills, with its own, if there are more.
+    pub fn spill(&self, first: At) -> Option<Area> {
+        let i = self.spills.partition_point(|s| s.first() < first);
+        self.spills.get(i).filter(|s| s.first() == first).copied()
     }
 
     /// Enlarges an area until no merged cells are cut by its edge.

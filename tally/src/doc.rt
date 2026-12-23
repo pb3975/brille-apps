@@ -839,7 +839,8 @@ impl Doc {
     pub fn rename_sheet(&mut self, i: usize, name: &str) {
         self.begin("Renaming a sheet");
         self.book.sheet(i).name = name.to_string();
-        self.finish();
+        // Few formulas read a name, such as those with `SHEET` or `FORMULATEXT`, but nothing says which.
+        self.finish_all();
     }
 
     pub fn move_sheet(&mut self, from: usize, to: usize) {
