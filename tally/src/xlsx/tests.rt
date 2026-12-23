@@ -549,6 +549,7 @@ fn rows_are_as_high_and_as_hidden_as_in_the_file() {
     // Without that, every row is named, however many they are.
     let mut doc = Doc::new();
     doc.set_sizes(false, 5, 400_000, Some(44.0));
+    doc.set_sizes(true, 2, 3, Some(2000.0));
     doc.selection = Selection::area(area("700000:1048576"));
     doc.hide(true, true);
     let back = read(&write(&doc, false).unwrap()).unwrap();

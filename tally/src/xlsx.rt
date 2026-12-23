@@ -99,7 +99,7 @@ fn to_width(size: f32) -> f64 {
 }
 
 fn from_height(points: f64) -> f32 {
-    (points * 22.0 / 15.0).round().max(0.0).min(800.0) as f32
+    (points * 22.0 / 15.0).round().max(0.0).min(2000.0) as f32
 }
 
 fn to_height(size: f32) -> f64 {
