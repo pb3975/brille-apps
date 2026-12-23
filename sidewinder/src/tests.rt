@@ -364,6 +364,35 @@ fn what_cannot_be_used_is_left_alone() {
     fs::remove_dir_all(&at).unwrap();
 }
 #[test]
+fn a_score_that_was_not_written_can_be_tried_again() {
+    let (at, file) = folder("again");
+    // A folder has the name that is written to first.
+    let blocks = at.join(format!(".sidewinder-{}.tmp", std::process::id()));
+    fs::create_dir_all(&blocks).unwrap();
+    let mut s = state();
+    s.scores = Scores::load(Some(file.clone()));
+    s.g.over = true;
+    s.g.score = 7;
+    let press = |s: &mut State, key: Key| {
+        s.input(key, true);
+        s.input(key, false);
+    };
+    for key in [Key::Char('n'), Key::Char('e'), Key::Enter, Key::Char('w'), Key::Enter] {
+        press(&mut s, key);
+    }
+    assert!(!s.scores.saved && s.scores.trouble == Some(Trouble::Unwritable) && !file.exists());
+    // The initials stay as they are, since they aren't shown now.
+    press(&mut s, Key::Backspace);
+    press(&mut s, Key::Enter);
+    assert!(!s.scores.saved);
+    fs::remove_dir_all(&blocks).unwrap();
+    press(&mut s, Key::Enter);
+    assert!(s.scores.saved && s.scores.trouble.is_none());
+    press(&mut s, Key::Enter);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n");
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
 fn trouble_with_the_file_is_told_at_the_end() {
     let mut s = state();
     s.scores.path = Some(PathBuf::from("/some/scores"));
@@ -382,6 +411,9 @@ fn trouble_with_the_file_is_told_at_the_end() {
     // A path that is too long for the window loses its middle.
     r.state.scores.path = Some(PathBuf::from(format!("/{}/scores", "folder/".repeat(300))));
     assert!(shows(&mut r, &["…"]));
+    r.state.scores.trouble = Some(Trouble::Unwritable);
+    r.state.scores.initials.push_str("NEW");
+    assert!(shows(&mut r, &["Score not saved", "…", "Try again    Enter"]));
     r.state.scores.trouble = None;
     r.state.scores.list = vec![(9, "AAA".to_string()); 5];
     assert!(shows(&mut r, &["Not in the best five this time"]) && r.find_text("Save score    Enter").is_none());

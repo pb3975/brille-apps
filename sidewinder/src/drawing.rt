@@ -835,10 +835,14 @@ fn overlay(p: &mut Pen, s: &State) {
             } else {
                 ("Score not saved", "This file can't be written:")
             };
-            p.text(250., 478., 20., RED, title);
-            p.text(250., 515., 15., WHITE, what);
-            let y = path(p, 542., s);
-            p.text(250., y + 17., 15., WHITE, "Check it, then F2 for another round");
+            p.text(250., 458., 20., RED, title);
+            p.text(250., 493., 15., WHITE, what);
+            let y = path(p, 519., s);
+            if s.scores.can_save() {
+                button(p, 108., 610., 284., 41., "Try again    Enter", true);
+            } else {
+                p.text(250., y + 17., 15., WHITE, "Check it, then F2 for another round");
+            }
         } else if !s.scores.takes(g.score) {
             p.text(250., 508., 21., GOLD, "Not in the best five this time");
             p.text(250., 555., 15., WHITE, "F2 for another round");
@@ -877,7 +881,7 @@ fn overlay(p: &mut Pen, s: &State) {
                 284.,
                 41.,
                 "Save score    Enter",
-                s.scores.initials.len() == 3,
+                s.scores.can_save(),
             );
         }
     } else if g.pause || g.settle > 0 {

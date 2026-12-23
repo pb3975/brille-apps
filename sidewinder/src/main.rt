@@ -56,7 +56,9 @@ impl State {
             self.keys.push(key);
         }
         if self.g.over && k != Key::F(2) {
-            if on && self.scores.asks(self.g.score) {
+            if on && key == Key::Enter {
+                self.scores.save(self.g.score);
+            } else if on && self.scores.asks(self.g.score) {
                 match key {
                     Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
                         self.scores.initials.push(c.to_ascii_uppercase())
@@ -64,7 +66,6 @@ impl State {
                     Key::Backspace => {
                         self.scores.initials.pop();
                     }
-                    Key::Enter => self.scores.save(self.g.score),
                     _ => {}
                 }
             }

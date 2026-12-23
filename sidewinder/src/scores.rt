@@ -121,11 +121,16 @@ impl Scores {
         let is_usable = !matches!(self.trouble, Some(Trouble::Unreadable | Trouble::Unwritable));
         !self.saved && is_usable && self.takes(n)
     }
+    /// Whether all initials are there.
+    pub fn can_save(&self) -> bool {
+        self.initials.len() == 3
+    }
     pub fn save(&mut self, n: u32) {
-        if self.initials.len() != 3 || !self.asks(n) {
+        // With all initials there, it may be the second try after the file was in trouble.
+        if self.saved || !self.can_save() {
             return;
         }
-        // Another window may have saved since. If it is damaged now and wasn't before, the player has to see that first.
+        // Another window may have saved since. If it is damaged now and wasn't before, the player sees that first.
         let before = self.trouble.clone();
         self.read();
         if !self.asks(n) || self.trouble.is_some() && self.trouble != before {
