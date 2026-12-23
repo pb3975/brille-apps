@@ -103,6 +103,15 @@ fn benchmark_assemblies_meet_atom_counts() {
     assert!(m5k.bonds.len() >= 4800);
     let m50k = build_sample("bench50k", DEFAULT_DNA_SEQ);
     assert!(m50k.atoms.len() >= 50_000, "bench50k has {} atoms", m50k.atoms.len());
+    // The 50k shell is a scene, not one of the samples, so check it here too.
+    let (slack, i, j) = closest_unbonded(&m50k);
+    assert!(
+        slack > 0.0,
+        "bench50k: {} and {} are {:.2} A apart with no bond between them",
+        m50k.atoms[i].describe(i),
+        m50k.atoms[j].describe(j),
+        m50k.atoms[i].pos.dist(m50k.atoms[j].pos)
+    );
 }
 
 #[test]
