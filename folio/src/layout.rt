@@ -114,6 +114,8 @@ pub struct Laid {
     pub height: f32,
     pub words: usize,
     pub chars: usize,
+    /// How tall a line with a picture may be.
+    tallest: f32,
 }
 
 /// A character as the line breaker sees it.
@@ -172,18 +174,25 @@ fn object_size(object: &Object, room: f32, tallest: f32) -> (f32, f32) {
     }
 }
 
-pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>) -> Laid {
+/// How tall a line may be, also in a cell and below the head of a table that is this tall.
+fn tallest_line(setup: &Setup, head: f32) -> f32 {
+    setup.page.inner_height() - head - CELL_Y * 2.0 - 2.0
+}
+
+pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>, limit: f32) -> Laid {
     let width = match &para.cell {
         Some(cell) => cell.table.widths.get(cell.col).copied().unwrap_or(72.0) - CELL_X * 2.0,
         None => setup.page.inner_width(),
     };
     let width = width.max(12.0);
-    let tallest = (setup.page.inner_height() - 24.0).max(24.0);
     let mut frame = setup.frame(para);
     // Indents that leave no room are cut, as in a narrow column.
     frame.left = frame.left.max(0.0).min(width - 12.0);
     frame.right = frame.right.max(0.0).min(width - 12.0 - frame.left);
     let inks: Vec<Ink> = (0..para.runs.len()).map(|i| ink(setup, para, i)).collect();
+    // A picture stands on the baseline, so there is room for letters below it.
+    let below = inks.iter().fold(0.0f32, |most, i| most.max(i.descent + (i.ascent + i.descent) * (frame.line - 1.0) / 2.0));
+    let tallest = (limit - below).max(24.0);
     let mut glyphs = measure(fonts, para, &inks);
     let count = glyphs.len();
     let mut lines: Vec<Line> = Vec::new();
@@ -204,7 +213,7 @@ pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>) -> Laid {
     }
     let words = para.text.split(|c: char| c.is_whitespace() || c == OBJECT).filter(|w| !w.is_empty()).count();
     let chars = glyphs.iter().filter(|g| g.c != OBJECT && g.c != LINE_BREAK).count();
-    Laid { para: para.clone(), inks, lines, frame, height: top, words, chars }
+    Laid { para: para.clone(), inks, lines, frame, height: top, words, chars, tallest: limit }
 }
 
 /// Finds where a line that starts at a glyph ends, and whether a break ended it. It also gives tabs their widths.
@@ -496,23 +505,50 @@ impl Layout {
             if pairs_up && Rc::ptr_eq(&old[i].para, &new[i]) {
                 middle.push(old[i].clone());
             } else {
-                middle.push(Rc::new(lay(&self.fonts, &self.setup, &new[i])));
+                middle.push(Rc::new(lay(&self.fonts, &self.setup, &new[i], tallest_line(&self.setup, 0.0))));
                 fresh += 1;
             }
         }
         self.fresh = fresh;
         let end = self.laid.len() - tail;
         self.laid.splice(start..end, middle);
+        self.fit_pictures();
         self.words = self.laid.iter().map(|l| l.words).sum();
         self.chars = self.laid.iter().map(|l| l.chars).sum();
         self.numbers = count_items(self.laid.iter().map(|l| l.para.list));
         self.fill_pages();
     }
 
+    /// Leaves room for the head of a table above the pictures in it, as both are on the same page.
+    fn fit_pictures(&mut self) {
+        let has_picture = |p: &Para| p.runs.iter().any(|r| matches!(r.format.object, Some(Object::Picture { .. })));
+        let mut again: Vec<(usize, f32)> = Vec::new();
+        let flow = self.flow();
+        let mut i = 0;
+        while let Some(laid) = self.laid.get(i) {
+            let (first, Some(table)) = (i, laid.para.cell.as_ref().map(|c| &c.table)) else {
+                i += 1;
+                continue;
+            };
+            let head_end = flow.row_end(i);
+            let head = if table.has_head { flow.row_height(first, head_end) } else { 0.0 };
+            let tallest = tallest_line(&self.setup, if flow.may_repeat(head) { head } else { 0.0 });
+            while let Some(laid) = self.laid.get(i).filter(|l| l.para.cell.as_ref().map_or(false, |c| c.table.id == table.id)) {
+                if i >= head_end && laid.tallest != tallest && has_picture(&laid.para) {
+                    again.push((i, tallest));
+                }
+                i += 1;
+            }
+        }
+        for (i, tallest) in again {
+            self.laid[i] = Rc::new(lay(&self.fonts, &self.setup, &self.laid[i].para, tallest));
+        }
+    }
+
     // ---- Pages
 
-    fn fill_pages(&mut self) {
-        let mut flow = Flow {
+    fn flow(&self) -> Flow {
+        Flow {
             laid: &self.laid,
             setup: &self.setup,
             top: self.setup.page.top,
@@ -524,15 +560,18 @@ impl Layout {
             heads: Vec::new(),
             y: self.setup.page.top,
             is_fresh: true,
-        };
+        }
+    }
+
+    fn fill_pages(&mut self) {
+        let mut flow = self.flow();
         let mut i = 0;
         while i < flow.laid.len() {
             i = if flow.laid[i].para.cell.is_some() { flow.table(i) } else { flow.para(i) };
         }
         flow.next_sheet();
-        self.sheets = flow.sheets;
-        self.homes = flow.homes;
-        self.heads = flow.heads;
+        let (sheets, homes, heads) = (flow.sheets, flow.homes, flow.heads);
+        (self.sheets, self.homes, self.heads) = (sheets, homes, heads);
     }
 
     /// The page that has a line of a paragraph, and the item there.
@@ -900,6 +939,11 @@ impl Flow<'_> {
         tallest + CELL_Y * 2.0
     }
 
+    /// Whether a head of this height leaves enough of a page to be on each that its table is on.
+    fn may_repeat(&self, head: f32) -> bool {
+        head > 0.0 && head < (self.bottom - self.top) / 3.0
+    }
+
     fn gap_to_table(&self, i: usize) -> f32 {
         self.laid[i - 1].frame.after
     }
@@ -925,12 +969,14 @@ impl Flow<'_> {
             if row == 0 && table.has_head && self.laid.get(end).map_or(false, |l| l.para.cell.is_some()) {
                 need += self.row_height(end, self.row_end(end));
             }
-            let is_huge = height > full;
+            // It is there again on each page that has more of the table, unless a line is too tall to be below it.
+            let highest = self.laid[i..end].iter().flat_map(|l| l.lines.iter()).fold(0.0f32, |most, line| most.max(line.height));
+            let repeats = row > 0 && self.may_repeat(head) && head + highest + CELL_Y * 2.0 < full - 1.0;
+            let again = repeats.then_some((first, head_end, head));
+            let is_huge = height > full - if repeats { head } else { 0.0 };
             if self.y + need.min(full) > self.bottom + 0.01 && !self.is_fresh && !(is_huge && self.y < self.bottom - 60.0) {
                 self.next_sheet();
-                if table.has_head && row > 0 && head < full / 3.0 {
-                    self.echo(first, head_end, head, &table.widths);
-                }
+                self.echo(again, &table.widths);
             }
             if self.y + height <= self.bottom + 0.01 {
                 let cells = self.cells(i, end);
@@ -938,7 +984,7 @@ impl Flow<'_> {
                 self.sheet.rows.push(Row { table: first, row, x: self.left, y: self.y, height, is_last: false, is_echo: false });
                 self.y += height;
             } else {
-                self.split_row(first, row, i, end, &table.widths);
+                self.split_row(first, row, i, end, again, &table.widths);
             }
             i = end;
             row += 1;
@@ -970,12 +1016,18 @@ impl Flow<'_> {
         }
     }
 
-    /// Draws the head of a table again at the top of a page.
-    fn echo(&mut self, from: usize, to: usize, height: f32, widths: &[f32]) {
+    /// Draws the head of a table again at the top of a page: the paragraphs from one to another, and how tall they are.
+    fn echo(&mut self, head: Option<(usize, usize, f32)>, widths: &[f32]) {
+        let Some((from, to, height)) = head else {
+            return;
+        };
         let mut x = self.left;
         for (cell, width) in self.cells(from, to).iter().zip(widths.iter()) {
             let mut y = self.y + CELL_Y;
             for i in cell.para..cell.end {
+                if i > cell.para {
+                    y += self.setup.gap(&self.laid[i - 1].para, &self.laid[i].para);
+                }
                 self.sheet.items.push(Item { para: i, from: 0, to: self.laid[i].lines.len(), x: x + CELL_X, y, is_echo: true });
                 y += self.laid[i].height;
             }
@@ -986,8 +1038,9 @@ impl Flow<'_> {
         self.is_fresh = false;
     }
 
-    /// Lays a row that is taller than a page: each cell goes on where it was, page after page.
-    fn split_row(&mut self, table: usize, row: usize, from: usize, to: usize, widths: &[f32]) {
+    /// Lays a row that is taller than a page: each cell goes on where it was, page after page, below the head if that
+    /// is there again.
+    fn split_row(&mut self, table: usize, row: usize, from: usize, to: usize, head: Option<(usize, usize, f32)>, widths: &[f32]) {
         let mut cells = self.cells(from, to);
         // The paragraphs' order on a page is that of the cells, but `homes` is in the order of the text.
         let base = self.homes.len();
@@ -1041,6 +1094,7 @@ impl Flow<'_> {
                 return;
             }
             self.next_sheet();
+            self.echo(head, widths);
         }
     }
 }
@@ -1078,7 +1132,7 @@ mod tests {
             for align in [Align::Left, Align::Justify, Align::Right, Align::Center] {
                 let mut para = words(&mut dice, 60);
                 para.shape.align = Some(align);
-                let laid = lay(&fonts, &setup(width), &Rc::new(para));
+                let laid = lay(&fonts, &setup(width), &Rc::new(para), 600.0);
                 let mut at = 0;
                 for (i, line) in laid.lines.iter().enumerate() {
                     assert_eq!(line.start, at);
@@ -1115,7 +1169,7 @@ mod tests {
             para.insert(30, "\t", Format::default());
             para.insert(90, "\n", Format::default());
             para.shape.align = Some(align);
-            let laid = lay(&fonts, &setup(200.0), &Rc::new(para));
+            let laid = lay(&fonts, &setup(200.0), &Rc::new(para), 600.0);
             for i in 0..laid.lines.len() {
                 let (last, _) = laid.line_end(i);
                 let line = &laid.lines[i];
@@ -1135,7 +1189,7 @@ mod tests {
     #[test]
     fn empty_text_and_breaks_have_lines() {
         let fonts = type_::load();
-        let count = |text: &str| lay(&fonts, &setup(200.0), &Rc::new(Para::body(text))).lines.len();
+        let count = |text: &str| lay(&fonts, &setup(200.0), &Rc::new(Para::body(text)), 600.0).lines.len();
         assert_eq!((count(""), count("a"), count("a\n"), count("\n\n"), count("a\nb")), (1, 1, 2, 3, 2));
     }
 
@@ -1220,6 +1274,50 @@ mod tests {
             let doc = Document::from(some_paras(&mut dice, 60), Setup::default());
             doc.check();
             check(&Layout::new(&fonts, &doc), &doc);
+        }
+    }
+
+    /// Also where a row goes on from the page before, and where a picture is as tall as a page.
+    #[test]
+    fn the_head_of_a_table_is_on_each_of_its_pages() {
+        let fonts = type_::load();
+        for seed in 0..40 {
+            let mut dice = Dice::new(seed + 500);
+            let rows = 2 + dice.below(8);
+            let mut grid = Grid::new(Table { id: 1, widths: vec![200.0, 251.0], has_head: true, lines: Lines::All }, rows);
+            for (i, row) in grid.rows.iter_mut().enumerate() {
+                for cell in row.iter_mut() {
+                    let size = if i == 0 { 1 + dice.below(6) } else if dice.below(4) == 0 { 900 } else { dice.below(90) };
+                    *cell = vec![words(&mut dice, size)];
+                    if i > 0 && dice.below(4) == 0 {
+                        let object = Some(super::super::sample::picture(100.0, 50.0 + dice.below(900) as f32));
+                        cell[0].insert(0, &OBJECT.to_string(), Format { object, ..Format::default() });
+                    }
+                    if dice.below(3) == 0 {
+                        cell.push(words(&mut dice, 5));
+                    }
+                }
+            }
+            let mut paras = vec![words(&mut dice, 200)];
+            paras.extend(grid.paras());
+            paras.push(Para::body("After"));
+            let mut doc = Document::from(paras, Setup::default());
+            let mut layout = Layout::new(&fonts, &doc);
+            for is_edited in [false, true] {
+                if is_edited {
+                    // A head that is taller leaves less for pictures that stay as they are.
+                    let mut para = (*doc.paras[1]).clone();
+                    para.push(&"more words ".repeat(8), Format::default());
+                    doc.paras[1] = Rc::new(para);
+                    layout.update(&doc);
+                    assert!(layout.sheets == Layout::new(&fonts, &doc).sheets);
+                }
+                check(&layout, &doc);
+                for (s, sheet) in layout.sheets.iter().enumerate() {
+                    let heads = sheet.rows.iter().filter(|r| r.row == 0).count();
+                    assert!(sheet.rows.is_empty() || (heads == 1 && sheet.rows[0].row == 0 && sheet.rows.len() > 1), "seed {seed}, page {s}: {:?}", sheet.rows);
+                }
+            }
         }
     }
 
