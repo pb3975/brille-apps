@@ -582,7 +582,7 @@ mod tests {
     fn programs_agree_with_values() {
         let mut setting = Setting { is_degrees: false, ..Setting::new() };
         let mut stack = Vec::new();
-        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "3x!", "50% x", "x + 10%", "x − 5% + 2", "3 − x%", "2^(x + 50%)",
+        for text in ["x² − 2x + 1", "sin x ÷ x", "xsin(2x)", "|", "e^−x² + ln(x + 4)", "√(x + 9) mod 2", "max(x, 1, −x)", "max(√x, 1)", "min(1, ln x)", "3x!", "50% x", "x + 10%", "x − 5% + 2", "3 − x%", "2^(x + 50%)",
             "log(x + 4, x)", "log(x + 4, x − 1)", "root(x, x − 1)", "root(x, 3)", "root(x, −3)", "root(x + 4, x − 2)"] {
             let Ok(program) = setting.compile(text) else {
                 assert_eq!(text, "|");

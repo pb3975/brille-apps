@@ -149,8 +149,9 @@ impl Func {
                 let by = 10f64.powf(y.unwrap_or(0.0));
                 (x * by).round() / by
             }
-            Func::Min => given.iter().fold(f64::INFINITY, |least, x| least.min(*x)),
-            Func::Max => given.iter().fold(f64::NEG_INFINITY, |most, x| most.max(*x)),
+            // If one of them has no value, there is no least and no most.
+            Func::Min => given.iter().fold(f64::INFINITY, |least, x| if *x < least || x.is_nan() { *x } else { least }),
+            Func::Max => given.iter().fold(f64::NEG_INFINITY, |most, x| if *x > most || x.is_nan() { *x } else { most }),
             Func::Gcd | Func::Lcm | Func::Choose | Func::Arrange => f64::NAN,
         };
         if is_degrees && self.gives_angle() { value.to_degrees() } else { value }
