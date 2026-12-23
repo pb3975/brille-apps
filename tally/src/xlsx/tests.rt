@@ -635,6 +635,17 @@ fn a_chart_whose_cells_are_gone_stays_empty() {
 }
 
 #[test]
+fn text_has_the_same_size_in_a_file() {
+    for size in 8..800 {
+        assert_eq!(super::from_points(super::to_points(size)), size);
+    }
+    for half in 7..600 {
+        let points = half as f64 / 2.0;
+        assert_eq!(super::to_points(super::from_points(points)), points);
+    }
+}
+
+#[test]
 fn as_much_stays_frozen_as_there_was() {
     let mut doc = Doc::new();
     doc.freeze(1500, 300);
