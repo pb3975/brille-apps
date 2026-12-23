@@ -188,6 +188,48 @@ fn bond_perception_recovers_covalent_graphs() {
     assert_eq!(perceive_bonds(&h2, &[]).len(), 1);
 }
 
+/// Reads atoms such as "O 0 0 0; H 1 0 0" and gives how many bonds are found.
+fn bonds_of(text: &str) -> usize {
+    let lines: Vec<&str> = text.split(';').map(|l| l.trim()).collect();
+    parse_xyz("m", &format!("{}\n\n{}\n", lines.len(), lines.join("\n"))).unwrap().bonds.len()
+}
+
+#[test]
+fn unusual_molecules_get_all_their_bonds() {
+    let hydronium = "O 0 0 0; H 0.93 0 0.27; H -0.465 0.805 0.27; H -0.465 -0.805 0.27";
+    assert_eq!(bonds_of(hydronium), 3);
+    let hexafluorophosphate = "P 0 0 0; F 1.6 0 0; F -1.6 0 0; F 0 1.6 0; F 0 -1.6 0; F 0 0 1.6; F 0 0 -1.6";
+    assert_eq!(bonds_of(hexafluorophosphate), 6);
+    assert_eq!(bonds_of("Xe 0 0 0; F 1.98 0 0; F -1.98 0 0"), 2);
+    let diborane = "B 0.885 0 0; B -0.885 0 0; H 0 0 0.99; H 0 0 -0.99; \
+        H 1.46 1.04 0; H 1.46 -1.04 0; H -1.46 1.04 0; H -1.46 -1.04 0";
+    assert_eq!(bonds_of(diborane), 8);
+    // Two hydrogen molecules, and one beside a methane whose hydrogens stay with the carbon.
+    assert_eq!(bonds_of("H 0 0 0; H 0.74 0 0; H 4 0 0; H 4.74 0 0"), 2);
+    assert_eq!(bonds_of("C 0 0 0; H 0.63 0.63 0.63; H 0.63 -0.63 -0.63; H -0.63 0.63 -0.63; H -0.63 -0.63 0.63; H 1.1 1.1 1.1"), 4);
+    // Water stays water, also around a metal.
+    assert_eq!(bonds_of("O 0 0 0; H 0.757 0.586 0; H -0.757 0.586 0; O 0 -2.8 0; H 0 -1.84 0; H 0.93 -3.03 0"), 4);
+}
+
+#[test]
+fn crystals_have_the_bonds_of_their_lattice() {
+    // In a cube of 4 x 4 x 4 there are 3 x 3 x 16 pairs of neighbors, wherever it lies.
+    for (a, b, spacing) in [("Mg", "O", 2.106f32), ("Li", "F", 2.01), ("K", "Cl", 3.146), ("Ti", "N", 2.12)] {
+        for start in [0.0f32, 1.3, -7.7] {
+            let mut text = "64\n\n".to_string();
+            for i in 0..64 {
+                let (x, y, z) = (i % 4, i / 4 % 4, i / 16);
+                let symbol = if (x + y + z) % 2 == 0 { a } else { b };
+                let at = |k: i32| start + k as f32 * spacing;
+                text.push_str(&format!("{symbol} {} {} {}\n", at(x), at(y), at(z)));
+            }
+            let mol = parse_xyz("crystal", &text).unwrap();
+            let found = mol.bonds.iter().filter(|b| mol.atoms[b.a].z != mol.atoms[b.b].z).count();
+            assert_eq!(found, 144, "{a}{b} from {start}");
+        }
+    }
+}
+
 // ---- Parsers (valid and damaged/hostile inputs) ----
 
 #[test]
@@ -295,6 +337,237 @@ fn damaged_and_hostile_inputs_return_errors_never_panic() {
 
     assert!(load_file("/nonexistent/helix-missing-file.pdb").is_err());
     assert!(load_file("/tmp").is_err());
+}
+
+/// One line of a PDB file, which a test can change before it is written.
+struct PdbLine {
+    record: &'static str,
+    name: String,
+    alt: char,
+    res_name: String,
+    number: i32,
+    icode: char,
+    element: String,
+}
+
+/// Writes atoms as a PDB file. `edit` gets each line with its residue's number, and says whether to write it.
+fn to_pdb(atoms: &[Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> String {
+    let mut out = String::new();
+    for (i, a) in atoms.iter().enumerate() {
+        let mut l = PdbLine {
+            record: "ATOM",
+            name: a.name.clone(),
+            alt: ' ',
+            res_name: a.res_name.clone(),
+            number: a.res_seq,
+            icode: ' ',
+            element: element(a.z).symbol.to_uppercase(),
+        };
+        if !edit(a.res_seq, &mut l) {
+            continue;
+        }
+        let name = if l.name.len() < 4 { format!(" {}", l.name) } else { l.name.clone() };
+        out.push_str(&format!(
+            "{:<6}{:>5} {:<4}{}{:>3} {}{:>4}{}   {:>8.3}{:>8.3}{:>8.3}  1.00 10.00          {:>2}\n",
+            l.record, i + 1, name, l.alt, l.res_name, a.chain, l.number, l.icode, a.pos.x, a.pos.y, a.pos.z, l.element
+        ));
+    }
+    out
+}
+
+/// The backbone of 16 residues of an alpha helix: 64 atoms with 63 bonds.
+fn small_helix() -> Vec<Atom> {
+    let mol = build_sample("alpha_helix", DEFAULT_DNA_SEQ);
+    mol.atoms.iter().filter(|a| a.res_seq <= 16 && ["N", "CA", "C", "O"].contains(&a.name.as_str())).cloned().collect()
+}
+
+const SMALL_HELIX_SEQUENCE: &str = "DLKAFYDKVAEKLKEA";
+
+#[test]
+fn residues_with_insertion_codes_are_told_apart() {
+    let numbers = [(5, ' '), (5, 'A'), (5, 'B'), (5, 'C')];
+    let text = to_pdb(&small_helix(), |res, l| {
+        match res {
+            5..=8 => (l.number, l.icode) = numbers[(res - 5) as usize],
+            9..=16 => l.number = res - 3,
+            _ => {}
+        }
+        true
+    });
+    let mol = parse_pdb("kabat", &text).unwrap();
+    assert_eq!(mol.chains[0].sequence, SMALL_HELIX_SEQUENCE);
+    assert_eq!(mol.chains[0].residue_count, 16);
+    let plain = parse_pdb("plain", &to_pdb(&small_helix(), |_, _| true)).unwrap();
+    assert_eq!(mol.ribbons.len(), 1);
+    assert_eq!(mol.ribbons[0].points.len(), plain.ribbons[0].points.len());
+    // The label and the color along the chain tell them apart too.
+    let ca = mol.atoms.iter().find(|a| a.name == "CA" && a.icode == 'A').unwrap();
+    assert!(ca.describe(0).contains("TYR 5A"), "{}", ca.describe(0));
+    assert_eq!(ca.short_label(0), "TYR5A:CA");
+    assert!((ca.chain_t - 5.0 / 15.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_modified_residue_in_a_chain_is_part_of_it() {
+    let mut atoms = small_helix();
+    // A free amino acid beside the helix is a ligand, though it has the same atoms.
+    for mut a in small_helix().into_iter().filter(|a| a.res_seq == 11) {
+        a.res_seq = 101;
+        a.pos = a.pos.add(Vec3::new(0.0, 0.0, 25.0));
+        atoms.push(a);
+    }
+    let text = to_pdb(&atoms, |res, l| {
+        if matches!(res, 6 | 11) {
+            (l.record, l.res_name) = ("HETATM", "MSE".to_string());
+        } else if res == 101 {
+            l.record = "HETATM";
+        }
+        true
+    });
+    let mol = parse_pdb("mse", &text).unwrap();
+    assert_eq!(mol.chains[0].sequence, "DLKAFMDKVAMKLKEA");
+    assert_eq!(mol.ribbons.len(), 1);
+    assert_eq!(mol.ribbons[0].points.len(), 15 * 6 + 1);
+    assert_eq!(mol.atoms.iter().filter(|a| a.is_het).count(), 4);
+
+    let dna = build_dna("CGCGTT").unwrap();
+    let text = to_pdb(&dna.atoms, |res, l| {
+        if res == 3 {
+            (l.record, l.res_name) = ("HETATM", "5CM".to_string());
+        }
+        true
+    });
+    let mol = parse_pdb("methylated", &text).unwrap();
+    assert_eq!(mol.chains[0].sequence, "CGNGTT");
+    assert!(mol.atoms.iter().all(|a| !a.is_het));
+}
+
+#[test]
+fn the_column_of_a_name_tells_a_carbon_from_calcium() {
+    let names = [
+        " NA ", " NB ", " NC ", " ND ", " PA ", " PB ", " PG ", " CA ", " CB ", " CD ", " CE ", " OS ", "1HB ", "HO5'", "HG11",
+        "CA  ", "NA  ", "ZN  ", "CL  ",
+    ];
+    let mut text = String::new();
+    for (i, name) in names.iter().enumerate() {
+        text.push_str(&format!("HETATM{:>5} {name} LIG A{:>4}    {:>8.3}{:>8.3}{:>8.3}\n", i + 1, i + 1, i as f32 * 5.0, 0.0, 0.0));
+    }
+    let mol = parse_pdb("ligand", &text).unwrap();
+    assert_eq!(mol.formula, "C4H3CaClN4NaOP3Zn");
+    // An atom of a protein is what its letter says, wherever a program put the name.
+    assert_eq!(molecule::element_from_pdb_name("CA  ", false), 6);
+    assert_eq!(molecule::element_from_pdb_name("HG  ", false), 1);
+    assert_eq!(molecule::element_from_pdb_name("SE  ", false), 34);
+    assert_eq!(molecule::element_from_pdb_name(" ZN ", true), 30);
+    assert_eq!(molecule::element_from_pdb_name("\u{1f9ec}\u{1f9ec}  ", true), 0);
+}
+
+#[test]
+fn line_numbers_in_old_pdb_files_are_no_elements() {
+    let mut text = String::new();
+    for (i, line) in to_pdb(&small_helix(), |_, _| true).lines().enumerate() {
+        text.push_str(&format!("{}1CRN{:>4}\n", &line[..72], i + 97));
+    }
+    let mol = parse_pdb("old", &text).unwrap();
+    assert_eq!(mol.formula, "C32N16O16");
+    assert_eq!(mol.bonds.len(), 63);
+}
+
+#[test]
+fn the_only_alternate_location_is_kept_whatever_its_letter() {
+    let text = to_pdb(&small_helix(), |res, l| {
+        l.alt = if res == 8 { 'B' } else { ' ' };
+        true
+    });
+    let mol = parse_pdb("alt", &text).unwrap();
+    assert_eq!((mol.atoms.len(), mol.bonds.len()), (64, 63));
+    assert_eq!(mol.chains[0].sequence, SMALL_HELIX_SEQUENCE);
+    // Of two, the first is kept.
+    let mut both = small_helix();
+    both.extend(small_helix().into_iter().filter(|a| a.res_seq == 16));
+    let text = to_pdb(&both, |_, _| true);
+    let (first, second) = text.split_at(text.len() - 4 * (text.len() / both.len()));
+    let first = first.replace(" ALA A  16", "BALA A  16");
+    let second = second.replace(" ALA A  16", "ASER A  16");
+    let mol = parse_pdb("alt", &format!("{first}{second}")).unwrap();
+    assert_eq!(mol.atoms.len(), 64);
+    assert_eq!(mol.chains[0].sequence, SMALL_HELIX_SEQUENCE);
+}
+
+#[test]
+fn a_byte_order_mark_is_no_part_of_a_file() {
+    let xyz = "\u{feff}3\nWater\nO 0 0 0\nH 0.757 0.586 0\nH -0.757 0.586 0\n";
+    assert_eq!(parse_str("w", xyz, "xyz").unwrap().formula, "H2O");
+    assert_eq!(parse_str("w", xyz, "").unwrap().formula, "H2O");
+    let pdb = format!("\u{feff}{}", to_pdb(&small_helix(), |_, _| true));
+    assert_eq!(parse_str("h", &pdb, "pdb").unwrap().atoms.len(), 64);
+}
+
+#[test]
+fn heavy_water_is_water_in_every_format() {
+    let xyz = "3\nHeavy water\nO 0 0 0\nD 0.757 0.586 0\nT -0.757 0.586 0\n";
+    let mol = "D2O\n\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n 0 0 0 O\n 0.757 0.586 0 D\n -0.757 0.586 0 D\n  1  2  1\n  1  3  1\n";
+    let pdb = "\
+HETATM    1  O   DOD A   1       0.000   0.000   0.000  1.00 10.00           O
+HETATM    2  D1  DOD A   1       0.757   0.586   0.000  1.00 10.00           D
+HETATM    3  D2  DOD A   1      -0.757   0.586   0.000  1.00 10.00            
+";
+    for (ext, text) in [("xyz", xyz), ("mol", mol), ("pdb", pdb)] {
+        let m = parse_str("d2o", text, ext).unwrap();
+        assert_eq!((m.formula.as_str(), m.bonds.len()), ("H2O", 2), "{ext}");
+        assert!((m.mass - 18.015).abs() < 0.01, "{ext}: {}", m.mass);
+    }
+    assert_eq!(molecule::element_by_symbol("DU"), 0);
+}
+
+#[test]
+fn aromatic_and_query_bonds_keep_their_meaning() {
+    let mut text = "Benzene\n\n\n  6  6  0  0  0  0  0  0  0  0999 V2000\n".to_string();
+    for i in 0..6 {
+        let ang = (i as f32 * 60.0).to_radians();
+        text.push_str(&format!("{:>10.4}{:>10.4}    0.0000 C   0  0\n", 1.397 * ang.cos(), 1.397 * ang.sin()));
+    }
+    for (i, order) in [4, 4, 4, 5, 8, 0].iter().enumerate() {
+        text.push_str(&format!("{:>3}{:>3}{:>3}  0\n", i + 1, (i + 1) % 6 + 1, order));
+    }
+    let mol = parse_sdf("benzene", &text).unwrap();
+    let orders: Vec<u8> = mol.bonds.iter().map(|b| b.order).collect();
+    assert_eq!(orders, [4, 4, 4, 1, 1, 1]);
+}
+
+#[test]
+fn a_file_with_too_many_atoms_in_one_place_is_refused() {
+    let n = 60_000;
+    let mut points = format!("{n}\nall at zero\n");
+    let mut along = format!("{n}\na line far out\n");
+    let mut mol = format!("h\np\nc\n{n} 0 V2000\n");
+    let mut pdb = String::new();
+    for i in 0..n {
+        points.push_str("C 0 0 0\n");
+        along.push_str(&format!("C {} 0 0\n", 100_000 + i * 15));
+        mol.push_str("0 0 0 C\n");
+        pdb.push_str("HETATM    1  C   LIG A   1       0.000   0.000   0.000\n");
+    }
+    for (ext, text) in [("xyz", &points), ("mol", &mol), ("pdb", &pdb)] {
+        let err = parse_str("crowd", text, ext).unwrap_err();
+        assert!(err.contains("in one place"), "{ext}: {err}");
+    }
+    // Atoms far from the origin aren't in one place, and don't count as neighbors.
+    let far = parse_str("far", &along, "xyz").unwrap();
+    assert_eq!((far.atoms.len(), far.bonds.len()), (n, 0));
+    // A small file may have them all at zero, as a converter without coordinates writes.
+    assert!(parse_xyz("few", &format!("30\n\n{}", "C 0 0 0\n".repeat(30))).is_ok());
+}
+
+#[test]
+fn messages_and_names_from_a_file_are_short() {
+    let long = "x".repeat(100_000);
+    let err = parse_xyz("a", &long).unwrap_err();
+    assert!(err.chars().count() < 120, "{} characters", err.chars().count());
+    let mol = parse_xyz("", &format!("1\n{long}\nC 0 0 0\n")).unwrap();
+    assert!(mol.name.chars().count() < 200 && mol.description.chars().count() < 500);
+    let err = load_file(&format!("/nonexistent/{}/water.xyz", "folder/".repeat(40))).unwrap_err();
+    assert!(err.ends_with("(water.xyz)") && err.len() < 90, "{err}");
 }
 
 // ---- Camera math ----

@@ -4,7 +4,7 @@
 
 use crate::bonds::perceive_bonds;
 use crate::molecule::{Atom, Bond, Molecule, SecStruct, Vec3, element_by_symbol, element_from_pdb_name};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 /// Maximum input file size (32 MiB).
@@ -15,22 +15,30 @@ pub const MAX_ATOMS: usize = 200_000;
 pub const MAX_BONDS: usize = 500_000;
 /// Maximum coordinate magnitude in Angstroms.
 const MAX_COORD: f32 = 1.0e6;
+/// Atoms are counted in cubes this wide, in Angstroms. Diamond, the densest crystal, has about 11 in one.
+const CROWD_CELL: f32 = 4.0;
+/// More atoms than this in one cube can't be real, and drawing or comparing them all takes too long.
+const MAX_CROWD: u32 = 200;
+/// The longest name and description that are kept. A damaged file can have a line of many megabytes.
+const MAX_NAME: usize = 120;
+const MAX_DESCRIPTION: usize = 400;
 
 /// Opens a file from disk, checking size limits before reading.
 pub fn load_file(path: &str) -> Result<Molecule, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("can't open {path}: {e}"))?;
+    // The path can be longer than the window is wide, so messages have the file's name, after the reason.
+    let file_name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+    let meta = fs::metadata(path).map_err(|e| format!("Can't open the file: {e} ({file_name})"))?;
     if meta.is_dir() {
-        return Err(format!("{path} is a folder, not a molecule file"));
+        return Err(format!("This is a folder, not a molecule file ({file_name})"));
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("file is too large ({} MB; limit is 32 MB)", meta.len() / (1024 * 1024)));
     }
-    let bytes = fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| format!("Can't read the file: {e} ({file_name})"))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("file is too large (limit is 32 MB)".to_string());
     }
     let text = String::from_utf8_lossy(&bytes);
-    let file_name = path.rsplit('/').next().unwrap_or(path);
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
     let ext = file_name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
     parse_str(stem, &text, &ext)
@@ -41,6 +49,8 @@ pub fn parse_str(name: &str, text: &str, ext: &str) -> Result<Molecule, String> 
     if text.len() as u64 > MAX_FILE_BYTES {
         return Err("input is too large (limit is 32 MB)".to_string());
     }
+    // Some editors on Windows put a byte order mark at the start.
+    let text = text.trim_start_matches('\u{feff}');
     match ext.to_ascii_lowercase().as_str() {
         "pdb" | "ent" => parse_pdb(name, text),
         "xyz" => parse_xyz(name, text),
@@ -90,6 +100,74 @@ fn cols(line: &str, from_1: usize, to_1: usize) -> &str {
     }
 }
 
+/// The first `most` characters of a text from a file.
+fn shortened(text: &str, most: usize) -> String {
+    let mut out: String = text.chars().take(most).collect();
+    if out.len() < text.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn check_crowding(atoms: &[Atom]) -> Result<(), String> {
+    if atoms.len() <= MAX_CROWD as usize {
+        return Ok(());
+    }
+    let cell = |v: f32| (v / CROWD_CELL).floor() as i32;
+    let mut counts: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(atoms.len() / 4);
+    for a in atoms {
+        let count = counts.entry((cell(a.pos.x), cell(a.pos.y), cell(a.pos.z))).or_insert(0);
+        *count += 1;
+        if *count > MAX_CROWD {
+            return Err(format!("more than {MAX_CROWD} atoms are in one place; the coordinates must be in \u{00c5}ngstr\u{00f6}ms"));
+        }
+    }
+    Ok(())
+}
+
+/// Modified residues, such as selenomethionine, are HETATM records as ligands are. What makes one a part of its chain
+/// is the bond to the residue before or after it, so those that have one count as the chain's own.
+fn join_linked_residues(atoms: &mut [Atom]) {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..atoms.len() {
+        let same = i > 0 && {
+            let (a, b) = (&atoms[i - 1], &atoms[i]);
+            (a.chain, a.res_seq, a.icode) == (b.chain, b.res_seq, b.icode)
+        };
+        match runs.last_mut() {
+            Some(run) if same => run.1 = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    let place = |atoms: &[Atom], run: (usize, usize), name: &str| -> Option<Vec3> {
+        atoms[run.0..run.1].iter().find(|a| a.name == name).map(|a| a.pos)
+    };
+    let linked = |atoms: &[Atom], first: (usize, usize), second: (usize, usize)| -> bool {
+        atoms[first.0].chain == atoms[second.0].chain
+            && [("C", "N"), ("O3'", "P")].iter().any(|(end, start)| {
+                match (place(atoms, first, end), place(atoms, second, start)) {
+                    (Some(a), Some(b)) => a.dist(b) < 2.0,
+                    _ => false,
+                }
+            })
+    };
+    for r in 0..runs.len() {
+        let run = runs[r];
+        // The caps at the ends of a peptide are linked too, but have no backbone of their own.
+        let has_backbone = place(atoms, run, "CA").is_some() || place(atoms, run, "C4'").is_some();
+        if !atoms[run.0].is_het || !has_backbone {
+            continue;
+        }
+        let after = r > 0 && linked(atoms, runs[r - 1], run);
+        let before = runs.get(r + 1).is_some_and(|&next| linked(atoms, run, next));
+        if after || before {
+            for a in &mut atoms[run.0..run.1] {
+                a.is_het = false;
+            }
+        }
+    }
+}
+
 fn valid_coord(text: &str) -> Option<f32> {
     let v = text.trim().parse::<f32>().ok()?;
     if v.is_finite() && v.abs() <= MAX_COORD { Some(v) } else { None }
@@ -105,6 +183,9 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     let mut sec_ranges: Vec<(char, i32, i32, SecStruct)> = Vec::new();
     let mut in_model = false;
     let mut saw_atom = false;
+    // Each residue is (chain, number, insertion code). Which of its alternate locations is shown, and what is kept of it.
+    let mut shown_alt: HashMap<(char, i32, char), char> = HashMap::new();
+    let mut kept: HashSet<(char, i32, char, String)> = HashSet::new();
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim_end_matches('\r');
@@ -157,9 +238,17 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 if atoms.len() >= MAX_ATOMS {
                     return Err(format!("too many atoms (limit is {MAX_ATOMS})"));
                 }
+                let atom_name = cols(line, 13, 16).trim().to_string();
+                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
+                let res_seq = cols(line, 23, 26).trim().parse::<i32>().unwrap_or(1);
+                let icode = cols(line, 27, 27).chars().next().unwrap_or(' ');
+                // Of the alternate locations of a residue, only the first in the file is shown. It needn't be A.
                 let alt = cols(line, 17, 17).chars().next().unwrap_or(' ');
-                if alt != ' ' && alt != 'A' && alt != '1' {
-                    continue;
+                if alt != ' ' {
+                    let is_shown = *shown_alt.entry((chain, res_seq, icode)).or_insert(alt) == alt;
+                    if !is_shown || kept.contains(&(chain, res_seq, icode, atom_name.clone())) {
+                        continue;
+                    }
                 }
                 let x = valid_coord(cols(line, 31, 38))
                     .ok_or_else(|| format!("invalid X coordinate on PDB line {}", line_no + 1))?;
@@ -170,17 +259,13 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
 
                 let is_het = rec == "HETATM";
                 let serial = cols(line, 7, 11).trim().parse::<i32>().unwrap_or((atoms.len() + 1) as i32);
-                let atom_name = cols(line, 13, 16).trim().to_string();
                 let res_name = cols(line, 18, 20).trim().to_string();
-                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
-                let res_seq = cols(line, 23, 26).trim().parse::<i32>().unwrap_or(1);
+                // Files from before 1996 have a line number where the element is now.
                 let elem_col = cols(line, 77, 78).trim();
-                let z = if !elem_col.is_empty() {
-                    let found = element_by_symbol(elem_col);
-                    if found != 0 { found } else { element_from_pdb_name(&atom_name, is_het) }
-                } else {
-                    element_from_pdb_name(&atom_name, is_het)
-                };
+                let has_element = !elem_col.is_empty() && elem_col.chars().all(|c| c.is_ascii_alphabetic());
+                let found = if has_element { element_by_symbol(elem_col) } else { 0 };
+                let z = if found != 0 { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
+                kept.insert((chain, res_seq, icode, atom_name.clone()));
 
                 let idx = atoms.len();
                 serial_to_idx.insert(serial, idx);
@@ -190,6 +275,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     name: atom_name,
                     res_name,
                     res_seq,
+                    icode,
                     chain,
                     is_het,
                     sec: SecStruct::None,
@@ -225,6 +311,9 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         return Err("no ATOM or HETATM records found in PDB file".to_string());
     }
 
+    check_crowding(&atoms)?;
+    join_linked_residues(&mut atoms);
+
     // Apply HELIX/SHEET annotations.
     if !sec_ranges.is_empty() {
         for atom in &mut atoms {
@@ -253,7 +342,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         "Loaded from PDB".to_string()
     };
 
-    Ok(Molecule::new(&name, &description, atoms, bonds))
+    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
 }
 
 /// Parses `.xyz` coordinate files.
@@ -262,7 +351,7 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     let count_line = lines.next().ok_or("XYZ file is empty")?.trim();
     let count: usize = count_line
         .parse()
-        .map_err(|_| format!("first line of XYZ must be an atom count, found \"{count_line}\""))?;
+        .map_err(|_| format!("first line of XYZ must be an atom count, found \"{}\"", shortened(count_line, 40)))?;
     if count == 0 {
         return Err("XYZ file declares 0 atoms".to_string());
     }
@@ -287,6 +376,7 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         let z_pos = valid_coord(parts[3]).ok_or_else(|| format!("invalid Z coordinate on XYZ line {}", i + 3))?;
         atoms.push(Atom::simple(z, x, y, z_pos));
     }
+    check_crowding(&atoms)?;
 
     let bonds = perceive_bonds(&atoms, &[]);
     let name = if !fallback_name.is_empty() {
@@ -297,7 +387,7 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         "XYZ Molecule".to_string()
     };
     let description = if !comment.is_empty() { comment } else { "Loaded from XYZ".to_string() };
-    Ok(Molecule::new(&name, &description, atoms, bonds))
+    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
 }
 
 /// Parses MDL Molfile / SDF V2000 (`.mol`, `.sdf`).
@@ -356,6 +446,7 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         let z = element_by_symbol(parts[3]);
         atoms.push(Atom::simple(z, x, y, z_pos));
     }
+    check_crowding(&atoms)?;
 
     let mut explicit_bonds: Vec<Bond> = Vec::with_capacity(bond_count.min(8192));
     for i in 0..bond_count {
@@ -382,7 +473,9 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         if a1 == 0 || b1 == 0 || a1 > atom_count || b1 > atom_count || a1 == b1 {
             return Err(format!("bond index out of range on MOL/SDF line {}", 5 + atom_count + i));
         }
-        explicit_bonds.push(Bond { a: a1 - 1, b: b1 - 1, order: order.max(1).min(4) });
+        // Types 5 to 8 are for searches, such as "single or double", and no real bond.
+        let order = if order >= 5 { 1 } else { order.max(1) };
+        explicit_bonds.push(Bond { a: a1 - 1, b: b1 - 1, order });
     }
 
     let bonds = if explicit_bonds.is_empty() && atoms.len() > 1 {
@@ -398,5 +491,5 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         "MOL Structure".to_string()
     };
     let description = if !comment.is_empty() { comment } else { "Loaded from MOL/SDF".to_string() };
-    Ok(Molecule::new(&name, &description, atoms, bonds))
+    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
 }

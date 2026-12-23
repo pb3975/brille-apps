@@ -3,14 +3,32 @@
 use crate::molecule::{Atom, Bond, element};
 use std::collections::HashSet;
 
-const CELL_SIZE: f32 = 2.6;
 const MIN_BOND_DIST: f32 = 0.4;
 const COVALENT_TOL: f32 = 0.42;
 const MAX_COVALENT_DIST: f32 = 3.2;
+/// Only cells that touch are compared, so a cell is as wide as the longest bond.
+const CELL_SIZE: f32 = MAX_COVALENT_DIST;
+/// Two hydrogens closer than this are a hydrogen molecule.
+const MAX_H2_DIST: f32 = 0.9;
+/// The nearest candidates that are kept for each atom. No atom has more than 8 bonds, and this bounds the memory.
+const MAX_CANDIDATES: usize = 16;
+
+fn is_metal(z: u8) -> bool {
+    !matches!(z, 0..=2 | 5..=10 | 14..=18 | 32..=36 | 51..=54 | 85 | 86)
+}
+
+/// The most bonds that an atom of element `z` can have, if one more goes to an atom of element `other`.
+fn most_bonds(z: u8, other: u8) -> u16 {
+    match z {
+        1 if other == 5 || is_metal(other) => 2, // A hydrogen between two borons, as in diborane.
+        8 if other == 1 => 3,                    // Hydronium.
+        7 | 8 | 9 if is_metal(other) => 6,       // Crystals such as magnesium oxide.
+        _ => element(z).max_valence as u16,
+    }
+}
 
 fn cell_coord(v: f32) -> i32 {
-    let clamped = v.max(-1e5).min(1e5);
-    (clamped / CELL_SIZE).floor() as i32
+    (v / CELL_SIZE).floor() as i32
 }
 
 /// Packs a 3D cell coordinate into a sortable 64-bit key.
@@ -64,8 +82,9 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
         cells.push((key, start, pos));
     }
 
-    // Collect candidate bonds: (distance_sq, atom_a, atom_b).
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::with_capacity(n * 2);
+    // Collect candidate bonds: (between hydrogens, distance_sq, atom_a, atom_b).
+    let mut candidates: Vec<(bool, f32, usize, usize)> = Vec::with_capacity(n * 2);
+    let mut near: Vec<(bool, f32, usize, usize)> = Vec::new();
     let min_sq = MIN_BOND_DIST * MIN_BOND_DIST;
 
     for (i, ai) in atoms.iter().enumerate() {
@@ -76,6 +95,7 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
         let cx = cell_coord(ai.pos.x);
         let cy = cell_coord(ai.pos.y);
         let cz = cell_coord(ai.pos.z);
+        near.clear();
 
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -94,42 +114,49 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
                         if ej.max_valence == 0 {
                             continue;
                         }
-                        // Avoid false H-H bonds inside crowded structures (keep H2 molecule valid).
-                        if ai.z == 1 && aj.z == 1 && n > 2 {
-                            continue;
-                        }
                         // Skip non-disulfide cross-chain organic contacts in multi-chain macromolecules.
                         if ai.chain != aj.chain && !ai.res_name.is_empty() && !aj.res_name.is_empty() {
                             let is_disulfide = ai.z == 16 && aj.z == 16;
-                            let is_metal = ai.z >= 19 || aj.z >= 19;
-                            if !is_disulfide && !is_metal {
+                            if !is_disulfide && !is_metal(ai.z) && !is_metal(aj.z) {
                                 continue;
                             }
                         }
-                        let max_d = (ei.covalent + ej.covalent + COVALENT_TOL).min(MAX_COVALENT_DIST);
+                        let is_h2 = ai.z == 1 && aj.z == 1;
+                        let max_d = if is_h2 {
+                            MAX_H2_DIST
+                        } else {
+                            (ei.covalent + ej.covalent + COVALENT_TOL).min(MAX_COVALENT_DIST)
+                        };
                         let dxp = ai.pos.x - aj.pos.x;
                         let dyp = ai.pos.y - aj.pos.y;
                         let dzp = ai.pos.z - aj.pos.z;
                         let d2 = dxp * dxp + dyp * dyp + dzp * dzp;
                         if d2 >= min_sq && d2 <= max_d * max_d {
-                            candidates.push((d2, i, j));
+                            near.push((is_h2, d2, i, j));
+                            if near.len() >= MAX_CANDIDATES * 8 {
+                                keep_nearest(&mut near);
+                            }
                         }
                     }
                 }
             }
         }
+        if near.len() > MAX_CANDIDATES {
+            keep_nearest(&mut near);
+        }
+        candidates.extend_from_slice(&near);
     }
 
-    // Sort shortest first so valence caps keep genuine covalent bonds over close non-bonded contacts.
-    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // Sort shortest first so valence caps keep genuine covalent bonds over close non-bonded contacts. Hydrogens come
+    // last to each other, so that two of them pair only if nothing else holds them.
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
 
-    for (_, u, v) in candidates {
+    for (_, _, u, v) in candidates {
         if seen.contains(&(u, v)) {
             continue;
         }
-        let max_u = element(atoms[u].z).max_valence as u16;
-        let max_v = element(atoms[v].z).max_valence as u16;
-        if degree[u] < max_u && degree[v] < max_v {
+        let (zu, zv) = (atoms[u].z, atoms[v].z);
+        if degree[u] < most_bonds(zu, zv) && degree[v] < most_bonds(zv, zu) {
             seen.insert((u, v));
             bonds.push(Bond { a: u, b: v, order: 1 });
             degree[u] += 1;
@@ -138,4 +165,9 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
     }
 
     bonds
+}
+
+fn keep_nearest(near: &mut Vec<(bool, f32, usize, usize)>) {
+    near.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    near.truncate(MAX_CANDIDATES);
 }

@@ -126,7 +126,7 @@ pub static ELEMENTS: [Element; 119] = [
     elem(0,  "?",  "Unknown",        0.0,     0.77, 1.70, 0xd46be0, 6),
     elem(1,  "H",  "Hydrogen",       1.008,   0.31, 1.20, 0xe8edf2, 1),
     elem(2,  "He", "Helium",         4.0026,  0.28, 1.40, 0xc2f0ff, 0),
-    elem(3,  "Li", "Lithium",        6.94,    1.28, 1.82, 0xb87ef0, 4),
+    elem(3,  "Li", "Lithium",        6.94,    1.28, 1.82, 0xb87ef0, 6),
     elem(4,  "Be", "Beryllium",      9.0122,  0.96, 1.53, 0xb0e848, 4),
     elem(5,  "B",  "Boron",         10.81,    0.84, 1.92, 0xf2a899, 4),
     elem(6,  "C",  "Carbon",        12.011,   0.76, 1.70, 0x525d69, 4),
@@ -138,7 +138,7 @@ pub static ELEMENTS: [Element; 119] = [
     elem(12, "Mg", "Magnesium",     24.305,   1.41, 1.73, 0x54c464, 6),
     elem(13, "Al", "Aluminium",     26.982,   1.21, 1.84, 0x9aa4b0, 6),
     elem(14, "Si", "Silicon",       28.085,   1.11, 2.10, 0xdcb48c, 6),
-    elem(15, "P",  "Phosphorus",    30.974,   1.07, 1.80, 0xf0882e, 5),
+    elem(15, "P",  "Phosphorus",    30.974,   1.07, 1.80, 0xf0882e, 6),
     elem(16, "S",  "Sulfur",        32.06,    1.05, 1.80, 0xe5c13b, 6),
     elem(17, "Cl", "Chlorine",      35.45,    1.02, 1.75, 0x2ec25c, 6),
     elem(18, "Ar", "Argon",         39.948,   1.06, 1.88, 0x78cce8, 0),
@@ -159,7 +159,7 @@ pub static ELEMENTS: [Element; 119] = [
     elem(33, "As", "Arsenic",       74.922,   1.19, 1.85, 0xb276d4, 6),
     elem(34, "Se", "Selenium",      78.971,   1.20, 1.90, 0xeb9820, 6),
     elem(35, "Br", "Bromine",       79.904,   1.20, 1.85, 0xa83b2c, 6),
-    elem(36, "Kr", "Krypton",       83.798,   1.16, 2.02, 0x5ab2d4, 0),
+    elem(36, "Kr", "Krypton",       83.798,   1.16, 2.02, 0x5ab2d4, 6),
     elem(37, "Rb", "Rubidium",      85.468,   2.20, 3.03, 0x6f38b8, 8),
     elem(38, "Sr", "Strontium",     87.62,    1.95, 2.49, 0x30c94a, 8),
     elem(39, "Y",  "Yttrium",       88.906,   1.90, 2.19, 0x86e0e0, 8),
@@ -177,7 +177,7 @@ pub static ELEMENTS: [Element; 119] = [
     elem(51, "Sb", "Antimony",     121.76,    1.39, 2.06, 0x9964b4, 6),
     elem(52, "Te", "Tellurium",    127.60,    1.38, 2.06, 0xcc7c20, 6),
     elem(53, "I",  "Iodine",       126.90,    1.39, 1.98, 0x9040b8, 6),
-    elem(54, "Xe", "Xenon",        131.29,    1.40, 2.16, 0x4298b8, 0),
+    elem(54, "Xe", "Xenon",        131.29,    1.40, 2.16, 0x4298b8, 6),
     elem(55, "Cs", "Cesium",       132.91,    2.44, 3.43, 0x5c24a0, 8),
     elem(56, "Ba", "Barium",       137.33,    2.15, 2.68, 0x20bd3c, 8),
     elem(57, "La", "Lanthanum",    138.91,    2.07, 2.40, 0x6cc8f5, 8),
@@ -263,6 +263,10 @@ pub fn element_by_symbol(sym: &str) -> u8 {
     if clean.is_empty() {
         return 0;
     }
+    // Deuterium and tritium are hydrogen. Their extra mass isn't kept.
+    if clean.eq_ignore_ascii_case("D") || clean.eq_ignore_ascii_case("T") {
+        return 1;
+    }
     for e in &ELEMENTS[1..] {
         if e.symbol.eq_ignore_ascii_case(&clean) {
             return e.z;
@@ -279,49 +283,34 @@ pub fn element_by_symbol(sym: &str) -> u8 {
     0
 }
 
-/// Infers element from a PDB atom name when the element column is blank.
-pub fn element_from_pdb_name(atom_name: &str, is_het: bool) -> u8 {
-    let trimmed = atom_name.trim();
-    if trimmed.is_empty() {
-        return 0;
-    }
-    // Standard protein/nucleic atoms start with C, N, O, S, P, H (e.g. CA is alpha-carbon, not Calcium).
-    if !is_het {
-        let first = trimmed.chars().find(|c| c.is_ascii_alphabetic());
-        if let Some(c) = first {
-            match c.to_ascii_uppercase() {
-                'H' | 'D' => return 1,
-                'C' => return 6,
-                'N' => return 7,
-                'O' => return 8,
-                'P' => return 15,
-                'S' => return 16,
-                _ => {}
-            }
-        }
-    }
+fn element_with_symbol(symbol: &str) -> Option<u8> {
+    ELEMENTS[1..].iter().find(|e| e.symbol.eq_ignore_ascii_case(symbol)).map(|e| e.z)
+}
+
+/// Infers element from a PDB atom name when the element column is blank. `columns` are the four of the name, not
+/// trimmed: an element of one letter stands in the second, so " CA " is an alpha carbon and "CA  " is calcium.
+pub fn element_from_pdb_name(columns: &str, is_het: bool) -> u8 {
+    let trimmed = columns.trim();
     let letters: String = trimmed.chars().skip_while(|c| c.is_ascii_digit()).take_while(|c| c.is_ascii_alphabetic()).collect();
-    if letters.len() >= 2 {
-        let two = &letters[..2];
-        // Common two-letter elements in ligands/ions.
-        for e in &ELEMENTS[1..] {
-            if e.symbol.len() == 2 && e.symbol.eq_ignore_ascii_case(two) {
-                return e.z;
-            }
-        }
+    let Some(first) = letters.chars().next() else {
+        return 0;
+    };
+    let first = first.to_ascii_uppercase();
+    // The names of some hydrogens fill all four columns, such as HG11.
+    if matches!(first, 'H' | 'D') && (!is_het || trimmed.chars().count() >= 4) {
+        return 1;
     }
-    if let Some(first) = letters.chars().next() {
-        if first.eq_ignore_ascii_case(&'D') {
-            return 1;
-        }
-        let s = first.to_string();
-        for e in &ELEMENTS[1..] {
-            if e.symbol.eq_ignore_ascii_case(&s) {
-                return e.z;
-            }
-        }
+    // Many programs begin the names of protein and nucleic acid atoms in the first column, so "CA  " is no calcium there.
+    if !is_het && matches!(first, 'C' | 'N' | 'O' | 'P' | 'S') && !letters.eq_ignore_ascii_case("SE") {
+        return element_with_symbol(&first.to_string()).unwrap_or(0);
     }
-    0
+    let one = if first == 'D' { Some(1) } else { element_with_symbol(&first.to_string()) };
+    let two = letters.get(..2).and_then(element_with_symbol);
+    if columns.starts_with(|c: char| c == ' ' || c.is_ascii_digit()) {
+        one.or(two).unwrap_or(0)
+    } else {
+        two.or(one).unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -400,7 +389,10 @@ pub struct Atom {
     pub name: String,
     pub res_name: String,
     pub res_seq: i32,
+    /// Tells residues of one number apart, as in 52, 52A and 52B. A blank if there is none.
+    pub icode: char,
     pub chain: char,
+    /// Not part of a chain: a ligand, an ion or water.
     pub is_het: bool,
     pub sec: SecStruct,
     /// Position along its chain from 0.0 to 1.0, filled during `finalize`.
@@ -417,12 +409,18 @@ impl Atom {
             name: element(z).symbol.to_string(),
             res_name: String::new(),
             res_seq: 1,
+            icode: ' ',
             chain: 'A',
             is_het: false,
             sec: SecStruct::None,
             chain_t: 0.0,
             chain_idx: 0,
         }
+    }
+
+    /// The residue's number with its insertion code, as in 52A.
+    pub fn res_number(&self) -> String {
+        if self.icode == ' ' { self.res_seq.to_string() } else { format!("{}{}", self.res_seq, self.icode) }
     }
 
     /// Short description of this atom, e.g. `CA · Carbon · ALA 12 · Chain A`.
@@ -435,9 +433,9 @@ impl Atom {
         };
         if !self.res_name.is_empty() {
             if self.chain != ' ' {
-                format!("{label} \u{00b7} {} \u{00b7} {} {} \u{00b7} Chain {}", el.name, self.res_name, self.res_seq, self.chain)
+                format!("{label} \u{00b7} {} \u{00b7} {} {} \u{00b7} Chain {}", el.name, self.res_name, self.res_number(), self.chain)
             } else {
-                format!("{label} \u{00b7} {} \u{00b7} {} {}", el.name, self.res_name, self.res_seq)
+                format!("{label} \u{00b7} {} \u{00b7} {} {}", el.name, self.res_name, self.res_number())
             }
         } else {
             format!("{label} \u{00b7} {}", el.name)
@@ -448,7 +446,7 @@ impl Atom {
     pub fn short_label(&self, idx: usize) -> String {
         let el = element(self.z);
         if !self.res_name.is_empty() {
-            format!("{}{}:{}", self.res_name, self.res_seq, self.name)
+            format!("{}{}:{}", self.res_name, self.res_number(), self.name)
         } else if !self.name.is_empty() && self.name != el.symbol {
             self.name.clone()
         } else {
@@ -640,20 +638,21 @@ impl Molecule {
         let mut chains = Vec::new();
         for (chain_idx, &ch) in order.iter().enumerate() {
             let indices = &by_chain[&ch];
-            let mut seen_res: Vec<(i32, String)> = Vec::new();
+            let mut seen_res: Vec<((i32, char), String)> = Vec::new();
             let mut protein_hits = 0usize;
             let mut nucleic_hits = 0usize;
             for &idx in indices {
                 let a = &self.atoms[idx];
                 if !a.res_name.is_empty() && !a.is_het {
-                    if seen_res.last().map_or(true, |(seq, _)| *seq != a.res_seq) {
+                    let number = (a.res_seq, a.icode);
+                    if seen_res.last().map_or(true, |(seen, _)| *seen != number) {
                         if amino_one_letter(&a.res_name).is_some() {
                             protein_hits += 1;
                         }
                         if nucleic_one_letter(&a.res_name).is_some() {
                             nucleic_hits += 1;
                         }
-                        seen_res.push((a.res_seq, a.res_name.clone()));
+                        seen_res.push((number, a.res_name.clone()));
                     }
                 }
             }
@@ -678,15 +677,15 @@ impl Molecule {
 
             // Assign chain_idx and chain_t (0..1 along chain) to every atom.
             let res_count = seen_res.len();
-            let mut res_pos: HashMap<i32, usize> = HashMap::new();
-            for (pos, (seq, _)) in seen_res.iter().enumerate() {
-                res_pos.entry(*seq).or_insert(pos);
+            let mut res_pos: HashMap<(i32, char), usize> = HashMap::new();
+            for (pos, (number, _)) in seen_res.iter().enumerate() {
+                res_pos.entry(*number).or_insert(pos);
             }
             let atom_total = indices.len().max(1);
             for (local_i, &idx) in indices.iter().enumerate() {
                 self.atoms[idx].chain_idx = chain_idx;
                 if res_count > 1 {
-                    let rp = res_pos.get(&self.atoms[idx].res_seq).copied().unwrap_or(0);
+                    let rp = res_pos.get(&(self.atoms[idx].res_seq, self.atoms[idx].icode)).copied().unwrap_or(0);
                     self.atoms[idx].chain_t = rp as f32 / (res_count - 1) as f32;
                 } else {
                     self.atoms[idx].chain_t = if atom_total > 1 { local_i as f32 / (atom_total - 1) as f32 } else { 0.5 };
@@ -730,10 +729,10 @@ impl Molecule {
             let kind = self.chains.iter().find(|c| c.id == ch).map(|c| c.kind).unwrap_or(ChainKind::Small);
 
             // Group atoms by residue sequence preserving appearance order.
-            let mut res_order: Vec<i32> = Vec::new();
-            let mut by_res: HashMap<i32, Vec<usize>> = HashMap::new();
+            let mut res_order: Vec<(i32, char)> = Vec::new();
+            let mut by_res: HashMap<(i32, char), Vec<usize>> = HashMap::new();
             for &idx in indices {
-                let seq = self.atoms[idx].res_seq;
+                let seq = (self.atoms[idx].res_seq, self.atoms[idx].icode);
                 let entry = by_res.entry(seq).or_insert_with(|| {
                     res_order.push(seq);
                     Vec::new()
