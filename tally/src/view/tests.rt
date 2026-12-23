@@ -1488,3 +1488,15 @@ fn dialogs_fit_the_smallest_window() {
         assert!(rect.y >= 0.0 && rect.bottom() <= 392.0, "{name}: {rect:?}");
     }
 }
+
+#[test]
+fn a_row_dragged_to_nothing_leaves_the_sum() {
+    let mut app = sheet("1\n2\n4\n\n=SUBTOTAL(109,A1:A3)");
+    let x = app.rect(SHEET_KEY).unwrap().x + 10.0;
+    let edge = place(&mut app, "A2", 0.5, 1.0).1;
+    drag(&mut app, (x, edge - 1.0), (x, edge - 40.0));
+    assert_eq!((app.state.doc.now().rows.is_shown(1), shown(&app, "A5").as_str()), (false, "5"));
+    let edge = place(&mut app, "A1", 0.5, 1.0).1;
+    drag(&mut app, (x, edge + 1.0), (x, edge + 30.0));
+    assert_eq!((app.state.doc.now().rows.is_shown(1), shown(&app, "A5").as_str()), (true, "7"));
+}

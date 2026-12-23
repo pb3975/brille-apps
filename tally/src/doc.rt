@@ -808,6 +808,7 @@ impl Doc {
         let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
         axis.hide(from, to, crate::axis::HIDDEN, false);
         axis.set_size(from, to, size);
+        self.engine.rows_changed();
         self.finish();
     }
 

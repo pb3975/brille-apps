@@ -617,6 +617,8 @@ impl State {
                 for (from, to) in self.lines_with(is_rows, at) {
                     self.set_size(is_rows, from, to, size);
                 }
+                // Some may be hidden now or show again, and there are sums that leave out what is hidden.
+                self.doc.engine.rows_changed();
                 self.doc.finish();
             }
             Drag::Fill { from, to } if from != to => {
