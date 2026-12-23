@@ -581,6 +581,8 @@ impl Value {
             Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && (is_exact || self.fraction().is_some()) => {
                 format!("{}{}÷{}", if r.is_negative { "−" } else { "" }, r.top.write(), r.bottom.write())
             }
+            // Without the dots, the first digits of a long one would be all of it. Beyond a float there are none to read.
+            Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && self.to_real().is_normal() => format!("{}…", self.plain()),
             Value::Real(_) => {
                 let digits = self.plain();
                 let count = digits.trim_start_matches(|c: char| !('1'..='9').contains(&c)).len();

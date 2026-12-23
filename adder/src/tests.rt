@@ -167,6 +167,12 @@ fn a_very_long_answer_can_be_used_again() {
         press(&mut r, Key::Enter);
         assert_eq!(last(&r), answer, "{copied}");
     }
+    // A fraction with too many digits to write as one goes in with dots, so that it doesn't become an exact number.
+    let mut r = start();
+    enter(&mut r, "-10^15/3");
+    r.click("answer/0");
+    assert_eq!((r.state.entry.text(), shown(&r).as_str()), ("(−333333333333333.3…)", "−333,333,333,333,333"));
+    assert!(r.state.result.as_ref().unwrap().is_rounded);
 }
 
 fn enter(r: &mut Runtime<State>, text: &str) {
