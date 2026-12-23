@@ -75,8 +75,13 @@ fn is_on_line(rect: Rect, x: f32, y: f32, reach: f32) -> bool {
 impl State {
     pub fn chart_rect(&self, f: &Frame, i: usize) -> Option<Rect> {
         let chart = self.doc.now().charts.get(i)?;
-        let (x, y) = (f.left(chart.at.col) + chart.dx * f.zoom, f.top(chart.at.row) + chart.dy * f.zoom);
-        Some(Rect::new(x, y, chart.w * f.zoom, chart.h * f.zoom))
+        let frozen = f.sheet.frozen;
+        Some(paint::chart_rect(f, chart, (chart.at.row < frozen.0, chart.at.col < frozen.1)))
+    }
+
+    /// What is below the pointer. It is asked each time, since keys and the wheel move the sheet under it.
+    pub fn hover(&self) -> Hit {
+        self.pointer.map_or(Hit::Nothing, |(x, y)| self.hit(x, y))
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -106,6 +111,8 @@ impl State {
             };
         }
         let at = f.at(x, y);
+        // Everything is where this pane has it, and not where it is out of sight below the frozen part.
+        let pane = f.pane_at(x, y);
         if let Some(editor) = &self.editor {
             if let Some(field) = paint::cell_editor(self, &f) {
                 if field.rect.contains(x, y) {
@@ -116,7 +123,7 @@ impl State {
                 if self.sheet_of(editor, mark.written.sheet.as_deref()) != Some(self.doc.id()) {
                     continue;
                 }
-                let rect = f.rect(mark.written.area());
+                let rect = f.rect_in(pane, paint::marked(f.sheet, &mark.written));
                 if (x - rect.right()).abs() <= 5.0 && (y - rect.bottom()).abs() <= 5.0 {
                     return Hit::ReferenceCorner(i);
                 }
@@ -126,10 +133,8 @@ impl State {
             }
             return Hit::Cell(at);
         }
-        for i in (0..self.doc.now().charts.len()).rev() {
-            let Some(rect) = self.chart_rect(&f, i) else {
-                continue;
-            };
+        for (i, chart) in f.sheet.charts.iter().enumerate().rev() {
+            let rect = paint::chart_rect(&f, chart, pane);
             if self.chart == Some(i) {
                 let corners = [(rect.x, rect.y), (rect.right(), rect.y), (rect.right(), rect.bottom()), (rect.x, rect.bottom())];
                 if let Some(corner) = corners.iter().position(|c| (x - c.0).abs() <= 7.0 && (y - c.1).abs() <= 7.0) {
@@ -142,7 +147,7 @@ impl State {
         }
         if let [area] = self.doc.selection.areas[..] {
             if self.chart.is_none() {
-                let rect = f.rect(area);
+                let rect = f.rect_in(pane, area);
                 if (x - rect.right()).abs() <= 5.0 && (y - rect.bottom()).abs() <= 5.0 {
                     return Hit::Handle;
                 }
@@ -154,7 +159,7 @@ impl State {
             }
         }
         if let [area] = self.doc.selection.areas[..] {
-            if self.chart.is_none() && is_on_line(f.rect(area), x, y, 2.5) {
+            if self.chart.is_none() && is_on_line(f.rect_in(pane, area), x, y, 2.5) {
                 return Hit::Border;
             }
         }
@@ -162,7 +167,7 @@ impl State {
     }
 
     pub fn cursor(&self) -> Cursor {
-        match (&self.drag, self.hover) {
+        match (&self.drag, self.hover()) {
             (Some(Drag::Size { is_rows: false, .. }), _) | (None, Hit::ColEdge(_)) => Cursor::ResizeX,
             (Some(Drag::Size { is_rows: true, .. }), _) | (None, Hit::RowEdge(_)) => Cursor::ResizeY,
             (Some(Drag::Fill { .. }), _) | (None, Hit::Handle) => Cursor::Cross,
@@ -186,12 +191,8 @@ impl State {
         match p.act {
             Act::Hover => {
                 self.pointer = Some((p.x, p.y));
-                self.hover = self.hit(p.x, p.y);
             }
-            Act::Leave => {
-                self.pointer = None;
-                self.hover = Hit::Nothing;
-            }
+            Act::Leave => self.pointer = None,
             Act::Down => {
                 self.pointer = Some((p.x, p.y));
                 self.press(p, tx);
@@ -201,8 +202,8 @@ impl State {
                 self.drag_to(p.x, p.y, p.dx, p.dy);
             }
             Act::Up => {
+                self.pointer = Some((p.x, p.y));
                 self.drop(p);
-                self.hover = self.hit(p.x, p.y);
             }
         }
     }
@@ -229,7 +230,6 @@ impl State {
     fn press(&mut self, p: Pointer, tx: &mut Tx) {
         tx.focus(SHEET_KEY);
         let hit = self.hit(p.x, p.y);
-        self.hover = hit;
         self.popup = None;
         self.caret_shows = true;
         if p.button == Button::Right {
@@ -313,7 +313,7 @@ impl State {
             }
             Hit::Filter(col) => self.open_filter(col, tx),
             Hit::Chart(i) => {
-                self.chart = Some(i);
+                self.select_chart(i);
                 if p.clicks == 2 {
                     self.open_chart_form();
                     return;
@@ -358,7 +358,7 @@ impl State {
                 self.context_on = Hit::Row(row);
             }
             Hit::Chart(i) | Hit::ChartCorner(i, _) => {
-                self.chart = Some(i);
+                self.select_chart(i);
                 self.context_on = Hit::Chart(i);
             }
             _ => {}
@@ -593,6 +593,14 @@ impl State {
         self.jump_to(self.scroll.0 + sx, self.scroll.1 + sy);
         self.drag_to(x, y, 0.0, 0.0);
         true
+    }
+
+    /// Ends what the pointer is doing, and takes back what isn't done yet.
+    pub fn let_go(&mut self) {
+        let drag = self.drag.take();
+        if matches!(drag, Some(Drag::Size { has_moved: true, .. } | Drag::Chart { has_moved: true, .. } | Drag::ChartSize { has_moved: true, .. })) {
+            self.doc.abandon();
+        }
     }
 
     // ---- It goes up

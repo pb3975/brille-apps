@@ -164,10 +164,12 @@ pub struct State {
     places: HashMap<u32, (f64, f64)>,
     /// The canvas's size and its pixels for a point, as the last view had them.
     pub canvas: Cell<(f32, f32, f32)>,
+    /// The room for text in the formula bar, and the first of the lines that show there.
+    pub bar: Cell<f32>,
+    pub bar_top: Cell<usize>,
     pub editor: Option<Editor>,
     pub drag: Option<Drag>,
     pub pointer: Option<(f32, f32)>,
-    pub hover: Hit,
     pub clip: Option<Rc<Clip>>,
     /// Whether what was copied is still marked on the sheet.
     pub shows_clip: bool,
@@ -203,6 +205,8 @@ pub struct State {
     pub paint: u32,
     /// The first column of a row that is filled with Tab, which Enter goes back to.
     pub tab_from: Option<u32>,
+    /// Whether a key comes from one of the buttons around the sheet.
+    pub is_beside: bool,
     /// Runs before each frame of a scene that is measured.
     pub drive: Option<fn(&mut State)>,
     /// How many frames it ran.
@@ -212,6 +216,8 @@ pub struct State {
 pub const ZOOMS: [f32; 9] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 pub const NAME_KEY: &str = "name";
 pub const SHEET_KEY: &str = "sheet";
+/// The characters that a cell has room for, as in Excel.
+const MOST_TEXT: usize = 32_767;
 /// The room between a cell's edge and its text.
 pub const PAD: f32 = 5.0;
 
@@ -226,10 +232,11 @@ impl State {
             to: (0.0, 0.0),
             places: HashMap::new(),
             canvas: Cell::new((800.0, 500.0, 1.0)),
+            bar: Cell::new(600.0),
+            bar_top: Cell::new(0),
             editor: None,
             drag: None,
             pointer: None,
-            hover: Hit::Nothing,
             clip: None,
             shows_clip: false,
             paste_as: (Paste::All, false),
@@ -259,6 +266,7 @@ impl State {
             ink: 0xc83c36,
             paint: 0xfff2cc,
             tab_from: None,
+            is_beside: false,
             drive: None,
             ticks: 0,
         }
@@ -270,6 +278,7 @@ impl State {
         let old = std::mem::replace(self, fresh);
         self.path = path;
         self.canvas = old.canvas;
+        self.bar = old.bar;
         self.is_dark = old.is_dark;
         // What was cut is gone with the old one, but it can still be copied.
         self.clip = old.clip.and_then(|clip| clip.for_another(&old.doc.styles, &mut self.doc.styles)).map(Rc::new);
@@ -346,7 +355,8 @@ impl State {
     }
 
     pub fn scroll_to(&mut self, x: f64, y: f64) {
-        let most = self.frame().most();
+        // As it is there, since the numbers beside the rows get wider further down.
+        let most = self.frame_at((x.max(0.0), y.max(0.0))).most();
         self.to = (x.min(most.0).max(0.0), y.min(most.1).max(0.0));
     }
 
@@ -410,6 +420,10 @@ impl State {
         self.places.insert(from, self.to);
         self.chart = None;
         self.drag = None;
+        // Its chart is on the other sheet.
+        if matches!(self.panel, Some(Panel::Chart(_))) {
+            self.panel = None;
+        }
         self.to = self.places.get(&id).copied().unwrap_or((0.0, 0.0));
         self.scroll = self.to;
         if self.editor.is_none() {
@@ -851,9 +865,17 @@ impl State {
     /// Text came from the clipboard. If it is what was copied here, the cells themselves are pasted.
     pub fn paste(&mut self, text: &str, tx: &mut Tx) {
         let (what, turned) = std::mem::replace(&mut self.paste_as, (Paste::All, false));
+        // It may come while the pointer is dragging something, long after the key.
+        self.let_go();
         if let Some(editor) = &mut self.editor {
-            editor.insert(text.trim_end_matches(['\n', '\r']));
+            let text = text.trim_end_matches(['\n', '\r']);
+            let room = (MOST_TEXT + editor.selected().chars().count()).saturating_sub(editor.text.chars().count());
+            let end = text.char_indices().nth(room).map_or(text.len(), |c| c.0);
+            editor.insert(&text[..end]);
             self.caret_shows = true;
+            if end < text.len() {
+                self.say(Tone::Warning, "A cell has room for 32,767 characters, so the rest of the text was left out.");
+            }
             return;
         }
         let text = text.replace("\r\n", "\n");
@@ -1117,6 +1139,7 @@ impl State {
                     self.after_sheet_change(from);
                     self.chart = None;
                     self.shows_clip = false;
+                    self.renew_chart_form();
                     let cursor = self.doc.cursor();
                     self.reveal(cursor);
                 }
@@ -1360,7 +1383,8 @@ impl State {
         self.reveal(cursor);
     }
 
-    pub fn finish_rename(&mut self, tx: &mut Tx) {
+    /// Gives the sheet the name that was typed. If that can't be, the typing goes on, unless the person `leaves`.
+    pub fn finish_rename(&mut self, leaves: bool, tx: &mut Tx) {
         if let Some(name) = self.tab_name.take() {
             let i = self.doc.sheet;
             let text = name.text().trim().to_string();
@@ -1368,13 +1392,20 @@ impl State {
                 match self.doc.bad_name(self.doc.id(), &text) {
                     Some(problem) => {
                         self.say(Tone::Danger, problem);
-                        self.tab_name = Some(name);
-                        return;
+                        if !leaves {
+                            self.tab_name = Some(name);
+                            return;
+                        }
                     }
                     None => self.doc.rename_sheet(i, &text),
                 }
             }
         }
+        tx.focus(SHEET_KEY);
+    }
+
+    pub fn cancel_rename(&mut self, tx: &mut Tx) {
+        self.tab_name = None;
         tx.focus(SHEET_KEY);
     }
 
@@ -1411,6 +1442,10 @@ impl State {
                 }
                 s.charts = Rc::new(charts);
             });
+            // Its panel would be about the chart that has its number now.
+            if matches!(self.panel, Some(Panel::Chart(_))) {
+                self.panel = None;
+            }
         }
     }
 

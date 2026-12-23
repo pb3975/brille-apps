@@ -14,6 +14,8 @@ use brille_kit::{Icon, button, checkbox, icon, icon_button, input, labeled, prim
 pub const WIDTH: f32 = 268.0;
 /// How many values the list of a filter shows at most. The search finds the others.
 const VALUES: usize = 300;
+/// How many conditional formats are listed at most. Files may have thousands, and nobody reads that far.
+const LISTED: usize = 300;
 
 pub fn panel(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
@@ -69,8 +71,8 @@ fn chart(s: &State, cx: &Cx, form: &ChartForm) -> El<State> {
     let can_stack = matches!(chart.shape, Shape::Column | Shape::Bar | Shape::Area) && chart.series.len() > 1;
     col().gap(14.0)
         .child(col().gap(6.0).role("radiogroup").children(shapes))
-        .child(labeled(cx, "Title", input(cx, "chart/title", &form.title, chart_title).on_change(State::apply_chart_title), None, None))
-        .child(labeled(cx, "Cells", input(cx, "chart/range", &form.range, chart_range).on_submit(|s: &mut State, _: &mut Tx| s.apply_chart_range()),
+        .child(labeled(cx, "Title", input(cx, "chart/title", &form.title, chart_title).label("Title").on_change(State::apply_chart_title), None, None))
+        .child(labeled(cx, "Cells", input(cx, "chart/range", &form.range, chart_range).label("Cells").on_submit(|s: &mut State, _: &mut Tx| s.apply_chart_range()),
             Some("Enter takes other cells."), form.error.as_deref()))
         .maybe(can_stack.then(|| checkbox(cx, "chart/stacked", "Stack the series", chart.is_stacked, move |s: &mut State, is_on| change(s, &|c| c.is_stacked = is_on))))
         .child(checkbox(cx, "chart/legend", "Show the names", chart.has_legend, move |s: &mut State, is_on| change(s, &|c| c.has_legend = is_on)))
@@ -126,7 +128,7 @@ fn rules(s: &State, cx: &Cx, form: &RuleForm) -> El<State> {
             row().key(key).role("button").label(help).help(help).size(22.0, 22.0).center().radius(radius::SMALL).color(t.muted)
                 .fill(t.control.fade(0.0)).hover_fill(t.control_hover).child(icon(picture, 13.0))
         };
-        body = body.child(col().gap(6.0).children(rules.iter().enumerate().map(|(i, rule)| {
+        body = body.child(col().gap(6.0).children(rules.iter().take(LISTED).enumerate().map(|(i, rule)| {
             let areas: Vec<String> = rule.areas.iter().take(3).map(|a| a.name()).collect();
             row().key(&format!("rules/{i}")).pl(9.0).pr(4.0).py(6.0).gap(9.0).items_center().radius(radius::CONTROL).fill(t.sunken).border(1.0, t.border)
                 .child(swatch(cx, rule))
@@ -140,7 +142,7 @@ fn rules(s: &State, cx: &Cx, form: &RuleForm) -> El<State> {
                         rules.remove(i);
                     });
                 }))
-        })));
+        })).maybe((rules.len() > LISTED).then(|| text(&format!("and {} more.", rules.len() - LISTED)).font(ui::CAPTION).color(t.faint).p(8.0))));
     }
     if !form.adds {
         return body.child(button(cx, "Add a rule").key("rules/add").on_press(|s: &mut State| change_form(s, |f| f.adds = true)));
@@ -164,11 +166,11 @@ fn rules(s: &State, cx: &Cx, form: &RuleForm) -> El<State> {
     let areas: Vec<String> = s.doc.selection.areas.iter().take(3).map(|a| a.name()).collect();
     let mut fields = row().gap(8.0).items_center();
     if asked > 0 {
-        fields = fields.child(input(cx, "rule/a", &form.a, rule_a).placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
+        fields = fields.child(input(cx, "rule/a", &form.a, rule_a).label(hint).placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
     }
     if asked > 1 {
         fields = fields.child(text("and").font(ui::SMALL).color(t.muted))
-            .child(input(cx, "rule/b", &form.b, rule_b).placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
+            .child(input(cx, "rule/b", &form.b, rule_b).label("And").placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
     }
     let count = if form.kind == 0 { SCALES.len() } else if form.kind == 1 { BARS.len() } else { LOOKS.len() };
     let faces = (0..count).map(|i| {
@@ -277,7 +279,7 @@ pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
         list = list.child(text(&format!("and {} more. Search to find them.", found.len() - VALUES)).font(ui::CAPTION).color(t.faint).p(8.0));
     }
     let glass = row().inset(Some(9.0), Some(0.0), None, Some(0.0)).items_center().color(t.muted).child(icon(Icon::Search, 14.0));
-    let search = row().child(input(cx, "filter/query", &form.query, filter_query).placeholder("Search").pl(29.0).h(30.0).py(4.0).font(ui::SMALL).grow(1.0)
+    let search = row().child(input(cx, "filter/query", &form.query, filter_query).label("Search").placeholder("Search").pl(29.0).h(30.0).py(4.0).font(ui::SMALL).grow(1.0)
         .on_submit(|s: &mut State, tx: &mut Tx| {
             s.apply_filter();
             tx.focus(SHEET_KEY);

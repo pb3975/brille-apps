@@ -2,10 +2,11 @@
 
 use super::*;
 use crate::cell::{Area, At, Value};
+use crate::doc::Selection;
 use crate::samples;
 use crate::state::After;
 use crate::type_::load_once;
-use brille::{Button, Env, Mods, Runtime};
+use brille::{Button, Cursor, Env, Mods, Runtime};
 
 type App = Runtime<State>;
 
@@ -934,4 +935,556 @@ fn the_view_scrolls_and_zooms() {
     let panes = f.panes();
     assert!(panes.iter().any(|p| p.is_fixed.0 && p.rows[0].0 == 0));
     assert!(panes.iter().any(|p| !p.is_fixed.0 && p.rows.iter().any(|r| r.0 == 1_048_575)));
+}
+
+// ---- What the window has to stand
+
+fn key_of(app: &mut App) -> String {
+    app.focused().unwrap_or_default()
+}
+
+fn run(app: &mut App, what: Do) {
+    app.state.run(what, &mut Tx::new());
+    app.touch();
+    app.render();
+}
+
+fn right_click(app: &mut App, (x, y): (f32, f32)) {
+    app.button_down(Button::Right, x, y);
+    app.button_up(Button::Right, x, y);
+    app.render();
+}
+
+/// Holds something with the pointer and pulls it, without letting it go.
+fn pull(app: &mut App, from: (f32, f32), by: (f32, f32)) {
+    app.frame(1.0);
+    app.pointer_move(from.0, from.1);
+    app.pointer_down(from.0, from.1);
+    for i in 1..5 {
+        app.pointer_move(from.0 + by.0 * i as f32 / 4.0, from.1 + by.1 * i as f32 / 4.0);
+    }
+    app.render();
+}
+
+/// Goes on with Tab until something has the focus.
+fn go_to(app: &mut App, name: &str) {
+    for _ in 0..90 {
+        if key_of(app) == name {
+            return;
+        }
+        keys(app, &[Key::Tab]);
+    }
+    panic!("{name} can't be reached, only {}", key_of(app));
+}
+
+/// The place of a chart in the window, near its upper left corner.
+fn chart_at(app: &mut App, i: usize) -> (f32, f32) {
+    app.finish_motion();
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let rect = app.state.chart_rect(&app.state.frame(), i).unwrap();
+    (sheet.x + rect.x + 30.0, sheet.y + rect.y + 12.0)
+}
+
+fn scroll(app: &mut App, x: f64, y: f64) {
+    app.state.jump_to(x, y);
+    app.touch();
+    app.render();
+}
+
+#[test]
+fn cells_go_to_another_workbook_and_leave_it_alone() {
+    let mut app = sheet("one\t\t=A1&\"!\"\t=SEQUENCE(2)");
+    run(&mut app, Do::AddSheet);
+    write(&mut app, "x");
+    keys(&mut app, &[Key::Tab]);
+    write(&mut app, "21");
+    keys(&mut app, &[Key::Enter]);
+    app.state.show_sheet(0);
+    app.state.doc.enter(at("B1"), "=Sheet2!B1*2", &[]).unwrap();
+    app.touch();
+    app.render();
+    drag_cells(&mut app, "A1", "D2");
+    key(&mut app, Key::Char('b'), CTRL);
+    key(&mut app, Key::Char('x'), CTRL);
+    let text = app.take_copied().unwrap();
+    let mut doc = Doc::new();
+    doc.paste_text("first\nsecond").unwrap();
+    // A look of its own, so that the same number means another one here.
+    doc.restyle("Italic", |s| s.italic = true);
+    app.state.put(doc, None);
+    app.touch();
+    app.render();
+    click(&mut app, "C3");
+    key(&mut app, Key::Char('v'), CTRL);
+    app.paste(&text);
+    app.render();
+    assert_eq!((source(&app, "A1"), source(&app, "A2"), source(&app, "C3")), ("first".to_string(), "second".to_string(), "one".to_string()));
+    // Only the result can come from a sheet that isn't here.
+    assert_eq!((source(&app, "D3"), source(&app, "E3"), source(&app, "F3"), shown(&app, "F4")), ("42".to_string(), "=C3&\"!\"".to_string(), "=SEQUENCE(2)".to_string(), "2".to_string()));
+    let look = app.state.doc.style_at(at("C3"));
+    assert!(look.bold && !look.italic);
+}
+
+#[test]
+fn all_selected_rows_and_columns_change() {
+    let mut app = sheet("1\t2\t3\n2\n3\n4\n5\n6\n7\n8");
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    for (i, name) in ["A2", "A5", "A7"].iter().enumerate() {
+        let y = middle(&mut app, name).1;
+        app.frame(1.0);
+        app.set_mods(if i > 0 { CTRL } else { Mods::NONE });
+        press(&mut app, (sheet.x + 8.0, y));
+    }
+    app.set_mods(Mods::NONE);
+    assert_eq!(selected(&app), "2:2 5:5 7:7");
+    key(&mut app, Key::Char('-'), CTRL);
+    let left: Vec<String> = (1..7).map(|i| source(&app, &format!("A{i}"))).collect();
+    assert_eq!(left, ["1", "3", "4", "6", "8", ""]);
+    key(&mut app, Key::Char('z'), CTRL);
+    assert_eq!(source(&app, "A8"), "8");
+    // The keys for whole rows and columns are about every area too, and the cursor stays in the selection.
+    app.state.doc.selection = Selection { areas: vec![Area::read("A2:A3").unwrap(), Area::read("C2:C3").unwrap()], cursor: at("A2"), tip: at("A3") };
+    key(&mut app, Key::Char(' '), CTRL);
+    assert_eq!((selected(&app), cursor(&app)), ("C:C A:A".to_string(), "A2".to_string()));
+    // Each gets the width that one is given by its edge.
+    let edge = place(&mut app, "C1", 1.0, 0.5).0;
+    drag(&mut app, (edge, sheet.y + 12.0), (edge + 30.0, sheet.y + 12.0));
+    let cols = &app.state.doc.now().cols;
+    assert_eq!([cols.size(0), cols.size(1), cols.size(2)], [110.0, 80.0, 110.0]);
+}
+
+#[test]
+fn a_sum_of_a_column_comes_right_below_it() {
+    let mut app = sheet("1\t4\n2\n3");
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let x = middle(&mut app, "A1").0;
+    press(&mut app, (x, sheet.y + 12.0));
+    assert_eq!(selected(&app), "A:A");
+    assert!(app.click("tool/sum"));
+    assert_eq!((source(&app, "A4"), source(&app, "A1048576")), ("=SUM(A1:A3)".to_string(), String::new()));
+    let y = middle(&mut app, "A1").1;
+    app.frame(1.0);
+    press(&mut app, (sheet.x + 8.0, y));
+    assert!(app.click("tool/sum"));
+    assert_eq!(source(&app, "C1"), "=SUM(A1:B1)");
+    // No room is said and not hidden.
+    click(&mut app, "A1");
+    app.state.doc.enter(at("D1048576"), "5", &[]).unwrap();
+    app.state.doc.enter(at("D1048575"), "5", &[]).unwrap();
+    app.state.doc.selection = Selection::area(Area::read("D1048575:D1048576").unwrap());
+    run(&mut app, Do::Sum("SUM"));
+    assert!(app.state.note.is_some());
+    assert_eq!(source(&app, "D1048576"), "5");
+}
+
+#[test]
+fn everything_can_be_reached_with_keys() {
+    let mut app = sheet(TABLE);
+    keys(&mut app, &[Key::Down, Key::F(6)]);
+    assert_eq!(key_of(&mut app), "menu/0");
+    // Tab goes through the menus and tools, and not from cell to cell.
+    let mut seen = Vec::new();
+    while seen.last().map_or(true, |s: &String| s != SHEET_KEY) && seen.len() < 80 {
+        keys(&mut app, &[Key::Tab]);
+        seen.push(key_of(&mut app));
+    }
+    for name in ["menu/1", "tool/bold", "tool/find", "name/shown", SHEET_KEY] {
+        assert!(seen.iter().any(|s| s == name), "{name}: {seen:?}");
+    }
+    assert_eq!((seen[0].as_str(), cursor(&app).as_str()), ("menu/1", "A2"));
+    // The other way round are the zoom and the tabs.
+    keys(&mut app, &[Key::F(6)]);
+    seen.clear();
+    while seen.last().map_or(true, |s: &String| s != SHEET_KEY) && seen.len() < 40 {
+        key(&mut app, Key::Tab, SHIFT);
+        seen.push(key_of(&mut app));
+    }
+    assert!(["zoom", "tab/add", "sheets"].iter().all(|name| seen.iter().any(|s| s == name)), "{seen:?}");
+    // Enter and Space press what has the focus.
+    keys(&mut app, &[Key::F(6), Key::F(6)]);
+    assert_eq!(key_of(&mut app), SHEET_KEY);
+    key(&mut app, Key::Char('g'), CTRL);
+    key(&mut app, Key::Tab, SHIFT);
+    assert_eq!(key_of(&mut app), "tool/find");
+    keys(&mut app, &[Key::Enter]);
+    assert!(app.state.find.is_some() && cursor(&app) == "A2");
+    // The first Escape is for the box with the name, which is still open.
+    keys(&mut app, &[Key::Escape, Key::Escape]);
+    assert!(app.state.find.is_none());
+    keys(&mut app, &[Key::F(6)]);
+    go_to(&mut app, "tool/bold");
+    keys(&mut app, &[Key::Char(' ')]);
+    assert!(app.state.look().bold && source(&app, "A2") == "Tea");
+    // Any other key goes on with the sheet, and Escape only goes back.
+    keys(&mut app, &[Key::Down]);
+    assert_eq!((key_of(&mut app).as_str(), cursor(&app).as_str()), (SHEET_KEY, "A3"));
+    keys(&mut app, &[Key::F(6), Key::Escape]);
+    assert_eq!((key_of(&mut app).as_str(), cursor(&app).as_str()), (SHEET_KEY, "A3"));
+    // A menu opens and works with keys alone.
+    keys(&mut app, &[Key::F(6)]);
+    let sheets = menus(&app.state).iter().position(|m| m.0 == "Sheet").unwrap();
+    for _ in 0..sheets {
+        keys(&mut app, &[Key::Tab]);
+    }
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(app.state.menu, Some(sheets));
+    assert!(app.find_text("Duplicate").is_some());
+    let line = format!("menu/{sheets}/1");
+    for _ in 0..6 {
+        if key_of(&mut app) == line {
+            break;
+        }
+        keys(&mut app, &[Key::Down]);
+    }
+    keys(&mut app, &[Key::Char(' ')]);
+    assert_eq!((app.state.doc.book.sheets.len(), app.state.menu), (2, None), "{}", app.tree());
+}
+
+#[test]
+fn the_panel_is_about_the_chart_that_is_selected() {
+    let mut app = sheet(TABLE);
+    keys(&mut app, &[Key::F(11)]);
+    app.state.change_chart("Chart", 0, |c| c.title = "First".to_string());
+    click(&mut app, "A2");
+    keys(&mut app, &[Key::F(11)]);
+    app.state.change_chart("Chart", 1, |c| (c.title, c.at) = ("Second".to_string(), At::new(20, 1)));
+    app.state.renew_chart_form();
+    app.touch();
+    app.render();
+    let titles = |app: &App| app.state.doc.now().charts.iter().map(|c| c.title.clone()).collect::<Vec<String>>();
+    let steps = app.state.doc.steps();
+    assert!(app.click("chart/title"));
+    write(&mut app, "?");
+    write(&mut app, "?");
+    let first = chart_at(&mut app, 0);
+    app.frame(1.0);
+    press(&mut app, first);
+    assert!(app.click("chart/title"));
+    write(&mut app, "!");
+    assert_eq!(titles(&app), ["First!", "Second??"]);
+    // The letters of one title are one step, but not those of two.
+    assert_eq!(app.state.doc.steps(), steps + 2);
+    let form = |app: &App| if let Some(Panel::Chart(form)) = &app.state.panel { form.title.text().to_string() } else { String::new() };
+    run(&mut app, Do::Undo);
+    assert_eq!((titles(&app)[0].as_str(), form(&app).as_str()), ("First", "First"));
+    // It goes when its chart goes, and on another sheet.
+    run(&mut app, Do::AddSheet);
+    assert!(app.state.panel.is_none());
+    app.state.show_sheet(0);
+    app.touch();
+    app.render();
+    let first = chart_at(&mut app, 0);
+    app.frame(1.0);
+    press(&mut app, first);
+    press(&mut app, first);
+    assert_eq!(form(&app), "First");
+    run(&mut app, Do::ChartDelete);
+    assert!(app.state.panel.is_none());
+    assert_eq!(titles(&app), ["Second??"]);
+}
+
+#[test]
+fn a_click_in_the_formula_bar_finds_its_letter() {
+    let mut app = sheet("");
+    write(&mut app, "x");
+    let long: String = (0..420).map(|i| format!("w{i:03} ")).collect();
+    app.paste(&long);
+    keys(&mut app, &[Key::Enter, Key::Up]);
+    for has_panel in [false, true] {
+        if has_panel {
+            run(&mut app, Do::Rules);
+        }
+        app.frame(1.0);
+        let bar = app.rect("bar").unwrap();
+        press(&mut app, (bar.x + 7.0, bar.y + 10.0));
+        // Nothing moves below the pointer, which may click again to select a word.
+        assert_eq!(app.rect("bar").map(|r| (r.x, r.y)), Some((bar.x, bar.y)));
+        press(&mut app, (bar.x + 7.0, bar.y + 10.0));
+        assert!(app.state.editor.is_some());
+        app.finish_motion();
+        let line_at = |i: usize| (bar.x + 9.0, bar.y + 16.0 + 20.0 * i as f32);
+        let lines = app.state.editor.as_ref().unwrap().lines(&app.state.fonts, type_::BAR, bar.w - 16.0);
+        assert!(lines.len() > 12);
+        let caret = |app: &App| app.state.editor.as_ref().unwrap().caret;
+        for i in 0..4 {
+            app.frame(1.0);
+            press(&mut app, line_at(i));
+            assert_eq!(caret(&app), lines[i].0, "line {i}");
+        }
+        // The keys go by the same lines.
+        keys(&mut app, &[Key::Down]);
+        assert_eq!(caret(&app), lines[4].0);
+        // At the end, the first line that shows is another one.
+        key(&mut app, Key::End, CTRL);
+        app.frame(1.0);
+        press(&mut app, line_at(2));
+        assert_eq!(caret(&app), lines[lines.len() - 8 + 2].0);
+        keys(&mut app, &[Key::Escape]);
+    }
+}
+
+#[test]
+fn what_is_below_the_frozen_part_takes_no_clicks() {
+    let mut app = sheet(TABLE);
+    app.state.doc.freeze(1, 1);
+    click(&mut app, "B3");
+    scroll(&mut app, 0.0, 44.0);
+    let f = app.state.frame();
+    let head = f.rect(Area::one(at("B1")));
+    let hits: Vec<Hit> = (0..8).flat_map(|i| [head.x + 40.0, head.right()].map(|x| (x, head.y + 2.0 + 2.5 * i as f32))).map(|(x, y)| app.state.hit(x, y)).collect();
+    assert!(hits.iter().all(|h| matches!(h, Hit::Cell(at) if at.row == 0)), "{hits:?}");
+    // The same for columns.
+    click(&mut app, "C3");
+    scroll(&mut app, 80.0, 0.0);
+    let side = app.state.frame().rect(Area::one(at("A3")));
+    let hits: Vec<Hit> = (0..8).map(|i| app.state.hit(side.x + 9.5 * i as f32 + 2.0, side.bottom())).collect();
+    assert!(hits.iter().all(|h| matches!(h, Hit::Cell(at) if at.col == 0)), "{hits:?}");
+    // A chart is hidden there too.
+    scroll(&mut app, 0.0, 0.0);
+    keys(&mut app, &[Key::F(11)]);
+    app.state.change_chart("Chart", 0, |c| (c.at, c.dx, c.dy) = (At::new(4, 1), 0.0, 0.0));
+    app.state.panel = None;
+    app.state.chart = None;
+    scroll(&mut app, 0.0, 100.0);
+    click(&mut app, "C1");
+    assert_eq!((app.state.chart, cursor(&app)), (None, "C1".to_string()));
+    // And the edge beside the frozen part is that of its last column, not of one that is scrolled away.
+    scroll(&mut app, 80.0, 0.0);
+    let edge = app.state.frame().rect(Area::one(at("A1"))).right();
+    assert!(matches!(app.state.hit(edge + 2.0, 8.0), Hit::ColEdge(0)));
+}
+
+#[test]
+fn escape_keeps_the_old_name_of_a_sheet() {
+    let mut app = sheet("1");
+    for name in ["Wrong", "", "a/b"] {
+        run(&mut app, Do::RenameSheet);
+        assert!(app.click("rename"));
+        key(&mut app, Key::Char('a'), CTRL);
+        keys(&mut app, &[Key::Delete]);
+        write(&mut app, name);
+        keys(&mut app, &[Key::Escape]);
+        assert_eq!(key_of(&mut app), SHEET_KEY);
+        assert_eq!((app.state.doc.now().name.as_str(), app.state.tab_name.is_some()), ("Sheet1", false));
+        assert!(app.state.note.is_none());
+    }
+    // Enter with a bad name lets the person mend it, and a click elsewhere gives up.
+    run(&mut app, Do::RenameSheet);
+    assert!(app.click("rename"));
+    write(&mut app, "a/b");
+    keys(&mut app, &[Key::Enter]);
+    assert!(app.state.tab_name.is_some() && app.state.note.is_some());
+    click(&mut app, "B2");
+    assert_eq!((app.state.tab_name.is_none(), app.state.doc.now().name.as_str()), (true, "Sheet1"));
+}
+
+#[test]
+fn escape_takes_back_what_is_dragged() {
+    let mut app = sheet(TABLE);
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    let steps = app.state.doc.steps();
+    // A move, a fill and a width.
+    click(&mut app, "B2");
+    let border = place(&mut app, "B2", 0.3, 1.0);
+    let corner = handle(&mut app);
+    let edge = (place(&mut app, "B1", 1.0, 0.5).0, sheet.y + 12.0);
+    for (from, by) in [(border, (200.0, 90.0)), (corner, (0.0, 200.0)), (edge, (60.0, 0.0))] {
+        pull(&mut app, from, by);
+        assert!(app.state.drag.is_some());
+        keys(&mut app, &[Key::Escape]);
+        assert!(app.state.drag.is_none());
+        app.pointer_move(from.0 + by.0 + 5.0, from.1 + by.1 + 5.0);
+        app.pointer_up(from.0 + by.0 + 5.0, from.1 + by.1 + 5.0);
+        app.render();
+        assert_eq!((source(&app, "B2"), source(&app, "B7"), app.state.doc.now().cols.size(1), app.state.doc.steps()), ("3".to_string(), String::new(), 80.0, steps));
+    }
+    // Other keys wait until the button is up, so that the width still is a step of its own.
+    pull(&mut app, edge, (60.0, 0.0));
+    key(&mut app, Key::Char('z'), CTRL);
+    write(&mut app, "7");
+    app.pointer_up(edge.0 + 60.0, edge.1);
+    app.render();
+    assert_eq!((app.state.doc.now().cols.size(1), app.state.doc.steps(), source(&app, "B2")), (140.0, steps + 1, "3".to_string()));
+    key(&mut app, Key::Char('z'), CTRL);
+    assert_eq!(app.state.doc.now().cols.size(1), 80.0);
+    // A chart goes back to its place.
+    keys(&mut app, &[Key::F(11)]);
+    let old = app.state.doc.now().charts[0].clone();
+    let from = chart_at(&mut app, 0);
+    pull(&mut app, from, (70.0, 40.0));
+    keys(&mut app, &[Key::Escape]);
+    app.pointer_up(from.0 + 70.0, from.1 + 40.0);
+    app.render();
+    assert_eq!(app.state.doc.now().charts[0], old);
+}
+
+#[test]
+fn the_pointer_shows_what_is_below_it_now() {
+    let mut app = sheet(TABLE);
+    click(&mut app, "B2");
+    let to = place(&mut app, "B2", 0.4, 1.0);
+    app.pointer_move(to.0, to.1);
+    app.render();
+    assert_eq!(app.cursor(), Cursor::Move);
+    keys(&mut app, &[Key::Down, Key::Down, Key::Down, Key::Right]);
+    assert_eq!(app.cursor(), Cursor::Arrow);
+    let to = handle(&mut app);
+    app.pointer_move(to.0, to.1);
+    app.render();
+    assert_eq!(app.cursor(), Cursor::Cross);
+    app.wheel_by(0.0, 300.0);
+    app.finish_motion();
+    app.render();
+    assert_eq!(app.cursor(), Cursor::Arrow);
+}
+
+#[test]
+fn enter_and_tab_go_past_what_nobody_sees() {
+    let round = |app: &mut App, press: Key, mods: Mods| {
+        let first = cursor(app);
+        let mut all = vec![first.clone()];
+        for _ in 0..20 {
+            key(app, press, mods);
+            if cursor(app) == first {
+                break;
+            }
+            all.push(cursor(app));
+        }
+        all.join(" ")
+    };
+    let mut app = sheet("");
+    app.state.doc.selection = Selection::area(Area::read("B1:B2").unwrap());
+    run(&mut app, Do::Merge);
+    app.state.doc.selection = Selection::area(Area::read("A1:B4").unwrap());
+    assert_eq!(round(&mut app, Key::Enter, Mods::NONE), "A1 A2 A3 A4 B1 B3 B4");
+    assert_eq!(round(&mut app, Key::Tab, Mods::NONE), "A1 B1 A2 A3 B3 A4 B4");
+    assert_eq!(round(&mut app, Key::Enter, SHIFT), "A1 B4 B3 B1 A4 A3 A2");
+    let mut app = sheet("");
+    app.state.doc.book.sheet(0).rows.hide(1, 2, crate::axis::HIDDEN, true);
+    app.state.doc.book.sheet(0).cols.hide(1, 2, crate::axis::HIDDEN, true);
+    app.state.doc.selection = Selection::area(Area::read("A1:C3").unwrap());
+    assert_eq!(round(&mut app, Key::Enter, Mods::NONE), "A1 A3 C1 C3");
+    assert_eq!(round(&mut app, Key::Tab, Mods::NONE), "A1 C1 A3 C3");
+    assert_eq!(round(&mut app, Key::Tab, SHIFT), "A1 C3 A3 C1");
+    // An area of which nothing shows is passed too.
+    app.state.doc.selection = Selection { areas: ["B1:B3", "E2:F2", "C1:D2"].map(|n| Area::read(n).unwrap()).to_vec(), cursor: at("C1"), tip: at("D2") };
+    assert_eq!(round(&mut app, Key::Tab, Mods::NONE), "C1 D1");
+}
+
+#[test]
+fn a_cell_takes_only_as_much_text_as_it_has_room_for() {
+    let mut app = sheet("");
+    write(&mut app, "ab");
+    app.paste(&"\u{e4}12\n".repeat(50_000));
+    app.render();
+    let count = |app: &App| app.state.editor.as_ref().unwrap().text.chars().count();
+    assert_eq!(count(&app), 32_767);
+    assert!(app.state.note.is_some());
+    // What is selected makes room.
+    key(&mut app, Key::Char('a'), CTRL);
+    app.paste("short");
+    assert_eq!(count(&app), 5);
+}
+
+#[test]
+fn a_height_of_nothing_hides_rows() {
+    let mut app = sheet(TABLE);
+    for (size, is_shown) in [("0", false), ("30", true)] {
+        app.state.doc.selection = Selection::area(Area::read("A:C").unwrap());
+        run(&mut app, Do::Size(true));
+        write(&mut app, size);
+        keys(&mut app, &[Key::Enter]);
+        assert_eq!(app.state.doc.now().rows.is_shown(700), is_shown);
+        for _ in 0..20 {
+            app.touch();
+            app.render();
+        }
+    }
+    assert_eq!(app.state.doc.now().rows.size(700), 30.0);
+}
+
+#[test]
+fn what_is_gone_to_is_in_view() {
+    let mut seed: u32 = 77;
+    let mut next = |below: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % below
+    };
+    let mut app = sheet("");
+    for i in 0..300 {
+        if i % 10 == 0 {
+            app.resize(560.0 + next(800) as f32, 400.0 + next(500) as f32, [1.0, 1.25, 2.0][next(3) as usize]);
+            app.state.zoom = [0.5, 1.0, 1.5, 2.0][next(4) as usize];
+            app.state.doc.freeze(next(3), next(3));
+            app.touch();
+            app.render();
+        }
+        let to = At::new([next(40), next(100_000), 1_048_575][next(3) as usize], [next(20), next(16384), 16383][next(3) as usize]);
+        app.state.doc.select(to);
+        app.state.reveal(to);
+        app.touch();
+        app.render();
+        app.finish_motion();
+        app.render();
+        let f = app.state.frame();
+        let (own, body) = (f.rect(Area::one(to)), f.body());
+        let fits = own.w <= body.w - f.fixed_w && own.h <= body.h - f.fixed_h;
+        assert!(fits, "{own:?} {body:?}");
+        let is_seen = own.right() <= body.right() + 1.1 && own.bottom() <= body.bottom() + 1.1 && own.x >= body.x - 0.6 && own.y >= body.y - 0.6;
+        assert!(is_seen, "{} at zoom {}: {own:?} in {body:?}", to.name(), app.state.zoom);
+    }
+}
+
+#[test]
+fn a_right_click_beside_the_cells_opens_nothing() {
+    let mut app = sheet("1");
+    let sheet = app.rect(SHEET_KEY).unwrap();
+    for place in [(sheet.right() - 4.0, sheet.bottom() - 4.0), (sheet.right() - 4.0, sheet.y + 200.0), (sheet.x + 200.0, sheet.bottom() - 4.0)] {
+        right_click(&mut app, place);
+        assert_eq!(app.state.context, None);
+    }
+    let place = app.find("tab/0").unwrap();
+    right_click(&mut app, place);
+    assert!(app.state.context.is_some() && app.find_text("Duplicate").is_some());
+}
+
+#[test]
+fn every_field_has_a_name() {
+    let open: [fn(&mut App); 9] = [
+        |app| key(app, Key::Char('h'), CTRL),
+        |app| key(app, Key::Char('1'), CTRL),
+        |app| key(app, Key::F(3), SHIFT),
+        |app| keys(app, &[Key::F(11)]),
+        |app| run(app, Do::Rules),
+        |app| run(app, Do::Size(false)),
+        |app| run(app, Do::Names),
+        |app| run(app, Do::RenameSheet),
+        |app| {
+            key(app, Key::Char('l'), BOTH);
+            key(app, Key::Down, ALT);
+        },
+    ];
+    for (i, open) in open.iter().enumerate() {
+        let mut app = sheet(TABLE);
+        open(&mut app);
+        let tree = app.tree();
+        let fields: Vec<&str> = tree.lines().filter(|l| l.contains("textbox") || l.contains("searchbox")).collect();
+        assert!(!fields.is_empty(), "{i}: {tree}");
+        for field in fields {
+            assert!(field.contains('"'), "{i}: {field}");
+        }
+    }
+}
+
+#[test]
+fn dialogs_fit_the_smallest_window() {
+    for what in [Do::Format, Do::Function, Do::Names, Do::SortForm, Do::Keys, Do::Size(false)] {
+        let mut app = sheet(TABLE);
+        app.resize(560.0, 400.0, 1.0);
+        let name = format!("{what:?}");
+        run(&mut app, what);
+        app.finish_motion();
+        let rect = app.rect("dialog/ok").unwrap_or_else(|| panic!("{name}: {}", app.tree()));
+        assert!(rect.y >= 0.0 && rect.bottom() <= 392.0, "{name}: {rect:?}");
+    }
 }

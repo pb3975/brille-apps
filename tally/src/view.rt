@@ -29,6 +29,14 @@ const FORMULA: f32 = 32.0;
 const FORMULA_LINE: f32 = 20.0;
 const TABS: f32 = 32.0;
 
+/// Hears the keys of the buttons in a part of the window before the sheet does. What a button needs isn't for the sheet.
+fn beside(part: El<State>) -> El<State> {
+    part.on_key(|s: &mut State, _: KeyPress, _: &mut Tx| {
+        s.is_beside = true;
+        false
+    })
+}
+
 pub fn view(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     s.is_dark.set(t.is_dark);
@@ -37,19 +45,19 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
         s.canvas.set((w, h, cx.scale));
     }
     let in_field = ["find/query", "find/with", NAME_KEY, "rename", "chart/title", "chart/range", "rule/a", "rule/b"].iter().any(|k| cx.has_focus(k));
-    let mut middle = row().grow(1.0).child(col().grow(1.0).child(sheet(s, cx)).child(tabs(s, cx)));
+    let mut middle = row().grow(1.0).child(col().grow(1.0).child(sheet(s, cx)).child(beside(tabs(s, cx))));
     if s.panel.is_some() {
-        middle = middle.child(el().w(1.0).fill(t.border)).child(panels::panel(s, cx));
+        middle = middle.child(el().w(1.0).fill(t.border)).child(beside(panels::panel(s, cx)));
     }
     col().full().fill(t.bg).key("window")
         .on_key(move |s: &mut State, press: KeyPress, tx: &mut Tx| s.window_key(press, in_field, tx))
         .on_paste(|s: &mut State, text: &str, tx: &mut Tx| s.paste(text, tx))
-        .child(top_bar(s, cx))
-        .child(tools(s, cx))
-        .child(formula_bar(s, cx))
-        .maybe(s.find.is_some().then(|| find_bar(s, cx)))
+        .child(beside(top_bar(s, cx)))
+        .child(beside(tools(s, cx)))
+        .child(beside(formula_bar(s, cx)))
+        .maybe(s.find.is_some().then(|| beside(find_bar(s, cx))))
         .child(middle)
-        .child(status(s, cx))
+        .child(beside(status(s, cx)))
         .maybe(typing_help(s, cx))
         .maybe(popup(s, cx))
         .maybe(s.context.map(|at| context(s, cx, at)))
@@ -78,7 +86,12 @@ fn sheet(s: &State, cx: &Cx) -> El<State> {
         .focusable(true).autofocus().no_ring().cursor(s.cursor())
         .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.on_pointer(p, tx))
         .on_wheel(|s: &mut State, wheel| s.on_wheel(wheel))
-        .on_menu(|s: &mut State, x, y| if s.editor.is_none() { s.context = Some((x, y)) });
+        .on_menu(|s: &mut State, x, y| {
+            // Between and on the scroll bars there is nothing that it could be about.
+            if s.editor.is_none() && !matches!(s.context_on, Hit::Nothing | Hit::ScrollX | Hit::ScrollY) {
+                s.context = Some((x, y));
+            }
+        });
     // Lists that belong to a place on the sheet hang from an empty box there.
     let f = s.frame();
     if let Some(field) = paint::cell_editor(s, &f) {
@@ -228,6 +241,7 @@ fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
             line(),
             entry("Compute everything again", "F9", Do::Recalculate),
         ]),
+        ("Sheet", sheet_entries(s)),
         ("Help", vec![entry("Keys", "F1", Do::Keys), entry("Functions", "Shift+F3", Do::Function)]),
     ];
     all.into_iter().map(|(name, entries)| (name, checked(s, entries))).collect()
@@ -257,6 +271,23 @@ fn top_bar(s: &State, cx: &Cx) -> El<State> {
     top
 }
 
+/// What can be done with the sheet that shows, for a menu and for its tab.
+fn sheet_entries(s: &State) -> Vec<Entry> {
+    let mut all = vec![
+        entry("Rename\u{2026}", "", Do::RenameSheet),
+        entry("Duplicate", "", Do::DuplicateSheet),
+        entry("Move left", "", Do::MoveSheet(-1)),
+        entry("Move right", "", Do::MoveSheet(1)),
+        line(),
+        entry("Hide", "", Do::HideSheet),
+    ];
+    for (i, sheet) in s.doc.book.sheets.iter().enumerate().filter(|k| k.1.is_hidden).take(12) {
+        all.push(entry(&format!("Show {}", sheet.name), "", Do::ShowSheet(i)));
+    }
+    all.extend([line(), entry("Delete", "", Do::DeleteSheet)]);
+    all
+}
+
 fn context_entries(s: &State) -> Vec<Entry> {
     let clipboard = vec![
         entry("Cut", "Ctrl+X", Do::Cut),
@@ -267,21 +298,7 @@ fn context_entries(s: &State) -> Vec<Entry> {
     ];
     let more = match s.context_on {
         Hit::Chart(_) => return vec![entry("Edit chart\u{2026}", "", Do::ChartForm), line(), entry("Delete chart", "Delete", Do::ChartDelete)],
-        Hit::Nothing => {
-            let mut all = vec![
-                entry("Rename\u{2026}", "", Do::RenameSheet),
-                entry("Duplicate", "", Do::DuplicateSheet),
-                entry("Move left", "", Do::MoveSheet(-1)),
-                entry("Move right", "", Do::MoveSheet(1)),
-                line(),
-                entry("Hide", "", Do::HideSheet),
-            ];
-            for (i, sheet) in s.doc.book.sheets.iter().enumerate().filter(|k| k.1.is_hidden).take(12) {
-                all.push(entry(&format!("Show {}", sheet.name), "", Do::ShowSheet(i)));
-            }
-            all.extend([line(), entry("Delete", "", Do::DeleteSheet)]);
-            return checked(s, all);
-        }
+        Hit::Nothing => return checked(s, sheet_entries(s)),
         Hit::Col(_) => vec![
             entry("Insert columns", "", Do::Lines(false, true)),
             entry("Delete columns", "", Do::Lines(false, false)),
@@ -492,16 +509,16 @@ fn formula_bar(s: &State, cx: &Cx) -> El<State> {
             small("names", icon(Icon::Down, 11.0), "Names in this workbook", t.faint).size(18.0, 24.0).on_press(|s: &mut State| toggle_popup(s, Popup::Names)),
         ))
         .child(row().px(5.0).child(el().size(1.0, 18.0).fill(t.border)));
-    if is_typing {
-        lead = lead.child(small("cancel", icon(Icon::Close, 13.0), "Cancel (Escape)", t.danger).on_press_tx(|s: &mut State, tx: &mut Tx| {
-                s.cancel_edit();
-                tx.focus(SHEET_KEY);
-            }))
-            .child(small("accept", icon(Icon::Check, 14.0), "Enter", t.success).on_press_tx(|s: &mut State, tx: &mut Tx| {
-                s.commit(false);
-                tx.focus(SHEET_KEY);
-            }));
-    }
+    // They are always there, or else the text would move away from the pointer when it is clicked.
+    let (no, yes) = if is_typing { (t.danger, t.success) } else { (t.border_strong, t.border_strong) };
+    lead = lead.child(small("cancel", icon(Icon::Close, 13.0), "Cancel (Escape)", no).disabled(!is_typing).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.cancel_edit();
+            tx.focus(SHEET_KEY);
+        }))
+        .child(small("accept", icon(Icon::Check, 14.0), "Enter", yes).disabled(!is_typing).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.commit(false);
+            tx.focus(SHEET_KEY);
+        }));
     lead = lead.child(small("function", sign(Sign::Function, 16.0), "Insert a function (Shift+F3)", t.muted)
         .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Function, tx)));
 
@@ -517,16 +534,17 @@ fn formula_bar(s: &State, cx: &Cx) -> El<State> {
     };
     let is_spilled = !is_typing && s.sheet().cell(s.doc.cursor()).is_some_and(|c| c.is_spilled() && c.formula.is_none());
     let (wide, _) = cx.size("bar");
-    let lines = shown.lines(cx.fonts(), type_::BAR, (wide - 16.0).max(60.0));
-    let is_high = shown.in_bar;
-    let count = if is_high { lines.len().min(8) } else { 1 };
+    s.bar.set((wide - 16.0).max(60.0));
+    let lines = shown.lines(cx.fonts(), type_::BAR, s.bar.get());
+    // A few lines show if it is typed here. The one with the caret is among them, and they only go as far as that needs.
+    let count = if shown.in_bar { lines.len().min(8) } else { 1 };
+    let caret = if is_typing { Editor::line_of(&lines, shown.caret) } else { 0 };
+    let first = s.bar_top.get().min(caret).max((caret + 1).saturating_sub(count)).min(lines.len() - count);
+    s.bar_top.set(first);
     let in_bar = is_typing && shown.in_bar;
     let shows_caret = s.caret_shows && in_bar;
     let field = canvas(cx, "bar", |p: &mut Painter| {
         let (x, y) = (7.0, (FORMULA - FORMULA_LINE) / 2.0);
-        // The line with the caret has to be among those that show.
-        let first = (Editor::line_of(&lines, shown.caret) + 1).saturating_sub(count);
-        let first = if is_typing { first } else { 0 };
         let height = p.height;
         p.clip(Rect::new(0.0, 0.0, p.width, height), |p| {
             let some = &lines[first..(first + count).min(lines.len())];
@@ -562,14 +580,13 @@ impl State {
             }
         }
         let fonts = self.fonts.clone();
-        let width = self.canvas.get().0;
+        let (room, first) = (self.bar.get(), self.bar_top.get());
         self.caret_shows = true;
         if let Some(editor) = &mut self.editor {
+            let lines = editor.lines(&fonts, type_::BAR, room);
             editor.in_bar = true;
             editor.moves = true;
-            // The bar is about as wide as the sheet, without what is before it.
-            let lines = editor.lines(&fonts, type_::BAR, (width - 200.0).max(60.0));
-            let line = ((p.y - 6.0) / FORMULA_LINE).max(0.0) as usize;
+            let line = first + ((p.y - 6.0) / FORMULA_LINE).max(0.0) as usize;
             let (start, end) = lines[line.min(lines.len() - 1)];
             let at = start + fonts.index_at(type_::BAR, &editor.text[start..end], p.x - 7.0);
             editor.place(at, !is_down || p.mods.shift);
@@ -836,7 +853,7 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
         Err(_) => format!("{} found", format::full(count as f64)),
     };
     let none = count == 0;
-    let field = brille_kit::input(cx, "find/query", &find.query, query).role("searchbox").placeholder("Find").pl(32.0).grow(1.0)
+    let field = brille_kit::input(cx, "find/query", &find.query, query).role("searchbox").label("Find").placeholder("Find").pl(32.0).grow(1.0)
         .on_change(State::find_changed)
         .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
             Key::Enter => {
@@ -869,7 +886,7 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
         .child(option("find/formulas", sign(Sign::Function, 15.0), "Look in formulas", find.how.in_formulas, |q| q.in_formulas = !q.in_formulas));
     let close = icon_button(cx, Icon::Close, "Close (Escape)").key("find/close").size(28.0, 28.0)
         .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_find(tx));
-    let field = brille_kit::input(cx, "find/with", &find.with, with).placeholder("Replace with").w(220.0)
+    let field = brille_kit::input(cx, "find/with", &find.with, with).label("Replace with").placeholder("Replace with").w(220.0)
         .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
             Key::Enter => {
                 s.replace_found(false);
@@ -926,8 +943,16 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
         if is_now {
             if let Some(name) = &s.tab_name {
                 bar = bar.child(brille_kit::input(cx, "rename", name, tab_name).h(26.0).px(9.0).py(3.0).font(ui::LABEL).w((width(i) + 20.0).max(110.0))
-                    .on_submit(|s: &mut State, tx: &mut Tx| s.finish_rename(tx))
-                    .on_dismiss(|s: &mut State| s.finish_rename(&mut Tx::new())));
+                    .label("Name of the sheet")
+                    .on_submit(|s: &mut State, tx: &mut Tx| s.finish_rename(false, tx))
+                    .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
+                        let is_over = press.key == Key::Escape;
+                        if is_over {
+                            s.cancel_rename(tx);
+                        }
+                        is_over
+                    })
+                    .on_dismiss_tx(|s: &mut State, tx: &mut Tx| s.finish_rename(true, tx)));
                 continue;
             }
         }

@@ -1,12 +1,14 @@
 //! Draws the sheet: its cells with their looks, the letters and numbers beside them, what is selected, and the charts.
 
 use crate::cell::{Area, At, COLUMNS, Error, Value, column_name};
+use crate::chart::Chart;
 use crate::editor::Editor;
+use crate::formula::Written;
 use crate::frame::{BAR, Frame, HEAD, Pane};
 use crate::looks::{self, Applied, ink};
 use crate::mouse::{Drag, Hit, filter_button};
 use crate::plot;
-use crate::sheet::Cell;
+use crate::sheet::{Cell, Sheet};
 use crate::state::{PAD, State};
 use crate::style::{Across, BOTTOM, Down, Edge, LEFT, Line, RIGHT, Style, TOP};
 use crate::type_;
@@ -154,6 +156,8 @@ struct Brush<'a> {
     line: Color,
     /// How wide a digit of size 1 is.
     digit: f32,
+    /// What is below the pointer.
+    over: Hit,
 }
 
 pub fn sheet(p: &mut Painter, s: &State, t: &Theme) {
@@ -161,7 +165,7 @@ pub fn sheet(p: &mut Painter, s: &State, t: &Theme) {
     let ground = t.surface;
     p.rect(Rect::new(0.0, 0.0, p.width, p.height), ground);
     let digit = p.width_of(type_::font(false, false, 100.0), "0") / 100.0;
-    let brush = Brush { s, f: &f, t, pixel: 1.0 / p.scale(), ground, line: t.border, digit };
+    let brush = Brush { s, f: &f, t, pixel: 1.0 / p.scale(), ground, line: t.border, digit, over: s.hover() };
     let panes = f.panes();
     for pane in &panes {
         p.clip(pane.clip, |p| cells(p, &brush, pane));
@@ -243,7 +247,7 @@ fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
         }
     }
     for merge in &merges {
-        let rect = b.f.rect_in(pane, *merge);
+        let rect = b.f.rect_in(pane.is_fixed, *merge);
         let style = b.s.doc.styles.get(sheet.style(merge.first()));
         let applied = if has_rules { caches.looks.at(&b.s.doc, merge.first()) } else { None };
         let fill = applied.and_then(|a| a.look.fill).or(style.fill);
@@ -308,7 +312,7 @@ fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
         let at = merge.first();
         if let Some(cell) = sheet.cell(at).filter(|c| !c.value.is_empty()) {
             let applied = if has_rules { caches.looks.at(&b.s.doc, at) } else { None };
-            write(p, b, at, cell, b.s.doc.styles.get(cell.style), applied, b.f.rect_in(pane, *merge), &|_| 0.0);
+            write(p, b, at, cell, b.s.doc.styles.get(cell.style), applied, b.f.rect_in(pane.is_fixed, *merge), &|_| 0.0);
         }
     }
 
@@ -340,7 +344,7 @@ fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
             for (col, x, w) in cols.iter().filter(|c| c.0 >= filter.area.left && c.0 <= filter.area.right) {
                 let own = col - filter.area.left;
                 let button = filter_button(Rect::new(*x, *y, *w, *h), b.f.zoom);
-                let is_over = b.s.hover == Hit::Filter(own);
+                let is_over = b.over == Hit::Filter(own);
                 let is_used = filter.pick(own).is_some();
                 let style = b.s.doc.styles.get(sheet.style(At::new(filter.area.top, *col)));
                 let ground = style.fill.map_or(b.ground, |c| looks::fill(c, b.t));
@@ -629,11 +633,11 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
         return;
     };
     let id = s.doc.id();
-    let place = |area: Area| if area.meets(shown) || area.count() > 1 { Some(f.rect_in(pane, area)) } else { None };
+    let place = |area: Area| if area.meets(shown) || area.count() > 1 { Some(f.rect_in(pane.is_fixed, area)) } else { None };
 
     if let Some(find) = &s.find {
         for at in find.found.iter().filter(|at| shown.has(**at)).take(3000) {
-            let rect = f.rect_in(pane, Area::one(*at));
+            let rect = f.rect_in(pane.is_fixed, Area::one(*at));
             p.rect(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), if t.is_dark { t.warning.fade(0.34) } else { rgb(0xffd84d).fade(0.5) });
         }
     }
@@ -643,8 +647,7 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
             if s.sheet_of(editor, mark.written.sheet.as_deref()) != Some(id) {
                 continue;
             }
-            let area = f.sheet.merge_at(mark.written.area().first()).filter(|_| mark.written.to.is_none()).unwrap_or(mark.written.area());
-            let Some(rect) = place(area) else {
+            let Some(rect) = place(marked(f.sheet, &mark.written)) else {
                 continue;
             };
             let color = reference_color(mark.color, t);
@@ -682,7 +685,7 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
             continue;
         };
         if *area != cursor || is_many {
-            wash(p, near(rect, pane.clip), f.rect_in(pane, cursor), t.accent.fade(if t.is_dark { 0.16 } else { 0.10 }));
+            wash(p, near(rect, pane.clip), f.rect_in(pane.is_fixed, cursor), t.accent.fade(if t.is_dark { 0.16 } else { 0.10 }));
         }
         if !quiet {
             // A thin line inside keeps the frame apart from a cell of nearly the same color.
@@ -729,6 +732,12 @@ fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
     }
 }
 
+/// The cells that a reference has a frame around. For one cell that is merged with others, those have it too.
+pub fn marked(sheet: &Sheet, written: &Written) -> Area {
+    let area = written.area();
+    if written.to.is_none() { sheet.merge_at(area.first()).unwrap_or(area) } else { area }
+}
+
 /// A light color over a box, but not over the cell with the cursor in it.
 fn wash(p: &mut Painter, rect: Rect, hole: Rect, color: Color) {
     let (left, top) = (hole.x.max(rect.x).min(rect.right()), hole.y.max(rect.y).min(rect.bottom()));
@@ -757,19 +766,23 @@ fn editor(p: &mut Painter, b: &Brush, field: &Field) {
 
 // ---- Charts
 
+/// Where a chart is as one of the panes has it.
+pub fn chart_rect(f: &Frame, chart: &Chart, is_fixed: (bool, bool)) -> Rect {
+    let (x, y) = (f.edge_x(chart.at.col, is_fixed.1) + chart.dx * f.zoom, f.edge_y(chart.at.row, is_fixed.0) + chart.dy * f.zoom);
+    Rect::new(x, y, chart.w * f.zoom, chart.h * f.zoom)
+}
+
 fn charts(p: &mut Painter, b: &Brush, pane: &Pane) {
     let (s, f, t) = (b.s, b.f, b.t);
     for (i, chart) in f.sheet.charts.iter().enumerate() {
-        let x = f.edge_x(chart.at.col, pane.is_fixed.1) + chart.dx * f.zoom;
-        let y = f.edge_y(chart.at.row, pane.is_fixed.0) + chart.dy * f.zoom;
-        let rect = Rect::new(x, y, chart.w * f.zoom, chart.h * f.zoom);
-        if x >= pane.clip.right() || y >= pane.clip.bottom() || rect.right() <= pane.clip.x || rect.bottom() <= pane.clip.y {
+        let rect = chart_rect(f, chart, pane.is_fixed);
+        if rect.x >= pane.clip.right() || rect.y >= pane.clip.bottom() || rect.right() <= pane.clip.x || rect.bottom() <= pane.clip.y {
             continue;
         }
         let Some(data) = s.plot(i) else {
             continue;
         };
-        let pointer = s.pointer.filter(|_| s.hover == Hit::Chart(i) && s.drag.is_none());
+        let pointer = s.pointer.filter(|_| b.over == Hit::Chart(i) && s.drag.is_none());
         plot::paint(p, rect, chart, &data, t, f.zoom, pointer);
         if s.chart == Some(i) {
             p.border(rect.grow(1.0), 7.0 * f.zoom, 2.0, t.accent);
@@ -855,7 +868,7 @@ fn heads(p: &mut Painter, b: &Brush, panes: &[Pane]) {
     p.rect(Rect::new(0.0, HEAD - b.pixel, f.w, b.pixel), t.border_strong);
     p.rect(Rect::new(f.head - b.pixel, 0.0, b.pixel, f.h), t.border_strong);
     // The corner, which selects everything.
-    let is_over = s.hover == Hit::Corner;
+    let is_over = b.over == Hit::Corner;
     p.rect(Rect::new(0.0, 0.0, f.head - b.pixel, HEAD - b.pixel), ground);
     let (x, y) = (f.head - 5.0, HEAD - 5.0);
     let color = if is_over { t.muted } else { t.border_strong };
@@ -875,7 +888,7 @@ fn bars(p: &mut Painter, b: &Brush) {
     for is_down in [false, true] {
         let (_, thumb, _) = f.thumb(is_down);
         let is_held = matches!((&s.drag, is_down), (Some(Drag::ScrollX(_)), false) | (Some(Drag::ScrollY(_)), true));
-        let is_over = s.hover == if is_down { Hit::ScrollY } else { Hit::ScrollX };
+        let is_over = b.over == if is_down { Hit::ScrollY } else { Hit::ScrollX };
         let color = t.text.fade(if is_held { 0.5 } else if is_over { 0.36 } else { 0.2 });
         p.round(thumb, 3.5, color);
     }

@@ -1,10 +1,11 @@
 //! What each key does: on the sheet, and while something is typed.
 
-use crate::cell::{Area, At, COLUMNS, ROWS};
+use crate::axis::Axis;
+use crate::cell::{Area, At};
 use crate::doc::Selection;
 use crate::editor::Step;
 use crate::functions;
-use crate::state::{Do, Edges, State};
+use crate::state::{Do, Edges, SHEET_KEY, State};
 use brille::{Key, KeyPress, Mods, Tx};
 
 /// A line of the list below a formula that is typed.
@@ -20,12 +21,23 @@ pub const OFFERS: usize = 9;
 impl State {
     /// Every key that nothing else uses. `in_field` says that one of the window's fields has the focus.
     pub fn window_key(&mut self, press: KeyPress, in_field: bool, tx: &mut Tx) -> bool {
+        let is_beside = std::mem::replace(&mut self.is_beside, false) && !in_field;
         if self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() {
             return false;
         }
+        if self.drag.is_some() {
+            // The button has to come up first, or else what is dragged would go somewhere else. Only Escape ends it.
+            if press.key != Key::Escape {
+                return true;
+            }
+            self.let_go();
+            if self.editor.is_none() {
+                return true;
+            }
+        }
         if self.context.is_some() || self.menu.is_some() || self.popup.is_some() {
             // A letter closes a list and is typed, but the keys that lists use stay theirs.
-            if press.key == Key::Escape || press.key == Key::Tab || in_field || !matches!(press.key, Key::Char(_)) {
+            if in_field || !matches!(press.key, Key::Char(c) if c != ' ') {
                 return false;
             }
             self.context = None;
@@ -40,11 +52,30 @@ impl State {
             self.find_next(press.mods.shift);
             return true;
         }
+        if press.key == Key::F(6) && self.editor.is_none() {
+            // Between the sheet and what is around it, since Tab goes from cell to cell there.
+            tx.focus(if is_beside || in_field { SHEET_KEY } else { "menu/0" });
+            return true;
+        }
         if in_field {
             return false;
         }
         self.caret_shows = true;
-        if self.editor.is_some() { self.editor_key(press, tx) } else { self.sheet_key(press, tx) }
+        if self.editor.is_some() {
+            return self.editor_key(press, tx);
+        }
+        if !is_beside {
+            return self.sheet_key(press, tx);
+        }
+        // A button uses these itself. With any other key the sheet goes on.
+        if matches!(press.key, Key::Tab | Key::Enter | Key::Char(' ')) && !press.mods.ctrl {
+            return false;
+        }
+        let is_used = self.sheet_key(press, tx);
+        if self.dialog.is_none() && self.popup.is_none() && !self.in_name_box && (is_used || press.key == Key::Escape) {
+            tx.focus(SHEET_KEY);
+        }
+        is_used || press.key == Key::Escape
     }
 
     // ---- On the sheet
@@ -117,14 +148,18 @@ impl State {
             }
             Key::F(2) => self.edit(None, false),
             Key::Char(' ') if ctrl || shift => {
-                let area = self.doc.selection.last();
-                let area = if ctrl && shift { Area::ALL } else if ctrl {
-                    Area { top: 0, bottom: ROWS - 1, ..area }
-                } else {
-                    Area { left: 0, right: COLUMNS - 1, ..area }
-                };
                 let cursor = self.doc.cursor();
-                self.doc.selection = Selection { areas: vec![area], cursor, tip: area.last() };
+                let mut areas: Vec<Area> = if ctrl && shift { vec![Area::ALL] } else {
+                    self.chosen_lines(shift).into_iter().map(|(from, count)| if shift {
+                        Area { top: from, bottom: from + count - 1, ..Area::ALL }
+                    } else {
+                        Area { left: from, right: from + count - 1, ..Area::ALL }
+                    }).collect()
+                };
+                // The one with the cursor is the last, which goes on with Shift.
+                areas.sort_by_key(|a| a.has(cursor));
+                let tip = areas.last().map_or(cursor, |a| a.last());
+                self.doc.selection = Selection { areas, cursor, tip };
             }
             Key::Char(c) if !ctrl && !alt => self.edit(Some(&c.to_string()), false),
             _ => return false,
@@ -219,29 +254,63 @@ impl State {
             self.go(to);
             return;
         }
-        let i = selection.areas.iter().position(|a| a.has(selection.cursor)).unwrap_or(0);
-        let area = selection.areas[i];
-        let at = selection.cursor;
-        let next = |i: usize, by: i64| (i as i64 + by).rem_euclid(selection.areas.len() as i64) as usize;
-        let sheet = self.doc.now();
-        let (row, col) = (sheet.rows.step(at.row, rows), sheet.cols.step(at.col, cols));
-        let fits_row = row != at.row && row >= area.top && row <= area.bottom;
-        let fits_col = col != at.col && col >= area.left && col <= area.right;
-        let to = if rows > 0 {
-            if fits_row { At::new(row, at.col) } else if at.col < area.right { At::new(area.top, at.col + 1) } else { selection.areas[next(i, 1)].first() }
-        } else if rows < 0 {
-            if fits_row { At::new(row, at.col) } else if at.col > area.left { At::new(area.bottom, at.col - 1) } else { selection.areas[next(i, -1)].last() }
-        } else if cols > 0 {
-            if fits_col { At::new(at.row, col) } else if at.row < area.bottom { At::new(at.row + 1, area.left) } else { selection.areas[next(i, 1)].first() }
-        } else if fits_col {
-            At::new(at.row, col)
-        } else if at.row > area.top {
-            At::new(at.row - 1, area.right)
-        } else {
-            selection.areas[next(i, -1)].last()
-        };
+        let to = self.following(&selection.areas, selection.cursor, rows + cols, rows != 0);
         self.doc.selection.cursor = to;
         self.reveal(to);
+    }
+
+    /// The cell after another one in some areas, or before it, first down or first across. It goes past what is hidden
+    /// and what merged cells cover, since nobody could see what is typed there.
+    fn following(&self, areas: &[Area], from: At, by: i64, is_down: bool) -> At {
+        let sheet = self.doc.now();
+        let (along, across) = if is_down { (&sheet.rows, &sheet.cols) } else { (&sheet.cols, &sheet.rows) };
+        // An area's lines along the way that it goes, and those across.
+        let sides = |a: &Area| if is_down { ((a.top, a.bottom), (a.left, a.right)) } else { ((a.left, a.right), (a.top, a.bottom)) };
+        let next = |axis: &Axis, i: u32, ends: (u32, u32)| {
+            let next = axis.step(i, by);
+            (next != i && ends.0 <= next && next <= ends.1).then_some(next)
+        };
+        let start = |axis: &Axis, ends: (u32, u32)| {
+            let first = if by > 0 { axis.next_shown(ends.0) } else { axis.last_shown(ends.1) };
+            first.filter(|i| ends.0 <= *i && *i <= ends.1)
+        };
+        let mut i = areas.iter().position(|a| a.has(from)).unwrap_or(0);
+        let (mut at, mut line) = if is_down { (from.row, from.col) } else { (from.col, from.row) };
+        // Many merged cells in a row may all be passed.
+        for _ in 0..10_000 {
+            let (ends, wide) = sides(&areas[i]);
+            if let Some(next) = next(along, at, ends) {
+                at = next;
+            } else if let (Some(next), Some(first)) = (next(across, line, wide), start(along, ends)) {
+                (at, line) = (first, next);
+            } else {
+                // The next area of which something shows, which may be the same one again.
+                let found = (1..areas.len() as i64 + 1).find_map(|k| {
+                    let i = (i as i64 + by * k).rem_euclid(areas.len() as i64) as usize;
+                    let (ends, wide) = sides(&areas[i]);
+                    Some((i, start(along, ends)?, start(across, wide)?))
+                });
+                let Some(found) = found else {
+                    return from;
+                };
+                (i, at, line) = found;
+            }
+            let to = if is_down { At::new(at, line) } else { At::new(line, at) };
+            let Some(merge) = sheet.merge_at(to) else {
+                return to;
+            };
+            if merge.first() == to {
+                return to;
+            }
+            // The rest of it is covered too, but going back may lead to its first cell.
+            let (inner, _) = sides(&merge);
+            at = if by > 0 { inner.1.min(sides(&areas[i]).0.1) } else { inner.0.max(sides(&areas[i]).0.0) };
+            let to = if is_down { At::new(at, line) } else { At::new(line, at) };
+            if merge.first() == to && along.is_shown(at) {
+                return to;
+            }
+        }
+        from
     }
 
     // ---- While something is typed
@@ -372,7 +441,7 @@ impl State {
     fn caret_line(&mut self, by: i64, select: bool) {
         let (fonts, in_bar) = (self.fonts.clone(), self.editor.as_ref().is_some_and(|e| e.in_bar));
         let field = if in_bar { None } else { crate::paint::cell_editor(self, &self.frame()) };
-        let (font, room) = field.map_or((crate::type_::BAR, self.canvas.get().0 - 190.0), |f| (f.font, f.room));
+        let (font, room) = field.map_or((crate::type_::BAR, self.bar.get()), |f| (f.font, f.room));
         if let Some(editor) = &mut self.editor {
             editor.go_line(&fonts, font, room, by, select);
         }

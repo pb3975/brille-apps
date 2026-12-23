@@ -123,11 +123,12 @@ fn size_value(s: &mut State) -> &mut TextEdit {
 }
 
 fn size(cx: &Cx, is_rows: bool, value: &TextEdit) -> El<State> {
-    let body = input(cx, "size/value", value, size_value).autofocus().on_submit(|s: &mut State, tx: &mut Tx| {
+    let name = if is_rows { "Height" } else { "Width" };
+    let body = input(cx, "size/value", value, size_value).label(name).autofocus().on_submit(|s: &mut State, tx: &mut Tx| {
         s.apply_size();
         tx.focus(SHEET_KEY);
     });
-    let body = labeled(cx, if is_rows { "Height" } else { "Width" }, body, Some("In points, as they are at 100%."), None);
+    let body = labeled(cx, name, body, Some("In points, as they are at 100%."), None);
     dialog(cx, "size", if is_rows { "Row height" } else { "Column width" }, 300.0, body, vec![cancel(cx), accept(cx, "Change", State::apply_size)])
 }
 
@@ -154,7 +155,8 @@ fn choice(cx: &Cx, key: &str, words: &str, is_on: bool) -> El<State> {
 
 fn format(s: &State, cx: &Cx, kind: usize, typed: &TextEdit) -> El<State> {
     let t = cx.theme;
-    let kinds = col().key("format/kinds").role("listbox").w(118.0).gap(1.0).children(KINDS.iter().enumerate().map(|(i, (name, _))| {
+    // As high as what is beside it, if the window has no room for all of them.
+    let kinds = col().key("format/kinds").role("listbox").w(118.0).max_h((cx.height - 252.0).max(120.0)).gap(1.0).scroll().children(KINDS.iter().enumerate().map(|(i, (name, _))| {
         choice(cx, &format!("format/kind/{i}"), name, i == kind).on_press(move |s: &mut State| set_format(s, i, 0)).child(text(name).font(ui::SMALL))
     }));
     let number = Font::new(type_::PLAIN, 13.0, 18.0);
@@ -166,7 +168,7 @@ fn format(s: &State, cx: &Cx, kind: usize, typed: &TextEdit) -> El<State> {
                 .child(text(&s.sample(pattern)).font(number).truncate()).child(spacer())
                 .child(text(pattern).font(ui::MONO_SMALL).color(t.faint).truncate().max_w(150.0))
         }));
-    let own = input(cx, "format/own", typed, pattern).font(ui::MONO).on_submit(|s: &mut State, tx: &mut Tx| {
+    let own = input(cx, "format/own", typed, pattern).label("Pattern").font(ui::MONO).on_submit(|s: &mut State, tx: &mut Tx| {
         s.apply_format();
         tx.focus(SHEET_KEY);
     });
@@ -232,7 +234,7 @@ fn functions(s: &State, cx: &Cx, query: &TextEdit, chosen: usize) -> El<State> {
     let found = s.found_functions();
     let last = found.len().saturating_sub(1);
     let chosen = chosen.min(last);
-    let field = input(cx, "functions/query", query, function_query).placeholder("Search for a name or for what it does").autofocus()
+    let field = input(cx, "functions/query", query, function_query).label("Search for a function").placeholder("Search for a name or for what it does").autofocus()
         .on_change(|s: &mut State| if let Some(Dialog::Functions { chosen, .. }) = &mut s.dialog { *chosen = 0 })
         .on_submit(move |s: &mut State, tx: &mut Tx| s.take_function(chosen, tx))
         .on_key(move |s: &mut State, press: KeyPress, tx: &mut Tx| {
@@ -305,8 +307,8 @@ fn names(s: &State, cx: &Cx, name: &TextEdit, means: &TextEdit) -> El<State> {
     }
     let submit = |s: &mut State, _: &mut Tx| s.add_name();
     let body = body.child(row().gap(10.0).items_start()
-        .child(col().w(150.0).child(labeled(cx, "Name", input(cx, "names/name", name, name_name).placeholder("Rate").autofocus().on_submit(submit), None, None)))
-        .child(col().grow(1.0).child(labeled(cx, "Stands for", input(cx, "names/means", means, name_means).on_submit(submit), None, None))))
+        .child(col().w(150.0).child(labeled(cx, "Name", input(cx, "names/name", name, name_name).label("Name").placeholder("Rate").autofocus().on_submit(submit), None, None)))
+        .child(col().grow(1.0).child(labeled(cx, "Stands for", input(cx, "names/means", means, name_means).label("Stands for").on_submit(submit), None, None))))
         .child(text("Use a name in formulas in place of its cells, as in =Price*Rate.").font(ui::CAPTION).color(t.muted).wrap());
     let done = button(cx, "Done").key("dialog/cancel").on_press_tx(|s: &mut State, tx: &mut Tx| {
         close(s);
@@ -320,7 +322,8 @@ fn help(cx: &Cx) -> El<State> {
     let t = cx.theme;
     let groups: [(&str, &[(&[&str], &str)]); 4] = [
         ("Moving", &[(&["Ctrl", "Arrow"], "To the edge of the data"), (&["Shift", "Arrow"], "Select more"), (&["Ctrl", "Home"], "To the first cell"),
-            (&["Ctrl", "End"], "To the last cell"), (&["Alt", "Page Down"], "A window to the right"), (&["Ctrl", "Page Down"], "The next sheet"), (&["Ctrl", "G"], "Go to a cell")]),
+            (&["Ctrl", "End"], "To the last cell"), (&["Alt", "Page Down"], "A window to the right"), (&["Ctrl", "Page Down"], "The next sheet"), (&["Ctrl", "G"], "Go to a cell"),
+            (&["F6"], "To the menus and back")]),
         ("Typing", &[(&["F2"], "Edit the cell"), (&["Alt", "Enter"], "A new line in the cell"), (&["Ctrl", "Enter"], "Fill all selected cells"),
             (&["F4"], "Fix a reference with $"), (&["Alt", "="], "Sum"), (&["Shift", "F3"], "Insert a function"), (&["Ctrl", ";"], "Today")]),
         ("Selecting", &[(&["Ctrl", "Space"], "The column"), (&["Shift", "Space"], "The row"), (&["Ctrl", "A"], "The table, then everything"),

@@ -67,6 +67,8 @@ pub struct ChartForm {
     pub title: TextEdit,
     pub range: TextEdit,
     pub error: Option<String>,
+    /// Whether its title is being typed, so that the next letter belongs to the same step.
+    is_typing: bool,
 }
 
 pub struct RuleForm {
@@ -656,11 +658,31 @@ impl State {
         self.open_chart_form();
     }
 
+    fn chart_form(&self, i: usize) -> Option<Panel> {
+        let chart = self.doc.now().charts.get(i)?;
+        let (title, range) = (TextEdit::new(&chart.title), TextEdit::new(&range_of(chart, &self.doc)));
+        Some(Panel::Chart(ChartForm { i, title, range, error: None, is_typing: false }))
+    }
+
+    /// Lets the panel of a chart, if it is open, be about the one that is selected now.
+    pub fn select_chart(&mut self, i: usize) {
+        self.chart = Some(i);
+        if matches!(&self.panel, Some(Panel::Chart(form)) if form.i != i) {
+            self.panel = self.chart_form(i);
+        }
+    }
+
+    /// Reads the chart of the panel again, after its history has gone back or forth. The panel closes if it is gone.
+    pub fn renew_chart_form(&mut self) {
+        if let Some(Panel::Chart(form)) = &self.panel {
+            self.panel = self.chart_form(form.i);
+        }
+    }
+
     pub fn open_chart_form(&mut self) {
-        let Some((i, chart)) = self.chart.and_then(|i| self.doc.now().charts.get(i).map(|c| (i, c))) else {
+        let Some((i, panel)) = self.chart.and_then(|i| Some((i, self.chart_form(i)?))) else {
             return;
         };
-        let (title, range) = (TextEdit::new(&chart.title), TextEdit::new(&range_of(chart, &self.doc)));
         // The panel takes room from the sheet, but the chart should stay in view.
         let (f, taken) = (self.frame(), if self.panel.is_none() { crate::panels::WIDTH + 1.0 } else { 0.0 });
         if let Some(rect) = self.chart_rect(&f, i) {
@@ -669,17 +691,17 @@ impl State {
             let (x, y) = (self.to.0 + (by / f.zoom) as f64, self.to.1);
             self.scroll_to(x, y);
         }
-        self.panel = Some(Panel::Chart(ChartForm { i, title, range, error: None }));
+        self.panel = Some(panel);
     }
 
     pub fn apply_chart_title(&mut self) {
-        let Some(Panel::Chart(form)) = &self.panel else {
+        let Some(Panel::Chart(form)) = &mut self.panel else {
             return;
         };
         let (i, title) = (form.i, form.title.text().to_string());
         // Letters of one title are one step.
         let steps = self.doc.steps();
-        let goes_on = self.doc.can_undo() == Some("Title of a chart");
+        let goes_on = std::mem::replace(&mut form.is_typing, true) && self.doc.can_undo() == Some("Title of a chart");
         self.change_chart("Title of a chart", i, |chart| chart.title = title);
         if goes_on {
             self.doc.join(steps - 1);
