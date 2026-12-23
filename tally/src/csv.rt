@@ -154,7 +154,8 @@ pub fn sign(text: &str) -> Option<char> {
             }
             last = c;
         }
-        if counts.is_empty() {
+        // The last line may have no end.
+        if counts.is_empty() || !matches!(last, '\n' | '\r') {
             counts.push(count);
         }
         // There may be a title above the table, so the first line doesn't decide.
@@ -265,6 +266,7 @@ mod tests {
         assert_eq!(sign("Report, all of 2026\n\na\tb\n1,5\t2\n2,5\t3\n"), Some('\t'));
         assert_eq!(sign("1,5;2,5\r\n2,5;3,5\r\n"), Some(';'));
         assert_eq!(sign("a,b\r1,2;\r3,4"), Some(','));
+        assert_eq!((sign("a\nb;c"), sign("a;b\n1;2")), (Some(';'), Some(';')));
         // Fewer cells in some lines.
         assert_eq!(sign("a,b,c\n1,2,3\n1,2\n4,5,6; and more\n"), Some(','));
     }
