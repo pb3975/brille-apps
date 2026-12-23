@@ -810,6 +810,7 @@ fn copies_of_sheets_have_good_names() {
         own.now().name.clone()
     };
     assert_eq!([copy("Costs"), copy("Costs 3"), copy("2024")], ["Costs 1", "Costs 1", "2024 1"]);
+    assert_eq!([copy("Budget 2027"), copy("Q1 2027"), copy("Q1"), copy("Costs 12")], ["Budget 2027 1", "Q1 2027 1", "Q1 1", "Costs 1"]);
     assert_eq!(copy("A name with thirty one letters!"), "A name with thirty one letter 1");
 }
 
