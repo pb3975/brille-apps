@@ -25,16 +25,15 @@ const MAX_DESCRIPTION: usize = 400;
 
 /// Opens a file from disk, checking size limits before reading.
 pub fn load_file(path: &str) -> Result<Molecule, String> {
-    // The path can be longer than the window is wide, so messages have the file's name, after the reason.
     let file_name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
-    let meta = fs::metadata(path).map_err(|e| format!("Can't open the file: {e} ({file_name})"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("Can't open the file: {}", why(&e, path)))?;
     if meta.is_dir() {
-        return Err(format!("This is a folder, not a molecule file ({file_name})"));
+        return Err(format!("This is a folder, not a molecule file ({})", short_name(path)));
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("File is too large ({} MB; limit is 32 MB)", meta.len() / (1024 * 1024)));
     }
-    let bytes = fs::read(path).map_err(|e| format!("Can't read the file: {e} ({file_name})"))?;
+    let bytes = fs::read(path).map_err(|e| format!("Can't read the file: {}", why(&e, path)))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("File is too large (limit is 32 MB)".to_string());
     }
@@ -100,8 +99,20 @@ fn cols(line: &str, from_1: usize, to_1: usize) -> &str {
     }
 }
 
+/// The file's name for a message. A path can be wider than the window, and so can a name.
+pub fn short_name(path: &str) -> String {
+    shortened(path.trim_end_matches('/').rsplit('/').next().unwrap_or(path), 32)
+}
+
+/// The reason first and then the file, for a message. The system's number of the error says nothing to a reader.
+pub fn why(error: &std::io::Error, path: &str) -> String {
+    let text = error.to_string();
+    let reason = text.split_once(" (os error").map_or(text.as_str(), |(reason, _)| reason);
+    format!("{reason} ({})", short_name(path))
+}
+
 /// The first `most` characters of a text from a file.
-fn shortened(text: &str, most: usize) -> String {
+pub fn shortened(text: &str, most: usize) -> String {
     let mut out: String = text.chars().take(most).collect();
     if out.len() < text.len() {
         out.push('\u{2026}');

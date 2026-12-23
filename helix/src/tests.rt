@@ -1612,5 +1612,19 @@ fn a_good_message_goes_by_itself_and_an_error_waits() {
         r.state.age_toast();
     }
     assert!(r.state.toast.is_some(), "an error must wait to be read");
+    // Escape takes it away, and the next one the measurement.
+    r.state.selected_atoms = vec![0];
+    r.touch();
+    for (toast, selected) in [(false, 1), (false, 0)] {
+        r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
+        assert_eq!((r.state.toast.is_some(), r.state.selected_atoms.len()), (toast, selected));
+    }
+
+    // However long the names are, the message fits in the window it starts with.
+    let long = "/no/such/folder/".to_string() + &"long-name-".repeat(20) + ".pdb";
+    r.state.open_file(&long);
+    let (_, message) = r.state.toast.clone().unwrap();
+    assert!(message.starts_with("Can't open the file: No such file or directory (long-name-"), "{message}");
+    assert!(message.chars().count() < 100 && !message.contains("os error"), "{message}");
     let _ = std::fs::remove_file(&path);
 }

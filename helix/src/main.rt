@@ -220,7 +220,7 @@ impl State {
         match parse::load_file(path) {
             Ok(mol) => {
                 let count = mol.atoms.len();
-                let name = mol.name.clone();
+                let name = parse::shortened(&mol.name, 32);
                 self.source_path = Some(path.to_string());
                 self.set_molecule(mol, "");
                 self.say(Tone::Success, format!("Opened {name} ({count} atoms)"));
@@ -386,10 +386,10 @@ impl State {
         let bytes = png::encode(&pixmap);
         match fs::write(path, bytes) {
             Ok(()) => {
-                self.say(Tone::Success, format!("Exported {w}\u{00d7}{h} PNG to {}", file_name(path)));
+                self.say(Tone::Success, format!("Exported {w}\u{00d7}{h} PNG to {}", parse::short_name(path)));
             }
             Err(e) => {
-                self.say(Tone::Danger, format!("Can't write the picture: {e} ({})", file_name(path)));
+                self.say(Tone::Danger, format!("Can't write the picture: {}", parse::why(&e, path)));
             }
         }
     }
@@ -462,17 +462,6 @@ impl State {
             }
         }
     }
-}
-
-/// The file's name, short enough for a message. A path can be wider than
-/// the window, and so can a name.
-fn file_name(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let mut out: String = name.chars().take(40).collect();
-    if out.len() < name.len() {
-        out.push('\u{2026}');
-    }
-    out
 }
 
 // ---- View ----
@@ -1579,6 +1568,11 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
 
     match press.key {
         Key::Escape => {
+            // An error waits to be read, and in a small window its button can be out of reach.
+            if s.toast.as_ref().is_some_and(|(tone, _)| *tone == Tone::Danger) {
+                s.toast = None;
+                return true;
+            }
             if !s.selected_atoms.is_empty() {
                 s.selected_atoms.clear();
                 s.dirty_sharp();
