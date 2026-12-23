@@ -116,9 +116,13 @@ impl Looks {
                 return true;
             }
             Test::Value(how, a, b) => {
-                let mut result = |formula| self.result(doc, formula, at);
-                let first = compare(value, &result(a));
-                let second = b.as_ref().map(|b| compare(value, &result(b)));
+                let limits = (self.result(doc, a, at), b.as_ref().map(|b| self.result(doc, b, at)));
+                // An error isn't more, less, equal or different.
+                if [Some(value), Some(&limits.0), limits.1.as_ref()].iter().any(|v| matches!(v, Some(Value::Error(_)))) {
+                    return false;
+                }
+                let first = compare(value, &limits.0);
+                let second = limits.1.as_ref().map(|b| compare(value, b));
                 let is_between = |second: Option<Ordering>| first.is_ge() && second.map_or(true, |s| s.is_le());
                 match how {
                     Compare::Less => first.is_lt(),
@@ -312,6 +316,29 @@ mod tests {
         ];
         for (test, rows) in cases {
             assert_eq!(held(&sheet(vec![rule(test.clone())])), rows, "{test:?}");
+        }
+    }
+
+    /// The rows are 1 to 4, two texts, 4, and an error in the last.
+    #[test]
+    fn errors_are_neither_more_nor_less() {
+        let with_error = |test: Test| {
+            let mut doc = sheet(vec![rule(test)]);
+            doc.enter(At::new(7, 0), "#N/A", &[]).unwrap();
+            held(&doc)
+        };
+        let doc = sheet(Vec::new());
+        let (three, error) = (formula(&doc, "3"), formula(&doc, "1/0"));
+        for (how, second, rows) in [
+            (Compare::More, None, vec![3, 4, 5, 6]),
+            (Compare::NotEqual, None, vec![0, 1, 3, 4, 5, 6]),
+            (Compare::NotBetween, Some(three.clone()), vec![0, 1, 3, 4, 5, 6]),
+            (Compare::NotBetween, Some(error.clone()), vec![]),
+        ] {
+            assert_eq!(with_error(Test::Value(how, three.clone(), second)), rows, "{how:?}");
+        }
+        for how in [Compare::Less, Compare::More, Compare::Equal, Compare::NotEqual] {
+            assert_eq!(with_error(Test::Value(how, error.clone(), None)), Vec::<u32>::new(), "{how:?}");
         }
     }
 

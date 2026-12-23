@@ -3,7 +3,7 @@
 use crate::axis::FILTERED;
 use crate::cell::{Area, At, COLUMNS, ROWS, Value};
 use crate::doc::Doc;
-use crate::eval::Criterion;
+use crate::eval::{Criterion, letters};
 use crate::filter::{Filter, Pick};
 use crate::formula::Formula;
 use crate::functions::order_of;
@@ -190,7 +190,7 @@ impl Doc {
         let others = Filter { area: filter.area, picks: filter.picks.iter().filter(|p| p.0 != col).cloned().collect() };
         let hidden: HashSet<u32> = self.hidden_by(&others).into_iter().collect();
         // By their values first, so that 9 comes before 10.
-        let mut found: BTreeMap<(u8, u64, String), (String, u32)> = BTreeMap::new();
+        let mut found: BTreeMap<(u8, u64, String, String), (String, u32)> = BTreeMap::new();
         let mut blanks = 0;
         for row in filter.area.top + 1..filter.area.bottom + 1 {
             if hidden.contains(&row) {
@@ -201,8 +201,8 @@ impl Doc {
                     let text = self.shown_text(cell);
                     let key = match &cell.value {
                         // Bits of a number, so that they are in the same order as the numbers.
-                        Value::Number(n) => (0, if *n < 0.0 { !n.to_bits() } else { n.to_bits() | 1 << 63 }, String::new()),
-                        other => (if matches!(other, Value::Text(_)) { 1 } else { 2 }, 0, text.to_lowercase()),
+                        Value::Number(n) => (0, if *n < 0.0 { !n.to_bits() } else { n.to_bits() | 1 << 63 }, String::new(), String::new()),
+                        other => (if matches!(other, Value::Text(_)) { 1 } else { 2 }, 0, letters(&text).collect(), text.to_lowercase()),
                     };
                     found.entry(key).or_insert((text, 0)).1 += 1;
                 }

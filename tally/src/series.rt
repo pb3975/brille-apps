@@ -13,8 +13,8 @@ enum Plan {
     Copy,
     /// The value at place 0, and the step.
     Line(f64, f64),
-    /// A date, and how many months lie between two.
-    Months(f64, i64),
+    /// A date, how many months lie between two, and whether each is the last day of its month.
+    Months(f64, i64, bool),
     /// `Item 1`: the text before, the number, the step, and how many digits it has at least.
     Text(String, i64, i64, usize),
     /// A place in one of the lists, and the step.
@@ -25,20 +25,16 @@ enum Plan {
 fn lists() -> Vec<Vec<String>> {
     let short = |names: &[&str]| names.iter().map(|n| n[..3].to_string()).collect::<Vec<String>>();
     let long = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
-    let mut all = vec![long(&DAYS), short(&DAYS), long(&MONTHS), short(&MONTHS)];
+    // The short ones first, so that May alone goes on with Jun.
+    let mut all = vec![short(&DAYS), long(&DAYS), short(&MONTHS), long(&MONTHS)];
     for stem in ["Q", "Qtr", "Qtr ", "Quarter "] {
         all.push((1..5).map(|n| format!("{stem}{n}")).collect());
     }
     all
 }
 
-fn in_lists(text: &str, all: &[Vec<String>]) -> Option<(usize, i64)> {
-    for (i, list) in all.iter().enumerate() {
-        if let Some(at) = list.iter().position(|item| item.eq_ignore_ascii_case(text)) {
-            return Some((i, at as i64));
-        }
-    }
-    None
+fn place_in(text: &str, list: &[String]) -> Option<i64> {
+    list.iter().position(|item| item.eq_ignore_ascii_case(text)).map(|i| i as i64)
 }
 
 /// A text that ends with a number.
@@ -75,15 +71,22 @@ impl<'a> Seeds<'a> {
         match &cell.value {
             Value::Number(n) if self.is_date[i] => if *n < 1.0 { Kind::Time } else { Kind::Date },
             Value::Number(_) => Kind::Number,
-            Value::Text(text) => {
-                if in_lists(text, &self.lists).is_some() || numbered(text).is_some() { Kind::Text } else { Kind::Copy }
-            }
+            Value::Text(text) => if self.list(i, i + 1).is_some() || numbered(text).is_some() { Kind::Text } else { Kind::Copy },
             _ => Kind::Copy,
         }
     }
 
-    /// Whether two neighbors belong to one series.
-    fn goes_on(&self, i: usize) -> bool {
+    fn text(&self, i: usize) -> &str {
+        if let Value::Text(text) = &self.cells[i].value { text } else { "" }
+    }
+
+    /// The first list that has all of these. "May" is in two of them.
+    fn list(&self, from: usize, to: usize) -> Option<usize> {
+        self.lists.iter().position(|list| (from..to).all(|i| place_in(self.text(i), list).is_some()))
+    }
+
+    /// Whether a series that starts at `first` and has all up to `i` has that one too.
+    fn goes_on(&self, first: usize, i: usize) -> bool {
         let kind = self.kind(i);
         if kind != self.kind(i - 1) || kind == Kind::Copy {
             return false;
@@ -91,14 +94,10 @@ impl<'a> Seeds<'a> {
         if kind != Kind::Text {
             return true;
         }
-        let (Value::Text(a), Value::Text(b)) = (&self.cells[i - 1].value, &self.cells[i].value) else {
-            return false;
-        };
-        match (in_lists(a, &self.lists), in_lists(b, &self.lists)) {
-            (Some(a), Some(b)) => a.0 == b.0,
-            (None, None) => numbered(a).map(|n| n.0) == numbered(b).map(|n| n.0),
-            _ => false,
+        if self.list(first, first + 1).is_some() || self.list(i, i + 1).is_some() {
+            return self.list(first, i + 1).is_some();
         }
+        numbered(self.text(first)).map(|n| n.0) == numbered(self.text(i)).map(|n| n.0)
     }
 
     fn plan(&self, from: usize, to: usize, goes_up: bool) -> Plan {
@@ -123,19 +122,20 @@ impl<'a> Seeds<'a> {
                 let is_monthly = step != 0
                     && dates.iter().all(|d| d.2 == dates[0].2 || d.2 == dates::days_in_month(d.0, d.1))
                     && (1..dates.len()).all(|i| months(dates[i - 1], dates[i]) == step);
-                if is_monthly { Plan::Months(numbers[0], step) } else { line(&numbers) }
+                let is_last = dates.iter().all(|d| d.2 == dates::days_in_month(d.0, d.1)) && dates.iter().any(|d| d.2 != dates[0].2);
+                if is_monthly { Plan::Months(numbers[0], step, is_last) } else { line(&numbers) }
             }
             Kind::Text => {
-                let text = |i: usize| if let Value::Text(t) = &part[i].value { t.to_string() } else { String::new() };
-                if let Some((list, at)) = in_lists(&text(0), &self.lists) {
-                    let step = if part.len() > 1 { in_lists(&text(1), &self.lists).map_or(1, |n| n.1 - at) } else { 1 };
-                    return Plan::List(list, at, step);
+                let second = if part.len() > 1 { self.text(from + 1) } else { "" };
+                if let Some(i) = self.list(from, to) {
+                    let at = place_in(self.text(from), &self.lists[i]).unwrap_or(0);
+                    return Plan::List(i, at, place_in(second, &self.lists[i]).map_or(1, |n| n - at));
                 }
-                let Some((stem, start, digits)) = numbered(&text(0)) else {
+                let Some((stem, start, digits)) = numbered(self.text(from)) else {
                     return Plan::Copy;
                 };
-                let step = if part.len() > 1 { numbered(&text(1)).map_or(1, |n| n.1 - start) } else { 1 };
-                let has_zeros = text(0)[stem.len()..].starts_with('0');
+                let step = numbered(second).map_or(1, |n| n.1 - start);
+                let has_zeros = self.text(from)[stem.len()..].starts_with('0');
                 Plan::Text(stem, start, step, if has_zeros { digits } else { 1 })
             }
         }
@@ -166,8 +166,12 @@ fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>]) -> Value {
         Plan::Copy => seed.value.clone(),
         // Rounded, so that 0.1, 0.2 goes on with 0.3.
         Plan::Line(start, step) => Value::Number(crate::functions::rounded(start + step * place as f64)),
-        Plan::Months(start, step) => {
-            dates::add_months(*start, step * place).filter(|n| *n >= 0.0).map_or(seed.value.clone(), Value::Number)
+        Plan::Months(start, step, is_last) => {
+            let date = dates::add_months(*start, step * place).filter(|n| *n >= 0.0).map(|n| {
+                let (year, month, day) = dates::date(n);
+                if *is_last { n + (dates::days_in_month(year, month) - day) as f64 } else { n }
+            });
+            date.map_or(seed.value.clone(), Value::Number)
         }
         Plan::Text(stem, start, step, digits) => {
             let n = (start + step * place).abs();
@@ -212,7 +216,7 @@ impl Doc {
             let mut i = 0;
             while i < seeds.len() {
                 let mut last = i + 1;
-                while last < seeds.len() && !copies && found.goes_on(last) {
+                while last < seeds.len() && !copies && found.goes_on(i, last) {
                     last += 1;
                 }
                 let plan = if copies { Plan::Copy } else { found.plan(i, last, counts_up) };
@@ -305,6 +309,12 @@ mod tests {
             (vec!["Mon"], "Tue Wed Thu"),
             (vec!["january", "march"], "May July September"),
             (vec!["DEC"], "JAN FEB MAR"),
+            (vec!["May"], "Jun Jul Aug"),
+            (vec!["Apr", "May"], "Jun Jul Aug"),
+            (vec!["May", "June"], "July August September"),
+            (vec!["March", "April", "May"], "June July August"),
+            (vec!["Apr", "May", "Jun", "Jul"], "Aug Sep Oct"),
+            (vec!["April", "May", "Jun"], "June July Jul"),
             (vec!["Q3"], "Q4 Q1 Q2"),
             (vec!["Item 9"], "Item 10 Item 11 Item 12"),
             (vec!["A007"], "A008 A009 A010"),
@@ -312,6 +322,8 @@ mod tests {
             (vec!["1", "x"], "1 x 1"),
             (vec!["2024-01-30"], "2024-01-31 2024-02-01 2024-02-02"),
             (vec!["2024-01-31", "2024-02-29"], "2024-03-31 2024-04-30 2024-05-31"),
+            (vec!["2024-02-29", "2024-03-31"], "2024-04-30 2024-05-31 2024-06-30"),
+            (vec!["2024-04-30", "2024-06-30"], "2024-08-30 2024-10-30 2024-12-30"),
             (vec!["2024-01-01", "2024-01-08"], "2024-01-15 2024-01-22 2024-01-29"),
             (vec!["9:00"], "10:00:00 11:00:00 12:00:00"),
             (vec!["=A1+$A$1"], "=A2+$A$1 =A3+$A$1 =A4+$A$1"),
