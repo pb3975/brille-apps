@@ -550,3 +550,92 @@ fn a_file_with_a_node_far_away_can_be_looked_at() {
     assert!(count(&r) == 2 && r.state.note.is_some());
     std::fs::remove_file(&path).unwrap();
 }
+
+/// A window in which a file has all, and its path.
+fn saved(name: &str) -> (Runtime<State>, String) {
+    let path = std::env::temp_dir().join(format!("iris-{name}-{}.iris", std::process::id())).to_string_lossy().into_owned();
+    let mut r = few();
+    r.state.save_to(&path, &mut brille::Tx::new(), None);
+    r.touch();
+    run(&mut r, 0.1);
+    (r, path)
+}
+
+#[test]
+fn a_file_that_is_saved_during_a_drag_lacks_what_comes_after() {
+    let ask: fn(&mut State, &mut brille::Tx) -> bool = super::may_close;
+    let (mut r, path) = saved("drag");
+    let first = r.state.graph.clone();
+
+    // The wire is saved while it is off, and then goes to another node.
+    let (end, other) = (input(&mut r, OUTPUT, 0), input(&mut r, BLEND, 0));
+    lead(&mut r, end, (other.0 + 200.0, other.1 - 60.0));
+    assert!(r.state.is_unsaved());
+    key(&mut r, Key::Char('s'), Mods::CTRL);
+    assert!(!r.state.is_unsaved());
+    let without = r.state.graph.clone();
+    r.pointer_move(other.0, other.1);
+    r.pointer_up(other.0, other.1);
+    assert_eq!((wire(&r, OUTPUT, 0), wire(&r, BLEND, 0)), (None, tap(RAMP)));
+    assert!(!r.may_close(ask));
+    r.state.dialog = None;
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert!(r.state.graph == without && r.may_close(ask));
+    key(&mut r, Key::Char('z'), Mods::CTRL);
+    assert!(r.state.graph == first && !r.may_close(ask));
+    r.state.dialog = None;
+
+    // The same for a node, and with a key that changes something.
+    for (k, mods) in [(Key::Char('s'), Mods::CTRL), (Key::Char('o'), Mods::NONE), (Key::Right, Mods::NONE)] {
+        let from = head(&mut r, NOISE);
+        lead(&mut r, from, (from.0 + 30.0, from.1 + 90.0));
+        key(&mut r, k, mods);
+        let on_the_way = r.state.graph.clone();
+        r.pointer_move(from.0 + 20.0, from.1 + 170.0);
+        r.pointer_up(from.0 + 20.0, from.1 + 170.0);
+        run(&mut r, 0.6);
+        assert!(r.state.graph != on_the_way && !r.may_close(ask), "{k:?}");
+        r.state.dialog = None;
+        key(&mut r, Key::Char('z'), Mods::CTRL);
+        assert!(r.state.graph == on_the_way, "{k:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_drag_whose_place_goes_away_is_a_step_too() {
+    let ask: fn(&mut State, &mut brille::Tx) -> bool = super::may_close;
+    let (mut r, path) = saved("away");
+    let first = r.state.graph.clone();
+    for (node, place, close) in [
+        (NOISE, "set/scale", (Key::Escape, Mods::NONE)),
+        (NOISE, "set/scale/value", (Key::Escape, Mods::NONE)),
+        (NOISE, "set/scale", (Key::Char('a'), Mods::CTRL)),
+        (RAMP, "set/colors", (Key::Escape, Mods::NONE)),
+        (RAMP, "pick/square", (Key::Escape, Mods::NONE)),
+        (RAMP, "pick/hue", (Key::Escape, Mods::NONE)),
+    ] {
+        let away = nowhere(&mut r);
+        press(&mut r, away);
+        let at = head(&mut r, node);
+        press(&mut r, at);
+        if place.starts_with("pick/") {
+            r.click("stop/color");
+            run(&mut r, 0.3);
+        }
+        let area = r.rect(place).unwrap();
+        let from = (area.x + area.w * 0.3, area.y + area.h * 0.5);
+        lead(&mut r, from, (from.0 + 40.0, from.1));
+        assert!(r.state.graph != first && r.state.is_unsaved(), "{place}");
+        key(&mut r, close.0, close.1);
+        assert!(r.rect(place).is_none(), "{place}");
+        r.pointer_move(from.0 + 50.0, from.1);
+        r.pointer_up(from.0 + 50.0, from.1);
+        run(&mut r, 0.1);
+        assert!(r.state.history.undoes().is_some() && !r.may_close(ask), "{place}");
+        r.state.dialog = None;
+        key(&mut r, Key::Char('z'), Mods::CTRL);
+        assert!(r.state.graph == first && r.may_close(ask), "{place}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}

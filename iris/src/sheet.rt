@@ -148,6 +148,13 @@ fn lead(s: &mut State, held: Held, at: Point) {
     s.action = Some(Action::Wire(Lead { held, at, target: None, refusal: None }));
 }
 
+/// A key can end the step that the button began, such as one that saves. What the pointer does after it is a new step.
+fn go_on(s: &mut State, action: &Option<Action>) {
+    if matches!(action, Some(Action::Move { .. } | Action::Wire(_))) {
+        s.begin();
+    }
+}
+
 /// Goes on with what the button began, for the pointer where it is now.
 fn drag(s: &mut State, is_free: bool) {
     let Some(at) = s.pointer else {
@@ -155,6 +162,7 @@ fn drag(s: &mut State, is_free: bool) {
     };
     let on = s.camera.to_sheet(at.x, at.y);
     let mut action = s.action.take();
+    go_on(s, &action);
     match &mut action {
         None | Some(Action::Pan) => {}
         Some(Action::Box { from, to, kept }) => {
@@ -328,7 +336,9 @@ fn aim(graph: &Graph, lead: &mut Lead, zoom: f32) {
 fn release(s: &mut State, e: Pointer) {
     let at = Point { x: e.x, y: e.y };
     let is_click = e.dx.abs() + e.dy.abs() < 4.0;
-    match s.action.take() {
+    let action = s.action.take();
+    go_on(s, &action);
+    match action {
         Some(Action::Pan) if is_click && e.button == Button::Left => s.select(Vec::new()),
         Some(Action::Box { .. }) => {
             let ids = s.selected.clone();

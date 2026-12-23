@@ -232,6 +232,8 @@ fn panel(s: &State, cx: &Cx, key: &str, picker: &Picker) -> El<State> {
     col().key("pick").role("dialog").label("Color").w(WIDE).p(12.0).gap(10.0).radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border_strong)
         .shadow(10.0, 30.0, t.shadow).anchored(key, Side::Below, Align::End, 6.0).enter(0.0, -4.0, motion::QUICK).modal()
         .on_dismiss(|s: &mut State| {
+            // The button may still be down.
+            s.finish("Change a color");
             s.picker = None;
             s.popup = None;
         })

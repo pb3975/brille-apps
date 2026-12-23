@@ -369,6 +369,8 @@ impl State {
 
     pub fn select(&mut self, ids: Vec<u32>) {
         if ids != self.selected {
+            // What was dragged in the inspector goes away with the node, and nobody hears of the button any more.
+            self.finish("Change");
             self.history.part();
             self.popup = None;
             self.picker = None;
@@ -734,7 +736,8 @@ impl State {
 
     /// Whether there is work that no file has.
     pub fn is_unsaved(&self) -> bool {
-        self.is_started && !self.history.is_saved()
+        let is_changing = self.before.as_ref().is_some_and(|b| b.graph != self.graph);
+        self.is_started && (is_changing || !self.history.is_saved())
     }
 
     /// Does this now, or after asking about unsaved work.
