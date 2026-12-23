@@ -302,6 +302,9 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     })
 }
 
+/// What LibreOffice writes into every file, though nobody asked for it.
+const USUAL_HEADERS: [&str; 2] = ["&C&\"Times New Roman,Regular\"&12&A", "&C&\"Times New Roman,Regular\"&12Page &P"];
+
 /// What goes last when all that is lost is said, as it is the least that somebody would miss.
 const MINOR: [&str; 7] = [
     "print settings", "properties of the file", "hidden zeros and headings", "settings for computing", "looks of single words in cells",
@@ -796,7 +799,8 @@ impl Reader {
                 "oleObject" => self.lose("embedded files"),
                 "brk" => self.lose("print settings"),
                 "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader" | "firstFooter" if !is_empty => {
-                    if !scan.text(name).trim().is_empty() {
+                    let words = scan.text(name);
+                    if !words.trim().is_empty() && !USUAL_HEADERS.contains(&words.as_str()) {
                         self.lose("print settings");
                     }
                 }

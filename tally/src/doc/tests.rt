@@ -274,6 +274,8 @@ fn sheets_and_names() {
     doc.add_sheet();
     doc.enter(at("A1"), "=Sheet1!A1*2", &[]).unwrap();
     assert_eq!(doc.get("A1"), "10");
+    // Excel counts some characters twice, and keeps one name for itself.
+    assert!(doc.bad_name(2, &"\u{1f600}".repeat(15)).is_none() && doc.bad_name(2, &"\u{1f600}".repeat(16)).is_some() && doc.bad_name(2, "History").is_some());
     assert_eq!(doc.bad_name(2, "sheet1"), Some("There is another sheet with this name."));
     assert!(doc.bad_name(2, "a/b").is_some() && doc.bad_name(2, "Sheet2").is_none());
     doc.rename_sheet(0, "My costs");
@@ -437,4 +439,17 @@ fn heavy_steps_are_forgotten_but_never_the_last() {
     assert!(count >= 15 && count < 40, "{count}");
     while doc.redo() {}
     assert_eq!(doc.now().value(At::new(199_999, 1)), &Value::Number(39.0));
+}
+
+#[test]
+fn copies_of_sheets_have_names_that_fit() {
+    let mut doc = Doc::new();
+    for (name, wanted) in [
+        ("Costs 2", "Costs 1".to_string()), ("2026", "2026 1".to_string()), (&"x".repeat(31), format!("{} 1", "x".repeat(29))),
+        (&"\u{1f600}".repeat(15), format!("{} 1", "\u{1f600}".repeat(14))),
+    ] {
+        doc.rename_sheet(0, name);
+        doc.duplicate_sheet(0);
+        assert_eq!(doc.now().name, wanted);
+    }
 }

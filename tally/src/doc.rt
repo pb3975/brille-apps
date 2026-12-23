@@ -849,7 +849,9 @@ impl Doc {
         self.begin("Duplicating a sheet");
         let mut copy = (*self.book.sheets[i]).clone();
         let old = copy.id;
-        copy.name = self.book.free_name(&format!("{} ", copy.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ')));
+        // `Costs 2` gives `Costs 3`, but of `2026` nothing would be left.
+        let stem = copy.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
+        copy.name = self.book.free_name(&format!("{} ", if stem.is_empty() { &copy.name } else { stem }));
         copy.id = self.book.next_id;
         self.book.next_id += 1;
         let mut charts = copy.charts.to_vec();

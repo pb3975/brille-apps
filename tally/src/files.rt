@@ -171,6 +171,8 @@ fn put(path: &Path, contents: &[u8]) -> io::Result<Option<Stamp>> {
         match File::create_new(&part) {
             Ok(file) => break (part, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
+            // The file may be written, but nothing may be added to its folder.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && old.is_some() => return write_over(&own, contents),
             Err(e) => return Err(e),
         }
     };
@@ -190,6 +192,17 @@ fn put(path: &Path, contents: &[u8]) -> io::Result<Option<Stamp>> {
         let _ = fs::remove_file(&part);
     }
     written
+}
+
+/// Writes into a file itself, and puts back what was in it if that fails.
+fn write_over(path: &Path, contents: &[u8]) -> io::Result<Option<Stamp>> {
+    let before = fs::read(path)?;
+    let written = fs::write(path, contents).and_then(|_| File::open(path)?.sync_all());
+    if written.is_err() {
+        let _ = fs::write(path, before);
+    }
+    written?;
+    Ok(stamp_of(&fs::metadata(path)?))
 }
 
 #[cfg(test)]
@@ -239,6 +252,14 @@ mod tests {
         }
         put(Path::new(&path("a")), b"newest").unwrap();
         assert_eq!((bytes("a"), bytes("a.part"), bytes(".tally-0.part")), (b"newest".to_vec(), b"mine".to_vec(), b"mine".to_vec()));
+        // Also in a folder that nothing may be added to.
+        fs::create_dir(path("locked")).unwrap();
+        fs::write(path("locked/b"), "a longer one").unwrap();
+        fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(put(Path::new(&path("locked/b")), b"new").unwrap() == stamp(&path("locked/b")) && bytes("locked/b") == b"new");
+        assert_eq!(names(&path("locked")).len(), 1);
+        fs::set_permissions(path("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(path("locked")).unwrap();
         // What may only be read is left alone, and so is a folder. Nothing stays behind.
         fs::set_permissions(path("a"), fs::Permissions::from_mode(0o440)).unwrap();
         fs::create_dir(path("sub")).unwrap();

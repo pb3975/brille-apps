@@ -310,7 +310,7 @@ fn what_is_lost_is_said() {
     // Many programs write these, though they say nothing.
     let usual = with_sheet(
         "<sheetPr><outlinePr summaryBelow='1'/><pageSetUpPr/></sheetPr><sheetViews><sheetView showGridLines='1' zoomScale='90'/></sheetViews><sheetData><row r='1' outlineLevel='0'><c><v>1</v></c></row></sheetData>\
-        <sheetProtection sheet='0' objects='0'/><printOptions headings='false' gridLines='false'/><pageSetup paperSize='9' scale='100' orientation='portrait'/><headerFooter><oddHeader></oddHeader><oddFooter/></headerFooter>",
+        <sheetProtection sheet='0' objects='0'/><printOptions headings='false' gridLines='false'/><pageSetup paperSize='9' scale='100' orientation='portrait'/><headerFooter><oddHeader>&amp;C&amp;\"Times New Roman,Regular\"&amp;12&amp;A</oddHeader><oddFooter/></headerFooter>",
     );
     assert_eq!(flaws(&usual), (vec![], vec![]));
 }
