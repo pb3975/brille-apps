@@ -15,7 +15,7 @@ pub struct SampleMeta {
 
 pub const SAMPLES: [SampleMeta; 18] = [
     SampleMeta { id: "dna",         name: "B-DNA Double Helix",   category: "Biomolecules",    subtitle: "12 bp duplex (custom sequence)" },
-    SampleMeta { id: "protein",     name: "Alpha/Beta Protein",   category: "Biomolecules",    subtitle: "Dimeric fold, helices and sheets" },
+    SampleMeta { id: "protein",     name: "Hairpin and Helix",    category: "Biomolecules",    subtitle: "Ideal alpha-beta motif, two chains" },
     SampleMeta { id: "alpha_helix", name: "Alpha Helix",          category: "Biomolecules",    subtitle: "24-residue amphipathic peptide" },
     SampleMeta { id: "caffeine",    name: "Caffeine",             category: "Small molecules", subtitle: "C8H10N4O2 · stimulant alkaloid" },
     SampleMeta { id: "aspirin",     name: "Aspirin",              category: "Small molecules", subtitle: "C9H8O4 · acetylsalicylic acid" },
@@ -31,15 +31,19 @@ pub const SAMPLES: [SampleMeta; 18] = [
     SampleMeta { id: "nanotube",    name: "Carbon Nanotube",      category: "Materials",       subtitle: "(6,6) armchair SWCNT" },
     SampleMeta { id: "diamond",     name: "Diamond Cluster",      category: "Materials",       subtitle: "sp3 tetrahedral carbon" },
     SampleMeta { id: "nacl",        name: "NaCl Crystal",         category: "Materials",       subtitle: "4x4x4 rock-salt lattice" },
-    SampleMeta { id: "bench5k",     name: "Chaperonin Ring (5k)", category: "Assemblies",      subtitle: "~5,000 atoms · 8-chain ring" },
+    SampleMeta { id: "bench5k",     name: "Helix Bundle (5k)",    category: "Assemblies",      subtitle: "~5,100 atoms · 26 ideal helices" },
 ];
 
 pub const DEFAULT_DNA_SEQ: &str = "CGCGAATTCGCG";
 
+/// Fiber B-DNA of Arnott: each pair is 3.38 A above the one below it and turned by 36 degrees.
+const DNA_RISE: f32 = 3.38;
+const DNA_TWIST: f32 = 36.0;
+
 pub fn build_sample(id: &str, dna_seq: &str) -> Molecule {
     match id {
         "dna" => build_dna(dna_seq).unwrap_or_else(|_| build_dna(DEFAULT_DNA_SEQ).unwrap()),
-        "protein" => build_alpha_beta_protein(),
+        "protein" => build_hairpin_motif(),
         "alpha_helix" => build_alpha_helix(),
         "caffeine" => build_caffeine(),
         "aspirin" => build_aspirin(),
@@ -55,8 +59,8 @@ pub fn build_sample(id: &str, dna_seq: &str) -> Molecule {
         "nanotube" => build_nanotube(),
         "diamond" => build_diamond(),
         "nacl" => build_nacl(),
-        "bench5k" => build_chaperonin_5k(),
-        "bench50k" => build_capsid_50k(),
+        "bench5k" => build_helix_bundle_5k(),
+        "bench50k" => build_helix_shell_50k(),
         _ => build_caffeine(),
     }
 }
@@ -395,14 +399,15 @@ pub fn build_aspirin() -> Molecule {
         let hi = push_atom(&mut atoms, 1, hp);
         bonds.push(Bond { a: i, b: hi, order: 1 });
     }
-    // Carboxylic acid at C1(0): C1-C7(1.49 A), C7=O1(1.22 A), C7-O2(1.34 A), O2-H(0.97 A)
+    // Carboxylic acid at C1(0): C1-C7(1.49 A), C7=O1(1.22 A), C7-O2(1.34 A), O2-H(0.97 A).
+    // It is turned 25 degrees out of the ring's plane, as in the crystal, so that its OH clears the ester oxygen.
     let c7_pos = atoms[0].pos.add(atoms[0].pos.norm().scale(1.49));
     let c7 = push_atom(&mut atoms, 6, c7_pos);
     bonds.push(Bond { a: 0, b: c7, order: 1 });
-    let o1_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.22, 123.0, 15.0);
+    let o1_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.22, 123.0, 40.0);
     let o1 = push_atom(&mut atoms, 8, o1_pos);
     bonds.push(Bond { a: c7, b: o1, order: 2 });
-    let o2_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.34, 114.0, -165.0);
+    let o2_pos = nerf(atoms[5].pos, atoms[0].pos, c7_pos, 1.34, 114.0, -140.0);
     let o2 = push_atom(&mut atoms, 8, o2_pos);
     bonds.push(Bond { a: c7, b: o2, order: 1 });
     let ho_pos = nerf(o1_pos, c7_pos, o2_pos, 0.97, 108.0, 0.0);
@@ -521,16 +526,16 @@ pub fn build_atp() -> Molecule {
     bonds.push(Bond { a: c3p, b: h3p, order: 1 });
 
     // C5' off C4'
-    let c5p_pos = nerf(c1p_pos, o4p_pos, c4p_pos, 1.52, 110.0, -125.0);
+    let c5p_pos = nerf(c1p_pos, o4p_pos, c4p_pos, 1.52, 110.0, 115.0);
     let c5p = push_atom(&mut atoms, 6, c5p_pos);
     bonds.push(Bond { a: c4p, b: c5p, order: 1 });
-    let h4p = push_atom(&mut atoms, 1, nerf(c1p_pos, o4p_pos, c4p_pos, 1.09, 109.0, 115.0));
+    let h4p = push_atom(&mut atoms, 1, nerf(c1p_pos, o4p_pos, c4p_pos, 1.09, 109.0, -125.0));
     bonds.push(Bond { a: c4p, b: h4p, order: 1 });
 
-    let o5p_pos = nerf(o4p_pos, c4p_pos, c5p_pos, 1.43, 110.0, 175.0);
+    let o5p_pos = nerf(o4p_pos, c4p_pos, c5p_pos, 1.43, 110.0, 145.0);
     let o5p = push_atom(&mut atoms, 8, o5p_pos);
     bonds.push(Bond { a: c5p, b: o5p, order: 1 });
-    for phi in [55.0f32, -65.0] {
+    for phi in [25.0f32, -95.0] {
         let hi = push_atom(&mut atoms, 1, nerf(o4p_pos, c4p_pos, c5p_pos, 1.09, 109.5, phi));
         bonds.push(Bond { a: c5p, b: hi, order: 1 });
     }
@@ -592,12 +597,15 @@ pub fn build_fe_porphyrin() -> Molecule {
         let hb_l = push_atom(&mut atoms, 1, rot(5.05, 1.29));
         let hb_r = push_atom(&mut atoms, 1, rot(5.05, -1.29));
 
+        // One Kekule form of the macrocycle: two rings across from each other carry the C=N, and in a third the
+        // double bonds sit on the alpha-beta edges instead of between the betas.
+        let alpha_beta = q == 2;
         bonds.push(Bond { a: fe, b: n, order: 1 });
-        bonds.push(Bond { a: n, b: ca_l, order: 1 });
-        bonds.push(Bond { a: n, b: ca_r, order: 1 });
-        bonds.push(Bond { a: ca_l, b: cb_l, order: 1 });
-        bonds.push(Bond { a: ca_r, b: cb_r, order: 1 });
-        bonds.push(Bond { a: cb_l, b: cb_r, order: 2 });
+        bonds.push(Bond { a: n, b: ca_l, order: if q == 3 { 2 } else { 1 } });
+        bonds.push(Bond { a: n, b: ca_r, order: if q == 1 { 2 } else { 1 } });
+        bonds.push(Bond { a: ca_l, b: cb_l, order: if alpha_beta { 2 } else { 1 } });
+        bonds.push(Bond { a: ca_r, b: cb_r, order: if alpha_beta { 2 } else { 1 } });
+        bonds.push(Bond { a: cb_l, b: cb_r, order: if alpha_beta { 1 } else { 2 } });
         bonds.push(Bond { a: cb_l, b: hb_l, order: 1 });
         bonds.push(Bond { a: cb_r, b: hb_r, order: 1 });
         alpha_l[q] = ca_l;
@@ -610,8 +618,8 @@ pub fn build_fe_porphyrin() -> Molecule {
         let cm_r = 3.43f32;
         let cm = push_atom(&mut atoms, 6, Vec3::new(cm_r * ang.cos(), cm_r * ang.sin(), 0.0));
         let hm = push_atom(&mut atoms, 1, Vec3::new((cm_r + 1.08) * ang.cos(), (cm_r + 1.08) * ang.sin(), 0.0));
-        bonds.push(Bond { a: alpha_l[q], b: cm, order: 2 });
-        bonds.push(Bond { a: cm, b: alpha_r[(q + 1) % 4], order: 1 });
+        bonds.push(Bond { a: alpha_l[q], b: cm, order: if q < 2 { 2 } else { 1 } });
+        bonds.push(Bond { a: cm, b: alpha_r[(q + 1) % 4], order: if q < 2 { 1 } else { 2 } });
         bonds.push(Bond { a: cm, b: hm, order: 1 });
     }
 
@@ -754,6 +762,139 @@ fn dna_res_name(b: char) -> &'static str {
     }
 }
 
+/// One atom of a base in the standard reference frame of Olson et al. (2001), as (name, element, x, y). A pair lies in
+/// the plane of the frame, the second base being the first turned by 180 degrees about the frame's x axis.
+type BaseAtom = (&'static str, u8, f32, f32);
+/// A bond inside a base, as (name, name, order).
+type BaseBond = (&'static str, &'static str, u8);
+
+const A_ATOMS: [BaseAtom; 10] = [
+    ("N9", 7, -1.291, 4.498),
+    ("C8", 6, 0.024, 4.897),
+    ("N7", 7, 0.877, 3.902),
+    ("C5", 6, 0.071, 2.771),
+    ("C6", 6, 0.369, 1.398),
+    ("N6", 7, 1.611, 0.909),
+    ("N1", 7, -0.668, 0.532),
+    ("C2", 6, -1.912, 1.023),
+    ("N3", 7, -2.320, 2.290),
+    ("C4", 6, -1.267, 3.124),
+];
+const A_BONDS: [BaseBond; 11] = [
+    ("N9", "C8", 1),
+    ("C8", "N7", 2),
+    ("N7", "C5", 1),
+    ("C5", "C6", 2),
+    ("C6", "N1", 1),
+    ("N1", "C2", 2),
+    ("C2", "N3", 1),
+    ("N3", "C4", 2),
+    ("C4", "C5", 1),
+    ("C4", "N9", 1),
+    ("C6", "N6", 1),
+];
+const G_ATOMS: [BaseAtom; 11] = [
+    ("N9", 7, -1.289, 4.551),
+    ("C8", 6, 0.023, 4.962),
+    ("N7", 7, 0.870, 3.969),
+    ("C5", 6, 0.071, 2.833),
+    ("C6", 6, 0.424, 1.460),
+    ("O6", 8, 1.554, 0.955),
+    ("N1", 7, -0.700, 0.641),
+    ("C2", 6, -1.999, 1.087),
+    ("N2", 7, -2.949, 0.139),
+    ("N3", 7, -2.342, 2.364),
+    ("C4", 6, -1.265, 3.177),
+];
+const G_BONDS: [BaseBond; 12] = [
+    ("N9", "C8", 1),
+    ("C8", "N7", 2),
+    ("N7", "C5", 1),
+    ("C5", "C6", 1),
+    ("C6", "O6", 2),
+    ("C6", "N1", 1),
+    ("N1", "C2", 1),
+    ("C2", "N3", 2),
+    ("N3", "C4", 1),
+    ("C4", "C5", 2),
+    ("C4", "N9", 1),
+    ("C2", "N2", 1),
+];
+const C_ATOMS: [BaseAtom; 8] = [
+    ("N1", 7, -1.285, 4.542),
+    ("C2", 6, -1.472, 3.158),
+    ("O2", 8, -2.628, 2.709),
+    ("N3", 7, -0.391, 2.344),
+    ("C4", 6, 0.837, 2.868),
+    ("N4", 7, 1.875, 2.027),
+    ("C5", 6, 1.056, 4.275),
+    ("C6", 6, -0.023, 5.068),
+];
+const C_BONDS: [BaseBond; 8] = [
+    ("N1", "C2", 1),
+    ("C2", "O2", 2),
+    ("C2", "N3", 1),
+    ("N3", "C4", 2),
+    ("C4", "N4", 1),
+    ("C4", "C5", 1),
+    ("C5", "C6", 2),
+    ("C6", "N1", 1),
+];
+const T_ATOMS: [BaseAtom; 9] = [
+    ("N1", 7, -1.284, 4.500),
+    ("C2", 6, -1.462, 3.135),
+    ("O2", 8, -2.562, 2.608),
+    ("N3", 7, -0.298, 2.407),
+    ("C4", 6, 0.994, 2.897),
+    ("O4", 8, 1.944, 2.119),
+    ("C5", 6, 1.106, 4.338),
+    ("C7", 6, 2.466, 4.961),
+    ("C6", 6, -0.024, 5.057),
+];
+const T_BONDS: [BaseBond; 9] = [
+    ("N1", "C2", 1),
+    ("C2", "O2", 2),
+    ("C2", "N3", 1),
+    ("N3", "C4", 1),
+    ("C4", "O4", 2),
+    ("C4", "C5", 1),
+    ("C5", "C6", 2),
+    ("C5", "C7", 1),
+    ("C6", "N1", 1),
+];
+
+fn base_atoms(base: char) -> (&'static [BaseAtom], &'static [BaseBond]) {
+    match base {
+        'A' => (&A_ATOMS, &A_BONDS),
+        'G' => (&G_ATOMS, &G_BONDS),
+        'C' => (&C_ATOMS, &C_BONDS),
+        _ => (&T_ATOMS, &T_BONDS),
+    }
+}
+
+/// The sugar and the phosphate of one nucleotide, in the same frame as the bases, as (name, element, x, y, z). They were
+/// fitted to standard bond lengths and angles, a C2'-endo sugar and B-form backbone torsions, under the duplex's own
+/// 3.38 A rise and 36 degree twist. The first residue of a strand has no phosphate, so its O5' carries a hydrogen.
+const SUGAR: [(&'static str, u8, f32, f32, f32); 11] = [
+    ("C1'", 6, -3.300, 5.350, 0.000),
+    ("C2'", 6, -3.290, 6.424, 1.082),
+    ("C3'", 6, -4.161, 7.513, 0.464),
+    ("C4'", 6, -3.883, 7.379, -1.033),
+    ("O4'", 8, -3.344, 6.050, -1.234),
+    ("C5'", 6, -2.940, 8.414, -1.602),
+    ("O5'", 8, -1.782, 8.570, -0.760),
+    ("P", 15, -0.621, 9.582, -1.167),
+    ("OP1", 8, -1.204, 10.945, -1.246),
+    ("OP2", 8, 0.547, 9.335, -0.283),
+    ("O3'", 8, -5.548, 7.251, 0.723),
+];
+const SUGAR_BONDS: [BaseBond; 11] = [
+    ("C1'", "C2'", 1), ("C2'", "C3'", 1), ("C3'", "C4'", 1), ("C4'", "O4'", 1), ("O4'", "C1'", 1),
+    ("C3'", "O3'", 1), ("C4'", "C5'", 1), ("C5'", "O5'", 1), ("O5'", "P", 1), ("P", "OP1", 2), ("P", "OP2", 1),
+];
+/// How far the middle of a base pair lies from the helix axis, toward the minor groove.
+const BASE_PAIR_SHIFT: f32 = -0.821;
+
 /// Validates and builds an all-heavy-atom canonical B-DNA duplex from a sequence of A, T, G, C.
 pub fn build_dna(seq_input: &str) -> Result<Molecule, String> {
     let mut seq: Vec<char> = Vec::new();
@@ -776,18 +917,14 @@ pub fn build_dna(seq_input: &str) -> Result<Molecule, String> {
     }
 
     let n = seq.len();
-    let rise = 3.38f32;
-    let twist_deg = 36.0f32;
     let mut atoms: Vec<Atom> = Vec::with_capacity(n * 42);
     let mut bonds: Vec<Bond> = Vec::with_capacity(n * 46);
 
-    // Build both antiparallel strands:
-    // Strand A (5'->3'): base pairs i = 0..n along +Z, twist = i * 36 deg.
-    // Strand B (5'->3'): antiparallel complementary bases, residue 1 at pair n-1 down to residue n at pair 0,
-    // obtained by 180 deg dyad rotation around local X-axis of each base pair!
-    build_dna_strand(&mut atoms, &mut bonds, &seq, 'A', false, rise, twist_deg);
+    // Both strands run the same way through the same frames. Strand B takes the complementary bases in reverse, and
+    // each of its residues is turned by 180 degrees about the pair's own x axis, which makes the two antiparallel.
+    build_dna_strand(&mut atoms, &mut bonds, &seq, 'A', false);
     let comp: Vec<char> = seq.iter().rev().map(|&b| dna_complement(b)).collect();
-    build_dna_strand(&mut atoms, &mut bonds, &comp, 'B', true, rise, twist_deg);
+    build_dna_strand(&mut atoms, &mut bonds, &comp, 'B', true);
 
     let seq_str: String = seq.iter().collect();
     let desc = format!("B-form DNA duplex ({n} bp: 5'-{seq_str}-3')");
@@ -812,235 +949,58 @@ fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, 
     i
 }
 
-/// Builds one DNA strand (chain A or antiparallel chain B) oriented vertically along +Y,
-/// with canonical B-DNA groove geometry, planar base pairs, deoxyribose sugar rings
-/// and exact phosphodiester linkages.
-fn build_dna_strand(
-    atoms: &mut Vec<Atom>,
-    bonds: &mut Vec<Bond>,
-    seq: &[char],
-    chain: char,
-    reverse_dyad: bool,
-    rise: f32,
-    twist_deg: f32,
-) {
+/// Builds one strand of the duplex, 5' to 3' along +Y.
+fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], chain: char, dyad: bool) {
     let n = seq.len();
-    let mut prev_o3: Option<(usize, Vec3)> = None;
+    let mut prev_o3: Option<usize> = None;
 
     for (k, &base) in seq.iter().enumerate() {
-        let bp_idx = if reverse_dyad { n - 1 - k } else { k };
-        let y_off = (bp_idx as f32 - (n as f32 - 1.0) * 0.5) * rise;
-        let twist = (bp_idx as f32 * twist_deg).to_radians();
+        let bp_idx = if dyad { n - 1 - k } else { k };
+        let y_off = (bp_idx as f32 - (n as f32 - 1.0) * 0.5) * DNA_RISE;
+        let twist = (bp_idx as f32 * DNA_TWIST).to_radians();
         let res = dna_res_name(base);
         let res_seq = (k + 1) as i32;
+        let is_first = k == 0;
 
-        // Local frame: base-pair lies in XZ plane, helix axis is +Y.
-        // Dyad axis is +X: rotating by 180 deg around X maps (x, y, z) -> (x, -y, -z),
-        // producing the antiparallel complementary strand with real major & minor grooves.
-        let to_world = |local: Vec3| -> Vec3 {
-            let p = if reverse_dyad { Vec3::new(local.x, -local.y, -local.z) } else { local };
+        // The frame's y runs across the pair and its x faces the grooves; the helix axis is +Y of the world.
+        let to_world = |fit: Vec3| -> Vec3 {
+            let local = Vec3::new(-fit.x, fit.z, fit.y);
+            let p = if dyad { Vec3::new(local.x, -local.y, -local.z) } else { local };
             let r = rot_y(p, twist);
             Vec3::new(r.x, r.y + y_off, r.z)
         };
 
-        // Every nucleotide anchors C1' at the exact same canonical B-DNA cylinder site so the
-        // sugar-phosphate backbone forms a smooth helix independent of sequence.
-        // C1'_A = (2.55, 0, 5.25), C1'_B = (2.55, 0, -5.25) -> C1'-C1' = 10.50 A!
-        let c1p_local = Vec3::new(2.55, 0.0, 5.25);
-        let gly_dir = Vec3::new(-0.36, 0.0, -0.933).norm();
-        let gly_local = c1p_local.add(gly_dir.scale(1.47)); // glycosidic bond 1.47 A
-        let perp_xz = Vec3::new(-gly_dir.z, 0.0, gly_dir.x); // in XZ plane, pointing toward +X
-
-        let is_purine = base == 'A' || base == 'G';
-        let gly_idx = if is_purine {
-            // Regular 5-ring (N9-C4-C5-N7-C8, edge 1.37 A) starting at N9 = gly_local,
-            // fused cleanly on edge C4-C5 to a regular 6-ring (C4-N3-C2-N1-C6-C5, edge 1.37 A).
-            let edge = 1.37f32;
-            let r5 = edge / (2.0 * (36.0f32).to_radians().sin());
-            let cen5 = gly_local.add(gly_dir.scale(r5));
-            let v5 = |deg: f32| {
-                let rad = deg.to_radians();
-                cen5.add(gly_dir.scale(r5 * rad.cos())).add(perp_xz.scale(r5 * rad.sin()))
-            };
-            // Vertices of 5-ring around cen5: N9 at 180 deg, C4 at 108, C5 at 36, N7 at -36, C8 at -108.
-            let p_n9 = gly_local;
-            let p_c4 = v5(108.0);
-            let p_c5 = v5(36.0);
-            let p_n7 = v5(-36.0);
-            let p_c8 = v5(-108.0);
-
-            // Regular 6-ring fused outward across edge C4-C5 (away from cen5).
-            let mid45 = p_c4.lerp(p_c5, 0.5);
-            let u45 = p_c5.sub(p_c4).norm();
-            let mut out45 = Vec3::new(-u45.z, 0.0, u45.x);
-            if out45.dot(mid45.sub(cen5)) < 0.0 {
-                out45 = out45.scale(-1.0);
+        // Every atom of the residue, by name, so that the tables of bonds can find them.
+        let mut placed: Vec<(&str, usize)> = Vec::with_capacity(21);
+        let (base_atoms, base_bonds) = base_atoms(base);
+        for &(name, z, x, y) in base_atoms {
+            // Only the bases are moved off the axis, by the pair's shift toward the minor groove.
+            let pos = to_world(Vec3::new(x + BASE_PAIR_SHIFT, y, 0.0));
+            placed.push((name, add_bio_atom(atoms, z, pos, name, res, res_seq, chain, SecStruct::Nucleic)));
+        }
+        for &(name, z, x, y, zl) in SUGAR.iter() {
+            // A strand begins with a free O5', where the next residues carry a phosphate.
+            if is_first && matches!(name, "P" | "OP1" | "OP2") {
+                continue;
             }
-            let cen6 = mid45.add(out45.scale(edge * (3.0f32.sqrt() * 0.5)));
-            let v6 = |deg: f32| {
-                let rad = deg.to_radians();
-                cen6.add(out45.scale(edge * rad.cos())).add(u45.scale(edge * rad.sin()))
-            };
-            // C4 is at (-150 deg), C5 is at (+150 deg). Remaining vertices:
-            // N3 at -90, C2 at -30, N1 at +30, C6 at +90.
-            let p_n3 = v6(-90.0);
-            let p_c2 = v6(-30.0);
-            let p_n1 = v6(30.0);
-            let p_c6 = v6(90.0);
-
-            let n1 = add_bio_atom(atoms, 7, to_world(p_n1), "N1", res, res_seq, chain, SecStruct::Nucleic);
-            let c2 = add_bio_atom(atoms, 6, to_world(p_c2), "C2", res, res_seq, chain, SecStruct::Nucleic);
-            let n3 = add_bio_atom(atoms, 7, to_world(p_n3), "N3", res, res_seq, chain, SecStruct::Nucleic);
-            let c4 = add_bio_atom(atoms, 6, to_world(p_c4), "C4", res, res_seq, chain, SecStruct::Nucleic);
-            let c5 = add_bio_atom(atoms, 6, to_world(p_c5), "C5", res, res_seq, chain, SecStruct::Nucleic);
-            let c6 = add_bio_atom(atoms, 6, to_world(p_c6), "C6", res, res_seq, chain, SecStruct::Nucleic);
-            let n7 = add_bio_atom(atoms, 7, to_world(p_n7), "N7", res, res_seq, chain, SecStruct::Nucleic);
-            let c8 = add_bio_atom(atoms, 6, to_world(p_c8), "C8", res, res_seq, chain, SecStruct::Nucleic);
-            let n9 = add_bio_atom(atoms, 7, to_world(p_n9), "N9", res, res_seq, chain, SecStruct::Nucleic);
-
-            bonds.push(Bond { a: n1, b: c2, order: 2 });
-            bonds.push(Bond { a: c2, b: n3, order: 1 });
-            bonds.push(Bond { a: n3, b: c4, order: 2 });
-            bonds.push(Bond { a: c4, b: c5, order: 1 });
-            bonds.push(Bond { a: c5, b: c6, order: 2 });
-            bonds.push(Bond { a: c6, b: n1, order: 1 });
-            bonds.push(Bond { a: c5, b: n7, order: 1 });
-            bonds.push(Bond { a: n7, b: c8, order: 2 });
-            bonds.push(Bond { a: c8, b: n9, order: 1 });
-            bonds.push(Bond { a: n9, b: c4, order: 1 });
-
-            let c6_out = p_c6.sub(cen6).norm();
-            if base == 'A' {
-                let n6 = add_bio_atom(atoms, 7, to_world(p_c6.add(c6_out.scale(1.34))), "N6", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c6, b: n6, order: 1 });
-            } else {
-                let o6 = add_bio_atom(atoms, 8, to_world(p_c6.add(c6_out.scale(1.23))), "O6", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c6, b: o6, order: 2 });
-                let c2_out = p_c2.sub(cen6).norm();
-                let n2 = add_bio_atom(atoms, 7, to_world(p_c2.add(c2_out.scale(1.34))), "N2", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c2, b: n2, order: 1 });
-            }
-            n9
-        } else {
-            // Pyrimidine (T, C): regular 6-ring (edge 1.37 A) starting at N1 = gly_local.
-            let edge = 1.37f32;
-            let cen6 = gly_local.add(gly_dir.scale(edge));
-            let v6 = |deg: f32| {
-                let rad = deg.to_radians();
-                cen6.add(gly_dir.scale(edge * rad.cos())).add(perp_xz.scale(edge * rad.sin()))
-            };
-            let p_n1 = gly_local;
-            let p_c2 = v6(120.0);
-            let p_n3 = v6(60.0);
-            let p_c4 = v6(0.0);
-            let p_c5 = v6(-60.0);
-            let p_c6 = v6(-120.0);
-
-            let n1 = add_bio_atom(atoms, 7, to_world(p_n1), "N1", res, res_seq, chain, SecStruct::Nucleic);
-            let c2 = add_bio_atom(atoms, 6, to_world(p_c2), "C2", res, res_seq, chain, SecStruct::Nucleic);
-            let n3 = add_bio_atom(atoms, 7, to_world(p_n3), "N3", res, res_seq, chain, SecStruct::Nucleic);
-            let c4 = add_bio_atom(atoms, 6, to_world(p_c4), "C4", res, res_seq, chain, SecStruct::Nucleic);
-            let c5 = add_bio_atom(atoms, 6, to_world(p_c5), "C5", res, res_seq, chain, SecStruct::Nucleic);
-            let c6 = add_bio_atom(atoms, 6, to_world(p_c6), "C6", res, res_seq, chain, SecStruct::Nucleic);
-
-            bonds.push(Bond { a: n1, b: c2, order: 1 });
-            bonds.push(Bond { a: c2, b: n3, order: 1 });
-            bonds.push(Bond { a: n3, b: c4, order: 2 });
-            bonds.push(Bond { a: c4, b: c5, order: 1 });
-            bonds.push(Bond { a: c5, b: c6, order: 2 });
-            bonds.push(Bond { a: c6, b: n1, order: 1 });
-
-            let o2 = add_bio_atom(atoms, 8, to_world(p_c2.add(p_c2.sub(cen6).norm().scale(1.23))), "O2", res, res_seq, chain, SecStruct::Nucleic);
-            bonds.push(Bond { a: c2, b: o2, order: 2 });
-            if base == 'T' {
-                let o4 = add_bio_atom(atoms, 8, to_world(p_c4.add(p_c4.sub(cen6).norm().scale(1.23))), "O4", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c4, b: o4, order: 2 });
-                let c7 = add_bio_atom(atoms, 6, to_world(p_c5.add(p_c5.sub(cen6).norm().scale(1.50))), "C7", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c5, b: c7, order: 1 });
-            } else {
-                let n4 = add_bio_atom(atoms, 7, to_world(p_c4.add(p_c4.sub(cen6).norm().scale(1.34))), "N4", res, res_seq, chain, SecStruct::Nucleic);
-                bonds.push(Bond { a: c4, b: n4, order: 1 });
-            }
-            n1
-        };
-
-        // 2. Canonical C2'-endo deoxyribose sugar ring (exact C-C ~1.52 A, C-O ~1.43 A).
-        // `rot_y(+twist)` advances +Z toward +X, so O3' tilts toward +X/+Y and C5' toward -X/-Y
-        // so the phosphodiester bridge O3'(i)-P(i+1)-O5'(i+1)-C5'(i+1) spans exact 1.60 A P-O bonds.
-        let p_c1 = to_world(c1p_local);
-        let c1p = add_bio_atom(atoms, 6, p_c1, "C1'", res, res_seq, chain, SecStruct::Nucleic);
-        bonds.push(Bond { a: gly_idx, b: c1p, order: 1 });
-
-        let l_o4 = c1p_local.add(Vec3::new(0.45, -0.78, 1.11));
-        let l_c2 = c1p_local.add(Vec3::new(1.06, 0.84, 0.70));
-        let l_c4 = l_o4.add(Vec3::new(0.48, -0.02, 1.35));
-        let l_c3 = l_c2.add(Vec3::new(0.44, -0.16, 1.44));
-        let l_o3 = l_c3.add(Vec3::new(0.84, 1.14, 0.18));
-        let l_c5 = l_c4.add(Vec3::new(-0.88, -1.16, 0.44));
-
-        let p_o4 = to_world(l_o4);
-        let p_c2 = to_world(l_c2);
-        let p_c3 = to_world(l_c3);
-        let p_c4 = to_world(l_c4);
-        let p_o3 = to_world(l_o3);
-        let p_c5 = to_world(l_c5);
-
-        let o4p = add_bio_atom(atoms, 8, p_o4, "O4'", res, res_seq, chain, SecStruct::Nucleic);
-        let c2p = add_bio_atom(atoms, 6, p_c2, "C2'", res, res_seq, chain, SecStruct::Nucleic);
-        let c3p = add_bio_atom(atoms, 6, p_c3, "C3'", res, res_seq, chain, SecStruct::Nucleic);
-        let c4p = add_bio_atom(atoms, 6, p_c4, "C4'", res, res_seq, chain, SecStruct::Nucleic);
-        let o3p = add_bio_atom(atoms, 8, p_o3, "O3'", res, res_seq, chain, SecStruct::Nucleic);
-        let c5p = add_bio_atom(atoms, 6, p_c5, "C5'", res, res_seq, chain, SecStruct::Nucleic);
-
-        bonds.push(Bond { a: c1p, b: o4p, order: 1 });
-        bonds.push(Bond { a: c1p, b: c2p, order: 1 });
-        bonds.push(Bond { a: c2p, b: c3p, order: 1 });
-        bonds.push(Bond { a: c3p, b: c4p, order: 1 });
-        bonds.push(Bond { a: c4p, b: o4p, order: 1 });
-        bonds.push(Bond { a: c3p, b: o3p, order: 1 });
-        bonds.push(Bond { a: c4p, b: c5p, order: 1 });
-
-        // 3. Phosphodiester bridge connecting previous residue's O3' to this residue's C5'.
-        if let Some((po3_idx, po3_pos)) = prev_o3 {
-            let span_v = po3_pos.sub(p_c5);
-            let span_dir = span_v.norm();
-            let out_nudge = Vec3::new(p_c5.x, 0.0, p_c5.z).norm();
-            let o5_dir = span_dir.scale(0.92).add(out_nudge.scale(0.39)).norm();
-            let p_o5 = p_c5.add(o5_dir.scale(1.43));
-            let o5p = add_bio_atom(atoms, 8, p_o5, "O5'", res, res_seq, chain, SecStruct::Nucleic);
-            bonds.push(Bond { a: c5p, b: o5p, order: 1 });
-
-            let mid = po3_pos.lerp(p_o5, 0.5);
-            let oo = p_o5.sub(po3_pos);
-            let half_oo = oo.len() * 0.5;
-            let p_bond = 1.60f32.max(half_oo + 0.05);
-            let bulge = (p_bond * p_bond - half_oo * half_oo).max(0.0).sqrt();
-            let oo_hat = oo.norm();
-            let mut radial = Vec3::new(mid.x, 0.0, mid.z);
-            radial = radial.sub(oo_hat.scale(radial.dot(oo_hat)));
-            let radial = if radial.len_sq() > 1e-5 { radial.norm() } else { out_nudge };
-            let p_pos = mid.add(radial.scale(bulge));
-            let p_idx = add_bio_atom(atoms, 15, p_pos, "P", res, res_seq, chain, SecStruct::Nucleic);
-            bonds.push(Bond { a: po3_idx, b: p_idx, order: 1 });
-            bonds.push(Bond { a: p_idx, b: o5p, order: 1 });
-
-            let p_side = oo_hat.cross(radial).norm();
-            let p_op1 = p_pos.add(radial.scale(1.48 * 0.62)).add(p_side.scale(1.48 * 0.78));
-            let p_op2 = p_pos.add(radial.scale(1.48 * 0.62)).add(p_side.scale(-1.48 * 0.78));
-            let op1 = add_bio_atom(atoms, 8, p_op1, "OP1", res, res_seq, chain, SecStruct::Nucleic);
-            let op2 = add_bio_atom(atoms, 8, p_op2, "OP2", res, res_seq, chain, SecStruct::Nucleic);
-            bonds.push(Bond { a: p_idx, b: op1, order: 2 });
-            bonds.push(Bond { a: p_idx, b: op2, order: 1 });
-        } else {
-            let y_dir = Vec3::new(0.0, if reverse_dyad { 1.0 } else { -1.0 }, 0.0);
-            let out_r = Vec3::new(p_c5.x, 0.0, p_c5.z).norm();
-            let o5_dir = y_dir.scale(0.65).add(out_r.scale(0.76)).norm();
-            let p_o5 = p_c5.add(o5_dir.scale(1.43));
-            let o5p = add_bio_atom(atoms, 8, p_o5, "O5'", res, res_seq, chain, SecStruct::Nucleic);
-            bonds.push(Bond { a: c5p, b: o5p, order: 1 });
+            let pos = to_world(Vec3::new(x, y, zl));
+            placed.push((name, add_bio_atom(atoms, z, pos, name, res, res_seq, chain, SecStruct::Nucleic)));
         }
 
-        prev_o3 = Some((o3p, p_o3));
+        let find = |name: &str| placed.iter().find(|(n, _)| *n == name).map(|&(_, i)| i);
+        let mut join = |a: &str, b: &str, order: u8| {
+            if let (Some(a), Some(b)) = (find(a), find(b)) {
+                bonds.push(Bond { a, b, order });
+            }
+        };
+        for &(a, b, order) in base_bonds.iter().chain(SUGAR_BONDS.iter()) {
+            join(a, b, order);
+        }
+        join("C1'", if base == 'A' || base == 'G' { "N9" } else { "N1" }, 1);
+        if let (Some(o3), Some(p)) = (prev_o3, find("P")) {
+            bonds.push(Bond { a: o3, b: p, order: 1 });
+        }
+        prev_o3 = find("O3'");
     }
 }
 
@@ -1171,7 +1131,7 @@ fn add_sidechain(
             let p_cg = nerf(p_n, p_ca, p_cb, 1.53, 115.0, -65.0);
             let cg = add(6, p_cg, "CG", cb_idx, 1);
             let cd1 = nerf(p_ca, p_cb, p_cg, 1.53, 111.0, 175.0);
-            let cd2 = nerf(p_ca, p_cb, p_cg, 1.53, 111.0, 60.0);
+            let cd2 = nerf(p_ca, p_cb, p_cg, 1.53, 111.0, -63.0);
             add(6, cd1, "CD1", cg, 1);
             add(6, cd2, "CD2", cg, 1);
         }
@@ -1211,7 +1171,7 @@ fn add_sidechain(
             add(7, nerf(p_cd, p_ne, p_cz, 1.33, 120.0, 180.0), "NH2", cz, 1);
         }
         "PHE" | "TYR" => {
-            let p_cg = nerf(p_n, p_ca, p_cb, 1.51, 114.0, -65.0);
+            let p_cg = nerf(p_n, p_ca, p_cb, 1.51, 114.0, 180.0);
             let cg = add(6, p_cg, "CG", cb_idx, 1);
             let p_cd1 = nerf(p_ca, p_cb, p_cg, 1.40, 120.0, 90.0);
             let p_cd2 = nerf(p_ca, p_cb, p_cg, 1.40, 120.0, -90.0);
@@ -1252,131 +1212,136 @@ pub fn build_alpha_helix() -> Molecule {
     Molecule::new("Alpha Helix", "24-residue amphipathic right-handed alpha helix", atoms, bonds)
 }
 
-fn alpha_beta_specs() -> Vec<ResidueSpec> {
-    let mut s = Vec::new();
-    let push_run = |out: &mut Vec<ResidueSpec>, names: &[&'static str], phi: f32, psi: f32, sec: SecStruct| {
-        for &r in names {
-            out.push(ResidueSpec { res: r, phi, psi, sec });
-        }
-    };
-    // Compact beta-hairpin + antiparallel two-helix fold:
-    // Strand 1 (7 residues)
-    push_run(&mut s, &["VAL", "LEU", "PHE", "VAL", "THR", "ALA", "LEU"], -135.0, 135.0, SecStruct::Sheet);
-    // Type I' beta-turn (sharp 180-deg reversal)
-    s.push(ResidueSpec { res: "GLY", phi: 60.0, psi: 30.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "ASP", phi: 90.0, psi: 0.0, sec: SecStruct::Coil });
-    // Strand 2 (7 residues, antiparallel to Strand 1)
-    push_run(&mut s, &["LYS", "VAL", "TYR", "LEU", "SER", "VAL", "PHE"], -135.0, 135.0, SecStruct::Sheet);
-    // Compact turn folding over onto the sheet into Helix 1
-    s.push(ResidueSpec { res: "GLY", phi: -70.0, psi: -25.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "SER", phi: 70.0, psi: 20.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "ASP", phi: -65.0, psi: -35.0, sec: SecStruct::Coil });
-    // Alpha Helix 1 (15 residues)
-    push_run(&mut s, &[
-        "GLU", "ALA", "LEU", "LYS", "ALA", "PHE", "GLU", "ARG",
-        "LEU", "VAL", "LYS", "ALA", "TYR", "ASP", "ALA",
-    ], -57.0, -47.0, SecStruct::Helix);
-    // Sharp hairpin turn into antiparallel Helix 2
-    s.push(ResidueSpec { res: "GLY", phi: 85.0, psi: 10.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "ASP", phi: -95.0, psi: 15.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "THR", phi: 65.0, psi: 25.0, sec: SecStruct::Coil });
-    s.push(ResidueSpec { res: "SER", phi: -65.0, psi: -35.0, sec: SecStruct::Coil });
-    // Alpha Helix 2 (15 residues)
-    push_run(&mut s, &[
-        "ASP", "LEU", "ALA", "LYS", "GLU", "VAL", "PHE", "LYS",
-        "ALA", "LEU", "ARG", "GLU", "SER", "ALA", "LYS",
-    ], -57.0, -47.0, SecStruct::Helix);
+/// An ideal alpha-beta motif: a beta hairpin with an alpha helix lying on one of its faces. The torsions of the turn
+/// and of the loop were searched for, so that no two atoms that aren't bonded come closer than 2.8 A.
+fn motif_specs() -> Vec<ResidueSpec> {
+    let strand = |r| ResidueSpec { res: r, phi: -139.0, psi: 135.0, sec: SecStruct::Sheet };
+    let helix = |r| ResidueSpec { res: r, phi: -57.0, psi: -47.0, sec: SecStruct::Helix };
+    let coil = |r, phi, psi| ResidueSpec { res: r, phi, psi, sec: SecStruct::Coil };
+    let mut s = Vec::with_capacity(31);
+    s.extend(["VAL", "THR", "VAL", "SER", "ALA", "THR"].map(strand));
+    s.push(coil("GLY", 59.8, -129.6));
+    s.push(coil("ALA", -98.0, 41.0));
+    s.extend(["LYS", "VAL", "ALA", "VAL", "SER", "VAL"].map(strand));
+    s.push(coil("GLY", 110.8, 1.3));
+    s.push(coil("SER", 62.3, 71.4));
+    s.push(coil("ALA", -98.0, 120.8));
+    s.extend(["GLU", "ALA", "LEU", "LYS", "ALA", "PHE", "GLU", "ARG", "LEU", "VAL", "LYS", "ALA", "TYR", "ALA"].map(helix));
     s
 }
 
-pub fn build_alpha_beta_protein() -> Molecule {
-    let specs = alpha_beta_specs();
+pub fn build_hairpin_motif() -> Molecule {
+    let specs = motif_specs();
     let mut atoms = Vec::new();
     let mut bonds = Vec::new();
-    // Homodimer packed cleanly into a compact globular domain.
-    build_peptide_chain(&mut atoms, &mut bonds, 'A', &specs, Vec3::new(-6.5, 0.0, 0.0), (0.35, 0.25, 0.15));
-    build_peptide_chain(&mut atoms, &mut bonds, 'B', &specs, Vec3::new(6.5, 0.0, 0.0), (-0.35, 0.25 + PI, -0.15));
-    Molecule::new("Alpha/Beta Protein", "Homodimeric fold with alpha helices and beta sheets", atoms, bonds)
+    // Two copies of the motif, turned away from each other and far enough apart that nothing touches.
+    build_peptide_chain(&mut atoms, &mut bonds, 'A', &specs, Vec3::new(-14.0, 0.0, 0.0), (0.3, 0.0, 0.1));
+    build_peptide_chain(&mut atoms, &mut bonds, 'B', &specs, Vec3::new(14.0, 0.0, 0.0), (-0.3, PI, -0.1));
+    Molecule::new("Hairpin and Helix", "Two ideal alpha-beta motifs: a beta hairpin under an alpha helix", atoms, bonds)
 }
 
-/// 8-chain symmetric chaperonin-like helical ring (~5,050 atoms) for interactive benchmarking.
-pub fn build_chaperonin_5k() -> Molecule {
-    let mut specs = Vec::new();
-    let res_cycle = ["ALA", "LEU", "GLU", "LYS", "VAL", "PHE", "ASP", "ARG", "SER", "THR", "TYR", "CYS"];
-    // Each subunit: 84 residues (~632 atoms) -> 8 subunits = ~5,056 atoms.
-    for i in 0..84 {
-        let r = res_cycle[i % res_cycle.len()];
-        let (phi, psi, sec) = if i < 26 {
-            (-57.0, -47.0, SecStruct::Helix)
-        } else if i < 30 {
-            (75.0, 15.0, SecStruct::Coil)
-        } else if i < 56 {
-            (-57.0, -47.0, SecStruct::Helix)
-        } else if i < 60 {
-            (-85.0, 140.0, SecStruct::Coil)
-        } else {
-            (-57.0, -47.0, SecStruct::Helix)
-        };
-        specs.push(ResidueSpec { res: r, phi, psi, sec });
+/// Turns a chain so that it stands along +Z, around the origin, ready to be copied into an assembly.
+fn upright(atoms: &[Atom]) -> Vec<Vec3> {
+    let n = atoms.len().max(1) as f32;
+    let mut centre = Vec3::ZERO;
+    for a in atoms {
+        centre = centre.add(a.pos);
     }
-    let chains = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    centre = centre.scale(1.0 / n);
+    let ends: Vec<Vec3> = atoms.iter().filter(|a| a.name == "CA").map(|a| a.pos).collect();
+    let axis = match (ends.first(), ends.last()) {
+        (Some(&a), Some(&b)) if a.dist(b) > 1e-3 => b.sub(a).norm(),
+        _ => Vec3::new(0.0, 0.0, 1.0),
+    };
+    let e1 = axis.cross(if axis.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) }).norm();
+    let e2 = axis.cross(e1);
+    atoms.iter().map(|a| {
+        let p = a.pos.sub(centre);
+        Vec3::new(p.dot(e1), p.dot(e2), p.dot(axis))
+    }).collect()
+}
+
+/// One ideal 24-residue alpha helix, as the unit of the two benchmarks.
+fn helix_unit() -> (Vec<Atom>, Vec<Bond>, Vec<Vec3>) {
+    let mol = build_alpha_helix();
+    let upright = upright(&mol.atoms);
+    (mol.atoms, mol.bonds, upright)
+}
+
+/// Copies `unit` into `atoms`, with its own chain and residue numbers, under the frame `(e1, e2, e3)` at `centre`.
+fn place_unit(
+    atoms: &mut Vec<Atom>,
+    bonds: &mut Vec<Bond>,
+    unit: &(Vec<Atom>, Vec<Bond>, Vec<Vec3>),
+    copy: usize,
+    centre: Vec3,
+    frame: (Vec3, Vec3, Vec3),
+) {
+    const CHAINS: [char; 8] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    let offset = atoms.len();
+    let (e1, e2, e3) = frame;
+    for (a, p) in unit.0.iter().zip(unit.2.iter()) {
+        let mut copied = a.clone();
+        copied.pos = centre.add(e1.scale(p.x)).add(e2.scale(p.y)).add(e3.scale(p.z));
+        copied.chain = CHAINS[copy % CHAINS.len()];
+        copied.res_seq += copy as i32 * 100;
+        atoms.push(copied);
+    }
+    for b in &unit.1 {
+        bonds.push(Bond { a: b.a + offset, b: b.b + offset, order: b.order });
+    }
+}
+
+/// Hexagonal lattice sites, nearest first, every one `spacing` from its neighbors.
+fn hex_sites(n: usize, spacing: f32) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let mut ring = 0i32;
+    while out.len() < n {
+        for i in -ring..=ring {
+            for j in -ring..=ring {
+                if i.abs().max(j.abs()).max((i + j).abs()) == ring {
+                    out.push((spacing * (i as f32 + j as f32 * 0.5), spacing * j as f32 * 0.866_025_4));
+                }
+            }
+        }
+        ring += 1;
+    }
+    out.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+    out.truncate(n);
+    out
+}
+
+/// A bundle of 26 ideal helices (~5,100 atoms), for benchmarking.
+pub fn build_helix_bundle_5k() -> Molecule {
+    let unit = helix_unit();
     let mut atoms = Vec::with_capacity(5200);
-    let mut bonds = Vec::with_capacity(5400);
-    let ring_r = 25.0f32;
-    for (k, &ch) in chains.iter().enumerate() {
-        let ang = k as f32 * 2.0 * PI / 8.0;
-        let pos = Vec3::new(ring_r * ang.cos(), 0.0, ring_r * ang.sin());
-        build_peptide_chain(&mut atoms, &mut bonds, ch, &specs, pos, (0.35, -ang, 0.2));
+    let mut bonds = Vec::with_capacity(5300);
+    let frame = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    for (k, &(x, y)) in hex_sites(26, 19.0).iter().enumerate() {
+        place_unit(&mut atoms, &mut bonds, &unit, k, Vec3::new(x, y, 0.0), frame);
     }
-    Molecule::new("Chaperonin Ring (5k)", "8-chain macromolecular ring (~5,050 atoms)", atoms, bonds)
+    Molecule::new("Helix Bundle (5k)", "26 ideal alpha helices side by side (~5,100 atoms)", atoms, bonds)
 }
 
-/// 60-subunit spherical protein capsid shell (~50,400 atoms) for large-scale benchmarking.
-pub fn build_capsid_50k() -> Molecule {
-    let mut specs = Vec::new();
-    let res_cycle = ["ALA", "LEU", "GLU", "LYS", "VAL", "PHE", "ASP", "ARG", "SER", "THR", "TYR"];
-    // Build one canonical ~840-atom subunit (112 residues) once, then tile across 60 shell sites.
-    for i in 0..112 {
-        let r = res_cycle[i % res_cycle.len()];
-        let (phi, psi, sec) = if i % 36 < 30 {
-            (-57.0, -47.0, SecStruct::Helix)
-        } else {
-            (70.0, 20.0, SecStruct::Coil)
-        };
-        specs.push(ResidueSpec { res: r, phi, psi, sec });
-    }
-    let mut unit_atoms = Vec::new();
-    let mut unit_bonds = Vec::new();
-    build_peptide_chain(&mut unit_atoms, &mut unit_bonds, 'A', &specs, Vec3::ZERO, (0.0, 0.0, 0.0));
-
-    let copies = 60usize;
-    let shell_r = 72.0f32;
+/// A shell of 254 ideal helices standing on a sphere (~50,000 atoms), for benchmarking.
+pub fn build_helix_shell_50k() -> Molecule {
+    let unit = helix_unit();
+    let copies = 254usize;
+    let shell_r = 112.0f32;
+    let mut atoms = Vec::with_capacity(unit.0.len() * copies);
+    let mut bonds = Vec::with_capacity(unit.1.len() * copies);
     let golden = PI * (3.0 - 5.0f32.sqrt());
-    let mut atoms = Vec::with_capacity(unit_atoms.len() * copies);
-    let mut bonds = Vec::with_capacity(unit_bonds.len() * copies);
-    let chain_ids = ['A', 'B', 'C', 'D', 'E', 'F'];
 
     for k in 0..copies {
         let y = 1.0 - (k as f32 + 0.5) * (2.0 / copies as f32);
         let rad = (1.0 - y * y).max(0.0).sqrt();
         let theta = golden * k as f32;
         let dir = Vec3::new(rad * theta.cos(), y, rad * theta.sin());
-        let center = dir.scale(shell_r);
         let up = if dir.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
         let t1 = up.cross(dir).norm();
         let t2 = dir.cross(t1).norm();
-        let offset = atoms.len();
-        let ch = chain_ids[k % chain_ids.len()];
-        for a in &unit_atoms {
-            let mut copy = a.clone();
-            copy.pos = center.add(t1.scale(a.pos.x)).add(t2.scale(a.pos.y)).add(dir.scale(a.pos.z));
-            copy.chain = ch;
-            copy.res_seq += (k as i32 / 6) * 120;
-            atoms.push(copy);
-        }
-        for b in &unit_bonds {
-            bonds.push(Bond { a: b.a + offset, b: b.b + offset, order: b.order });
-        }
+        place_unit(&mut atoms, &mut bonds, &unit, k, dir.scale(shell_r), (t1, t2, dir));
     }
-    Molecule::new("Capsid Shell (50k)", "60-subunit spherical protein shell (~50,000 atoms)", atoms, bonds)
+    Molecule::new("Helix Shell (50k)", "254 ideal alpha helices on a sphere (~50,000 atoms)", atoms, bonds)
 }
+
