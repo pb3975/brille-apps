@@ -850,8 +850,6 @@ impl Reader {
             None => Vec::new(),
         };
         let sheet = self.book.sheet(place);
-        sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
-        sheet.row_styles.set_all(in_order(std::mem::take(&mut rows.styles)));
         sheet.merges = Rc::new(kept);
         sheet.rules = Rc::new(rules.into_iter().map(|r| r.1).collect());
         sheet.charts = Rc::new(charts);
@@ -958,11 +956,15 @@ impl Reader {
                     if cell.is_blank() && cell.style == if row_style != 0 { row_style } else { sheet.usual_style(at) } {
                         continue;
                     }
-                    sheet.put(at, cell);
+                    sheet.keep(at, cell);
                 }
                 _ => {}
             }
         }
+        // What comes after needs them: cells that a formula fills, and charts that end in a row.
+        let sheet = self.book.sheet(place);
+        sheet.row_styles.set_all(in_order(std::mem::take(&mut rows.styles)));
+        sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
         self.mark_filled(place, id, filled);
         Ok(())
     }

@@ -391,6 +391,11 @@ impl Sheet {
             }
             return;
         }
+        self.keep(at, cell);
+    }
+
+    /// Puts a cell there even if it is an empty one, for a file whose rows get their looks later.
+    pub fn keep(&mut self, at: At, cell: Cell) {
         self.column(at.col).put(at.row, cell);
     }
 

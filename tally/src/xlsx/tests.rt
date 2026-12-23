@@ -427,6 +427,18 @@ fn filters_that_arent_known_show_what_they_did() {
 }
 
 #[test]
+fn cells_in_a_row_with_a_look_can_have_another() {
+    let styles = "<styleSheet><fonts><font/><font><b/></font><font><i/></font></fonts><cellXfs><xf/><xf fontId='1'/><xf fontId='2'/></cellXfs></styleSheet>";
+    let sheet = "<worksheet><cols><col min='2' max='2' width='9' style='2'/></cols><sheetData><row r='1' s='1' customFormat='1'><c r='A1'/><c r='B1' s='2'/><c r='C1' s='1'/>\
+        <c r='D1' s='1'><f t='array' ref='D1:E1'>{1,2}</f><v>1</v></c></row></sheetData></worksheet>";
+    let doc = with_parts(&[("xl/styles.xml", styles), ("xl/s.xml", sheet)]).unwrap().doc();
+    let looks = |doc: &Doc| (0..6).map(|col| doc.style_at(At::new(0, col))).map(|s| (s.bold, s.italic)).collect::<Vec<(bool, bool)>>();
+    let bold = (true, false);
+    assert_eq!(looks(&doc), vec![(false, false), (false, true), bold, bold, bold, bold]);
+    assert_eq!(looks(&read(&write(&doc, false).unwrap()).unwrap().doc()), looks(&doc));
+}
+
+#[test]
 fn rows_are_as_high_and_as_hidden_as_in_the_file() {
     let opened = with_sheet(
         "<sheetFormatPr defaultRowHeight='15' zeroHeight='1'/><sheetData><row r='1' ht='60'/><row r='2' ht='15'/><row r='4' hidden='1'/><row r='3'/><row r='7' ht='30' customHeight='1'/></sheetData>",
@@ -515,6 +527,22 @@ fn charts_say_what_they_lose() {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
     }
     assert_eq!(chart("<c:radarChart/>").lost, vec!["some charts"]);
+}
+
+#[test]
+fn charts_are_as_high_as_the_rows_that_they_cover() {
+    let opened = with_parts(&[
+        ("xl/s.xml", "<worksheet><sheetData><row r='2' ht='60' customHeight='1'/><row r='3' ht='90'/></sheetData><drawing r:id='d'/></worksheet>"),
+        ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+        (
+            "xl/d.xml",
+            "<wsDr><twoCellAnchor><from><col>0</col><row>0</row></from><to><col>2</col><row>4</row></to><graphicFrame><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame></twoCellAnchor></wsDr>",
+        ),
+        ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"),
+        ("xl/c.xml", "<chartSpace><chart><plotArea><barChart><ser><val><numRef><f>A!A1:A2</f></numRef></val></ser></barChart></plotArea></chart></chartSpace>"),
+    ]).unwrap();
+    let sheet = &opened.book.sheets[0];
+    assert_eq!((sheet.charts[0].w, sheet.charts[0].h), (160.0, 22.0 + 88.0 + 132.0 + 22.0));
 }
 
 #[test]
