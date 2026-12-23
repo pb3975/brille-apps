@@ -1,0 +1,579 @@
+//! Tests of the whole window, with the keys, the pointer and the clicks that a person would use.
+
+use super::doc::{Align, Document, Level, Marker, Object, Para, StyleId, plain_lines};
+use super::layout::Pos;
+use super::state::{After, Dialog, Popup, State};
+use super::{sample, type_, view};
+use brille::{Env, Key, KeyPress, Mods, Runtime, Tx};
+use std::fs;
+
+/// The window with a document in it.
+struct Desk {
+    r: Runtime<State>,
+}
+
+const PLAIN: Mods = Mods::NONE;
+const CTRL: Mods = Mods { shift: false, ctrl: true, alt: false };
+const SHIFT: Mods = Mods { shift: true, ctrl: false, alt: false };
+const BOTH: Mods = Mods { shift: true, ctrl: true, alt: false };
+
+impl Desk {
+    fn new(doc: Document) -> Desk {
+        let fonts = type_::load_once();
+        let mut state = State::new(&fonts, Document::new());
+        state.show(doc, None);
+        let mut r = Runtime::with_fonts(state, view::view, (1240.0, 860.0), Env { is_dark: false, scale: 1.0 }, fonts);
+        r.on_frame(State::frame);
+        r.frame(0.0);
+        Desk { r }
+    }
+
+    fn with(paras: &[&str]) -> Desk {
+        Desk::new(Document::from(paras.iter().map(|p| Para::body(p)).collect(), Default::default()))
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) {
+        self.r.key(KeyPress { key, mods });
+        self.r.frame(0.0);
+        self.r.state.editor.doc.check();
+    }
+
+    fn ctrl(&mut self, c: char) {
+        self.key(Key::Char(c), CTRL);
+    }
+
+    fn type_(&mut self, text: &str) {
+        self.r.type_text(text);
+        self.r.frame(0.0);
+        self.r.state.editor.doc.check();
+    }
+
+    fn text(&self) -> String {
+        self.r.state.editor.doc.paras.iter().map(|p| plain_lines(&p.text)).collect::<Vec<_>>().join("|")
+    }
+
+    fn para(&self, i: usize) -> &Para {
+        &self.r.state.editor.doc.paras[i]
+    }
+
+    fn caret(&self) -> (usize, usize) {
+        let caret = self.r.state.editor.caret;
+        (caret.para, caret.at)
+    }
+
+    fn selected(&self) -> String {
+        self.r.state.editor.copy().text()
+    }
+
+    /// Where a place in the text is in the window.
+    fn at(&mut self, para: usize, at: usize) -> (f32, f32) {
+        let canvas = self.r.rect("page").unwrap();
+        let spot = self.r.state.layout.spot(Pos::new(para, at), false);
+        let rect = self.r.state.caret_rect(&spot);
+        (canvas.x + rect.x + 0.5, canvas.y + rect.y + rect.h / 2.0)
+    }
+
+    fn click(&mut self, para: usize, at: usize) {
+        let (x, y) = self.at(para, at);
+        self.r.pointer_down(x, y);
+        self.r.pointer_up(x, y);
+        self.r.frame(0.0);
+    }
+
+    fn drag(&mut self, from: (usize, usize), to: (usize, usize)) {
+        let (from, to) = (self.at(from.0, from.1), self.at(to.0, to.1));
+        self.r.pointer_down(from.0, from.1);
+        self.r.pointer_move((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        self.r.pointer_move(to.0, to.1);
+        self.r.pointer_up(to.0, to.1);
+        self.r.frame(0.0);
+    }
+
+    fn press(&mut self, key: &str) {
+        assert!(self.r.click(key), "nothing is called {key}");
+        self.r.frame(0.0);
+    }
+
+    fn focused(&mut self) -> String {
+        self.r.focused().unwrap_or_default()
+    }
+
+    /// Pastes what was copied by the menu, and gives the text as the window does.
+    fn paste_copied(&mut self) {
+        let text = self.r.take_copied().unwrap_or_default();
+        self.press("menu/1");
+        self.press("menu/1/5");
+        assert!(self.r.take_pastes());
+        self.r.paste(&text);
+        self.r.frame(0.0);
+    }
+}
+
+#[test]
+fn keys_that_move() {
+    let mut d = Desk::with(&["one two", "three", ""]);
+    assert_eq!(d.focused(), "page");
+    d.key(Key::Right, CTRL);
+    assert_eq!(d.caret(), (0, 4));
+    d.key(Key::End, PLAIN);
+    assert_eq!(d.caret(), (0, 7));
+    d.key(Key::Right, PLAIN);
+    assert_eq!(d.caret(), (1, 0));
+    d.key(Key::Left, PLAIN);
+    d.key(Key::Left, SHIFT);
+    d.key(Key::Left, BOTH);
+    assert_eq!((d.caret(), d.selected().as_str()), ((0, 4), "two"));
+    // Without Shift an arrow goes to the end of what was selected.
+    d.key(Key::Right, PLAIN);
+    assert_eq!(d.caret(), (0, 7));
+    d.key(Key::Down, CTRL);
+    assert_eq!(d.caret(), (1, 0));
+    d.key(Key::Down, CTRL);
+    d.key(Key::Up, CTRL);
+    assert_eq!(d.caret(), (1, 0));
+    d.key(Key::End, CTRL);
+    assert_eq!(d.caret(), (2, 0));
+    d.key(Key::Home, BOTH);
+    assert_eq!(d.selected(), "one two\nthree\n");
+    d.ctrl('a');
+    d.type_("x");
+    assert_eq!(d.text(), "x");
+}
+
+#[test]
+fn up_and_down_keep_their_column() {
+    let long = "A long enough first line that the caret can be somewhere far to the right in it.";
+    let mut d = Desk::with(&[long, "short", long]);
+    d.click(0, 40);
+    assert_eq!(d.caret(), (0, 40));
+    d.key(Key::Down, PLAIN);
+    assert_eq!(d.caret(), (1, 5));
+    d.key(Key::Down, PLAIN);
+    assert_eq!(d.caret(), (2, 40));
+    d.key(Key::Down, PLAIN);
+    assert_eq!(d.caret(), (2, long.len()));
+}
+
+#[test]
+fn pages_by_keys() {
+    let mut d = Desk::new(sample::long());
+    d.key(Key::PageDown, CTRL);
+    assert_eq!(d.r.state.spot().sheet, 1);
+    d.key(Key::PageDown, PLAIN);
+    d.key(Key::PageDown, PLAIN);
+    assert!(d.r.state.spot().sheet >= 1);
+    let before = d.r.state.editor.caret;
+    d.key(Key::PageDown, PLAIN);
+    d.key(Key::PageUp, PLAIN);
+    assert_eq!(d.r.state.editor.caret, before);
+    d.key(Key::End, CTRL);
+    let last = d.r.state.layout.sheets.len() - 1;
+    assert_eq!(d.r.state.spot().sheet, last);
+    d.key(Key::PageUp, CTRL);
+    assert_eq!(d.r.state.spot().sheet, last - 1);
+    // The outline follows.
+    assert!(d.r.state.outline_scroll > 1000.0);
+}
+
+#[test]
+fn clicks_and_drags_select() {
+    let mut d = Desk::with(&["one two three", "four five"]);
+    let (x, y) = d.at(0, 5);
+    d.click(0, 5);
+    assert_eq!(d.caret(), (0, 5));
+    d.r.pointer_down(x, y);
+    d.r.pointer_up(x, y);
+    assert_eq!(d.selected(), "two");
+    d.r.pointer_down(x, y);
+    d.r.pointer_up(x, y);
+    assert_eq!(d.selected(), "one two three");
+    d.key(Key::Home, CTRL);
+    d.drag((0, 4), (1, 4));
+    assert_eq!(d.selected(), "two three\nfour");
+    // Text that is selected is not carried off by a drag.
+    d.drag((0, 6), (0, 9));
+    assert_eq!((d.text().as_str(), d.selected().as_str()), ("one two three|four five", "o t"));
+    d.click(0, 4);
+    let (x, y) = d.at(1, 4);
+    d.r.set_mods(SHIFT);
+    d.r.pointer_down(x, y);
+    d.r.pointer_up(x, y);
+    d.r.set_mods(PLAIN);
+    assert_eq!(d.selected(), "two three\nfour");
+}
+
+#[test]
+fn dragging_past_the_edge_scrolls() {
+    let mut d = Desk::new(sample::long());
+    let from = d.at(0, 0);
+    let canvas = d.r.rect("page").unwrap();
+    d.r.pointer_down(from.0, from.1);
+    d.r.pointer_move(from.0 + 100.0, canvas.bottom() + 60.0);
+    for _ in 0..60 {
+        d.r.frame(1.0 / 60.0);
+    }
+    assert!(d.r.state.scroll.1 > 500.0, "{:?}", d.r.state.scroll);
+    let so_far = d.r.state.scroll.1;
+    d.r.pointer_up(from.0 + 100.0, canvas.bottom() + 60.0);
+    for _ in 0..10 {
+        d.r.frame(1.0 / 60.0);
+    }
+    assert_eq!(d.r.state.scroll.1, so_far);
+    assert!(d.selected().len() > 500);
+}
+
+#[test]
+fn letters_by_keys_and_tools() {
+    let mut d = Desk::with(&["one two"]);
+    d.key(Key::Right, BOTH);
+    d.ctrl('b');
+    d.key(Key::Char('i'), CTRL);
+    let first = d.para(0).runs[0].format.clone();
+    assert_eq!((first.bold, first.italic, d.para(0).runs[0].end), (Some(true), Some(true), 4));
+    d.press("tool/underline");
+    d.press("tool/raised");
+    let first = d.para(0).runs[0].format.clone();
+    assert!(first.underline && first.level == Level::Super);
+    // The focus stays with the page, so typing goes on.
+    assert_eq!(d.focused(), "page");
+    d.ctrl(' ');
+    assert_eq!(d.para(0).runs.len(), 1);
+    d.key(Key::End, PLAIN);
+    d.ctrl('u');
+    d.type_("!");
+    assert!(d.para(0).runs.last().unwrap().format.underline);
+    d.press("tool/size");
+    assert_eq!(d.r.state.popup, Some(Popup::Sizes));
+    d.key(Key::Escape, PLAIN);
+    assert_eq!(d.r.state.popup, None);
+    d.key(Key::Left, PLAIN);
+    d.type_("?");
+    assert_eq!((d.text().as_str(), d.focused().as_str()), ("one two?!", "page"));
+}
+
+#[test]
+fn paragraphs_by_keys_and_tools() {
+    let mut d = Desk::with(&["one", "two", "three"]);
+    d.key(Key::Char('2'), Mods { shift: false, ctrl: true, alt: true });
+    assert_eq!(d.para(0).style, StyleId::Heading2);
+    d.ctrl('e');
+    assert_eq!(d.para(0).shape.align, Some(Align::Center));
+    d.key(Key::Down, PLAIN);
+    d.key(Key::Down, SHIFT);
+    d.press("tool/numbers");
+    assert!(d.para(1).list.unwrap().marker == Marker::Number && d.para(2).list.is_some());
+    d.key(Key::Tab, PLAIN);
+    assert_eq!(d.para(2).list.unwrap().depth, 1);
+    d.key(Key::Tab, SHIFT);
+    d.press("tool/numbers");
+    assert!(d.para(1).list.is_none());
+    d.press("tool/style");
+    d.press("styles/0");
+    assert_eq!((d.para(1).style, d.focused().as_str()), (StyleId::Body, "page"));
+    d.ctrl('2');
+    assert_eq!(d.para(1).shape.line, Some(2.0));
+}
+
+#[test]
+fn what_is_typed_corrects_itself() {
+    let mut d = Desk::with(&[""]);
+    d.type_("# Head");
+    d.key(Key::Enter, PLAIN);
+    d.type_("\"it's\" -- so");
+    d.key(Key::Enter, PLAIN);
+    d.type_("- a");
+    d.key(Key::Enter, PLAIN);
+    d.type_("b");
+    assert_eq!(d.text(), "Head|“it’s” – so|a|b");
+    assert_eq!((d.para(0).style, d.para(1).style), (StyleId::Heading1, StyleId::Body));
+    assert!(d.para(2).list.is_some() && d.para(3).list.is_some());
+    // Enter in an item that says nothing ends the list.
+    d.key(Key::Enter, PLAIN);
+    d.key(Key::Enter, PLAIN);
+    assert!(d.para(4).list.is_none());
+    d.type_("```");
+    d.type_(" ");
+    assert_eq!(d.para(4).style, StyleId::Code);
+}
+
+#[test]
+fn undo_takes_back_words_and_not_letters() {
+    let mut d = Desk::with(&[""]);
+    d.type_("some words here");
+    d.key(Key::Enter, PLAIN);
+    d.type_("more");
+    let mut seen = Vec::new();
+    while d.r.state.editor.can_undo() {
+        d.ctrl('z');
+        seen.push(d.text());
+    }
+    assert!(seen.len() > 1 && seen.len() < 8, "{seen:?}");
+    assert_eq!(seen.last().map(|s| s.as_str()), Some(""));
+    while d.r.state.editor.can_redo() {
+        d.ctrl('y');
+    }
+    assert_eq!(d.text(), "some words here|more");
+}
+
+#[test]
+fn copies_keep_their_formatting_within_the_app() {
+    let mut d = Desk::with(&["one two", ""]);
+    d.key(Key::Right, BOTH);
+    d.ctrl('b');
+    d.ctrl('x');
+    assert_eq!(d.text(), "two|");
+    d.key(Key::End, CTRL);
+    d.paste_copied();
+    assert_eq!(d.text(), "two|one ");
+    assert_eq!(d.para(1).runs[0].format.bold, Some(true));
+    // Text from elsewhere takes the look of where it lands.
+    d.r.paste("a\nb");
+    assert_eq!(d.text(), "two|one a|b");
+}
+
+#[test]
+fn a_table_by_the_grid_and_its_keys() {
+    let mut d = Desk::with(&["before"]);
+    d.key(Key::End, PLAIN);
+    d.press("tool/table");
+    let grid = d.r.rect("grid").unwrap();
+    // The third column of the second row.
+    let (x, y) = (grid.x + grid.w * 0.25, grid.y + grid.h * 0.18);
+    d.r.pointer_move(x, y);
+    d.r.pointer_down(x, y);
+    d.r.pointer_up(x, y);
+    d.r.frame(0.0);
+    let cell = d.r.state.editor.para(d.r.state.editor.caret.para).cell.clone().unwrap();
+    let columns = cell.table.widths.len();
+    assert!((cell.row, cell.col) == (0, 0) && columns > 1);
+    let count = d.r.state.editor.doc.paras.len();
+    d.type_("a");
+    d.key(Key::Tab, PLAIN);
+    d.type_("b");
+    // Tab after the last cell makes another row.
+    let rows = (count - 1) / columns;
+    for _ in 0..rows * columns - 1 {
+        d.key(Key::Tab, PLAIN);
+    }
+    assert_eq!(d.r.state.editor.doc.paras.len(), count + columns);
+    d.press("menu/7");
+    d.press("menu/7/7");
+    assert_eq!(d.r.state.editor.doc.paras.iter().filter(|p| p.cell.is_some()).count(), 0);
+    d.ctrl('z');
+    assert!(d.text().contains("a|b"));
+}
+
+#[test]
+fn a_menu_by_keys() {
+    let mut d = Desk::with(&["one"]);
+    d.ctrl('a');
+    d.ctrl('b');
+    d.press("menu/4");
+    d.key(Key::Enter, PLAIN);
+    assert_eq!(d.r.state.menu, None);
+    assert_eq!(d.para(0).runs[0].format.bold, None);
+    assert_eq!(d.focused(), "page");
+    // After a menu that did nothing, the keys are for the page again.
+    d.press("menu/4");
+    d.key(Key::Escape, PLAIN);
+    d.key(Key::Right, PLAIN);
+    d.type_("!");
+    assert_eq!((d.text().as_str(), d.focused().as_str()), ("one!", "page"));
+}
+
+#[test]
+fn a_context_menu_where_the_pointer_is() {
+    let mut d = Desk::with(&["one two three"]);
+    let (x, y) = d.at(0, 5);
+    d.r.button_down(brille::Button::Right, x, y);
+    d.r.button_up(brille::Button::Right, x, y);
+    d.r.frame(0.0);
+    assert!(d.r.state.context.is_some());
+    assert_eq!(d.caret(), (0, 5));
+    d.key(Key::Escape, PLAIN);
+    assert_eq!((d.r.state.context, d.focused().as_str()), (None, "page"));
+}
+
+#[test]
+fn finding_and_replacing() {
+    let mut d = Desk::with(&["The cat sat.", "the hat", "other"]);
+    d.ctrl('h');
+    assert_eq!(d.focused(), "find/query");
+    d.type_("the");
+    let find = d.r.state.find.as_ref().unwrap();
+    assert_eq!((find.count, d.selected().as_str()), (3, "The"));
+    d.key(Key::Enter, PLAIN);
+    assert_eq!(d.caret(), (1, 3));
+    d.key(Key::Enter, SHIFT);
+    assert_eq!(d.caret(), (0, 3));
+    d.press("find/words");
+    assert_eq!(d.r.state.find.as_ref().unwrap().count, 2);
+    d.press("find/with");
+    d.type_("a");
+    d.key(Key::Enter, PLAIN);
+    assert_eq!((d.text().as_str(), d.selected().as_str()), ("a cat sat.|the hat|other", "the"));
+    d.press("find/words");
+    d.press("find/all");
+    assert_eq!(d.text(), "a cat sat.|a hat|oar");
+    d.key(Key::Escape, PLAIN);
+    assert!(d.r.state.find.is_none() && d.focused() == "page");
+    d.ctrl('z');
+    assert_eq!(d.text(), "a cat sat.|the hat|other");
+}
+
+#[test]
+fn a_link_by_its_dialog() {
+    let mut d = Desk::with(&["see here"]);
+    d.key(Key::End, PLAIN);
+    d.key(Key::Left, BOTH);
+    d.ctrl('k');
+    d.type_("example.com");
+    d.key(Key::Enter, PLAIN);
+    let link = d.para(0).runs.last().unwrap().format.link.clone();
+    assert_eq!((d.text().as_str(), link.unwrap().as_str()), ("see here", "https://example.com"));
+    // Escape leaves everything as it was, and letters in a dialog don't reach the page.
+    d.ctrl('k');
+    d.type_("nonsense");
+    d.key(Key::Escape, PLAIN);
+    assert!(matches!(d.r.state.dialog, Dialog::None));
+    assert_eq!((d.text().as_str(), d.focused().as_str()), ("see here", "page"));
+}
+
+#[test]
+fn page_setup_by_its_dialog() {
+    let mut d = Desk::with(&["text"]);
+    d.press("menu/0");
+    d.press("menu/0/6");
+    d.press("setup/paper/1");
+    d.press("setup/turn/1");
+    d.press("setup/apply");
+    let page = d.r.state.editor.doc.setup.page;
+    assert_eq!((page.width, page.height, page.left), (792.0, 612.0, 72.0));
+    d.ctrl('z');
+    assert!(!d.r.state.editor.doc.setup.page.is_landscape());
+}
+
+#[test]
+fn a_picture_by_its_corner() {
+    let fonts = type_::load_once();
+    let mut d = Desk::new(sample::report(&fonts));
+    let at = d.r.state.editor.doc.paras.iter().position(|p| p.runs.iter().any(|r| r.format.object.is_some())).unwrap();
+    d.r.state.jump_to(Pos::new(at, 0));
+    d.r.touch();
+    d.r.frame(0.0);
+    let (x, y) = d.at(at, 0);
+    d.r.pointer_down(x + 60.0, y);
+    d.r.pointer_up(x + 60.0, y);
+    d.r.frame(0.0);
+    let canvas = d.r.rect("page").unwrap();
+    let (_, frame) = d.r.state.picture_rect().unwrap();
+    let corner = (canvas.x + frame.right(), canvas.y + frame.bottom());
+    d.r.pointer_move(corner.0, corner.1);
+    d.r.pointer_down(corner.0, corner.1);
+    d.r.pointer_move(corner.0 - frame.w / 2.0, corner.1 - 5.0);
+    d.r.pointer_up(corner.0 - frame.w / 2.0, corner.1 - 5.0);
+    d.r.frame(0.0);
+    let size = |d: &Desk| match d.para(at).runs[0].format.object.clone() {
+        Some(Object::Picture { width, height, .. }) => (width, height),
+        _ => (0.0, 0.0),
+    };
+    let (width, height) = size(&d);
+    assert!((width - 225.5).abs() < 3.0 && (width / height - 451.0 / 186.0).abs() < 0.05, "{width} {height}");
+    d.ctrl('z');
+    assert_eq!(size(&d), (451.0, 186.0));
+}
+
+#[test]
+fn work_is_saved_and_asked_for() {
+    let folder = std::env::temp_dir().join(format!("folio-window-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Note.docx").to_string_lossy().to_string();
+    let mut d = Desk::with(&[""]);
+    d.type_("words to keep");
+    assert!(d.r.take_title().unwrap().starts_with("• Untitled"));
+    // Without a name it asks for one.
+    d.ctrl('s');
+    d.ctrl('a');
+    d.type_(&path);
+    d.key(Key::Enter, PLAIN);
+    assert!(d.r.state.editor.is_saved() && d.r.state.path.as_deref() == Some(path.as_str()));
+    assert_eq!(d.r.take_title().as_deref(), Some("Note.docx – Folio"));
+    assert_eq!(d.focused(), "page");
+    d.type_(" more");
+    let ask = |s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx);
+    assert!(!d.r.may_close(ask));
+    d.r.frame(0.0);
+    d.press("unsaved/cancel");
+    assert!(!d.r.quits());
+    d.ctrl('q');
+    d.press("unsaved/save");
+    assert!(d.r.quits());
+
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path);
+    assert_eq!(d.text(), "words to keep more");
+    d.type_("x");
+    d.ctrl('n');
+    d.press("unsaved/discard");
+    assert_eq!((d.text().as_str(), d.r.state.path.clone()), ("", None));
+    // A file that can't be read says so, and leaves what is there.
+    fs::write(&path, "PK\u{3}\u{4} nonsense").unwrap();
+    d.type_("mine");
+    d.r.state.open_path(&path);
+    assert!(d.r.state.note.is_some());
+    assert_eq!(d.text(), "mine");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn zoom_keeps_what_is_seen() {
+    let mut d = Desk::new(sample::long());
+    d.r.state.jump_to(Pos::new(300, 0));
+    d.r.touch();
+    d.r.frame(0.0);
+    let sheet = d.r.state.page_in_view();
+    d.press("zoom");
+    d.press("zooms/0");
+    assert_eq!(d.r.state.zoom_now(), 2.0);
+    let now = d.r.state.page_in_view();
+    assert!(now + 1 >= sheet && now <= sheet + 1, "{sheet} {now}");
+    for _ in 0..12 {
+        d.press("zoom/out");
+    }
+    assert_eq!(d.r.state.zoom_now(), 0.5);
+}
+
+/// Keys and clicks without any sense never break anything, in windows of every size.
+#[test]
+fn nonsense_does_no_harm() {
+    let fonts = type_::load_once();
+    let mut dice = super::doc::tests::Dice::new(7);
+    let keys = [
+        Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Enter, Key::Backspace, Key::Delete,
+        Key::Tab, Key::Escape, Key::F(3), Key::Char('a'), Key::Char(' '), Key::Char('b'), Key::Char('k'), Key::Char('z'), Key::Char('y'),
+        Key::Char('l'), Key::Char('7'), Key::Char('x'), Key::Char('v'), Key::Char('-'), Key::Char('"'), Key::Char('f'), Key::Char('m'),
+    ];
+    for doc in [sample::report(&fonts), sample::letter(), Document::new()] {
+        let mut d = Desk::new(doc);
+        for step in 0..700 {
+            match dice.below(12) {
+                0 | 1 => {
+                    let (x, y) = (dice.below(1240) as f32, dice.below(860) as f32);
+                    let button = if dice.below(5) == 0 { brille::Button::Right } else { brille::Button::Left };
+                    d.r.button_down(button, x, y);
+                    d.r.pointer_move(x + dice.below(200) as f32 - 100.0, y + dice.below(200) as f32 - 100.0);
+                    d.r.button_up(button, x, y);
+                }
+                2 => d.r.wheel_by(0.0, dice.below(900) as f32 - 450.0),
+                3 if step % 5 == 0 => d.r.resize(560.0 + dice.below(900) as f32, 400.0 + dice.below(600) as f32, 1.0),
+                4 => d.r.paste(["pasted", "two\nlines", ""][dice.below(3)]),
+                _ => {
+                    let mods = Mods { shift: dice.below(4) == 0, ctrl: dice.below(3) == 0, alt: dice.below(12) == 0 };
+                    d.r.key(KeyPress { key: keys[dice.below(keys.len())], mods });
+                }
+            }
+            d.r.frame(0.02);
+            d.r.state.editor.doc.check();
+        }
+    }
+}

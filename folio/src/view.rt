@@ -9,12 +9,13 @@ use super::state::{Do, INKS, MARKERS, Popup, SPACINGS, State, ZOOMS};
 use super::type_;
 use brille::tok::{motion, radius, type_ as ui};
 use brille::{Act, Align, Color, Cx, El, Font, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text};
-use brille_kit::{Icon, button, icon, icon_button, quiet, search, slider, toast};
+use brille_kit::{Icon, button, icon, icon_button, quiet, slider, toast};
 use office::ui::{Item, context_menu, letter_tool, menu_bar, status_bar, swatches, tool, tool_bar, tool_gap};
 use std::rc::Rc;
 
 pub fn view(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
+    page::measure(s, cx);
     let shows_outline = s.shows_outline && cx.width >= 860.0;
     let mut middle = row().grow(1.0);
     if shows_outline {
@@ -274,7 +275,7 @@ fn act(cx: &Cx, key: &str, face: El<State>, help: &str, is_on: bool, what: Do) -
 fn opens(s: &State, cx: &Cx, key: &str, face: El<State>, help: &str, popup: Popup) -> El<State> {
     let is_open = s.popup == Some(popup);
     tool(cx, key, face, help, false).expanded(is_open).when(is_open, |e| e.fill(cx.theme.control))
-        .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(popup) })
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.toggle_popup(popup, tx))
 }
 
 /// The same with the choice that holds, as in the names of the style and of the font.
@@ -283,7 +284,7 @@ fn chooser(s: &State, cx: &Cx, key: &str, shown: &str, help: &str, width: f32, p
     let is_open = s.popup == Some(popup);
     row().key(key).role("combobox").label(shown).help(help).expanded(is_open).h(28.0).w(width).pl(9.0).pr(5.0).gap(4.0)
         .items_center().radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border_strong)
-        .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(popup) })
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.toggle_popup(popup, tx))
         .child(text(shown).font(ui::SMALL).truncate().grow(1.0))
         .child(row().color(t.muted).child(icon(Icon::Down, 13.0)))
 }
@@ -589,7 +590,8 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
         (None, count) => format!("{count} found"),
     };
     let none = find.count == 0;
-    let field = search(cx, "find/query", &find.query, query).placeholder("Find").w(220.0)
+    let field = brille_kit::input(cx, "find/query", &find.query, query).role("searchbox").placeholder("Find").pl(32.0).grow(1.0)
+        .on_change(State::find_changed)
         .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
             Key::Enter => {
                 s.go_to_found(press.mods.shift);
@@ -601,7 +603,8 @@ fn find_bar(s: &State, cx: &Cx) -> El<State> {
             }
             _ => false,
         });
-    let mut first = row().gap(4.0).items_center().child(field)
+    let glass = row().inset(Some(10.0), Some(0.0), None, Some(0.0)).items_center().color(t.muted).child(icon(Icon::Search, 15.0));
+    let mut first = row().gap(4.0).items_center().child(row().w(220.0).child(field).child(glass))
         .child(row().w(74.0).justify(brille::Justify::Center).child(
             text(&count).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
         ))
@@ -663,11 +666,12 @@ pub fn count(number: usize) -> String {
 fn status(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     let sheet = s.spot().sheet + 1;
-    let (words, _, _) = s.counts();
-    let mut counted = format!("{} {}", count(words), if words == 1 { "word" } else { "words" });
-    if s.editor.has_selection() {
-        counted = format!("{} of {} words", count(words), count(s.layout.words));
-    }
+    let (words, whole) = (s.counts().0, s.layout.words);
+    let counted = if s.editor.has_selection() && words > 0 {
+        format!("{} of {} words", count(words), count(whole))
+    } else {
+        format!("{} {}", count(whole), if whole == 1 { "word" } else { "words" })
+    };
     let press = |key: &str, label: &str, what: Do| {
         row().key(key).role("button").label(label).h(20.0).px(6.0).items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
             .on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(what, tx)).child(text(label))
@@ -688,7 +692,7 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         .child(step("zoom/in", Icon::Plus, "Zoom in", true))
         .child(row().key("zoom").role("button").label("Zoom").help("Zoom").expanded(is_open).h(20.0).w(44.0).center().radius(radius::SMALL)
             .fill(t.control.fade(0.0)).hover_fill(t.control)
-            .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(Popup::Zoom) })
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.toggle_popup(Popup::Zoom, tx))
             .child(text(&format!("{:.0}%", zoom * 100.0))))
 }
 

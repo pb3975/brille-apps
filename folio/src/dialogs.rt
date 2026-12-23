@@ -44,9 +44,11 @@ fn page_setup(cx: &Cx, form: &PageForm) -> El<State> {
         });
         labeled(cx, label, control, None, None).grow(1.0)
     };
+    // Paper of another size from a file can stay as it is.
+    let papers: &[&str] = if form.is_other { &["A4", "Letter", "Other"] } else { &["A4", "Letter"] };
     let body = col().gap(16.0).pt(4.0)
         .child(row().gap(20.0)
-            .child(labeled(cx, "Paper", segmented(cx, "setup/paper", &["A4", "Letter"], form.paper, |s: &mut State, i| {
+            .child(labeled(cx, "Paper", segmented(cx, "setup/paper", papers, form.paper, |s: &mut State, i| {
                 if let Some(form) = page_form(s) {
                     form.paper = i;
                 }
@@ -154,7 +156,7 @@ fn word_count(s: &State, cx: &Cx) -> El<State> {
 
 const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ("Letters", &[
-        ("Bold, italic, underline", "Ctrl+B I U"), ("Strikethrough", "Ctrl+Shift+X"), ("Superscript, subscript", "Ctrl+Shift+= ="),
+        ("Bold, italic, underline", "Ctrl+B I U"), ("Strikethrough", "Ctrl+Shift+X"), ("Superscript, subscript", "Ctrl+Shift+=, Ctrl+="),
         ("Larger, smaller", "Ctrl+] ["), ("Change case", "Shift+F3"), ("Clear formatting", "Ctrl+Space"), ("Link", "Ctrl+K"),
     ]),
     ("Paragraphs", &[

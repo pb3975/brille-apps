@@ -16,10 +16,9 @@ const HIGHLIGHT: u32 = 0xfff2a8;
 
 // ---- Reading
 
-/// An item of a list that is open: where its marker is, and where its text starts.
+/// An item of a list that is open, and where its text starts.
 #[derive(Clone, Copy)]
 struct Open {
-    marker_at: usize,
     text_at: usize,
     list: List,
     /// What marks its items. Another one starts another list.
@@ -364,8 +363,7 @@ impl Reader<'_> {
             let count = self.counted.filter(|c| c.0 == id).map_or(1, |c| c.1 + 1);
             self.counted = Some((id, count));
         }
-        self.open.push(Open { marker_at: indent, text_at: indent + width, list: List { id, marker, depth }, sign });
-        let _ = self.open.last().map(|o| o.marker_at);
+        self.open.push(Open { text_at: indent + width, list: List { id, marker, depth }, sign });
     }
 
     fn code(&mut self, lines: &[&str], from: usize, c: char, count: usize, indent: usize, is_quote: bool) -> usize {

@@ -119,6 +119,8 @@ pub enum After {
 /// What the page setup dialog shows until it is applied. Margins are in millimeters.
 pub struct PageForm {
     pub paper: usize,
+    /// Whether the document's own paper is neither A4 nor Letter.
+    pub is_other: bool,
     pub is_landscape: bool,
     pub margins: [i64; 4],
 }
@@ -300,6 +302,8 @@ pub struct State {
     pub outline_room: Cell<f32>,
     /// The heading that the pointer is on.
     pub outline_over: Option<usize>,
+    /// The heading that the outline showed last.
+    head: Option<usize>,
     pub shows_ruler: bool,
     pub note: Option<(Tone, String)>,
     pub note_left: u32,
@@ -354,6 +358,7 @@ impl State {
             outline_scroll: 0.0,
             outline_room: Cell::new(0.0),
             outline_over: None,
+            head: None,
             shows_ruler: true,
             note: None,
             note_left: 0,
@@ -374,8 +379,10 @@ impl State {
         self.editor.is_smart = is_smart;
         self.laid_version = 0;
         self.path = path;
+        self.note = None;
         self.scroll = (0.0, 0.0);
         self.outline_scroll = 0.0;
+        self.head = None;
         self.drag = Drag::None;
         self.goal = None;
         if let Some(find) = &mut self.find {
@@ -483,6 +490,21 @@ impl State {
         let (whole, room) = (self.whole(), self.room.get());
         self.scroll.0 = self.scroll.0.min(whole.0 - room.0 + BAR).max(0.0);
         self.scroll.1 = self.scroll.1.min(whole.1 - room.1).max(0.0);
+        self.show_head();
+    }
+
+    /// Scrolls the outline when the caret comes below another heading.
+    fn show_head(&mut self) {
+        let (now, room) = (page::head_now(self), self.outline_room.get());
+        if now == self.head || room == 0.0 {
+            return;
+        }
+        self.head = now;
+        let top = now.map_or(0.0, page::head_top);
+        if top < self.outline_scroll || top + 40.0 > self.outline_scroll + room {
+            self.outline_scroll = top - room * 0.4;
+        }
+        self.scroll_outline(0.0);
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
@@ -520,7 +542,10 @@ impl State {
         let room = self.room.get();
         let (above, below) = (36.0f32.min(room.1 / 5.0), 48.0f32.min(room.1 / 4.0));
         if caret.y < above {
-            self.scroll.1 += caret.y - above;
+            // With the first line of a page comes what is above it.
+            let page = self.page_rect(self.spot().sheet).y - PAD;
+            let is_first = self.spot().top < self.editor.doc.setup.page.top + 24.0 && caret.bottom() - page < room.1 * 0.6;
+            self.scroll.1 += if is_first { page } else { caret.y - above };
         } else if caret.bottom() > room.1 - below {
             self.scroll.1 += caret.bottom() - room.1 + below;
         }
@@ -584,6 +609,7 @@ impl State {
         self.menu = None;
         self.popup = None;
         self.context = None;
+        self.note = None;
         let shown = self.editor.shown();
         let mut goes_back = true;
         match what {
@@ -941,7 +967,8 @@ impl State {
         let page = self.editor.doc.setup.page;
         let mm = |points: f32| (points / 72.0 * 25.4).round() as i64;
         self.dialog = Dialog::Page(PageForm {
-            paper: page.paper().unwrap_or(0),
+            paper: page.paper().unwrap_or(2),
+            is_other: page.paper().is_none(),
             is_landscape: page.is_landscape(),
             margins: [mm(page.top), mm(page.bottom), mm(page.left), mm(page.right)],
         });
@@ -952,9 +979,13 @@ impl State {
             return;
         };
         let mut setup = (*self.editor.doc.setup).clone();
-        let size = if form.paper == 0 { super::doc::A4 } else { super::doc::LETTER };
         let points = |mm: i64| mm as f32 / 25.4 * 72.0;
         let page = &mut setup.page;
+        let size = match form.paper {
+            0 => super::doc::A4,
+            1 => super::doc::LETTER,
+            _ => (page.width.min(page.height), page.width.max(page.height)),
+        };
         (page.width, page.height) = if form.is_landscape { (size.1, size.0) } else { size };
         let was = [page.top, page.bottom, page.left, page.right];
         // A margin that shows the same number keeps what it was exactly.
@@ -1189,7 +1220,7 @@ impl State {
         self.picker.is_some() || !matches!(self.dialog, Dialog::None)
     }
 
-    /// Keys that nothing else took: commands, and letters that go to the page even if the focus was on a tool.
+    /// Keys that nothing else took: commands, and what goes to the page even if the focus is on a tool.
     pub fn window_key(&mut self, press: KeyPress, tx: &mut Tx) -> bool {
         if self.has_dialog() {
             return false;
@@ -1198,12 +1229,30 @@ impl State {
             self.run(what, tx);
             return true;
         }
-        let is_letter = matches!(press.key, Key::Char(c) if c != ' ') && !press.mods.ctrl && !press.mods.alt;
-        if is_letter && self.menu.is_none() && self.popup.is_none() && self.context.is_none() {
-            tx.focus("page");
-            return self.page_key(press, tx);
+        // Space, Enter and Tab are for the tool that has the focus.
+        let is_for_text = match press.key {
+            Key::Char(c) => c != ' ' && !press.mods.ctrl && !press.mods.alt,
+            Key::Enter | Key::Tab => false,
+            _ => true,
+        };
+        if is_for_text && self.menu.is_none() && self.popup.is_none() && self.context.is_none() {
+            let is_used = self.page_key(press, tx);
+            if is_used {
+                tx.focus("page");
+            }
+            return is_used;
         }
         false
+    }
+
+    /// Opens a list below a tool, or closes it.
+    pub fn toggle_popup(&mut self, popup: Popup, tx: &mut Tx) {
+        if self.popup == Some(popup) {
+            self.popup = None;
+            tx.focus("page");
+        } else {
+            self.popup = Some(popup);
+        }
     }
 
     /// Keys for the text.
@@ -1259,8 +1308,7 @@ impl State {
             return;
         }
         let (from, to) = self.editor.range();
-        let at_start = from.at == 0 || self.editor.para(from.para).list.is_some();
-        if from.para != to.para || (at_start && self.editor.para(from.para).list.is_some()) || is_back {
+        if from.para != to.para || self.editor.para(from.para).list.is_some() || is_back {
             self.editor.indent(!is_back);
         } else {
             self.editor.type_char('\t');

@@ -1,6 +1,6 @@
 //! Documents to start with, for pictures, tests and measuring.
 
-use super::doc::{Align, Document, Image, LINE_BREAK, Lines, Object, Page, Para, Setup, StyleId, look, name};
+use super::doc::{Align, Document, Image, Object, Para, Setup, StyleId, look, name};
 use super::layout::Pos;
 use super::markdown;
 use super::state::State;
@@ -157,12 +157,3 @@ pub fn typing_scene(s: &mut State) {
     s.jump_to(Pos::new(para, at));
     s.types_by_itself = Some(0);
 }
-
-/// Text with a break in it, as an address has.
-#[allow(dead_code)]
-fn with_breaks(lines: &[&str]) -> String {
-    lines.join(&LINE_BREAK.to_string())
-}
-
-#[allow(dead_code)]
-const USED: (Option<Lines>, Option<Page>) = (None, None);

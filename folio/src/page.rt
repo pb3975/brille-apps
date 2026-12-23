@@ -30,11 +30,15 @@ const CODE_X: f32 = 9.0;
 const CODE_Y: f32 = 4.0;
 const QUOTE_X: f32 = 12.0;
 
-pub fn pages(s: &State, cx: &Cx) -> El<State> {
+/// Notes how much room the pages have. The ruler and the status need it too, so it comes first.
+pub fn measure(s: &State, cx: &Cx) {
     let size = cx.size("page");
     if size.0 > 0.0 {
         s.room.set(size);
     }
+}
+
+pub fn pages(s: &State, cx: &Cx) -> El<State> {
     s.is_dark.set(cx.theme.is_dark);
     let has_focus = cx.has_focus("page");
     let cursor = match (&s.drag, s.over) {
@@ -95,7 +99,9 @@ impl Sheet<'_> {
 fn draw(s: &State, cx: &Cx, p: &mut Painter, has_focus: bool) {
     p.rect(Rect::new(0.0, 0.0, p.width, p.height), desk(cx));
     let light = theme(false);
-    let spans = s.editor.spans();
+    let picture = s.picture_rect();
+    // A picture has a frame instead of a ground.
+    let spans = if picture.is_some() { Vec::new() } else { s.editor.spans() };
     let count = s.layout.sheets.len();
     let shadow = if cx.theme.is_dark { rgba(0x000000, 0.55) } else { rgba(0x24332c, 0.2) };
     for i in 0..count {
@@ -126,7 +132,7 @@ fn draw(s: &State, cx: &Cx, p: &mut Painter, has_focus: bool) {
         caret.x -= 1.0;
         p.rect(caret, CARET);
     }
-    if let Some((_, frame)) = s.picture_rect() {
+    if let Some((_, frame)) = picture {
         picture_frame(s, p, frame, light.accent);
     }
     if let Drag::Column { sheet, now, .. } = &s.drag {
@@ -294,7 +300,8 @@ fn grounds(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, next: Optio
     };
     let below = next.filter(|n| {
         let other = &sheet.layout.laid[n.para].para;
-        n.para == item.para + 1 && other.style == style && n.y > item.y && other.cell.is_some() == laid.para.cell.is_some()
+        let is_beside = other.cell.is_some() == laid.para.cell.is_some() && sheet.layout.laid[n.para].frame.left == laid.frame.left;
+        n.para == item.para + 1 && other.style == style && n.y > item.y && is_beside
     });
     if style == StyleId::Quote {
         let end = below.map_or(bottom, |n| n.y);
@@ -509,7 +516,8 @@ fn draw_ruler(s: &State, cx: &Cx, p: &mut Painter) {
     let from = -(page.left / quarter).floor() as i32;
     let to = ((page.width - page.left) / quarter).floor() as i32;
     let font = Font::new(Font::MEDIUM, 9.0, 12.0);
-    let step = if scale < 0.8 { 2 } else { 1 };
+    // Pages that look small leave no room for every number.
+    let step = if scale < 1.15 { 2 } else { 1 };
     for i in from..to + 1 {
         let x = left + i as f32 * quarter * scale;
         if i % 4 == 0 {
@@ -518,8 +526,10 @@ fn draw_ruler(s: &State, cx: &Cx, p: &mut Painter) {
                 let label = number.to_string();
                 let width = p.width_of(font, &label);
                 p.text(font, &label, x - width / 2.0, top, t.muted);
+            } else if number > 0 {
+                p.rect(Rect::new(x, top + 3.0, 1.0, height - 6.0), t.faint);
             }
-        } else if step == 1 {
+        } else if step == 1 || i % 2 == 0 {
             let tall = if i % 2 == 0 { 4.0 } else { 2.0 };
             p.rect(Rect::new(x, top + (height - tall) / 2.0, 1.0, tall), t.faint);
         }
@@ -561,6 +571,16 @@ pub fn outline(s: &State, cx: &Cx) -> El<State> {
         .on_wheel(|s: &mut State, w: Wheel| s.scroll_outline(w.dy))
 }
 
+/// The heading that the caret is below.
+pub fn head_now(s: &State) -> Option<usize> {
+    s.layout.heads.partition_point(|h| h.para <= s.editor.caret.para).checked_sub(1)
+}
+
+/// Where a heading is, from the top of the outline.
+pub fn head_top(at: usize) -> f32 {
+    at as f32 * HEAD
+}
+
 /// Which heading is at a height.
 pub fn head_at(s: &State, y: f32) -> Option<usize> {
     let i = ((y + s.outline_scroll) / HEAD).floor();
@@ -581,9 +601,7 @@ fn draw_outline(s: &State, cx: &Cx, p: &mut Painter) {
         }
         return;
     }
-    // The heading that the caret is below.
-    let caret = s.editor.caret.para;
-    let now = heads.partition_point(|h| h.para <= caret).checked_sub(1);
+    let now = head_now(s);
     let first = (s.outline_scroll / HEAD).floor().max(0.0) as usize;
     let count = (p.height / HEAD).ceil() as usize + 1;
     for (i, head) in heads.iter().enumerate().skip(first).take(count) {

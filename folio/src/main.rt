@@ -16,6 +16,8 @@ mod markdown;
 mod page;
 mod sample;
 mod state;
+#[cfg(test)]
+mod state_tests;
 mod type_;
 mod view;
 
