@@ -1,0 +1,189 @@
+//! What has to be answered before the text goes on.
+
+use super::state::{BandForm, Dialog, LinkForm, PageForm, State};
+use super::view::count;
+use brille::tok::{radius, type_ as ui};
+use brille::{Cx, El, Justify, TextEdit, Tx, col, el, row, spacer, text};
+use brille_kit::{button, checkbox, dialog, file_picker, input, keys, labeled, primary, quiet, segmented, stepper};
+use office::ui::ask_to_save;
+
+pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
+    if let Some(picker) = &s.picker {
+        return Some(file_picker(
+            cx, "file", picker, |s: &mut State| s.picker.as_mut(), |s: &mut State, path, tx: &mut Tx| s.picked(path, tx), State::close_picker,
+        ));
+    }
+    match &s.dialog {
+        Dialog::None => None,
+        Dialog::Unsaved(_) => Some(ask_to_save(cx, &s.name(), State::save_then_go_on, State::give_up_changes, State::close_dialog)),
+        Dialog::Page(form) => Some(page_setup(cx, form)),
+        Dialog::Bands(form) => Some(bands(cx, form)),
+        Dialog::Link(form) => Some(link(cx, form)),
+        Dialog::Count => Some(word_count(s, cx)),
+        Dialog::Keys => Some(all_keys(cx)),
+    }
+}
+
+fn cancel(cx: &Cx, key: &str) -> El<State> {
+    button(cx, "Cancel").key(key).on_press(State::close_dialog)
+}
+
+fn page_form(s: &mut State) -> Option<&mut PageForm> {
+    match &mut s.dialog {
+        Dialog::Page(form) => Some(form),
+        _ => None,
+    }
+}
+
+fn page_setup(cx: &Cx, form: &PageForm) -> El<State> {
+    let margin = |i: usize, key: &str, label: &str| {
+        let control = stepper(cx, key, label, form.margins[i], 0..=90, move |s: &mut State, to| {
+            if let Some(form) = page_form(s) {
+                form.margins[i] = to;
+            }
+        });
+        labeled(cx, label, control, None, None).grow(1.0)
+    };
+    let body = col().gap(16.0).pt(4.0)
+        .child(row().gap(20.0)
+            .child(labeled(cx, "Paper", segmented(cx, "setup/paper", &["A4", "Letter"], form.paper, |s: &mut State, i| {
+                if let Some(form) = page_form(s) {
+                    form.paper = i;
+                }
+            }), None, None))
+            .child(labeled(cx, "Orientation", segmented(cx, "setup/turn", &["Portrait", "Landscape"], form.is_landscape as usize, |s: &mut State, i| {
+                if let Some(form) = page_form(s) {
+                    form.is_landscape = i == 1;
+                }
+            }), None, None)))
+        .child(col().gap(6.0)
+            .child(text("Margins in millimeters").font(ui::CAPTION).color(cx.theme.muted))
+            .child(row().gap(8.0).child(margin(0, "setup/top", "Top")).child(margin(1, "setup/bottom", "Bottom")))
+            .child(row().gap(8.0).child(margin(2, "setup/left", "Left")).child(margin(3, "setup/right", "Right"))));
+    let actions = vec![
+        cancel(cx, "setup/cancel"),
+        primary(cx, "Apply").key("setup/apply").on_press_tx(State::apply_page_form),
+    ];
+    dialog(cx, "setup", "Page setup", body, actions, State::close_dialog)
+}
+
+/// A field of a dialog that is gone by the time that something asks for it gets this one instead.
+fn band_field(s: &mut State, i: usize) -> &mut TextEdit {
+    if !matches!(s.dialog, Dialog::Bands(_)) {
+        return &mut s.find_form().query;
+    }
+    match &mut s.dialog {
+        Dialog::Bands(form) => &mut form.fields[i],
+        _ => unreachable!(),
+    }
+}
+
+fn bands(cx: &Cx, form: &BandForm) -> El<State> {
+    let t = cx.theme;
+    let line = |name: &str, first: usize| {
+        let fields = ["Left", "Middle", "Right"].into_iter().enumerate().map(|(i, place)| {
+            let at = first + i;
+            input(cx, &format!("band/{at}"), &form.fields[at], move |s: &mut State| band_field(s, at))
+                .label(&format!("{name}, {place}")).placeholder(place).grow(1.0).w(60.0).on_submit(State::apply_bands)
+        });
+        col().gap(6.0).child(text(name).font(ui::LABEL)).child(row().gap(6.0).children(fields))
+    };
+    let body = col().gap(14.0).pt(4.0)
+        .child(line("Header", 0))
+        .child(line("Footer", 3))
+        .child(text("{page}, {pages} and {title} stand for the page's number, how many there are, and the title.")
+            .font(ui::SMALL).color(t.muted).wrap())
+        .child(checkbox(cx, "band/first", "Leave the first page without them", form.is_first_plain, |s: &mut State, is_on| {
+            if let Dialog::Bands(form) = &mut s.dialog {
+                form.is_first_plain = is_on;
+            }
+        }));
+    let actions = vec![cancel(cx, "band/cancel"), primary(cx, "Apply").key("band/apply").on_press_tx(State::apply_bands)];
+    dialog(cx, "band", "Header and footer", body, actions, State::close_dialog)
+}
+
+fn link(cx: &Cx, form: &LinkForm) -> El<State> {
+    let field = |key: &str, edit: &TextEdit, is_text: bool| {
+        input(cx, key, edit, move |s: &mut State| {
+            if !matches!(s.dialog, Dialog::Link(_)) {
+                return &mut s.find_form().query;
+            }
+            match &mut s.dialog {
+                Dialog::Link(form) => if is_text { &mut form.text } else { &mut form.address },
+                _ => unreachable!(),
+            }
+        })
+        .on_submit(|s: &mut State, tx: &mut Tx| s.apply_link(true, tx))
+    };
+    let body = col().gap(12.0).pt(4.0)
+        .child(labeled(cx, "Text", field("link/text", &form.text, true).placeholder("The address"), None, None))
+        .child(labeled(cx, "Address", field("link/address", &form.address, false).placeholder("example.org"), None, None));
+    let mut actions = Vec::new();
+    if form.has_link {
+        actions.push(quiet(cx, "Remove link").key("link/remove").on_press_tx(|s: &mut State, tx: &mut Tx| s.apply_link(false, tx)));
+        actions.push(spacer());
+    }
+    actions.push(cancel(cx, "link/cancel"));
+    actions.push(
+        primary(cx, "Apply").key("link/apply").disabled(form.address.text().trim().is_empty())
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.apply_link(true, tx)),
+    );
+    dialog(cx, "link", "Link", body, actions, State::close_dialog)
+}
+
+fn word_count(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let (words, chars, paras) = s.counts();
+    let line = |name: &str, value: String| {
+        row().h(32.0).items_center().child(text(name).color(t.muted)).child(spacer()).child(text(&value).font(ui::STRONG))
+    };
+    let mut body = col().pt(2.0);
+    // A careful reader takes about this many words in a minute.
+    let minutes = (words as f32 / 220.0).ceil().max(1.0) as usize;
+    let lines = [
+        ("Pages", count(s.layout.sheets.len())), ("Words", count(words)), ("Characters", count(chars)), ("Paragraphs", count(paras)),
+        ("Time to read", format!("{} min", count(minutes))),
+    ];
+    let from = if s.editor.has_selection() { 1 } else { 0 };
+    for (i, (name, value)) in lines.into_iter().enumerate().skip(from) {
+        body = body.maybe((i > from).then(|| el().h(1.0).fill(t.border))).child(line(name, value));
+    }
+    let actions = vec![primary(cx, "Close").key("count/close").on_press(State::close_dialog)];
+    dialog(cx, "count", if from == 1 { "Words in the selection" } else { "Word count" }, body, actions, State::close_dialog)
+}
+
+const KEYS: [(&str, &[(&str, &str)]); 5] = [
+    ("Letters", &[
+        ("Bold, italic, underline", "Ctrl+B I U"), ("Strikethrough", "Ctrl+Shift+X"), ("Superscript, subscript", "Ctrl+Shift+= ="),
+        ("Larger, smaller", "Ctrl+] ["), ("Change case", "Shift+F3"), ("Clear formatting", "Ctrl+Space"), ("Link", "Ctrl+K"),
+    ]),
+    ("Paragraphs", &[
+        ("Heading 1 to 3", "Ctrl+Alt+1 2 3"), ("Body", "Ctrl+Shift+N"), ("Left, center, right, justified", "Ctrl+L E R J"),
+        ("Bullets, numbers", "Ctrl+Shift+L 7"), ("Indent more, less", "Ctrl+M, Shift"), ("Line spacing", "Ctrl+1 5 2"),
+        ("Page break", "Ctrl+Enter"), ("New line, same paragraph", "Shift+Enter"),
+    ]),
+    ("As you type", &[
+        ("Heading", "# and Space"), ("Bulleted list", "- and Space"), ("Numbered list", "1. and Space"), ("Quote", "> and Space"),
+        ("Horizontal line", "--- and Enter"), ("Undo what was corrected", "Ctrl+Z"),
+    ]),
+    ("Going around", &[
+        ("By words, by paragraphs", "Ctrl+\u{2190} \u{2191}"), ("Start and end of the document", "Ctrl+Home End"), ("Previous, next page", "Ctrl+PgUp PgDn"),
+        ("Find, replace", "Ctrl+F H"), ("Next, previous match", "F3, Ctrl+Shift+G"), ("Next cell of a table", "Tab"),
+    ]),
+    ("Files", &[("New, open, save", "Ctrl+N O S"), ("Save as", "F12"), ("Undo, redo", "Ctrl+Z Y"), ("Zoom", "Ctrl+wheel")]),
+];
+
+fn all_keys(cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mut list = col().key("keys/list").gap(4.0).h((cx.height - 220.0).max(120.0).min(460.0)).scroll().pr(12.0).focusable(true).radius(radius::SMALL);
+    for (i, (group, lines)) in KEYS.into_iter().enumerate() {
+        list = list.child(text(group).font(ui::CAPTION).color(t.accent).pt(if i == 0 { 0.0 } else { 12.0 }).pb(2.0));
+        for (name, combination) in lines {
+            list = list.child(row().h(26.0).items_center().gap(8.0)
+                .child(text(name).font(ui::SMALL).grow(1.0).truncate())
+                .child(row().justify(Justify::End).child(keys(cx, &[*combination]))));
+        }
+    }
+    let actions = vec![primary(cx, "Close").key("keys/close").on_press(State::close_dialog)];
+    dialog(cx, "keys", "Keys", list, actions, State::close_dialog)
+}

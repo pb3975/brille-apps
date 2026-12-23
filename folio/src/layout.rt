@@ -593,6 +593,60 @@ impl Layout {
         }
     }
 
+    /// The place at this distance from a page's left edge on the line below, or on the one above. In a table that is
+    /// the cell below, and not the next one.
+    pub fn beside(&self, pos: Pos, is_end: bool, x: f32, is_down: bool) -> Option<(Pos, bool)> {
+        let line = self.laid[pos.para].line_at(pos.at, is_end);
+        let on = |para: usize, line: usize| {
+            let (at, is_end) = self.laid[para].place_at(&self.fonts, line, x - self.find(para, line).1.x);
+            Some((Pos::new(para, at), is_end))
+        };
+        if is_down && line + 1 < self.laid[pos.para].lines.len() {
+            return on(pos.para, line + 1);
+        }
+        if !is_down && line > 0 {
+            return on(pos.para, line - 1);
+        }
+        let cell = |i: usize| self.laid.get(i).and_then(|l| l.para.cell.as_ref());
+        let next = if is_down { pos.para + 1 } else { pos.para.checked_sub(1)? };
+        self.laid.get(next)?;
+        let to = match (cell(pos.para), cell(next)) {
+            (Some(own), Some(other)) if own.is_same(other) => next,
+            (Some(own), _) => {
+                // On through the table to the same column of the next row, or out of it.
+                let row = if is_down { own.row + 1 } else { own.row.wrapping_sub(1) };
+                let mut i = next;
+                loop {
+                    match cell(i) {
+                        Some(c) if c.table.id == own.table.id => {
+                            if c.row == row && c.col == own.col {
+                                break i;
+                            }
+                        }
+                        _ => break i,
+                    }
+                    i = if is_down { i + 1 } else { i.checked_sub(1)? };
+                    self.laid.get(i)?;
+                }
+            }
+            (None, Some(other)) => {
+                // Into a table: the cell that is under the caret.
+                let mut first = next;
+                while first > 0 && cell(first - 1).map_or(false, |c| c.table.id == other.table.id) {
+                    first -= 1;
+                }
+                let col = self.column_at(first, x - self.setup.page.left);
+                let mut i = next;
+                while cell(i).map_or(false, |c| c.col != col) {
+                    i = if is_down { i + 1 } else { i.checked_sub(1)? };
+                }
+                i
+            }
+            (None, None) => next,
+        };
+        on(to, if is_down { 0 } else { self.laid[to].lines.len() - 1 })
+    }
+
     /// The place that is nearest to a point of a page, for a click there.
     pub fn hit(&self, sheet: usize, x: f32, y: f32) -> (Pos, bool) {
         let sheet = &self.sheets[sheet.min(self.sheets.len() - 1)];

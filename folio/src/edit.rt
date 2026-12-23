@@ -140,6 +140,11 @@ impl Editor {
         self.para(self.caret.para)
     }
 
+    /// A number that is another one after each change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn is_saved(&self) -> bool {
         self.version == self.saved
     }

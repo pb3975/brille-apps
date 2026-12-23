@@ -1,0 +1,613 @@
+//! Draws the pages, the ruler above them and the outline beside them. Only what shows is drawn.
+
+use super::doc::{Align as Lay, Cell, Format, LIST_HANG, Lines, Marker, OBJECT, Object, StyleId, Table};
+use super::edit::Area;
+use super::layout::{Item, Laid, Layout, Line, Row, count_as, ink};
+use super::state::{BAR, Drag, Over, State, Tab};
+use super::type_;
+use brille::tok::{type_ as ui, theme};
+use brille::{Align, Color, Cursor, Cx, El, Font, KeyPress, Painter, Point, Pointer, Rect, Tx, Wheel, canvas, rgb, rgba};
+use std::rc::Rc;
+
+/// What is behind the pages.
+fn desk(cx: &Cx) -> Color {
+    if cx.theme.is_dark { rgb(0x101211) } else { rgb(0xe8ecea) }
+}
+
+/// The colors on paper. They are the same in both themes, as a page is always white.
+const LINE: Color = rgb(0xb4bcc5);
+const SOFT_LINE: Color = rgb(0xd3d9df);
+const HEAD_FILL: Color = rgb(0xf0f3f6);
+const CODE_FILL: Color = rgb(0xf4f6f8);
+const QUOTE_BAR: Color = rgb(0xc5ced7);
+const BAND_INK: Color = rgb(0x6d7680);
+const CARET: Color = rgb(0x0f1113);
+const FOUND: Color = Color { r: 255, g: 216, b: 77, a: 140 };
+const FOUND_NOW: Color = Color { r: 255, g: 150, b: 50, a: 190 };
+
+/// How far the ground of code reaches around it, and where a quote's bar is, in points on paper.
+const CODE_X: f32 = 9.0;
+const CODE_Y: f32 = 4.0;
+const QUOTE_X: f32 = 12.0;
+
+pub fn pages(s: &State, cx: &Cx) -> El<State> {
+    let size = cx.size("page");
+    if size.0 > 0.0 {
+        s.room.set(size);
+    }
+    s.is_dark.set(cx.theme.is_dark);
+    let has_focus = cx.has_focus("page");
+    let cursor = match (&s.drag, s.over) {
+        (Drag::Column { .. }, _) | (_, Over::Column) => Cursor::ResizeX,
+        (Drag::Picture { .. }, _) | (_, Over::Corner) => Cursor::Move,
+        (_, Over::Text) => Cursor::Text,
+        (_, Over::Link) => Cursor::Hand,
+        (_, Over::Other) => Cursor::Arrow,
+    };
+    canvas(cx, "page", |p: &mut Painter| draw(s, cx, p, has_focus))
+        .role("textbox").label("Document").grow(1.0).focusable(true).autofocus().no_ring().cursor(cursor)
+        .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.pointer(p, tx))
+        .on_wheel(|s: &mut State, w: Wheel| s.wheel(w))
+        .on_menu(|s: &mut State, x, y| s.open_context(x, y))
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| s.page_key(press, tx))
+        .on_paste(|s: &mut State, text: &str, tx: &mut Tx| s.paste(text, tx))
+}
+
+/// Everything that the parts of a page need to draw themselves.
+struct Sheet<'a> {
+    s: &'a State,
+    layout: &'a Layout,
+    scale: f32,
+    /// Where the page is on the canvas.
+    at: Rect,
+    /// The canvas's height, to leave out what is above and below it.
+    height: f32,
+    /// The selected text of each paragraph, in order.
+    spans: &'a [(usize, usize, usize)],
+    selection: Color,
+}
+
+impl Sheet<'_> {
+    /// From points on the page to points on the canvas.
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::new(self.at.x + x * self.scale, self.at.y + y * self.scale, w * self.scale, h * self.scale)
+    }
+
+    fn shows(&self, top: f32, height: f32) -> bool {
+        let y = self.at.y + top * self.scale;
+        y < self.height && y + height * self.scale > 0.0
+    }
+
+    /// The lines of an item that can be seen.
+    fn lines<'b>(&self, item: &Item, laid: &'b Laid) -> impl Iterator<Item = &'b Line> {
+        let mut from = item.from;
+        let mut to = item.to;
+        while from < to && !self.shows(item.y + laid.lines[from].top - 8.0, laid.lines[from].height + 16.0) {
+            from += 1;
+        }
+        while to > from && !self.shows(item.y + laid.lines[to - 1].top - 8.0, laid.lines[to - 1].height + 16.0) {
+            to -= 1;
+        }
+        laid.lines[from..to].iter()
+    }
+}
+
+fn draw(s: &State, cx: &Cx, p: &mut Painter, has_focus: bool) {
+    p.rect(Rect::new(0.0, 0.0, p.width, p.height), desk(cx));
+    let light = theme(false);
+    let spans = s.editor.spans();
+    let count = s.layout.sheets.len();
+    let shadow = if cx.theme.is_dark { rgba(0x000000, 0.55) } else { rgba(0x24332c, 0.2) };
+    for i in 0..count {
+        let at = s.page_rect(i);
+        if at.bottom() < -16.0 {
+            continue;
+        }
+        if at.y > p.height {
+            break;
+        }
+        p.glow(Rect::new(at.x, at.y + 2.0, at.w, at.h), 2.0, 16.0, shadow);
+        p.rect(at, Color::WHITE);
+        let sheet = Sheet {
+            s,
+            layout: &s.layout,
+            scale: s.scale(),
+            at,
+            height: p.height,
+            spans: &spans,
+            selection: if has_focus || s.find.is_some() { light.selection } else { light.selection.fade(0.6) },
+        };
+        p.clip(at, |p| page(&sheet, p, i));
+    }
+    if has_focus && s.caret_is_on && !s.editor.has_selection() {
+        let mut caret = s.caret_rect(&s.spot());
+        caret.w = 1.5f32.max(1.0 / p.scale());
+        // A little before the letter, so that it doesn't touch it.
+        caret.x -= 1.0;
+        p.rect(caret, CARET);
+    }
+    if let Some((_, frame)) = s.picture_rect() {
+        picture_frame(s, p, frame, light.accent);
+    }
+    if let Drag::Column { sheet, now, .. } = &s.drag {
+        let at = s.page_rect(*sheet);
+        p.rect(Rect::new(at.x + now * s.scale() - 0.5, at.y, 1.0, at.h), light.accent);
+    }
+    bar(s, cx, p);
+}
+
+/// The bar at the right, and while it is held the number of the page beside it.
+fn bar(s: &State, cx: &Cx, p: &mut Painter) {
+    let Some(at) = s.bar() else {
+        return;
+    };
+    let t = cx.theme;
+    let is_held = matches!(s.drag, Drag::Bar(_));
+    p.round(at, at.w / 2.0, if is_held { t.faint } else { t.border_strong });
+    if is_held {
+        let label = format!("Page {} of {}", s.page_in_view() + 1, s.layout.sheets.len());
+        let width = p.width_of(ui::LABEL, &label) + 22.0;
+        let tip = Rect::new(p.width - BAR - 8.0 - width, at.y + at.h / 2.0 - 15.0, width, 30.0);
+        p.glow(tip.offset(0.0, 3.0), 8.0, 14.0, t.shadow);
+        p.round(tip, 8.0, t.raised);
+        p.border(tip, 8.0, 1.0, t.border);
+        p.text_in(ui::LABEL, &label, tip, Align::Center, t.text);
+    }
+}
+
+fn picture_frame(s: &State, p: &mut Painter, frame: Rect, color: Color) {
+    let mut frame = frame;
+    if let Drag::Picture { now, side, .. } = &s.drag {
+        let (w, h) = (now.0 * s.scale(), now.1 * s.scale());
+        frame = Rect::new(if *side < 0.0 { frame.right() - w } else { frame.x }, frame.y, w, h);
+    }
+    p.border(frame.grow(1.0), 0.0, 1.5, color);
+    for x in [frame.x, frame.right()] {
+        let knob = Rect::new(x - 5.0, frame.bottom() - 5.0, 10.0, 10.0);
+        p.loose_round(knob, color);
+    }
+}
+
+fn page(sheet: &Sheet, p: &mut Painter, number: usize) {
+    let (s, layout) = (sheet.s, sheet.layout);
+    let own = &layout.sheets[number];
+    band(sheet, p, number);
+    for row in &own.rows {
+        table_row(sheet, p, row);
+    }
+    for (i, item) in own.items.iter().enumerate() {
+        let laid = &layout.laid[item.para];
+        if sheet.shows(item.y - 20.0, laid.height + 40.0) {
+            grounds(sheet, p, item, laid, own.items.get(i + 1));
+        }
+    }
+    let now = s.editor.range();
+    for item in &own.items {
+        let laid = &layout.laid[item.para];
+        for line in sheet.lines(item, laid) {
+            line_grounds(sheet, p, item, laid, line, now);
+        }
+        for line in sheet.lines(item, laid) {
+            line_text(sheet, p, item, laid, line);
+        }
+        if item.from == 0 && laid.para.list.is_some() && !item.is_echo {
+            marker(sheet, p, item, laid);
+        }
+    }
+}
+
+// ---- The header and the footer
+
+/// Puts what they stand for in place of `{page}`, `{pages}` and `{title}`.
+pub fn fill_in(text: &str, page: usize, pages: usize, title: &str) -> String {
+    if !text.contains('{') {
+        return text.to_string();
+    }
+    text.replace("{page}", &page.to_string()).replace("{pages}", &pages.to_string()).replace("{title}", title)
+}
+
+fn band(sheet: &Sheet, p: &mut Painter, number: usize) {
+    let setup = &sheet.s.editor.doc.setup;
+    if setup.is_first_plain && number == 0 {
+        return;
+    }
+    let page = &setup.page;
+    let title = sheet.s.editor.doc.title();
+    let family = type_::family(&setup.style(StyleId::Body).font);
+    let font = Font::new(type_::face(family, false, false), 9.0, 12.0).scale(sheet.scale);
+    let tops = [(page.top * 0.5 - 6.0).min(36.0).max(4.0), page.height - (page.bottom * 0.5 + 6.0).min(48.0).max(16.0)];
+    for (texts, top) in [(&setup.header, tops[0]), (&setup.footer, tops[1])] {
+        for (text, align) in texts.iter().zip([Align::Start, Align::Center, Align::End]) {
+            if !text.is_empty() {
+                let text = fill_in(text, number + 1, sheet.layout.sheets.len(), &title);
+                p.text_in(font, &text, sheet.rect(page.left, top, page.inner_width(), 12.0), align, BAND_INK);
+            }
+        }
+    }
+}
+
+// ---- Behind the text
+
+fn cell_of<'a>(layout: &'a Layout, para: usize) -> Option<&'a Cell> {
+    layout.laid.get(para)?.para.cell.as_ref()
+}
+
+fn table_row(sheet: &Sheet, p: &mut Painter, row: &Row) {
+    if !sheet.shows(row.y, row.height) {
+        return;
+    }
+    let Some(cell) = cell_of(sheet.layout, row.table) else {
+        return;
+    };
+    let table: &Rc<Table> = &cell.table;
+    let width: f32 = table.widths.iter().sum();
+    if table.has_head && row.row == 0 {
+        p.rect(sheet.rect(row.x, row.y, width, row.height), HEAD_FILL);
+    }
+    if let Area::Cells { first, rows, cols, .. } = sheet.s.editor.area() {
+        if first == row.table && row.row >= rows.0 && row.row <= rows.1 {
+            let left: f32 = table.widths[..cols.0].iter().sum();
+            let wide: f32 = table.widths[cols.0..cols.1 + 1].iter().sum();
+            p.rect(sheet.rect(row.x + left, row.y, wide, row.height), sheet.selection);
+        }
+    }
+    let thin = |x: f32, y: f32, w: f32, h: f32| {
+        let mut rect = sheet.rect(x, y, w, h);
+        rect.w = if w == 0.0 { 1.0 } else { rect.w + 1.0 };
+        rect.h = if h == 0.0 { 1.0 } else { rect.h };
+        rect
+    };
+    let is_top = row.row == 0 || row.is_echo;
+    match table.lines {
+        Lines::All => {
+            p.rect(thin(row.x, row.y, width, 0.0), LINE);
+            p.rect(thin(row.x, row.y + row.height, width, 0.0), LINE);
+            let mut x = row.x;
+            p.rect(thin(x, row.y, 0.0, row.height), LINE);
+            for w in &table.widths {
+                x += w;
+                p.rect(thin(x, row.y, 0.0, row.height), LINE);
+            }
+        }
+        Lines::Rows => {
+            if is_top {
+                p.rect(thin(row.x, row.y, width, 0.0), LINE);
+            }
+            let is_strong = row.is_last || (table.has_head && row.row == 0);
+            p.rect(thin(row.x, row.y + row.height, width, 0.0), if is_strong { LINE } else { SOFT_LINE });
+        }
+        Lines::None => {}
+    }
+}
+
+/// The ground of code and the bar of a quote. Between two of the same they go on.
+fn grounds(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, next: Option<&Item>) {
+    let style = laid.para.style;
+    if style != StyleId::Code && style != StyleId::Quote {
+        return;
+    }
+    let (first, last) = (&laid.lines[item.from], &laid.lines[item.to - 1]);
+    let (top, bottom) = (item.y + first.top, item.y + last.top + last.height);
+    let width = match &laid.para.cell {
+        Some(cell) => cell.table.widths[cell.col] - 12.0,
+        None => sheet.s.editor.doc.setup.page.inner_width(),
+    };
+    let below = next.filter(|n| {
+        let other = &sheet.layout.laid[n.para].para;
+        n.para == item.para + 1 && other.style == style && n.y > item.y && other.cell.is_some() == laid.para.cell.is_some()
+    });
+    if style == StyleId::Quote {
+        let end = below.map_or(bottom, |n| n.y);
+        p.rect(sheet.rect(item.x + laid.frame.left - QUOTE_X, top, 2.5, end - top), QUOTE_BAR);
+        return;
+    }
+    let is_joined = item.para > 0 && item.from == 0 && {
+        let above = &sheet.layout.laid[item.para - 1].para;
+        above.style == style && above.shape == laid.para.shape
+    };
+    let top = if is_joined { top } else { top - CODE_Y };
+    let end = match below {
+        Some(next) if next.y - bottom < 1.0 => next.y,
+        _ => bottom + CODE_Y,
+    };
+    let left = (laid.frame.left - CODE_X).max(-CODE_X);
+    let right = width - laid.frame.right + CODE_X;
+    p.rect(sheet.rect(item.x + left, top, right - left, end - top), CODE_FILL);
+}
+
+/// The part of a line that has these bytes, as a box on the canvas.
+fn part(sheet: &Sheet, item: &Item, laid: &Laid, line: &Line, from: usize, to: usize) -> Option<Rect> {
+    let (a, b) = (from.max(line.start), to.min(line.end));
+    if a >= b {
+        return None;
+    }
+    let i = laid.lines.partition_point(|l| l.top < line.top + 0.001) - 1;
+    let fonts = &sheet.layout.fonts;
+    let x = laid.x_at(fonts, i, a);
+    let end = laid.x_at(fonts, i, b);
+    Some(sheet.rect(item.x + x, item.y + line.top, end - x, line.height))
+}
+
+/// Highlights, what was found, and the selection.
+fn line_grounds(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, line: &Line, now: (super::layout::Pos, super::layout::Pos)) {
+    for piece in &line.pieces {
+        let ink = &laid.inks[piece.run];
+        if let Some(color) = ink.highlight {
+            let top = item.y + line.baseline - ink.ascent;
+            let mut rect = sheet.rect(item.x + piece.x, top, piece.width, ink.ascent + ink.descent);
+            // Two that touch leave no thread of white between them.
+            rect.w += 0.6;
+            p.rect(rect, color);
+        }
+    }
+    if let Some(find) = &sheet.s.find {
+        for (from, to) in find.places(item.para) {
+            if let Some(rect) = part(sheet, item, laid, line, *from, *to) {
+                let is_now = now.0.para == item.para && now.1.para == item.para && now.0.at == *from && now.1.at == *to;
+                p.round(rect.grow(1.0), 2.0, if is_now { FOUND_NOW } else { FOUND });
+                if is_now {
+                    return;
+                }
+            }
+        }
+    }
+    if item.is_echo || matches!(sheet.s.editor.area(), Area::Cells { .. }) {
+        return;
+    }
+    let at = sheet.spans.partition_point(|s| s.0 < item.para);
+    let Some((_, from, to)) = sheet.spans.get(at).filter(|s| s.0 == item.para).copied() else {
+        return;
+    };
+    let goes_on = at + 1 < sheet.spans.len() && to == laid.para.text.len();
+    let is_last = line.end == laid.para.text.len();
+    let mut rect = part(sheet, item, laid, line, from, to);
+    if goes_on && is_last {
+        // A little more shows that the end of the paragraph is selected too.
+        let i = laid.lines.len() - 1;
+        let x = item.x + laid.x_at(&sheet.layout.fonts, i, line.end);
+        let tail = sheet.rect(x, item.y + line.top, 5.0, line.height);
+        rect = Some(match rect {
+            Some(rect) => Rect::new(rect.x, rect.y, tail.right() - rect.x, rect.h),
+            None => tail,
+        });
+    }
+    if let Some(rect) = rect {
+        p.rect(rect, sheet.selection);
+    }
+}
+
+// ---- The text
+
+fn line_text(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, line: &Line) {
+    let (scale, fonts) = (sheet.scale, &sheet.layout.fonts);
+    let last = line.pieces.len().saturating_sub(1);
+    for (i, piece) in line.pieces.iter().enumerate() {
+        let ink = &laid.inks[piece.run];
+        let text = &laid.para.text[piece.start..piece.end];
+        if text.starts_with(OBJECT) {
+            if let Some(object) = &laid.para.runs[piece.run].format.object {
+                let place = sheet.rect(item.x + piece.x, item.y + line.baseline - piece.height, piece.width, piece.height);
+                thing(p, object, place, scale);
+            }
+            continue;
+        }
+        let font = ink.font.scale(scale);
+        let baseline = sheet.at.y + (item.y + line.baseline - ink.rise) * scale;
+        let x = sheet.at.x + (item.x + piece.x) * scale;
+        let shown = text.trim_end();
+        if !shown.is_empty() {
+            p.text(font, shown, x, baseline - fonts.baseline(font), ink.color);
+        }
+        if ink.underline || ink.strike {
+            // It goes on below the space to the next piece, but not past the end of the line.
+            let full = laid.para.runs[piece.run].format.size.map_or(ink.font.size, |s| s as f32 / 2.0) * scale;
+            let width = if i == last { p.width_of(font, shown) } else { piece.width * scale + 0.3 };
+            let thick = (full * 0.06).max(1.0);
+            if ink.underline && width > 0.0 {
+                p.rect(Rect::new(x, baseline + full * 0.11, width, thick), ink.color);
+            }
+            if ink.strike && width > 0.0 {
+                p.rect(Rect::new(x, baseline - ink.font.size * scale * 0.3, width, thick), ink.color);
+            }
+        }
+    }
+}
+
+fn thing(p: &mut Painter, object: &Object, place: Rect, scale: f32) {
+    match object {
+        Object::Rule => p.rect(Rect::new(place.x, place.y + place.h / 2.0, place.w, (0.75 * scale).max(1.0)), LINE),
+        Object::Picture { image, about, .. } => match &image.picture {
+            Some(picture) => p.image(picture, place),
+            None => {
+                p.rect(place, HEAD_FILL);
+                p.border(place, 0.0, 1.0, LINE);
+                let label = if about.is_empty() { format!("Picture ({})", image.ending) } else { about.to_string() };
+                p.text_in(ui::SMALL.scale(scale * 0.75), &label, place.grow(-6.0), Align::Center, BAND_INK);
+            }
+        },
+    }
+}
+
+/// The dot or the number in front of an item of a list.
+fn marker(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid) {
+    let Some(list) = laid.para.list else {
+        return;
+    };
+    let line = &laid.lines[0];
+    if !sheet.shows(item.y + line.top, line.height) {
+        return;
+    }
+    // It looks as the style says, unless all of the text looks otherwise.
+    let own = laid.inks[0];
+    let ink = if laid.inks.len() == 1 { own } else { ink(&sheet.s.editor.doc.setup, &laid.para.emptied(Format::default()), 0) };
+    let (scale, size) = (sheet.scale, ink.font.size);
+    // As if the text started at the left, wherever the paragraph is aligned to.
+    let left = if laid.frame.align == Lay::Left || laid.frame.align == Lay::Justify { line.x } else { line.pieces.first().map_or(line.x, |f| f.x) };
+    let y = item.y + line.baseline;
+    if list.marker == Marker::Number {
+        let text = format!("{}.", count_as(list.depth as usize, sheet.layout.numbers[item.para]));
+        let font = ink.font.scale(scale);
+        let width = p.width_of(font, &text);
+        let x = sheet.at.x + (item.x + left - 5.0) * scale - width;
+        p.text(font, &text, x, sheet.at.y + y * scale - sheet.layout.fonts.baseline(font), ink.color);
+        return;
+    }
+    let x = sheet.at.x + (item.x + left - LIST_HANG + size * 0.42) * scale;
+    let y = sheet.at.y + (y - size * 0.31) * scale;
+    let r = size * 0.155 * scale;
+    match list.depth % 3 {
+        0 => p.circle(x, y, r, ink.color),
+        1 => p.ring(x, y, r, (size * 0.06 * scale).max(1.0), ink.color),
+        _ => p.loose_box(Rect::new(x - r * 0.9, y - r * 0.9, r * 1.8, r * 1.8), ink.color),
+    }
+}
+
+/// Boxes that aren't moved to whole pixels.
+trait Loose {
+    fn loose_box(&mut self, rect: Rect, color: Color);
+    fn loose_round(&mut self, rect: Rect, color: Color);
+}
+
+impl Loose for Painter {
+    fn loose_box(&mut self, rect: Rect, color: Color) {
+        self.snaps = false;
+        self.rect(rect, color);
+        self.snaps = true;
+    }
+
+    /// A white disc with a line around it, which can be held.
+    fn loose_round(&mut self, rect: Rect, color: Color) {
+        let (x, y, r) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, rect.w / 2.0);
+        self.circle(x, y, r, Color::WHITE);
+        self.ring(x, y, r, 1.5, color);
+    }
+}
+
+// ---- The ruler
+
+pub const RULER: f32 = 22.0;
+
+pub fn ruler(s: &State, cx: &Cx) -> El<State> {
+    canvas(cx, "ruler", |p: &mut Painter| draw_ruler(s, cx, p)).h(RULER).label("Ruler")
+        .cursor(Cursor::Arrow)
+        .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.move_tab(p, tx))
+}
+
+fn draw_ruler(s: &State, cx: &Cx, p: &mut Painter) {
+    let t = cx.theme;
+    let setup = &s.editor.doc.setup;
+    let (page, scale, at) = (&setup.page, s.scale(), s.page_rect(0));
+    p.rect(Rect::new(0.0, 0.0, p.width, RULER), desk(cx));
+    let (top, height) = (5.0, 12.0);
+    let (paper, inside) = if t.is_dark { (rgb(0x1a1e1c), rgb(0x2b312f)) } else { (rgb(0xdbe1de), rgb(0xffffff)) };
+    p.rect(Rect::new(at.x, top, at.w, height), paper);
+    let left = at.x + page.left * scale;
+    p.rect(Rect::new(left, top, page.inner_width() * scale, height), inside);
+
+    // Centimeters from the left margin, both ways, with a mark for each quarter.
+    let quarter = 72.0 / 2.54 / 4.0;
+    let from = -(page.left / quarter).floor() as i32;
+    let to = ((page.width - page.left) / quarter).floor() as i32;
+    let font = Font::new(Font::MEDIUM, 9.0, 12.0);
+    let step = if scale < 0.8 { 2 } else { 1 };
+    for i in from..to + 1 {
+        let x = left + i as f32 * quarter * scale;
+        if i % 4 == 0 {
+            let number = (i / 4).abs();
+            if number > 0 && number % step == 0 {
+                let label = number.to_string();
+                let width = p.width_of(font, &label);
+                p.text(font, &label, x - width / 2.0, top, t.muted);
+            }
+        } else if step == 1 {
+            let tall = if i % 2 == 0 { 4.0 } else { 2.0 };
+            p.rect(Rect::new(x, top + (height - tall) / 2.0, 1.0, tall), t.faint);
+        }
+    }
+
+    let para = s.editor.para(s.editor.caret.para);
+    if para.cell.is_some() {
+        return;
+    }
+    let frame = setup.frame(para);
+    let held = |tab: Tab, usual: f32| match s.tab {
+        Some((held, at)) if held == tab => at,
+        _ => usual,
+    };
+    let x = |points: f32| left + points * scale;
+    let first = x(held(Tab::First, held(Tab::Left, frame.left) + frame.first));
+    let start = x(held(Tab::Left, frame.left));
+    let end = x(held(Tab::Right, page.inner_width() - frame.right));
+    let color = |tab: Tab| if s.tab.map(|h| h.0) == Some(tab) { t.accent } else { t.muted };
+    let mut arrow = |x: f32, y: f32, down: f32, color: Color| {
+        let points = [(x - 4.5, y), (x + 4.5, y), (x + 4.5, y + 2.5 * down), (x, y + 7.0 * down), (x - 4.5, y + 2.5 * down)];
+        p.polygon(points.iter().map(|(x, y)| Point { x: *x, y: *y }).collect(), color);
+    };
+    arrow(first, 1.0, 1.0, color(Tab::First));
+    arrow(start, RULER - 1.0, -1.0, color(Tab::Left));
+    arrow(end, RULER - 1.0, -1.0, color(Tab::Right));
+}
+
+// ---- The outline
+
+pub const OUTLINE: f32 = 228.0;
+const HEAD: f32 = 27.0;
+
+pub fn outline(s: &State, cx: &Cx) -> El<State> {
+    s.outline_room.set(cx.size("outline").1);
+    canvas(cx, "outline", |p: &mut Painter| draw_outline(s, cx, p)).grow(1.0).label("Outline")
+        .cursor(if s.outline_over.is_some() { Cursor::Hand } else { Cursor::Arrow })
+        .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.outline_pointer(p, tx))
+        .on_wheel(|s: &mut State, w: Wheel| s.scroll_outline(w.dy))
+}
+
+/// Which heading is at a height.
+pub fn head_at(s: &State, y: f32) -> Option<usize> {
+    let i = ((y + s.outline_scroll) / HEAD).floor();
+    if i >= 0.0 && (i as usize) < s.layout.heads.len() { Some(i as usize) } else { None }
+}
+
+pub fn outline_height(s: &State) -> f32 {
+    s.layout.heads.len() as f32 * HEAD + 8.0
+}
+
+fn draw_outline(s: &State, cx: &Cx, p: &mut Painter) {
+    let t = cx.theme;
+    let heads = &s.layout.heads;
+    if heads.is_empty() {
+        let note = ["Headings show up here.", "Start a line with # and a", "space to make one."];
+        for (i, line) in note.iter().enumerate() {
+            p.text(ui::SMALL, line, 14.0, 6.0 + i as f32 * 19.0, t.faint);
+        }
+        return;
+    }
+    // The heading that the caret is below.
+    let caret = s.editor.caret.para;
+    let now = heads.partition_point(|h| h.para <= caret).checked_sub(1);
+    let first = (s.outline_scroll / HEAD).floor().max(0.0) as usize;
+    let count = (p.height / HEAD).ceil() as usize + 1;
+    for (i, head) in heads.iter().enumerate().skip(first).take(count) {
+        let y = i as f32 * HEAD - s.outline_scroll;
+        let line = Rect::new(6.0, y, p.width - 12.0, HEAD - 1.0);
+        let is_now = now == Some(i);
+        if is_now {
+            p.round(line, 5.0, t.accent_soft);
+        } else if s.outline_over == Some(i) {
+            p.round(line, 5.0, t.control);
+        }
+        let number = (head.sheet + 1).to_string();
+        let width = p.width_of(ui::CAPTION, &number);
+        p.text(ui::CAPTION, &number, line.right() - 8.0 - width, y + 5.0, t.faint);
+        let indent = 8.0 + (head.level - 1) as f32 * 13.0;
+        let room = Rect::new(line.x + indent, y, line.w - indent - width - 16.0, HEAD - 1.0);
+        let font = if head.level == 1 { ui::LABEL } else { ui::SMALL };
+        let color = if is_now { t.accent } else if head.level == 1 { t.text } else { t.muted };
+        p.text_in(font, super::doc::plain(&s.editor.para(head.para).text).trim(), room, Align::Start, color);
+    }
+    let whole = outline_height(s);
+    if whole > p.height {
+        let tall = (p.height * p.height / whole).max(24.0);
+        let y = s.outline_scroll / (whole - p.height) * (p.height - tall);
+        p.round(Rect::new(p.width - 5.0, y, 3.0, tall), 1.5, t.border_strong);
+    }
+}

@@ -785,6 +785,11 @@ pub fn plain(text: &str) -> String {
     text.chars().filter(|c| *c != OBJECT).map(|c| if c == LINE_BREAK || c == '\t' { ' ' } else { c }).collect()
 }
 
+/// The same with the breaks as they are.
+pub fn plain_lines(text: &str) -> String {
+    text.chars().filter(|c| *c != OBJECT).collect()
+}
+
 /// A table taken apart: the paragraphs of each cell, by row and column.
 pub struct Grid {
     pub table: Table,

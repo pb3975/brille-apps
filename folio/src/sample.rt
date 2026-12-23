@@ -1,0 +1,168 @@
+//! Documents to start with, for pictures, tests and measuring.
+
+use super::doc::{Align, Document, Image, LINE_BREAK, Lines, Object, Page, Para, Setup, StyleId, look, name};
+use super::layout::Pos;
+use super::markdown;
+use super::state::State;
+use brille::{Color, Font, Fonts, Picture, Rect, rgb};
+use brille_paint::png;
+use std::rc::Rc;
+
+const LETTER: &str = include_str!("letter.md");
+const REPORT: &str = include_str!("report.md");
+const LONG: &str = include_str!("long.md");
+
+fn change<F: Fn(&mut Para)>(doc: &mut Document, i: usize, change: F) {
+    let mut para = (*doc.paras[i]).clone();
+    change(&mut para);
+    doc.paras[i] = Rc::new(para);
+}
+
+fn setup(which: usize) -> Setup {
+    Setup { styles: look(which), ..Setup::default() }
+}
+
+/// A letter to whoever lives in a house next.
+pub fn letter() -> Document {
+    let mut doc = markdown::read(LETTER, &|_| None);
+    doc.setup = Rc::new(setup(0));
+    // Who writes and where from is at the right.
+    change(&mut doc, 0, |p| {
+        p.shape.align = Some(Align::Right);
+        p.shape.after = Some(30.0);
+        p.format(0, p.text.len(), |f| f.color = Some(rgb(0x5b6470)));
+    });
+    doc
+}
+
+/// A bar for each hour, drawn as the app draws its own window.
+fn chart(fonts: &Rc<Fonts>) -> Image {
+    let levels = [31.0, 33.0, 38.0, 44.0, 47.0, 52.0, 49.0, 43.0, 45.0, 54.0, 58.0, 46.0, 39.0, 34.0];
+    let (width, height) = (640.0, 264.0);
+    let pixels = brille::canvas::picture(fonts, width, height, 2.0, Color::WHITE, |p| {
+        let label = Font::new(Font::MEDIUM, 11.0, 15.0);
+        let (left, top, bottom) = (34.0, 14.0, 232.0);
+        let y = |level: f32| bottom - (level - 20.0) / 45.0 * (bottom - top);
+        for level in [20, 30, 40, 50, 60] {
+            let at = y(level as f32);
+            p.rect(Rect::new(left, at, width - left, 1.0), rgb(if level == 20 { 0x9aa5b0 } else { 0xe3e8ec }));
+            let text = level.to_string();
+            let w = p.width_of(label, &text);
+            p.text(label, &text, left - 10.0 - w, at - 7.5, rgb(0x6d7680));
+        }
+        let step = (width - left) / levels.len() as f32;
+        for (i, level) in levels.iter().enumerate() {
+            let x = left + step * i as f32 + step * 0.16;
+            let is_loud = *level > 50.0;
+            p.round(Rect::new(x, y(*level), step * 0.68, bottom - y(*level)), 2.0, rgb(if is_loud { 0xd9733a } else { 0x4f86a8 }));
+            let text = format!("{}", 8 + i);
+            let w = p.width_of(label, &text);
+            p.text(label, &text, x + step * 0.34 - w / 2.0, bottom + 8.0, rgb(0x6d7680));
+        }
+    });
+    let bytes = png::encode(&pixels);
+    Image { picture: Some(Picture::new(pixels)), bytes, ending: "png".to_string() }
+}
+
+/// A report with a table and a picture.
+pub fn report(fonts: &Rc<Fonts>) -> Document {
+    let image = Rc::new(chart(fonts));
+    let load = |_: &str| Some(Object::Picture { image: image.clone(), width: 451.0, height: 186.0, about: name("") });
+    let mut doc = markdown::read(REPORT, &load);
+    let title = "How quiet is the reading room?";
+    let band = |left: &str, middle: &str, right: &str| [left.to_string(), middle.to_string(), right.to_string()];
+    doc.setup = Rc::new(Setup {
+        header: band(title, "", ""),
+        footer: band("", "", "Page {page} of {pages}"),
+        is_first_plain: false,
+        ..setup(1)
+    });
+    change(&mut doc, 0, |p| p.style = StyleId::Title);
+    change(&mut doc, 1, |p| p.style = StyleId::Subtitle);
+    for i in 0..doc.paras.len() {
+        if doc.paras[i].text.starts_with("Figure ") || doc.paras[i].text.starts_with("Table ") {
+            change(&mut doc, i, |p| {
+                p.shape.after = Some(14.0);
+                p.format(0, p.text.len(), |f| {
+                    f.size = Some(17);
+                    f.color = Some(rgb(0x5b6470));
+                });
+            });
+        }
+    }
+    doc
+}
+
+/// About two hundred pages. The first chapter is there to be read, and the others say the same in another order.
+pub fn long() -> Document {
+    let first = markdown::read(LONG, &|_| None);
+    let parts: Vec<Rc<Para>> = first.paras.iter().skip(2).filter(|p| p.cell.is_none() && !p.text.is_empty()).cloned().collect();
+    let mut doc = Document { paras: first.paras.clone(), setup: Rc::new(setup(0)) };
+    change(&mut doc, 0, |p| p.style = StyleId::Title);
+    change(&mut doc, 1, |p| p.style = StyleId::Subtitle);
+    let watches = ["The first watch", "The middle watch", "The morning watch", "The forenoon", "The afternoon", "The dog watches"];
+    let kept: Vec<Rc<Para>> = parts.iter().filter(|p| p.style == StyleId::Body || p.style == StyleId::Quote).cloned().collect();
+    let mut at = 0;
+    for chapter in 2..53 {
+        let mut head = Para::new(StyleId::Heading1, &format!("Chapter {chapter}: {}", ["Light", "Weather", "Stores", "Boats", "Letters", "Silence"][chapter % 6]));
+        head.shape.starts_page = true;
+        doc.paras.push(Rc::new(head));
+        for section in 0..6 {
+            doc.paras.push(Rc::new(Para::new(StyleId::Heading2, watches[(chapter + section) % watches.len()])));
+            for _ in 0..6 {
+                doc.paras.push(kept[at % kept.len()].clone());
+                at += 7;
+            }
+        }
+    }
+    let mut own = (*doc.setup).clone();
+    own.header = ["{title}".to_string(), String::new(), String::new()];
+    own.footer = [String::new(), "{page}".to_string(), String::new()];
+    own.is_first_plain = true;
+    doc.setup = Rc::new(own);
+    doc
+}
+
+pub fn letter_scene(s: &mut State) {
+    s.show(letter(), None);
+    s.shows_outline = false;
+    s.editor.place(Pos::new(2, 0), false);
+}
+
+pub fn report_scene(s: &mut State) {
+    let doc = report(&s.fonts);
+    s.show(doc, Some("Reading room.docx".to_string()));
+}
+
+pub fn long_scene(s: &mut State) {
+    s.show(long(), Some("The keeper's book.docx".to_string()));
+}
+
+pub fn find_scene(s: &mut State) {
+    letter_scene(s);
+    s.find_for("the", "");
+}
+
+pub fn menu_scene(s: &mut State) {
+    report_scene(s);
+    s.menu = Some(4);
+}
+
+/// Types in the middle of the long document, a letter for each frame.
+pub fn typing_scene(s: &mut State) {
+    long_scene(s);
+    let half = s.layout.laid.len() / 2;
+    let para = (half..s.layout.laid.len()).find(|i| s.layout.laid[*i].lines.len() > 3).unwrap_or(half);
+    let at = s.layout.laid[para].lines.get(2).map_or(0, |l| l.start);
+    s.jump_to(Pos::new(para, at));
+    s.types_by_itself = Some(0);
+}
+
+/// Text with a break in it, as an address has.
+#[allow(dead_code)]
+fn with_breaks(lines: &[&str]) -> String {
+    lines.join(&LINE_BREAK.to_string())
+}
+
+#[allow(dead_code)]
+const USED: (Option<Lines>, Option<Page>) = (None, None);

@@ -1,0 +1,703 @@
+//! The window around the pages: menus, tools, the bar to search, the outline and the status.
+
+use super::dialogs;
+use super::doc::{Align as Lay, LOOKS, Level, Lines, Marker, STYLES, StyleId, look};
+use super::edit::SIZES;
+use super::icons::{Sign, colored, sign};
+use super::page;
+use super::state::{Do, INKS, MARKERS, Popup, SPACINGS, State, ZOOMS};
+use super::type_;
+use brille::tok::{motion, radius, type_ as ui};
+use brille::{Act, Align, Color, Cx, El, Font, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text};
+use brille_kit::{Icon, button, icon, icon_button, quiet, search, slider, toast};
+use office::ui::{Item, context_menu, letter_tool, menu_bar, status_bar, swatches, tool, tool_bar, tool_gap};
+use std::rc::Rc;
+
+pub fn view(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let shows_outline = s.shows_outline && cx.width >= 860.0;
+    let mut middle = row().grow(1.0);
+    if shows_outline {
+        middle = middle.child(
+            col().w(page::OUTLINE).fill(t.surface).child(
+                row().h(36.0).pl(14.0).pr(6.0).items_center()
+                    .child(text("Outline").font(ui::CAPTION).color(t.muted)).child(spacer())
+                    .child(icon_button(cx, Icon::Close, "Hide the outline").key("outline/hide").size(24.0, 24.0).color(t.faint)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Outline, tx))),
+            )
+            .child(page::outline(s, cx)),
+        ).child(el().w(1.0).fill(t.border));
+    }
+    let mut paper = col().grow(1.0);
+    if s.shows_ruler {
+        paper = paper.child(page::ruler(s, cx));
+    }
+    middle = middle.child(paper.child(page::pages(s, cx)));
+
+    col().full().fill(t.bg).key("window")
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| s.window_key(press, tx))
+        .on_paste(|s: &mut State, text: &str, tx: &mut Tx| s.paste(text, tx))
+        .child(top_bar(s, cx))
+        .child(tools(s, cx))
+        .maybe(s.find.is_some().then(|| find_bar(s, cx)))
+        .child(middle)
+        .child(status(s, cx))
+        .maybe(popup(s, cx))
+        .maybe(s.context.map(|at| context(s, cx, at)))
+        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, note, None)))
+        .maybe(dialogs::dialog_of(s, cx))
+}
+
+// ---- Menus
+
+type Entry = (Item, Do);
+
+fn entry(label: &str, keys: &'static str, what: Do) -> Entry {
+    (Item::new(label, keys), what)
+}
+
+fn line() -> Entry {
+    (Item::line(), Do::Nothing)
+}
+
+fn ticked(entry: Entry, is_on: bool) -> Entry {
+    (entry.0.on(is_on), entry.1)
+}
+
+fn off(entry: Entry, is_off: bool) -> Entry {
+    (entry.0.off(is_off), entry.1)
+}
+
+const STYLE_KEYS: [&str; 8] = ["Ctrl+Shift+N", "", "", "Ctrl+Alt+1", "Ctrl+Alt+2", "Ctrl+Alt+3", "", ""];
+
+fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
+    let shown = s.editor.shown();
+    let has_selection = s.editor.has_selection();
+    let para = s.editor.para(s.editor.caret.para);
+    let setup = &s.editor.doc.setup;
+    let has_line = |line: f32| shown.line.map_or(false, |l| (l - line).abs() < 0.01);
+    let mut styles: Vec<Entry> = STYLES.iter().zip(STYLE_KEYS)
+        .map(|(style, keys)| ticked(entry(style.label(), keys, Do::Style(*style)), shown.style == Some(*style)))
+        .collect();
+    styles.push(line());
+    for (i, name) in LOOKS.iter().enumerate() {
+        styles.push(ticked(entry(&format!("{name} look"), "", Do::Look(i)), setup.styles == look(i)));
+    }
+    let mut paragraph = vec![
+        ticked(entry("Align left", "Ctrl+L", Do::Align(Lay::Left)), shown.align == Some(Lay::Left)),
+        ticked(entry("Center", "Ctrl+E", Do::Align(Lay::Center)), shown.align == Some(Lay::Center)),
+        ticked(entry("Align right", "Ctrl+R", Do::Align(Lay::Right)), shown.align == Some(Lay::Right)),
+        ticked(entry("Justify", "Ctrl+J", Do::Align(Lay::Justify)), shown.align == Some(Lay::Justify)),
+        line(),
+        ticked(entry("Bulleted list", "Ctrl+Shift+L", Do::List(Marker::Bullet)), shown.list == Some(Marker::Bullet)),
+        ticked(entry("Numbered list", "Ctrl+Shift+7", Do::List(Marker::Number)), shown.list == Some(Marker::Number)),
+        entry("Indent more", "Ctrl+M", Do::Indent(true)),
+        entry("Indent less", "Ctrl+Shift+M", Do::Indent(false)),
+        line(),
+    ];
+    paragraph.extend([("Single spacing", "Ctrl+1", 1.0), ("1.5 lines", "Ctrl+5", 1.5), ("Double spacing", "Ctrl+2", 2.0)].iter()
+        .map(|(label, keys, line)| ticked(entry(label, keys, Do::Spacing(*line)), has_line(*line))));
+    paragraph.extend(space_entries(s));
+    paragraph.push(line());
+    paragraph.push(off(ticked(entry("Start on a new page", "", Do::StartsPage), para.shape.starts_page), !s.editor.can_break_page()));
+    let table = &para.cell.as_ref().map(|c| c.table.clone());
+    let has_lines = |lines: Lines| table.as_ref().map_or(false, |t| t.lines == lines);
+    let out = table.is_none();
+    vec![
+        ("File", vec![
+            entry("New", "Ctrl+N", Do::New),
+            entry("Open\u{2026}", "Ctrl+O", Do::Open),
+            line(),
+            entry("Save", "Ctrl+S", Do::Save),
+            entry("Save as\u{2026}", "Ctrl+Shift+S", Do::SaveAs),
+            line(),
+            entry("Page setup\u{2026}", "", Do::PageSetup),
+            line(),
+            entry("Quit", "Ctrl+Q", Do::Quit),
+        ]),
+        ("Edit", vec![
+            off(entry("Undo", "Ctrl+Z", Do::Undo), !s.editor.can_undo()),
+            off(entry("Redo", "Ctrl+Y", Do::Redo), !s.editor.can_redo()),
+            line(),
+            off(entry("Cut", "Ctrl+X", Do::Cut), !has_selection),
+            off(entry("Copy", "Ctrl+C", Do::Copy), !has_selection),
+            entry("Paste", "Ctrl+V", Do::Paste),
+            entry("Select all", "Ctrl+A", Do::SelectAll),
+            line(),
+            entry("Find\u{2026}", "Ctrl+F", Do::Find),
+            entry("Replace\u{2026}", "Ctrl+H", Do::Replace),
+            line(),
+            ticked(entry("Correct while typing", "", Do::Smart), s.editor.is_smart),
+        ]),
+        ("View", vec![
+            ticked(entry("Outline", "Ctrl+Shift+O", Do::Outline), s.shows_outline),
+            ticked(entry("Ruler", "", Do::Ruler), s.shows_ruler),
+            line(),
+            entry("Zoom in", "Ctrl+Alt++", Do::ZoomStep(true)),
+            entry("Zoom out", "Ctrl+Alt+-", Do::ZoomStep(false)),
+            entry("Actual size", "", Do::Zoom(1.0)),
+            entry("Fit the width", "", Do::ZoomFit),
+            line(),
+            ticked(entry("Dark colors", "", Do::Colors), s.is_dark.get()),
+        ]),
+        ("Insert", vec![
+            entry("Picture\u{2026}", "", Do::Picture),
+            off(entry("Table", "", Do::Table(3, 3)), !out),
+            entry("Link\u{2026}", "Ctrl+K", Do::Link),
+            entry("Horizontal line", "", Do::Rule),
+            line(),
+            off(entry("Page break", "Ctrl+Enter", Do::PageBreak), !s.editor.can_break_page()),
+            line(),
+            entry("Header and footer\u{2026}", "", Do::Bands),
+            ticked(entry("Page numbers", "", Do::PageNumbers), setup.footer.iter().any(|f| f.contains("{page}"))),
+        ]),
+        ("Format", vec![
+            ticked(entry("Bold", "Ctrl+B", Do::Bold), shown.bold),
+            ticked(entry("Italic", "Ctrl+I", Do::Italic), shown.italic),
+            ticked(entry("Underline", "Ctrl+U", Do::Underline), shown.underline),
+            ticked(entry("Strikethrough", "Ctrl+Shift+X", Do::Strike), shown.strike),
+            ticked(entry("Superscript", "Ctrl+Shift+=", Do::Raised), shown.level == Level::Super),
+            ticked(entry("Subscript", "Ctrl+=", Do::Lowered), shown.level == Level::Sub),
+            line(),
+            entry("Larger", "Ctrl+]", Do::Grow),
+            entry("Smaller", "Ctrl+[", Do::Shrink),
+            entry("Change case", "Shift+F3", Do::Case),
+            line(),
+            entry("Clear formatting", "Ctrl+Space", Do::Clear),
+        ]),
+        ("Paragraph", paragraph),
+        ("Style", styles),
+        ("Table", vec![
+            off(entry("Insert row above", "", Do::Row(false)), out),
+            off(entry("Insert row below", "", Do::Row(true)), out),
+            off(entry("Insert column left", "", Do::Column(false)), out),
+            off(entry("Insert column right", "", Do::Column(true)), out),
+            line(),
+            off(entry("Delete row", "", Do::DeleteRows), out),
+            off(entry("Delete column", "", Do::DeleteColumns), out),
+            off(entry("Delete table", "", Do::DeleteTable), out),
+            line(),
+            off(ticked(entry("Heading row", "", Do::TableHead), table.as_ref().map_or(false, |t| t.has_head)), out),
+            off(ticked(entry("Lines around all cells", "", Do::TableLines(Lines::All)), has_lines(Lines::All)), out),
+            off(ticked(entry("Lines between rows", "", Do::TableLines(Lines::Rows)), has_lines(Lines::Rows)), out),
+            off(ticked(entry("No lines", "", Do::TableLines(Lines::None)), has_lines(Lines::None)), out),
+        ]),
+        ("Help", vec![entry("Keys", "F1", Do::Keys), entry("Word count", "", Do::Count)]),
+    ]
+}
+
+/// The two lines that say what they do to the room around a paragraph.
+fn space_entries(s: &State) -> Vec<Entry> {
+    let frame = s.editor.doc.setup.frame(s.editor.para(s.editor.caret.para));
+    let verb = |room: f32| if room > 0.0 { "Remove" } else { "Add" };
+    vec![
+        entry(&format!("{} space before", verb(frame.before)), "Ctrl+0", Do::SpaceBefore),
+        entry(&format!("{} space after", verb(frame.after)), "", Do::SpaceAfter),
+    ]
+}
+
+fn top_bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let menus = menus(s);
+    let names: Vec<(&str, Vec<Item>)> = menus.iter().map(|(name, items)| (*name, items.iter().map(|i| i.0.clone()).collect())).collect();
+    let bar = menu_bar(cx, &names, s.menu, |s: &mut State, open| {
+        s.menu = open;
+        s.popup = None;
+    }, |s: &mut State, m, i, tx: &mut Tx| {
+        let what = self::menus(s).get(m).and_then(|menu| menu.1.get(i)).map(|entry| entry.1);
+        if let Some(what) = what {
+            s.run(what, tx);
+        }
+    });
+    let is_saved = s.editor.is_saved();
+    let mut top = row().fill(t.surface).items_center().child(bar).child(spacer());
+    if cx.width >= 760.0 {
+        top = top.child(
+            row().key("name").pr(14.0).gap(7.0).items_center().max_w(320.0)
+                .maybe((!is_saved).then(|| el().size(6.0, 6.0).radius(radius::FULL).fill(t.accent)))
+                .child(text(&s.name()).font(ui::SMALL).color(t.muted).truncate()),
+        );
+    }
+    top
+}
+
+fn context(s: &State, cx: &Cx, at: (f32, f32)) -> El<State> {
+    let items: Vec<Item> = context_entries(s).into_iter().map(|e| e.0).collect();
+    context_menu(cx, "context", at, &items, |s: &mut State| s.context = None, |s: &mut State, i, tx: &mut Tx| {
+        if let Some((_, what)) = context_entries(s).get(i) {
+            s.run(*what, tx);
+        }
+    })
+}
+
+fn context_entries(s: &State) -> Vec<Entry> {
+    let has_selection = s.editor.has_selection();
+    let mut all = vec![
+        off(entry("Cut", "Ctrl+X", Do::Cut), !has_selection),
+        off(entry("Copy", "Ctrl+C", Do::Copy), !has_selection),
+        entry("Paste", "Ctrl+V", Do::Paste),
+        line(),
+    ];
+    let is_link = s.editor.shown().link.is_some();
+    all.push(entry(if is_link { "Edit link\u{2026}" } else { "Link\u{2026}" }, "Ctrl+K", Do::Link));
+    if s.editor.in_table() {
+        all.extend([
+            line(),
+            entry("Insert row above", "", Do::Row(false)),
+            entry("Insert row below", "", Do::Row(true)),
+            entry("Insert column left", "", Do::Column(false)),
+            entry("Insert column right", "", Do::Column(true)),
+            line(),
+            entry("Delete row", "", Do::DeleteRows),
+            entry("Delete column", "", Do::DeleteColumns),
+            entry("Delete table", "", Do::DeleteTable),
+        ]);
+    } else {
+        all.extend([
+            line(),
+            entry("Bulleted list", "Ctrl+Shift+L", Do::List(Marker::Bullet)),
+            entry("Numbered list", "Ctrl+Shift+7", Do::List(Marker::Number)),
+            line(),
+            entry("Clear formatting", "Ctrl+Space", Do::Clear),
+        ]);
+    }
+    all
+}
+
+// ---- Tools
+
+fn act(cx: &Cx, key: &str, face: El<State>, help: &str, is_on: bool, what: Do) -> El<State> {
+    tool(cx, key, face, help, is_on).on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(what, tx))
+}
+
+/// A tool that opens a list below it.
+fn opens(s: &State, cx: &Cx, key: &str, face: El<State>, help: &str, popup: Popup) -> El<State> {
+    let is_open = s.popup == Some(popup);
+    tool(cx, key, face, help, false).expanded(is_open).when(is_open, |e| e.fill(cx.theme.control))
+        .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(popup) })
+}
+
+/// The same with the choice that holds, as in the names of the style and of the font.
+fn chooser(s: &State, cx: &Cx, key: &str, shown: &str, help: &str, width: f32, popup: Popup) -> El<State> {
+    let t = cx.theme;
+    let is_open = s.popup == Some(popup);
+    row().key(key).role("combobox").label(shown).help(help).expanded(is_open).h(28.0).w(width).pl(9.0).pr(5.0).gap(4.0)
+        .items_center().radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border_strong)
+        .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(popup) })
+        .child(text(shown).font(ui::SMALL).truncate().grow(1.0))
+        .child(row().color(t.muted).child(icon(Icon::Down, 13.0)))
+}
+
+fn with_arrow(face: El<State>, cx: &Cx) -> El<State> {
+    row().gap(2.0).items_center().child(face).child(row().color(cx.theme.faint).child(icon(Icon::Down, 11.0)))
+}
+
+pub fn size_text(half_points: u16) -> String {
+    if half_points % 2 == 0 { (half_points / 2).to_string() } else { format!("{}.5", half_points / 2) }
+}
+
+fn tools(s: &State, cx: &Cx) -> El<State> {
+    let shown = s.editor.shown();
+    // What a narrow window has no room for is still in the menus.
+    let room = cx.width;
+    let style = shown.style.map_or("", |s| s.label());
+    let font = shown.font.as_ref().map_or(String::new(), |f| f.to_string());
+    let size = shown.size.map_or(String::new(), size_text);
+    let mut bar = tool_bar(cx).key("tools")
+        .child(act(cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo).disabled(!s.editor.can_undo()))
+        .child(act(cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo).disabled(!s.editor.can_redo()))
+        .child(tool_gap(cx))
+        .child(chooser(s, cx, "tool/style", style, "Style of the paragraph", 108.0, Popup::Styles));
+    if room >= 760.0 {
+        bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/font", &font, "Font", 126.0, Popup::Fonts));
+    }
+    bar = bar.child(el().w(4.0)).child(chooser(s, cx, "tool/size", &size, "Size of the letters", 58.0, Popup::Sizes))
+        .child(tool_gap(cx))
+        .child(letter_tool(cx, "tool/bold", "B", type_::face(type_::Family::Sans, true, false), "Bold (Ctrl+B)", shown.bold)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Bold, tx)))
+        .child(letter_tool(cx, "tool/italic", "I", type_::face(type_::Family::Serif, false, true), "Italic (Ctrl+I)", shown.italic)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Italic, tx)))
+        .child(act(cx, "tool/underline", sign(Sign::Underline, 16.0), "Underline (Ctrl+U)", shown.underline, Do::Underline));
+    if room >= 1040.0 {
+        bar = bar.child(act(cx, "tool/strike", sign(Sign::Strike, 16.0), "Strikethrough (Ctrl+Shift+X)", shown.strike, Do::Strike));
+    }
+    if room >= 1240.0 {
+        bar = bar
+            .child(act(cx, "tool/raised", sign(Sign::Raised, 16.0), "Superscript (Ctrl+Shift+=)", shown.level == Level::Super, Do::Raised))
+            .child(act(cx, "tool/lowered", sign(Sign::Lowered, 16.0), "Subscript (Ctrl+=)", shown.level == Level::Sub, Do::Lowered));
+    }
+    bar = bar
+        .child(opens(s, cx, "tool/ink", colored(Sign::Ink, 16.0, s.ink), "Color of the letters", Popup::Ink))
+        .child(opens(s, cx, "tool/marker", colored(Sign::Marker, 16.0, s.marker), "Highlight", Popup::Marker));
+    if room >= 1100.0 {
+        bar = bar.child(act(cx, "tool/clear", sign(Sign::Clear, 16.0), "Clear formatting (Ctrl+Space)", false, Do::Clear));
+    }
+    if room >= 940.0 {
+        let aligns = [
+            (Sign::Left, Lay::Left, "left", "Align left (Ctrl+L)"), (Sign::Center, Lay::Center, "center", "Center (Ctrl+E)"),
+            (Sign::Right, Lay::Right, "right", "Align right (Ctrl+R)"), (Sign::Justify, Lay::Justify, "justify", "Justify (Ctrl+J)"),
+        ];
+        bar = bar.child(tool_gap(cx)).children(aligns.into_iter().map(|(picture, align, key, help)| {
+            act(cx, &format!("tool/{key}"), sign(picture, 16.0), help, shown.align == Some(align), Do::Align(align))
+        }));
+    }
+    bar = bar.child(tool_gap(cx))
+        .child(act(cx, "tool/bullets", sign(Sign::Bullets, 16.0), "Bulleted list (Ctrl+Shift+L)", shown.list == Some(Marker::Bullet), Do::List(Marker::Bullet)))
+        .child(act(cx, "tool/numbers", sign(Sign::Numbers, 16.0), "Numbered list (Ctrl+Shift+7)", shown.list == Some(Marker::Number), Do::List(Marker::Number)));
+    if room >= 1160.0 {
+        bar = bar.child(act(cx, "tool/outdent", sign(Sign::Outdent, 16.0), "Indent less (Ctrl+Shift+M)", false, Do::Indent(false)))
+            .child(act(cx, "tool/indent", sign(Sign::Indent, 16.0), "Indent more (Ctrl+M)", false, Do::Indent(true)));
+    }
+    if room >= 980.0 {
+        bar = bar.child(opens(s, cx, "tool/spacing", sign(Sign::Spacing, 16.0), "Line spacing", Popup::Spacing));
+    }
+    bar = bar.child(tool_gap(cx));
+    if room >= 700.0 {
+        bar = bar.child(act(cx, "tool/link", sign(Sign::Link, 16.0), "Link (Ctrl+K)", shown.link.is_some(), Do::Link))
+            .child(act(cx, "tool/picture", sign(Sign::Picture, 16.0), "Picture from a file", false, Do::Picture));
+    }
+    bar.child(opens(s, cx, "tool/table", with_arrow(sign(Sign::Table, 16.0), cx), "Table", Popup::Table))
+        .child(spacer())
+        .child(act(cx, "tool/find", icon(Icon::Search, 16.0), "Find and replace (Ctrl+F)", s.find.is_some(), Do::Find))
+}
+
+// ---- Lists below the tools
+
+/// The box that opens below a tool.
+fn below(cx: &Cx, key: &str, anchor: &str) -> El<State> {
+    let t = cx.theme;
+    col().key(key).p(5.0).radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow)
+        .anchored(anchor, Side::Below, Align::Start, 5.0).enter(0.0, -4.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| s.popup = None)
+}
+
+type Run = Rc<dyn Fn(&mut State, &mut Tx)>;
+
+fn runs<F: Fn(&mut State, &mut Tx) + 'static>(run: F) -> Run {
+    Rc::new(run)
+}
+
+struct Choice {
+    name: String,
+    face: El<State>,
+    is_on: bool,
+    run: Run,
+}
+
+/// A list of choices that the arrow keys go through. The one that holds has a tick, and the focus.
+fn choices(cx: &Cx, key: &str, anchor: &str, width: f32, height: f32, all: Vec<Choice>) -> El<State> {
+    let t = cx.theme;
+    let count = all.len();
+    let first = all.iter().position(|c| c.is_on).unwrap_or(0);
+    let mut list = below(cx, key, anchor).role("listbox").w(width).max_h((cx.height - 110.0).max(120.0)).scroll();
+    for (i, choice) in all.into_iter().enumerate() {
+        let name = key.to_string();
+        let run = choice.run;
+        let mut line = row().key(&format!("{key}/{i}")).role("option").label(&choice.name).checked(choice.is_on).h(height)
+            .pl(8.0).pr(10.0).gap(8.0).items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .child(row().size(14.0, 14.0).color(t.accent).maybe(choice.is_on.then(|| icon(Icon::Check, 14.0))))
+            .child(choice.face)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| run(s, tx))
+            .on_key(move |_: &mut State, press: KeyPress, tx: &mut Tx| {
+                let to = match press.key {
+                    Key::Down => (i + 1) % count,
+                    Key::Up => (i + count - 1) % count,
+                    Key::Home => 0,
+                    Key::End => count - 1,
+                    _ => return false,
+                };
+                tx.focus(&format!("{name}/{to}"));
+                true
+            });
+        if i == first {
+            line = line.autofocus();
+        }
+        list = list.child(line);
+    }
+    list
+}
+
+fn popup(s: &State, cx: &Cx) -> Option<El<State>> {
+    let t = cx.theme;
+    let shown = s.editor.shown();
+    let plain = |name: &str| text(name).font(ui::SMALL).grow(1.0);
+    Some(match s.popup? {
+        Popup::Styles => {
+            let all = STYLES.iter().map(|id| {
+                let (style, id) = (s.editor.doc.setup.style(*id), *id);
+                let size = (style.size as f32 / 2.0 * 1.15).min(21.0).max(12.0);
+                let face = Font::new(type_::face(type_::family(&style.font), style.bold, style.italic), size, size * 1.3);
+                let color = if t.is_dark { t.text } else { style.color.unwrap_or(t.text) };
+                Choice {
+                    name: id.label().to_string(),
+                    face: text(id.label()).font(face).color(color).grow(1.0),
+                    is_on: shown.style == Some(id),
+                    run: runs(move |s, tx| s.run(Do::Style(id), tx)),
+                }
+            });
+            choices(cx, "styles", "tool/style", 232.0, 36.0, all.collect())
+        }
+        Popup::Fonts => {
+            let all = [type_::SERIF, type_::SANS, type_::MONO].into_iter().map(|name| {
+                let face = Font::new(type_::face(type_::family(name), false, false), 14.5, 19.0);
+                Choice {
+                    name: name.to_string(),
+                    face: text(name).font(face).grow(1.0),
+                    is_on: shown.font.as_ref().map_or(false, |f| f.as_str() == name),
+                    run: runs(move |s, tx| s.set_font(name, tx)),
+                }
+            });
+            choices(cx, "fonts", "tool/font", 196.0, 32.0, all.collect())
+        }
+        Popup::Sizes => {
+            let all = SIZES.into_iter().map(|size| Choice {
+                name: size_text(size),
+                face: plain(&size_text(size)),
+                is_on: shown.size == Some(size),
+                run: runs(move |s, tx| s.set_size(size, tx)),
+            });
+            choices(cx, "sizes", "tool/size", 92.0, 27.0, all.collect())
+        }
+        Popup::Spacing => {
+            let mut all: Vec<Choice> = SPACINGS.into_iter().map(|(name, line)| Choice {
+                name: name.to_string(),
+                face: plain(name),
+                is_on: shown.line.map_or(false, |l| (l - line).abs() < 0.01),
+                run: runs(move |s, tx| s.run(Do::Spacing(line), tx)),
+            }).collect();
+            all.extend(space_entries(s).into_iter().map(|(item, what)| Choice {
+                name: item.label.clone(),
+                face: plain(&item.label),
+                is_on: false,
+                run: runs(move |s, tx| s.run(what, tx)),
+            }));
+            choices(cx, "spacing", "tool/spacing", 204.0, 28.0, all)
+        }
+        Popup::Zoom => {
+            let now = s.zoom_now();
+            let mut all: Vec<Choice> = ZOOMS.into_iter().rev().map(|zoom| {
+                let name = format!("{:.0}%", zoom * 100.0);
+                Choice { face: plain(&name), name, is_on: (now - zoom).abs() < 0.004, run: runs(move |s, tx| s.run(Do::Zoom(zoom), tx)) }
+            }).collect();
+            all.push(Choice {
+                name: "Fit the width".to_string(),
+                face: plain("Fit the width"),
+                is_on: false,
+                run: runs(|s, tx| s.run(Do::ZoomFit, tx)),
+            });
+            choices(cx, "zooms", "zoom", 148.0, 27.0, all).anchored("zoom", Side::Above, Align::End, 6.0)
+        }
+        Popup::Ink => {
+            let colors: Vec<(&str, Color)> = INKS.iter().map(|(name, hex)| (*name, hex.map_or(super::layout::INK, rgb))).collect();
+            below(cx, "inks", "tool/ink").p(10.0).gap(8.0).child(text("Color of the letters").font(ui::CAPTION).color(t.muted))
+                .child(swatches(cx, "ink", &colors, 6, shown.color, |s: &mut State, i| s.set_ink(INKS[i].1.map(rgb))))
+        }
+        Popup::Marker => {
+            let colors: Vec<(&str, Color)> = MARKERS.iter().map(|(name, hex)| (*name, rgb(*hex))).collect();
+            below(cx, "markers", "tool/marker").p(10.0).gap(8.0).child(text("Highlight").font(ui::CAPTION).color(t.muted))
+                .child(swatches(cx, "marker", &colors, 6, shown.highlight, |s: &mut State, i| s.set_marker(Some(rgb(MARKERS[i].1)))))
+                .child(quiet(cx, "No highlight").key("marker/none").h(26.0).on_press(|s: &mut State| s.set_marker(None)))
+        }
+        Popup::Table => grid(s, cx),
+    })
+}
+
+/// The most rows and columns that the grid offers.
+const GRID: (usize, usize) = (8, 10);
+const SQUARE: f32 = 20.0;
+
+/// A grid on which the pointer or the arrow keys choose how large a new table is.
+fn grid(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    if s.editor.in_table() {
+        let entries = context_entries(s);
+        let start = entries.iter().position(|e| e.1 == Do::Row(false)).unwrap_or(0);
+        let all = entries.into_iter().skip(start).filter(|e| e.1 != Do::Nothing).map(|(item, what)| Choice {
+            name: item.label.clone(),
+            face: text(&item.label).font(ui::SMALL).grow(1.0),
+            is_on: false,
+            run: runs(move |s, tx| s.run(what, tx)),
+        });
+        return choices(cx, "tables", "tool/table", 200.0, 28.0, all.collect());
+    }
+    let (rows, cols) = s.grid;
+    let label = if rows > 0 { format!("{rows} by {cols}") } else { "Insert a table".to_string() };
+    let at = |p: &Pointer| {
+        let cell = |x: f32, most: usize| ((x / SQUARE).floor().max(0.0) as usize + 1).min(most);
+        (cell(p.y, GRID.0), cell(p.x, GRID.1))
+    };
+    let squares = canvas(cx, "grid", |p: &mut Painter| {
+        for r in 0..GRID.0 {
+            for c in 0..GRID.1 {
+                let square = Rect::new(c as f32 * SQUARE + 1.0, r as f32 * SQUARE + 1.0, SQUARE - 3.0, SQUARE - 3.0);
+                let is_on = r < rows && c < cols;
+                p.round(square, 3.0, if is_on { t.accent_soft } else { t.sunken });
+                p.border(square, 3.0, 1.0, if is_on { t.accent } else { t.border_strong });
+            }
+        }
+    })
+    .size(GRID.1 as f32 * SQUARE - 1.0, GRID.0 as f32 * SQUARE - 1.0).role("grid").label("Size of the table").focusable(true).autofocus().no_ring()
+    .on_pointer(move |s: &mut State, p: Pointer, tx: &mut Tx| match p.act {
+        Act::Leave => s.grid = (0, 0),
+        Act::Hover | Act::Move | Act::Down => s.grid = at(&p),
+        Act::Up => {
+            let (rows, cols) = s.grid;
+            s.grid = (0, 0);
+            s.run(Do::Table(rows.max(1), cols.max(1)), tx);
+        }
+    })
+    .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
+        let (rows, cols) = s.grid;
+        s.grid = match press.key {
+            Key::Down => ((rows + 1).min(GRID.0), cols.max(1)),
+            Key::Right => (rows.max(1), (cols + 1).min(GRID.1)),
+            Key::Up => (rows.max(2) - 1, cols.max(1)),
+            Key::Left => (rows.max(1), cols.max(2) - 1),
+            Key::Enter if rows > 0 => {
+                s.grid = (0, 0);
+                s.run(Do::Table(rows, cols), tx);
+                return true;
+            }
+            _ => return false,
+        };
+        true
+    });
+    below(cx, "tables", "tool/table").p(10.0).gap(8.0).child(text(&label).font(ui::CAPTION).color(t.muted)).child(squares)
+}
+
+// ---- Searching
+
+fn query(s: &mut State) -> &mut TextEdit {
+    &mut s.find_form().query
+}
+
+fn with(s: &mut State) -> &mut TextEdit {
+    &mut s.find_form().with
+}
+
+fn find_bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let Some(find) = &s.find else {
+        return el();
+    };
+    let (from, to) = s.editor.range();
+    let is_asked = !find.query.text().is_empty();
+    let count = match (find.index(from, to), find.count) {
+        _ if !is_asked => String::new(),
+        (_, 0) => "Not found".to_string(),
+        (Some(i), count) => format!("{i} of {count}"),
+        (None, count) => format!("{count} found"),
+    };
+    let none = find.count == 0;
+    let field = search(cx, "find/query", &find.query, query).placeholder("Find").w(220.0)
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
+            Key::Enter => {
+                s.go_to_found(press.mods.shift);
+                true
+            }
+            Key::Escape => {
+                s.close_find(tx);
+                true
+            }
+            _ => false,
+        });
+    let mut first = row().gap(4.0).items_center().child(field)
+        .child(row().w(74.0).justify(brille::Justify::Center).child(
+            text(&count).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
+        ))
+        .child(tool(cx, "find/before", icon(Icon::Up, 15.0), "Previous (Shift+F3)", false).disabled(none)
+            .on_press(|s: &mut State| s.go_to_found(true)))
+        .child(tool(cx, "find/next", icon(Icon::Down, 15.0), "Next (F3)", false).disabled(none).on_press(|s: &mut State| s.go_to_found(false)))
+        .child(tool(cx, "find/case", text("Aa").font(ui::LABEL), "Match the case", find.by_case).checked(find.by_case).on_press(|s: &mut State| {
+            let find = s.find_form();
+            find.by_case = !find.by_case;
+            s.find_changed();
+        }))
+        .child(tool(cx, "find/words", text("Word").font(ui::LABEL), "Only whole words", find.whole_words).checked(find.whole_words)
+            .on_press(|s: &mut State| {
+                let find = s.find_form();
+                find.whole_words = !find.whole_words;
+                s.find_changed();
+            }));
+    let is_wide = cx.width >= 980.0;
+    let close = icon_button(cx, Icon::Close, "Close (Escape)").key("find/close").size(28.0, 28.0)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_find(tx));
+    let field = brille_kit::input(cx, "find/with", &find.with, with).placeholder("Replace with").w(220.0)
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
+            Key::Enter => {
+                s.replace_one();
+                true
+            }
+            Key::Escape => {
+                s.close_find(tx);
+                true
+            }
+            _ => false,
+        });
+    let second = row().gap(6.0).items_center().child(field)
+        .child(button(cx, "Replace").key("find/replace").h(30.0).disabled(none).on_press(|s: &mut State| s.replace_one()))
+        .child(button(cx, "Replace all").key("find/all").h(30.0).disabled(none).on_press(|s: &mut State| s.replace_all()));
+    let bar = col().key("find").fill(t.surface).border(1.0, t.border).px(10.0).py(6.0).gap(6.0);
+    if is_wide {
+        return bar.child(first.child(tool_gap(cx)).child(second).child(spacer()).child(close));
+    }
+    first = first.child(spacer()).child(close);
+    bar.child(first).child(second)
+}
+
+// ---- The status
+
+/// A number with a comma between thousands.
+pub fn count(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(c);
+    }
+    text
+}
+
+fn status(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let sheet = s.spot().sheet + 1;
+    let (words, _, _) = s.counts();
+    let mut counted = format!("{} {}", count(words), if words == 1 { "word" } else { "words" });
+    if s.editor.has_selection() {
+        counted = format!("{} of {} words", count(words), count(s.layout.words));
+    }
+    let press = |key: &str, label: &str, what: Do| {
+        row().key(key).role("button").label(label).h(20.0).px(6.0).items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(what, tx)).child(text(label))
+    };
+    let zoom = s.zoom_now();
+    let step = |key: &str, picture: Icon, help: &str, is_in: bool| {
+        row().key(key).role("button").label(help).help(help).size(20.0, 20.0).center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(Do::ZoomStep(is_in), tx)).child(icon(picture, 13.0))
+    };
+    let is_open = s.popup == Some(Popup::Zoom);
+    let mut bar = status_bar(cx).gap(8.0).child(text(&format!("Page {} of {}", sheet, s.layout.sheets.len())))
+        .child(press("words", &counted, Do::Count));
+    if cx.width >= 700.0 {
+        bar = bar.child(text(&place_name(s)).color(t.faint).truncate());
+    }
+    bar.child(spacer()).child(step("zoom/out", Icon::Minus, "Zoom out", false))
+        .child(slider(cx, "zoom/slider", "Zoom", zoom * 100.0, 50.0..=200.0, 5.0, |s: &mut State, zoom| s.zoom_to(zoom / 100.0, None)).w(110.0))
+        .child(step("zoom/in", Icon::Plus, "Zoom in", true))
+        .child(row().key("zoom").role("button").label("Zoom").help("Zoom").expanded(is_open).h(20.0).w(44.0).center().radius(radius::SMALL)
+            .fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press(move |s: &mut State| s.popup = if is_open { None } else { Some(Popup::Zoom) })
+            .child(text(&format!("{:.0}%", zoom * 100.0))))
+}
+
+/// What the caret is in, if that is worth a word.
+fn place_name(s: &State) -> String {
+    let para = s.editor.para(s.editor.caret.para);
+    match &para.cell {
+        Some(cell) => format!("Row {}, column {}", cell.row + 1, cell.col + 1),
+        None if para.style != StyleId::Body => para.style.label().to_string(),
+        None => String::new(),
+    }
+}

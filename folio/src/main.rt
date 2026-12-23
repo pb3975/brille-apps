@@ -1,13 +1,38 @@
-//! A word processor.
-
+//! Folio, a word processor.
 #![dialect(Rust)]
 
+mod dialogs;
 mod doc;
 mod edit;
 mod faces;
+mod files;
+mod icons;
 mod layout;
+mod markdown;
+mod page;
+mod sample;
+mod state;
 mod type_;
+mod view;
+
+use brille::{App, Tx};
+use state::State;
 
 fn main() -> u8 {
-    0
+    let fonts = type_::load();
+    App::new("Folio", (1240.0, 860.0), State::new(&fonts, doc::Document::new()), view::view)
+        .min_size(560.0, 400.0)
+        .light()
+        .fonts(fonts)
+        .every(0.5, State::tick)
+        .on_frame(State::frame)
+        .on_open(State::open_path)
+        .on_close(|s: &mut State, tx: &mut Tx| s.leave(state::After::Quit, tx))
+        .scene("letter", sample::letter_scene)
+        .scene("report", sample::report_scene)
+        .scene("long", sample::long_scene)
+        .scene("find", sample::find_scene)
+        .scene("menu", sample::menu_scene)
+        .scene("typing", sample::typing_scene)
+        .run()
 }
