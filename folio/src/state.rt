@@ -279,7 +279,8 @@ pub struct State {
     pub layout: Layout,
     laid_version: u64,
     pub path: Option<String>,
-    /// How the file is written, and what was in it when it was last read or saved.
+    /// What the file is, how it is written, and what was in it when it was last read or saved.
+    kind: Kind,
     form: Form,
     print: Option<Print>,
     /// Whether it was said already that such a file can't keep all that is in the document.
@@ -347,6 +348,7 @@ impl State {
             layout,
             laid_version: 0,
             path: None,
+            kind: Kind::Word,
             form: Form::default(),
             print: None,
             has_told: false,
@@ -395,6 +397,7 @@ impl State {
         self.editor.is_smart = is_smart;
         self.laid_version = 0;
         self.path = path;
+        self.kind = Kind::Word;
         self.form = Form::default();
         self.print = None;
         self.has_told = false;
@@ -413,10 +416,11 @@ impl State {
 
     pub fn open_path(&mut self, path: &str) {
         match files::open(path) {
-            Ok(Opened { doc, lost, form, print }) => {
+            Ok(Opened { doc, lost, kind, form, print }) => {
                 // A template and a document with programs in it become a new document.
                 let is_own = !matches!(files::ending(path).as_str(), "dotx" | "docm" | "dotm");
                 self.show(doc, is_own.then(|| path.to_string()));
+                self.kind = kind;
                 self.form = form;
                 self.print = Some(print);
                 if !lost.is_empty() {
@@ -966,11 +970,14 @@ impl State {
     }
 
     fn save_to(&mut self, path: &str, tx: &mut Tx) {
-        match files::save(path, &self.editor.doc, self.form) {
+        let is_new = self.path.as_deref() != Some(path);
+        let kind = if is_new { files::kind(path) } else { self.kind };
+        match files::save(path, &self.editor.doc, kind, self.form) {
             Ok(saved) => {
-                let (is_new, name, kind) = (self.path.as_deref() != Some(path), files::file_name(path), files::kind(path));
+                let name = files::file_name(path);
                 let is_other = saved.form != self.form;
                 self.path = Some(path.to_string());
+                self.kind = kind;
                 self.form = saved.form;
                 self.print = Some(saved.print);
                 self.editor.mark_saved();

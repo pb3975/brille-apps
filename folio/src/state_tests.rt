@@ -1,6 +1,7 @@
 //! Tests of the whole window, with the keys, the pointer and the clicks that a person would use.
 
 use super::doc::{Align, Document, Level, Marker, Object, Para, StyleId, plain_lines};
+use super::files::{self, Form, Kind};
 use super::layout::Pos;
 use super::state::{After, Dialog, Drag, Popup, State};
 use super::{sample, type_, view};
@@ -609,6 +610,38 @@ fn what_another_program_wrote_is_asked_for() {
     d.type_("x");
     d.ctrl('s');
     assert!(matches!(d.r.state.dialog, Dialog::None) && read("mine.txt") == "my own very xone\n");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_file_stays_what_it_was_opened_as() {
+    let folder = std::env::temp_dir().join(format!("folio-stays-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_string_lossy().to_string();
+    let read = |name: &str| fs::read(path(name)).unwrap();
+    // Text that begins as a file of Word does, but isn't one.
+    fs::write(path("Makefile"), "PKG_NAME = a\n").unwrap();
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path("Makefile"));
+    d.type_("X");
+    d.ctrl('s');
+    assert_eq!((read("Makefile"), d.note()), (b"XPKG_NAME = a\n".to_vec(), "Saved Makefile"));
+    // One that is gone isn't there to be looked at.
+    for _ in 0..2 {
+        fs::remove_file(path("Makefile")).unwrap();
+        d.type_("Y");
+        d.ctrl('s');
+    }
+    assert_eq!(read("Makefile"), b"XYYPKG_NAME = a\n");
+    // A file of Word with another name stays whole.
+    let bold = super::markdown::read("**Text**\n", &|_| None);
+    files::save(&path("a.txt"), &bold, Kind::Word, Form::default()).unwrap();
+    d.r.state.open_path(&path("a.txt"));
+    d.type_("Z");
+    d.ctrl('s');
+    assert_eq!(d.note(), "Saved a.txt");
+    d.r.state.open_path(&path("a.txt"));
+    assert_eq!((d.text().as_str(), d.r.state.editor.doc.paras[0].runs[0].format.bold), ("ZText", Some(true)));
     fs::remove_dir_all(&folder).unwrap();
 }
 

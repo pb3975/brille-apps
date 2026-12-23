@@ -34,7 +34,12 @@ pub enum Kind {
     Text,
 }
 
-/// What a file is saved as: what its name says, or else what it was, so that a script stays the text that it is.
+/// Whether these are the first bytes of a file of Word, a new one or an old one.
+fn is_word(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0])
+}
+
+/// What a file is that wasn't opened here: what its name says, or else what is in it.
 pub fn kind(path: &str) -> Kind {
     match ending(path).as_str() {
         "docx" => return Kind::Word,
@@ -43,7 +48,7 @@ pub fn kind(path: &str) -> Kind {
         _ => {}
     }
     match read_bytes(path) {
-        Ok(bytes) if !bytes.starts_with(b"PK") => Kind::Text,
+        Ok(bytes) if !is_word(&bytes) => Kind::Text,
         _ => Kind::Word,
     }
 }
@@ -129,6 +134,8 @@ pub struct Opened {
     pub doc: Document,
     /// What in the file can't be shown, and would be gone after a save.
     pub lost: Vec<&'static str>,
+    /// It stays this when it is saved, whatever its name says or becomes of the file until then.
+    pub kind: Kind,
     pub form: Form,
     pub print: Print,
 }
@@ -136,10 +143,10 @@ pub struct Opened {
 pub fn open(path: &str) -> Result<Opened, String> {
     let bytes = read_bytes(path)?;
     let print = Print::of(&bytes);
-    let is_word = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]);
+    let is_word = is_word(&bytes);
     let word = |bytes: Vec<u8>| {
         let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
-        Ok(Opened { doc: opened.doc, lost: opened.lost, form: Form::default(), print })
+        Ok(Opened { doc: opened.doc, lost: opened.lost, kind: Kind::Word, form: Form::default(), print })
     };
     match ending(path).as_str() {
         "md" | "markdown" if !is_word => {
@@ -159,7 +166,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
                 lost.push(UNSEEN);
             }
             lost.extend(more);
-            Ok(Opened { doc, lost, form, print })
+            Ok(Opened { doc, lost, kind: Kind::Markdown, form, print })
         }
         "docx" | "docm" | "dotx" | "dotm" => word(bytes),
         _ if is_word => word(bytes),
@@ -173,7 +180,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
             if !is_whole {
                 lost.push(UNSEEN);
             }
-            Ok(Opened { doc, lost, form, print })
+            Ok(Opened { doc, lost, kind: Kind::Text, form, print })
         }
     }
 }
@@ -396,8 +403,8 @@ pub struct Saved {
 
 /// Saves a document. A new file is written beside the old one and then takes its place, so that nothing is lost if
 /// that fails halfway.
-pub fn save(path: &str, doc: &Document, form: Form) -> Result<Saved, String> {
-    let (bytes, form) = match kind(path) {
+pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved, String> {
+    let (bytes, form) = match kind {
         Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let mut pictures = Pictures { path, folder: format!("{stem}-pictures"), known: Vec::new(), new: Vec::new(), next: 1, there: None };
@@ -513,6 +520,11 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Saves it as what its name says.
+    fn keep(path: &str, doc: &Document, form: Form) -> Result<Saved, String> {
+        save(path, doc, kind(path), form)
+    }
+
     /// Bytes that are read and written again.
     fn there_and_back(bytes: &[u8]) -> (Vec<u8>, Vec<&'static str>) {
         let (text, form, mut lost) = decode(bytes);
@@ -578,11 +590,11 @@ mod tests {
         let mut locked = writable.clone();
         locked.set_readonly(true);
         fs::set_permissions(&path, locked).unwrap();
-        assert!(save(&path, &doc, Form::default()).err().unwrap().contains("read-only"));
+        assert!(keep(&path, &doc, Form::default()).err().unwrap().contains("read-only"));
         assert_eq!(fs::read(&path).unwrap(), b"old\n");
         fs::set_permissions(&path, writable).unwrap();
         // A name as long as names can be is no problem.
-        assert!(save(&path, &doc, Form::default()).is_ok());
+        assert!(keep(&path, &doc, Form::default()).is_ok());
         assert_eq!((fs::read(&path).unwrap(), fs::read_dir(&at).unwrap().count()), (b"new\n".to_vec(), 1));
         fs::remove_dir_all(&at).unwrap();
     }
@@ -632,7 +644,7 @@ mod tests {
         fs::write(path("n.md"), text).unwrap();
         let opened = open(&path("n.md")).unwrap();
         assert!(opened.lost.is_empty() && !loses(Kind::Markdown, &opened.doc), "{:?}", opened.lost);
-        save(&path("n.md"), &opened.doc, opened.form).unwrap();
+        keep(&path("n.md"), &opened.doc, opened.form).unwrap();
         assert_eq!(read_bytes(&path("n.md")).unwrap(), text.as_bytes());
         // One that is new gets a name that is free, and keeps it. Under another name, all of them go along.
         let image = Image { bytes: [bytes(one), b"more".to_vec()].concat(), ending: "png".to_string(), picture: None, from: None };
@@ -644,12 +656,12 @@ mod tests {
         let doc = Document::from(paras, Setup::default());
         let added = format!("{text}\n![New](n-pictures/2.png)\n");
         for _ in 0..2 {
-            save(&path("n.md"), &doc, Form::default()).unwrap();
+            keep(&path("n.md"), &doc, Form::default()).unwrap();
             assert_eq!(String::from_utf8(read_bytes(&path("n.md")).unwrap()).unwrap(), added);
         }
         assert_eq!((read_bytes(&path("n-pictures/1.png")).unwrap(), fs::read_dir(path("n-pictures")).unwrap().count()), (b"mine".to_vec(), 2));
         fs::create_dir_all(at.join("other")).unwrap();
-        save(&path("other/n.md"), &doc, Form::default()).unwrap();
+        keep(&path("other/n.md"), &doc, Form::default()).unwrap();
         let there = "![A](n-pictures/1.png) ![B](n-pictures/2.jpg) ![C](https://a.org/c.png) ![D](gone.png)\n\n![New](n-pictures/3.png)\n";
         assert_eq!(String::from_utf8(read_bytes(&path("other/n.md")).unwrap()).unwrap(), there);
         fs::remove_dir_all(&at).unwrap();
@@ -663,8 +675,8 @@ mod tests {
         let doc = markdown::read("# Head\n\nText **bold**\n", &|_| None);
         for file in ["a.docx", "a.md", "a.txt"] {
             // Twice, so that the second takes the place of the first.
-            save(&path(file), &doc, Form::default()).unwrap();
-            let print = save(&path(file), &doc, Form::default()).unwrap().print;
+            keep(&path(file), &doc, Form::default()).unwrap();
+            let print = keep(&path(file), &doc, Form::default()).unwrap().print;
             assert!(!has_changed(&path(file), print));
             let Opened { doc: again, lost, .. } = open(&path(file)).unwrap();
             assert!(lost.is_empty() && again.paras[again.paras.len() - 1].text == "Text bold", "{file}");
@@ -672,15 +684,15 @@ mod tests {
         // The kind is known by what is in a file, too.
         fs::copy(path("a.docx"), path("b")).unwrap();
         assert_eq!(open(&path("b")).unwrap().doc.paras[0].text, "Head");
-        save(&path("b"), &doc, Form::default()).unwrap();
+        keep(&path("b"), &doc, Form::default()).unwrap();
         assert!(read_bytes(&path("b")).unwrap().starts_with(b"PK"));
         // Text with an ending of its own stays text.
         fs::write(path("b"), "a = 1\n").unwrap();
-        save(&path("b"), &open(&path("b")).unwrap().doc, Form::default()).unwrap();
+        keep(&path("b"), &open(&path("b")).unwrap().doc, Form::default()).unwrap();
         assert_eq!(read_bytes(&path("b")).unwrap(), b"a = 1\n");
         fs::write(path("c.txt"), [1u8, 0, 0, 7]).unwrap();
         assert!(open(&path("c.txt")).is_err() && open(&path("none.docx")).is_err() && open(&path("")).is_err());
-        assert!(save(&path("no/such/folder.docx"), &doc, Form::default()).is_err());
+        assert!(keep(&path("no/such/folder.docx"), &doc, Form::default()).is_err());
         assert_eq!(fs::read_dir(&at).unwrap().count(), 5);
         fs::remove_dir_all(&at).unwrap();
     }
