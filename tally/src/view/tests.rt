@@ -612,6 +612,12 @@ fn a_file_is_saved_and_opened() {
     other.render();
     assert_eq!((source(&other, "A3"), cursor(&other)), ("Cocoa".to_string(), "B2".to_string()));
     assert!(other.state.doc.style_at(at("B2")).bold && !other.state.doc.is_unsaved());
+    // The name that is still being typed is saved too.
+    choose(&mut app, "Sheet", "Rename\u{2026}");
+    write(&mut app, "Drinks");
+    key(&mut app, Key::Char('s'), CTRL);
+    other.state.open_path(&path);
+    assert_eq!((app.state.doc.is_unsaved(), other.state.doc.now().name.as_str()), (false, "Drinks"));
     // What isn't a workbook says so, and leaves what was there.
     std::fs::write(folder.join("bad.xlsx"), "nothing").unwrap();
     other.state.open_path(&folder.join("bad.xlsx").to_string_lossy());
@@ -1108,8 +1114,7 @@ fn everything_can_be_reached_with_keys() {
     assert_eq!(key_of(&mut app), "tool/find");
     keys(&mut app, &[Key::Enter]);
     assert!(app.state.find.is_some() && cursor(&app) == "A2");
-    // The first Escape is for the box with the name, which is still open.
-    keys(&mut app, &[Key::Escape, Key::Escape]);
+    keys(&mut app, &[Key::Escape]);
     assert!(app.state.find.is_none());
     keys(&mut app, &[Key::F(6)]);
     go_to(&mut app, "tool/bold");
@@ -1486,6 +1491,35 @@ fn dialogs_fit_the_smallest_window() {
         app.finish_motion();
         let rect = app.rect("dialog/ok").unwrap_or_else(|| panic!("{name}: {}", app.tree()));
         assert!(rect.y >= 0.0 && rect.bottom() <= 392.0, "{name}: {rect:?}");
+    }
+}
+
+#[test]
+fn a_key_that_leads_out_of_a_name_ends_it() {
+    let mut app = sheet(TABLE);
+    let names = |app: &App| app.state.doc.book.sheets.iter().map(|s| s.name.clone()).collect::<Vec<String>>().join(" ");
+    for (name, press, mods) in [("One", Key::F(6), Mods::NONE), ("Two", Key::Tab, Mods::NONE), ("Three", Key::Char('s'), CTRL)] {
+        choose(&mut app, "Sheet", "Rename\u{2026}");
+        write(&mut app, name);
+        key(&mut app, press, mods);
+        assert_eq!((names(&app).as_str(), app.state.tab_name.is_some()), (name, false));
+        app.state.picker = None;
+        click(&mut app, "A1");
+    }
+    // The name would be given to the sheet that is shown now.
+    run(&mut app, Do::AddSheet);
+    choose(&mut app, "Sheet", "Rename\u{2026}");
+    write(&mut app, "Four");
+    keys(&mut app, &[Key::Tab]);
+    key(&mut app, Key::PageUp, CTRL);
+    assert_eq!((names(&app).as_str(), app.state.doc.sheet), ("Three Four", 0));
+    for press in [Key::F(6), Key::Tab] {
+        click(&mut app, "A1");
+        key(&mut app, Key::Char('g'), CTRL);
+        write(&mut app, "C4");
+        assert!(app.state.in_name_box);
+        keys(&mut app, &[press]);
+        assert!(!app.state.in_name_box);
     }
 }
 

@@ -487,6 +487,7 @@ fn formula_bar(s: &State, cx: &Cx) -> El<State> {
         brille_kit::input(cx, NAME_KEY, &s.name_box, name_edit).h(24.0).px(7.0).py(2.0).font(ui::SMALL).grow(1.0)
             .on_submit(|s: &mut State, tx: &mut Tx| s.finish_name_box(tx))
             .on_dismiss(|s: &mut State| s.in_name_box = false)
+            .on_blur(|s: &mut State| s.leave_names())
     } else {
         let shown = match &s.editor {
             Some(editor) => editor.at.name(),
@@ -945,6 +946,7 @@ fn tabs(s: &State, cx: &Cx) -> El<State> {
                 bar = bar.child(brille_kit::input(cx, "rename", name, tab_name).h(26.0).px(9.0).py(3.0).font(ui::LABEL).w((width(i) + 20.0).max(110.0))
                     .label("Name of the sheet")
                     .on_submit(|s: &mut State, tx: &mut Tx| s.finish_rename(false, tx))
+                    .on_blur(|s: &mut State| s.leave_names())
                     .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| {
                         let is_over = press.key == Key::Escape;
                         if is_over {

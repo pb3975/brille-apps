@@ -1110,6 +1110,7 @@ impl State {
         self.menu = None;
         self.context = None;
         self.note = None;
+        self.leave_names();
         // These go on with what is typed. Everything else ends it first.
         let keeps_editor = matches!(what, Do::Nothing | Do::Zoom(_) | Do::ZoomStep(_) | Do::Colors | Do::Keys | Do::Paste | Do::Function);
         if !keeps_editor {
@@ -1402,6 +1403,14 @@ impl State {
             }
         }
         tx.focus(SHEET_KEY);
+    }
+
+    /// Closes the two fields for names, once the person goes on with something else. A sheet gets its new name.
+    pub fn leave_names(&mut self) {
+        self.in_name_box = false;
+        if self.tab_name.is_some() {
+            self.finish_rename(true, &mut Tx::new());
+        }
     }
 
     pub fn cancel_rename(&mut self, tx: &mut Tx) {
