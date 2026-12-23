@@ -469,6 +469,15 @@ fn results_that_cant_be_computed_here_stay_in_their_own_cells() {
     assert_eq!(all(&doc), wanted);
 }
 
+/// It is how people get the name of a sheet, and Excel sees no circle in it.
+#[test]
+fn the_name_of_a_file_can_be_asked_for_with_the_own_cell() {
+    let mut doc = with_sheet("<sheetData><row><c t='str'><f>MID(CELL(\"filename\",A1),9,31)</f><v>Costs</v></c></row></sheetData>").doc();
+    doc.recalculate();
+    doc.change_lines(true, 3, 1, true).unwrap();
+    assert_eq!(*doc.now().value(At::new(0, 0)), Value::text("Costs"));
+}
+
 #[test]
 fn the_last_digits_of_what_others_computed_make_no_difference() {
     let mut doc = with_sheet(

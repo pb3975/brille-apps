@@ -579,9 +579,11 @@ impl<'a> Machine<'a> {
                         None
                     }
                 };
-                if let Some((sheet, area)) = last {
-                    all.add((area.rows(), area.cols(), self.contents(sheet, area, is_total)));
-                    areas.push((sheet, area));
+                if let Some(place) = last {
+                    areas.push(place);
+                    // `CELL("filename",A1)` may be in A1 itself, and doesn't wait for it.
+                    let (sheet, area) = place;
+                    all.add((area.rows(), area.cols(), if place == areas[0] { None } else { Some(self.contents(sheet, area, is_total)) }));
                 }
             }
         }
