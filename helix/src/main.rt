@@ -24,7 +24,7 @@ use molecule::{
 };
 use render::{RenderQuality, RenderScratch, RenderSettings, render_molecule};
 use samples::{DEFAULT_DNA_SEQ, SAMPLES, build_dna, build_sample};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::Rc;
 
@@ -105,6 +105,8 @@ struct State {
     selected_atoms: Vec<usize>,
     show_left: bool,
     show_right: bool,
+    /// Too narrow for both panels at once, as the view last saw it.
+    is_narrow: Cell<bool>,
     search: TextEdit,
     dna_seq: TextEdit,
     dna_error: Option<String>,
@@ -114,6 +116,8 @@ struct State {
     pending_export: (usize, usize, bool),
     show_help: bool,
     toast: Option<(Tone, String)>,
+    /// Seconds a toast still has. An error waits for its button instead.
+    toast_left: f32,
     render_version: u64,
     is_sharp: bool,
     still_time: f32,
@@ -152,9 +156,11 @@ impl State {
             pending_export: (1920, 1200, true),
             show_help: false,
             toast: None,
+            toast_left: 0.0,
             render_version: 1,
             is_sharp: true,
             still_time: 0.0,
+            is_narrow: Cell::new(false),
             viewport_size: RefCell::new((640.0, 640.0)),
             cache: RefCell::new(RenderCache::new()),
         }
@@ -216,10 +222,26 @@ impl State {
                 let name = mol.name.clone();
                 self.source_path = Some(path.to_string());
                 self.set_molecule(mol, "");
-                self.toast = Some((Tone::Success, format!("Opened {name} ({count} atoms)")));
+                self.say(Tone::Success, format!("Opened {name} ({count} atoms)"));
             }
             Err(err) => {
-                self.toast = Some((Tone::Danger, err));
+                self.say(Tone::Danger, err);
+            }
+        }
+    }
+
+    /// Shows a message. A good one goes by itself; an error waits to be read.
+    fn say(&mut self, tone: Tone, message: String) {
+        self.toast_left = if matches!(tone, Tone::Success) { 6.0 } else { f32::INFINITY };
+        self.toast = Some((tone, message));
+    }
+
+    /// Counts a toast's seconds down. Runs once a second, not on every frame.
+    fn age_toast(&mut self) {
+        if self.toast.is_some() {
+            self.toast_left -= 1.0;
+            if self.toast_left <= 0.0 {
+                self.toast = None;
             }
         }
     }
@@ -243,7 +265,8 @@ impl State {
     fn ensure_rendered(&self, w_pt: f32, h_pt: f32, scale: f32, is_dark: bool) -> Option<Picture> {
         let pw = (w_pt * scale).round().max(1.0).min(8192.0) as usize;
         let ph = (h_pt * scale).round().max(1.0).min(8192.0) as usize;
-        let quality = if self.is_sharp && !self.cam.auto_spin && self.cam.drag.is_none() {
+        // A press alone is no drag, so a click to measure doesn't blur the view.
+        let quality = if self.is_sharp && !self.cam.auto_spin && (self.cam.drag.is_none() || !self.cam.drag_moved) {
             RenderQuality::Sharp
         } else {
             RenderQuality::Interactive
@@ -300,6 +323,11 @@ impl State {
         self.hidden_elements.iter().any(|&h| h)
     }
 
+    /// The theme the picture was last drawn in, dark until the first frame.
+    fn dark_now(&self) -> bool {
+        self.cache.borrow().key.map_or(true, |k| k.is_dark)
+    }
+
     fn open_export_dialog(&mut self, is_dark: bool) {
         self.export_dialog = Some(ExportState {
             preset: 1,
@@ -319,17 +347,16 @@ impl State {
         let mut scratch = RenderScratch::default();
         let out = render_molecule(&self.mol, &self.cam, &settings, w, h, &mut scratch);
         let Some(pixmap) = Pixmap::from_pixels(out.width, out.height, out.pixels) else {
-            self.toast = Some((Tone::Danger, "Could not assemble PNG image.".to_string()));
+            self.say(Tone::Danger, "Could not assemble PNG image.".to_string());
             return;
         };
         let bytes = png::encode(&pixmap);
         match fs::write(path, bytes) {
             Ok(()) => {
-                let short = path.rsplit('/').next().unwrap_or(path);
-                self.toast = Some((Tone::Success, format!("Exported {w}\u{00d7}{h} PNG to {short}")));
+                self.say(Tone::Success, format!("Exported {w}\u{00d7}{h} PNG to {}", file_name(path)));
             }
             Err(e) => {
-                self.toast = Some((Tone::Danger, format!("Could not write {path}: {e}")));
+                self.say(Tone::Danger, format!("Can't write the picture: {e} ({})", file_name(path)));
             }
         }
     }
@@ -404,14 +431,52 @@ impl State {
     }
 }
 
+impl State {
+    /// Is the samples panel on screen? In a narrow window the right one wins.
+    fn left_shows(&self) -> bool {
+        self.show_left && !(self.is_narrow.get() && self.show_right)
+    }
+
+    /// Opens or closes the samples panel. In a narrow window it takes the
+    /// place of the right one.
+    fn toggle_left(&mut self) {
+        if self.left_shows() {
+            self.show_left = false;
+        } else {
+            self.reveal_left();
+        }
+    }
+
+    /// Shows the samples panel, for the search key.
+    fn reveal_left(&mut self) {
+        self.show_left = true;
+        if self.is_narrow.get() {
+            self.show_right = false;
+        }
+    }
+}
+
+/// The file's name, short enough for a message. A path can be wider than
+/// the window, and so can a name.
+fn file_name(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut out: String = name.chars().take(40).collect();
+    if out.len() < name.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 // ---- View ----
 
 fn view(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;
     let narrow = cx.width < 760.0;
     let medium = cx.width < 980.0;
-    let show_left = s.show_left && !narrow;
-    let show_right = s.show_right && (!narrow || !show_left);
+    s.is_narrow.set(narrow);
+    // In a narrow window one panel at a time, and the right one wins.
+    let show_left = s.left_shows();
+    let show_right = s.show_right;
 
     let mut body = row().grow(1.0).clip();
     if show_left {
@@ -488,9 +553,9 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     let narrow = cx.width < 760.0;
     let mode_labels: &[&str] = if compact { &ViewMode::SHORT } else { &ViewMode::NAMES };
 
-    let left_toggle = icon_button(cx, if s.show_left { Icon::Left } else { Icon::Right }, "Toggle samples panel")
+    let left_toggle = icon_button(cx, if s.left_shows() { Icon::Left } else { Icon::Right }, "Toggle samples panel")
         .key("toggle_left")
-        .on_press(|s: &mut State| s.show_left = !s.show_left);
+        .on_press(|s: &mut State| s.toggle_left());
     let right_toggle = icon_button(cx, if s.show_right { Icon::Right } else { Icon::Left }, "Toggle inspector panel")
         .key("toggle_right")
         .on_press(|s: &mut State| s.show_right = !s.show_right);
@@ -526,7 +591,8 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(text("Helix").font(type_::HEADING))
+                .shrink()
+                .maybe((cx.width >= 600.0).then(|| text("Helix").font(type_::HEADING)))
                 .maybe((!narrow).then(|| {
                     text(&s.mol.name).font(type_::SMALL).color(t.muted).max_w(if compact { 120.0 } else { 190.0 }).truncate()
                 })),
@@ -1005,10 +1071,13 @@ fn viewport(s: &State, cx: &Cx) -> El<State> {
 
     // Floating top-left measurement summary bar when 1+ atoms are selected.
     let meas_pill = s.measurement_summary().map(|summary| {
+        // Keep Clear inside the view, however long the residue names are.
+        let room = (s.viewport_size.borrow().0 - 24.0).max(120.0);
         row()
             .key("measure_bar")
             .absolute(12.0, 12.0)
             .h(32.0)
+            .max_w(room)
             .pl(12.0)
             .pr(6.0)
             .gap(8.0)
@@ -1018,7 +1087,7 @@ fn viewport(s: &State, cx: &Cx) -> El<State> {
             .border(1.0, t.accent.fade(0.55))
             .shadow(4.0, 14.0, t.shadow)
             .child(el().size(7.0, 7.0).radius(radius::FULL).fill(t.accent))
-            .child(text(&summary).font(type_::LABEL).color(t.text))
+            .child(text(&summary).font(type_::LABEL).color(t.text).truncate().shrink())
             .child(
                 quiet(cx, "Clear")
                     .key("clear_measure")
@@ -1409,6 +1478,25 @@ fn handle_wheel(s: &mut State, w: Wheel) -> bool {
 }
 
 fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
+    let ctrl_key = if press.mods.ctrl && !press.mods.alt {
+        match press.key {
+            Key::Char(c) => Some(c.to_ascii_lowercase()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // An open dialog keeps the keys, so that Escape closes it and nothing
+    // moves behind it. Only quitting still works everywhere.
+    if s.show_help || s.export_dialog.is_some() || s.export_picker.is_some() || s.open_picker.is_some() {
+        if ctrl_key == Some('q') {
+            tx.quit();
+            return true;
+        }
+        return false;
+    }
+
     // Ctrl shortcuts work globally.
     if press.mods.ctrl && !press.mods.alt {
         if let Key::Char(c) = press.key {
@@ -1419,7 +1507,9 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                     return true;
                 }
                 'e' | 's' => {
-                    s.open_export_dialog(true);
+                    // The background follows the theme, as the Export button does.
+                    let is_dark = s.dark_now();
+                    s.open_export_dialog(is_dark);
                     return true;
                 }
                 'q' => {
@@ -1503,7 +1593,7 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                 s.toggle_hide_element(1);
                 true
             }
-            '[' => { s.show_left = !s.show_left; true }
+            '[' => { s.toggle_left(); true }
             ']' => { s.show_right = !s.show_right; true }
             'f' => {
                 let any_open = s.show_left || s.show_right;
@@ -1512,7 +1602,7 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                 true
             }
             '/' => {
-                s.show_left = true;
+                s.reveal_left();
                 tx.focus("sample_search");
                 true
             }
@@ -1521,8 +1611,7 @@ fn handle_key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
                 true
             }
             't' => {
-                let next_dark = !s.cache.borrow().key.map_or(true, |k| k.is_dark);
-                tx.set_dark(next_dark);
+                tx.set_dark(!s.dark_now());
                 true
             }
             _ => false,
@@ -1575,6 +1664,7 @@ fn main() -> u8 {
     App::new("Helix", (1160.0, 740.0), State::new(), view)
         .min_size(520.0, 400.0)
         .on_frame(State::step)
+        .every(1.0, State::age_toast)
         .on_open(|s, path, _| s.open_file(path))
         .scene("dna", |s| {
             s.load_sample("dna");

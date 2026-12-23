@@ -1216,3 +1216,143 @@ fn ui_double_click_centers_panels_hide_and_files_open() {
     let _ = std::fs::remove_file(&good_path);
     let _ = std::fs::remove_file(&bad_path);
 }
+
+#[test]
+fn a_dialog_keeps_the_keys_while_it_is_open() {
+    let mut r = Runtime::new(State::new(), view, (1100.0, 720.0), Env { is_dark: false, scale: 1.0 });
+    r.on_frame(State::step);
+    r.state.load_sample("caffeine");
+    r.state.selected_atoms = vec![0, 1, 2];
+    r.touch();
+    r.render();
+
+    r.key(KeyPress { key: Key::Char('e'), mods: Mods::CTRL });
+    r.render();
+    // The picture's background follows the theme, as the Export button gives it.
+    assert!(!r.state.export_dialog.as_ref().expect("the export dialog").dark_bg);
+
+    // Nothing moves behind the dialog, and no second dialog opens.
+    r.key(KeyPress { key: Key::Char('2'), mods: Mods::NONE });
+    assert_eq!(r.state.view_mode, ViewMode::BallAndStick);
+    r.key(KeyPress { key: Key::Char('o'), mods: Mods::CTRL });
+    assert!(r.state.open_picker.is_none());
+    r.key(KeyPress { key: Key::Char('?'), mods: Mods::NONE });
+    assert!(!r.state.show_help);
+
+    // Escape closes the dialog and keeps the measurement.
+    r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
+    r.render();
+    assert!(r.state.export_dialog.is_none());
+    assert_eq!(r.state.selected_atoms.len(), 3);
+
+    // With no dialog, Escape clears the measurement again.
+    r.key(KeyPress { key: Key::Escape, mods: Mods::NONE });
+    assert!(r.state.selected_atoms.is_empty());
+
+    // Quitting works even with a dialog open.
+    r.key(KeyPress { key: Key::Char('o'), mods: Mods::CTRL });
+    r.render();
+    assert!(r.state.open_picker.is_some());
+    r.key(KeyPress { key: Key::Char('q'), mods: Mods::CTRL });
+    assert!(r.quits());
+}
+
+#[test]
+fn every_part_is_reachable_in_a_narrow_window() {
+    let mut r = Runtime::new(State::new(), view, (520.0, 740.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    r.render();
+
+    // One panel at a time, and both can be reached.
+    assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_some());
+    r.click("toggle_left");
+    r.render();
+    assert!(r.rect("left_panel").is_some() && r.rect("right_panel").is_none());
+    r.click("toggle_right");
+    r.render();
+    assert!(r.rect("left_panel").is_none() && r.rect("right_panel").is_some());
+    r.key(KeyPress { key: Key::Char('/'), mods: Mods::NONE });
+    r.render();
+    assert!(r.rect("left_panel").is_some());
+    assert!(r.rect("sample_search").is_some());
+
+    // The toolbar fits at every width, with a long name in it.
+    for width in [520.0f32, 600.0, 700.0, 760.0, 800.0, 920.0, 1000.0, 1160.0] {
+        let mut r = Runtime::new(State::new(), view, (width, 740.0), Env { is_dark: true, scale: 1.0 });
+        r.on_frame(State::step);
+        let mut named = (*r.state.mol).clone();
+        named.name = "Crystal structure of a very long name indeed".to_string();
+        r.state.mol = std::rc::Rc::new(named);
+        r.touch();
+        r.render();
+        for key in ["toggle_left", "mode", "open", "spin", "reset", "theme", "toggle_right"] {
+            let b = r.rect(key).unwrap_or_else(|| panic!("{key} is missing at {width}"));
+            assert!(b.x >= 0.0 && b.x + b.w <= width, "{key} at {width} is {}..{}", b.x, b.x + b.w);
+        }
+    }
+}
+
+#[test]
+fn the_measurement_bar_stays_in_the_view() {
+    let mut r = Runtime::new(State::new(), view, (800.0, 600.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    r.state.load_sample("protein");
+    r.state.selected_atoms = vec![r.state.mol.atoms.iter().position(|a| a.name == "CA").unwrap()];
+    r.touch();
+    r.render();
+
+    let view_rect = r.rect("viewport").unwrap();
+    let bar = r.rect("measure_bar").unwrap();
+    let clear = r.rect("clear_measure").unwrap();
+    assert!(bar.w <= view_rect.w - 24.0, "the bar is {} wide in a view of {}", bar.w, view_rect.w);
+    assert!(clear.x + clear.w <= view_rect.x + view_rect.w, "Clear ends at {}", clear.x + clear.w);
+}
+
+#[test]
+fn a_click_to_measure_keeps_the_picture_sharp() {
+    let mut r = Runtime::new(State::new(), view, (900.0, 700.0), Env { is_dark: true, scale: 2.0 });
+    r.on_frame(State::step);
+    r.state.load_sample("atp");
+    r.touch();
+    r.finish_motion();
+    r.render();
+    let quality = |r: &Runtime<State>| r.state.cache.borrow().key.map(|k| k.quality);
+    assert_eq!(quality(&r), Some(RenderQuality::Sharp));
+
+    // Pressing the button is no drag yet.
+    let vp = r.rect("viewport").unwrap();
+    r.pointer_down(vp.x + 30.0, vp.y + 30.0);
+    r.render();
+    assert_eq!(quality(&r), Some(RenderQuality::Sharp));
+
+    // Moving does drop to the fast picture, and it comes back when still.
+    r.pointer_move(vp.x + 120.0, vp.y + 90.0);
+    r.render();
+    assert_eq!(quality(&r), Some(RenderQuality::Interactive));
+    r.pointer_up(vp.x + 120.0, vp.y + 90.0);
+    r.finish_motion();
+    r.render();
+    assert_eq!(quality(&r), Some(RenderQuality::Sharp));
+}
+
+#[test]
+fn a_good_message_goes_by_itself_and_an_error_waits() {
+    let mut r = Runtime::new(State::new(), view, (900.0, 700.0), Env { is_dark: true, scale: 1.0 });
+    r.on_frame(State::step);
+    let path = format!("{}/helix-toast-{}.xyz", std::env::temp_dir().display(), std::process::id());
+    std::fs::write(&path, "1\nOne atom\nC 0 0 0\n").unwrap();
+    r.state.open_file(&path);
+    assert!(r.state.toast.is_some());
+    for _ in 0..6 {
+        r.state.age_toast();
+    }
+    assert!(r.state.toast.is_none(), "the message stayed");
+
+    r.state.open_file("/no/such/file.pdb");
+    assert!(r.state.toast.as_ref().is_some_and(|(tone, _)| *tone == Tone::Danger));
+    for _ in 0..600 {
+        r.state.age_toast();
+    }
+    assert!(r.state.toast.is_some(), "an error must wait to be read");
+    let _ = std::fs::remove_file(&path);
+}
