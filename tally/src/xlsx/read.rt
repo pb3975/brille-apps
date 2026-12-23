@@ -260,7 +260,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                 None => continue,
             },
         };
-        let formula = match Formula::read(&text, At::default(), &reader.book) {
+        let formula = match Formula::read_from_file(&text, At::default(), &reader.book) {
             Ok(formula) => formula,
             Err(_) if is_linked(&text) => {
                 reader.lose("names for tables and other files");
@@ -1078,7 +1078,7 @@ impl Reader {
                         continue;
                     }
                     let is_array = raw(a, "t") == Some("array");
-                    let formula = Rc::new(match Formula::read(text.trim(), at, &self.book) {
+                    let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
                         Err(_) => Formula::unread(text.trim()),
@@ -1171,7 +1171,7 @@ impl Reader {
                     if !is_whole_look {
                         self.lose("lines and number formats of conditional formats");
                     }
-                    let formula = |i: usize| formulas.get(i).and_then(|t| Formula::read(t, host, &self.book).ok()).map(Rc::new);
+                    let formula = |i: usize| formulas.get(i).and_then(|t| Formula::read_from_file(t, host, &self.book).ok()).map(Rc::new);
                     // The text can also be that of a cell, and then only the formula says so.
                     let words = |kind: Words| match attribute(a, "text") {
                         Some(text) => Some(Test::Text(kind, text)),

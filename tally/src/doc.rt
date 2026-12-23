@@ -946,7 +946,8 @@ impl Doc {
             && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
             && name.len() < 256
             && read_at(name).is_none()
-            && !matches!(name.to_ascii_uppercase().as_str(), "R" | "C" | "TRUE" | "FALSE");
+            && Written::read_numbered(name, At::default()).is_none()
+            && !matches!(name.to_ascii_uppercase().as_str(), "TRUE" | "FALSE");
         if !is_fine {
             return Err("A name is one word that starts with a letter, and isn't like a cell.".to_string());
         }

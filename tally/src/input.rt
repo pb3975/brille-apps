@@ -16,6 +16,15 @@ fn plain(value: Value) -> Typed {
 
 /// Reads what was typed in a cell, but for formulas. An apostrophe in front makes anything text.
 pub fn read(text: &str) -> Typed {
+    read_as(text, Source::Person)
+}
+
+/// The same for a cell of a file.
+pub fn read_from_file(text: &str) -> Typed {
+    read_as(text, Source::File)
+}
+
+fn read_as(text: &str, source: Source) -> Typed {
     if let Some(rest) = text.strip_prefix('\'') {
         return plain(Value::text(rest));
     }
@@ -23,7 +32,7 @@ pub fn read(text: &str) -> Typed {
     if trimmed.is_empty() {
         return plain(if text.is_empty() { Value::Empty } else { Value::text(text) });
     }
-    if let Some(typed) = number(trimmed) {
+    if let Some(typed) = number_as(trimmed, source) {
         return typed;
     }
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
@@ -37,6 +46,10 @@ pub fn read(text: &str) -> Typed {
 
 /// A number in any of the ways that people write one, and dates and times.
 pub fn number(text: &str) -> Option<Typed> {
+    number_as(text, Source::Person)
+}
+
+fn number_as(text: &str, source: Source) -> Option<Typed> {
     let text = text.trim();
     let first = text.chars().next()?;
     if !(first.is_ascii_digit() || "+-.($€£¥".contains(first) || first.is_alphabetic()) {
@@ -45,7 +58,7 @@ pub fn number(text: &str) -> Option<Typed> {
     if text.len() > 60 {
         return None;
     }
-    if let Some(typed) = amount(text) {
+    if let Some(typed) = amount(text, source) {
         return Some(typed);
     }
     let (serial, pattern) = moment(text)?;
@@ -54,15 +67,49 @@ pub fn number(text: &str) -> Option<Typed> {
 
 /// The same as only a number, for a formula that needs one and has text.
 pub fn to_number(text: &str) -> Option<f64> {
+    to_number_as(text, Source::Person)
+}
+
+/// The same with all digits that a number can have.
+pub fn to_whole_number(text: &str) -> Option<f64> {
+    to_number_as(text, Source::File)
+}
+
+fn to_number_as(text: &str, source: Source) -> Option<f64> {
     // Most text isn't a number, and this says so quickly.
-    match number(text)?.value {
+    match number_as(text, source)?.value {
         Value::Number(value) => Some(value),
         _ => None,
     }
 }
 
+/// Where a number was written. Of one that is typed only the first 15 digits count, as in Excel, and those after them are
+/// zeros. One in a file keeps all, or saving the file again would change it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    Person,
+    File,
+}
+
+/// A number with only digits, a point and an exponent.
+pub fn plain_number(text: &str, source: Source) -> Option<f64> {
+    let mut known = 0;
+    let mut is_exponent = false;
+    let cut = |c: char| {
+        is_exponent |= matches!(c, 'e' | 'E');
+        if is_exponent || !c.is_ascii_digit() {
+            return c;
+        }
+        // Zeros in front only say where the point is.
+        known += (known > 0 || c != '0') as u32;
+        if known > 15 { '0' } else { c }
+    };
+    let number = if text.len() > 15 && source == Source::Person { text.chars().map(cut).collect::<String>().parse::<f64>() } else { text.parse::<f64>() };
+    number.ok().filter(|n| n.is_finite())
+}
+
 /// `1,234.50`, `$5`, `(3)`, `12%`, `1e6` or `1 1/2`.
-fn amount(text: &str) -> Option<Typed> {
+fn amount(text: &str, source: Source) -> Option<Typed> {
     let mut rest = text;
     let mut is_negative = false;
     if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
@@ -103,7 +150,7 @@ fn amount(text: &str) -> Option<Typed> {
         && digits.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'.');
     let mut pattern = None;
     let value = if is_plain {
-        digits.parse::<f64>().ok().filter(|v| v.is_finite())?
+        plain_number(&digits, source)?
     } else if currency.is_none() && !is_percent {
         // A whole number and a fraction. A fraction alone would be a date.
         let (whole, part) = digits.split_once(' ')?;
@@ -211,13 +258,14 @@ fn small(text: &str, most: usize) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
-/// `15:04`, `3:04:05 pm` or `3 pm`: the share of a day, and whether it had seconds and a half of the day.
+/// `15:04`, `3:04:05 pm` or `3 p`: the share of a day, and whether it had seconds and a half of the day.
 fn time(text: &str) -> Option<(f64, bool, bool)> {
     let lower = text.trim().to_ascii_lowercase();
     let mut rest = lower.as_str();
     let mut half = None;
     for (ending, is_late) in [("am", false), ("pm", true), ("a", false), ("p", true)] {
-        if let Some(before) = rest.strip_suffix(ending) {
+        // Only after a space, since `12A` and `5P` are sizes, seats and the like.
+        if let Some(before) = rest.strip_suffix(ending).filter(|b| b.ends_with(char::is_whitespace)) {
             half = Some(is_late);
             rest = before.trim_end();
             break;
@@ -361,6 +409,23 @@ mod tests {
         check("5 €", 5.0, Some("€#,##0"));
     }
 
+    /// As in Excel, digits after the 15th are zeros.
+    #[test]
+    fn numbers_have_fifteen_digits() {
+        for (text, number) in [
+            ("1234567890123456", 1_234_567_890_123_450.0),
+            ("-1234567890123459", -1_234_567_890_123_450.0),
+            ("1,234,567,890,123,456", 1_234_567_890_123_450.0),
+            ("0.00012345678901234567", 0.000123456789012345),
+            ("000000000000000012", 12.0),
+            ("123456789012345678e-3", 123_456_789_012_345.0),
+            ("1.00000000000000000000e+2", 100.0),
+        ] {
+            assert_eq!(read(text).value, Value::Number(number), "{text}");
+        }
+        assert_eq!(read("1e999").value, Value::text("1e999"));
+    }
+
     #[test]
     fn dates_and_times_as_people_write_them() {
         let day = dates::serial(2026, 12, 23).unwrap();
@@ -374,6 +439,8 @@ mod tests {
         check("15:30", 15.5 / 24.0, Some("h:mm"));
         check("3:30 PM", 15.5 / 24.0, Some("h:mm AM/PM"));
         check("12 am", 0.0, Some("h:mm AM/PM"));
+        check("3 p", 15.0 / 24.0, Some("h:mm AM/PM"));
+        check("12/23/2026 3 PM", day + 15.0 / 24.0, Some("m/d/yyyy h:mm"));
         check("30:00", 1.25, Some("[h]:mm:ss"));
         check("2026-12-23 06:00", day + 0.25, Some("yyyy-mm-dd hh:mm"));
         check("2026-12-23 6:00", day + 0.25, Some("yyyy-mm-dd h:mm"));
@@ -385,7 +452,7 @@ mod tests {
     fn the_rest_is_text() {
         for text in [
             "hello", "12 apples", "1,23", "2026-13-01", "2/30/2026", "1.2.3", "--5", "e5", "555-1234", "A1", "1/2/3/4", "5 6", "$", "%",
-            "25:61", "13 pm", "+", "inf", "nan", "0x10", "Mayor 5", "1 2 2026", "é",
+            "12A", "5P", "7a", "3pm", "12:30p", "3:30pm", "2024-01-05 3P", "25:61", "13 pm", "+", "inf", "nan", "0x10", "Mayor 5", "1 2 2026", "é",
         ] {
             assert_eq!(read(text).value, Value::text(text), "{text}");
         }

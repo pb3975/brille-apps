@@ -121,7 +121,7 @@ fn typed(text: &str, known: &mut Known) -> (Value, Option<String>) {
     if text.starts_with('\'') || is_code(text) {
         return (Value::text(text), None);
     }
-    let typed = input::read(text);
+    let typed = input::read_from_file(text);
     let Value::Number(n) = typed.value else {
         return (typed.value, None);
     };
@@ -139,7 +139,7 @@ fn typed(text: &str, known: &mut Known) -> (Value, Option<String>) {
             None => (Value::text(text), None),
         };
     }
-    let comes_back = |pattern: &String| input::to_number(&known.show(pattern, n)) == Some(n);
+    let comes_back = |pattern: &String| input::to_whole_number(&known.show(pattern, n)) == Some(n);
     let pattern = if usual.contains('/') {
         ["# ?/?", "# ?/??", "# ?/???"].iter().map(|p| p.to_string()).find(comes_back)
     } else {
@@ -390,7 +390,7 @@ fn moment(n: f64, format: &Format) -> String {
 
 /// Whether text with a number in it, such as `$1,200.50` or `3 kg`, says all of the number.
 fn has_all_digits(text: &str, n: f64) -> bool {
-    if input::to_number(text) == Some(n) {
+    if input::to_whole_number(text) == Some(n) {
         return true;
     }
     let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
