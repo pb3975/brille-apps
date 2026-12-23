@@ -43,9 +43,23 @@ impl Spot {
         if row >= 0 && row < ROWS as i64 && col >= 0 && col < COLUMNS as i64 { Some(At::new(row as u32, col as u32)) } else { None }
     }
 
+    fn corner(self, at: At) -> Corner {
+        (at, self.row_fixed, self.col_fixed)
+    }
+
     fn name(self, at: At) -> String {
         format!("{}{}{}{}", dollar(self.col_fixed), column_name(at.col), dollar(self.row_fixed), at.row + 1)
     }
+}
+
+/// A cell at a corner of an area, and whether its row and its column are fixed.
+type Corner = (At, bool, bool);
+
+/// The upper left corner first. The one that was can have gone past the other, if only one of them is fixed.
+fn in_order(a: Corner, b: Corner) -> (Corner, Corner) {
+    let (top, bottom) = if a.0.row <= b.0.row { (a, b) } else { (b, a) };
+    let (left, right) = if a.0.col <= b.0.col { (a, b) } else { (b, a) };
+    ((At::new(top.0.row, left.0.col), top.1, left.2), (At::new(bottom.0.row, right.0.col), bottom.1, right.2))
 }
 
 fn dollar(is_fixed: bool) -> &'static str {
@@ -687,14 +701,8 @@ impl<'a> Reader<'a> {
             None => Op::Cell(sheet, spot(written.from)),
             Some(to) => {
                 // The corners may be typed in any order.
-                let (a, b) = (written.from, to);
-                let rows = if a.0.row <= b.0.row { ((a.0.row, a.1), (b.0.row, b.1)) } else { ((b.0.row, b.1), (a.0.row, a.1)) };
-                let cols = if a.0.col <= b.0.col { ((a.0.col, a.2), (b.0.col, b.2)) } else { ((b.0.col, b.2), (a.0.col, a.2)) };
-                Op::Area(
-                    sheet,
-                    spot((At::new(rows.0.0, cols.0.0), rows.0.1, cols.0.1)),
-                    spot((At::new(rows.1.0, cols.1.0), rows.1.1, cols.1.1)),
-                )
+                let (first, last) = in_order(written.from, to);
+                Op::Area(sheet, spot(first), spot(last))
             }
         });
         Ok(())
@@ -1064,14 +1072,14 @@ impl Formula {
                 }
                 Op::Area(sheet, from, last) => {
                     let place = match (from.at(host), last.at(host)) {
-                        (Some(a), Some(b)) => follow(*sheet, Area::between(a, b)),
+                        (Some(a), Some(b)) => follow(*sheet, Area::between(a, b)).map(|new| (new, in_order(from.corner(a), last.corner(b)))),
                         _ => None,
                     };
                     match place {
-                        Some((sheet, area)) => Op::Area(
+                        Some(((sheet, area), (first, last))) => Op::Area(
                             sheet,
-                            Spot::new(area.first(), to, from.row_fixed, from.col_fixed),
-                            Spot::new(area.last(), to, last.row_fixed, last.col_fixed),
+                            Spot::new(area.first(), to, first.1, first.2),
+                            Spot::new(area.last(), to, last.1, last.2),
                         ),
                         None => Op::Error(Error::Ref),
                     }
@@ -1148,13 +1156,14 @@ fn prefix(sheet: u32, sheets: &dyn Sheets) -> String {
 }
 
 fn write_area(from: Spot, a: At, to: Spot, b: At) -> String {
-    if a.row == 0 && b.row == ROWS - 1 && from.row_fixed && to.row_fixed {
-        return format!("{}{}:{}{}", dollar(from.col_fixed), column_name(a.col), dollar(to.col_fixed), column_name(b.col));
+    let ((a, from_row, from_col), (b, to_row, to_col)) = in_order(from.corner(a), to.corner(b));
+    if a.row == 0 && b.row == ROWS - 1 && from_row && to_row {
+        return format!("{}{}:{}{}", dollar(from_col), column_name(a.col), dollar(to_col), column_name(b.col));
     }
-    if a.col == 0 && b.col == COLUMNS - 1 && from.col_fixed && to.col_fixed {
-        return format!("{}{}:{}{}", dollar(from.row_fixed), a.row + 1, dollar(to.row_fixed), b.row + 1);
+    if a.col == 0 && b.col == COLUMNS - 1 && from_col && to_col {
+        return format!("{}{}:{}{}", dollar(from_row), a.row + 1, dollar(to_row), b.row + 1);
     }
-    format!("{}:{}", from.name(a), to.name(b))
+    format!("{}:{}", Spot::new(a, a, from_row, from_col).name(a), Spot::new(b, b, to_row, to_col).name(b))
 }
 
 fn write_array(array: &Array, for_file: bool) -> String {
