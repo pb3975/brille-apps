@@ -1,0 +1,21 @@
+//! Tally, a spreadsheet.
+
+#![dialect(Rust)]
+
+mod axis;
+mod cell;
+mod chart;
+mod dates;
+mod eval;
+mod filter;
+mod format;
+mod formula;
+mod functions;
+mod input;
+mod rules;
+mod sheet;
+mod style;
+
+fn main() -> u8 {
+    0
+}

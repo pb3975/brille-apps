@@ -1,0 +1,678 @@
+//! Finding values in tables, and tables made of others.
+
+use super::{Function, f, volatile};
+use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, column_name};
+use crate::eval::{Answer, Arg, MOST, Machine, compare, down, fits, number, text};
+use crate::formula::{Array, HERE, Sheets, Written, quoted};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+pub static ALL: &'static [Function] = &[
+    f("ADDRESS", "sssss", 2, 5, "row, column, [fixed], [a1], [sheet]", "The name of a cell as text.", |m, a| {
+        let (row, col, fixed) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole_or(a, 2, 1)?);
+        let is_a1 = m.flag_or(a, 3, true)?;
+        if row < 1 || row > ROWS as i64 || col < 1 || col > COLUMNS as i64 || !(1..=4).contains(&fixed) {
+            return Err(Error::Value);
+        }
+        let (row_fixed, col_fixed) = (fixed == 1 || fixed == 2, fixed == 1 || fixed == 3);
+        let sheet = if a.len() > 4 { format!("{}!", quoted(&m.text(a, 4)?)) } else { String::new() };
+        let sign = |is_fixed: bool| if is_fixed { "$" } else { "" };
+        if is_a1 {
+            return text(&format!("{sheet}{}{}{}{row}", sign(col_fixed), column_name(col as u32 - 1), sign(row_fixed)));
+        }
+        let part = |n: i64, is_fixed: bool| if is_fixed { n.to_string() } else { format!("[{n}]") };
+        text(&format!("{sheet}R{}C{}", part(row, row_fixed), part(col, col_fixed)))
+    }),
+    f("CHOOSE", "s*r", 2, 254, "index, value1, [value2], …", "One of several values, by its number.", |m, a| {
+        let i = m.whole(a, 0)?;
+        if i < 1 || i as usize >= a.len() { Err(Error::Value) } else { Ok(a[i as usize].clone()) }
+    }),
+    f("CHOOSECOLS", "r*s", 2, 254, "array, column1, [column2], …", "Some columns of a table.", |m, a| pick_lines(m, a, false)),
+    f("CHOOSEROWS", "r*s", 2, 254, "array, row1, [row2], …", "Some rows of a table.", |m, a| pick_lines(m, a, true)),
+    f("COLUMN", "r", 0, 1, "[reference]", "The number of a column.", |m, a| match a.first() {
+        None => number(m.host.col as f64 + 1.0),
+        Some(Arg::Area(_, area)) => numbers(area.left, area.cols(), false),
+        _ => Err(Error::Value),
+    }),
+    f("COLUMNS", "r", 1, 1, "array", "How many columns there are.", |_, a| match &a[0] {
+        Arg::Area(_, area) => number(area.cols() as f64),
+        Arg::Array(array) => number(array.cols as f64),
+        Arg::Value(Value::Error(error)) => Err(*error),
+        _ => number(1.0),
+    }),
+    f("DROP", "rss", 2, 3, "array, rows, [columns]", "A table without some of its first or last rows.", |m, a| {
+        let table = m.table(&a[0])?;
+        let (rows, cols) = (m.whole(a, 1)?, m.whole_or(a, 2, 0)?);
+        let part = |n: i64, all: u32| {
+            let left = (all as i64 - n.abs()).max(0) as u32;
+            (if n > 0 { all - left } else { 0 }, left)
+        };
+        cut(&table, part(rows, table.rows), part(cols, table.cols))
+    }),
+    f("FILTER", "rre", 2, 3, "array, include, [if_empty]", "The rows for which something is true.", |m, a| {
+        let (table, include) = (m.table(&a[0])?, m.table(&a[1])?);
+        if m.is_blocked() {
+            return number(0.0);
+        }
+        let is_rows = include.cols == 1 && include.rows == table.rows;
+        if !is_rows && !(include.rows == 1 && include.cols == table.cols) {
+            return Err(Error::Value);
+        }
+        let mut keep = Vec::new();
+        for (i, value) in include.data.iter().enumerate() {
+            if crate::eval::to_bool(value)? {
+                keep.push(i as u32);
+            }
+        }
+        if keep.is_empty() {
+            return if a.len() > 2 { Ok(Arg::Value(m.value(a, 2))) } else { Err(Error::Calc) };
+        }
+        lines(&table, &keep, is_rows)
+    }),
+    f("FORMULATEXT", "r", 1, 1, "reference", "The formula of a cell as text.", |m, a| {
+        let Arg::Area(sheet, area) = &a[0] else {
+            return Err(Error::Value);
+        };
+        let at = area.first();
+        let book = m.book;
+        match book.by_id(*sheet).and_then(|s| s.formula(at)) {
+            Some(formula) => text(&format!("={}", formula.write(at, book, false))),
+            None => Err(Error::NA),
+        }
+    }),
+    f("HLOOKUP", "srss", 3, 4, "value, table, row, [any_nearest]", "Finds a value in a table's first row.", |m, a| table_lookup(m, a, false)),
+    f("HSTACK", "*r", 1, 254, "array1, [array2], …", "Tables next to each other.", |m, a| stack(m, a, false)),
+    f("HYPERLINK", "ss", 1, 2, "link, [name]", "A link's name.", |m, a| Ok(Arg::Value(m.value(a, a.len() - 1)))),
+    f("INDEX", "rsss", 2, 4, "array, row, [column], [area]", "The value at a place in a table.", |m, a| {
+        let (mut row, mut col) = (m.whole(a, 1)?, m.whole_or(a, 2, 0)?);
+        if m.whole_or(a, 3, 1)? != 1 {
+            return Err(Error::Ref);
+        }
+        let (rows, cols) = match &a[0] {
+            Arg::Area(_, area) => (area.rows(), area.cols()),
+            other => m.size(other),
+        };
+        // In a single row the only number is that of the column.
+        if a.len() == 2 && rows == 1 && cols > 1 {
+            (row, col) = (1, row);
+        }
+        if row < 0 || col < 0 {
+            return Err(Error::Value);
+        }
+        if row > rows as i64 || col > cols as i64 {
+            return Err(Error::Ref);
+        }
+        let part = |n: i64, all: u32| if n == 0 { (0, all) } else { (n as u32 - 1, 1) };
+        let ((top, high), (left, wide)) = (part(row, rows), part(col, cols));
+        match &a[0] {
+            Arg::Area(sheet, area) => Ok(Arg::Area(*sheet, within(*area, top, left, high, wide))),
+            Arg::Value(Value::Error(error)) => Err(*error),
+            other => {
+                let table = m.table(other)?;
+                if high == 1 && wide == 1 {
+                    return Ok(Arg::Value(table.at(top, left).clone()));
+                }
+                cut(&table, (top, high), (left, wide))
+            }
+        }
+    }),
+    volatile(f("INDIRECT", "ss", 1, 2, "text, [a1]", "The cells that a text names.", |m, a| {
+        let written = m.text(a, 0)?;
+        if !m.flag_or(a, 1, true)? {
+            return Err(Error::Ref);
+        }
+        let book = m.book;
+        if let Some(name) = book.name(written.trim(), m.sheet) {
+            let formula = name.formula.clone();
+            return match formula.areas(m.host).first() {
+                Some((sheet, area)) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
+                None => Err(Error::Ref),
+            };
+        }
+        let found = Written::read(written.trim()).ok_or(Error::Ref)?;
+        let sheet = match &found.sheet {
+            Some(name) => book.sheet_named(name).ok_or(Error::Ref)?,
+            None => m.sheet,
+        };
+        let to = found.to.map_or(found.from.0, |to| to.0);
+        Ok(Arg::Area(sheet, Area::between(found.from.0, to)))
+    })),
+    f("LOOKUP", "srr", 2, 3, "value, lookup_range, [result_range]", "Finds the nearest value below in an ordered range.", |m, a| {
+        let wanted = m.value(a, 0);
+        let (rows, cols) = m.size(&a[1]);
+        let is_down = rows >= cols;
+        let line = Line::new(m, &a[1], is_down, 0)?;
+        let i = nearest(m, &line, &wanted)?.ok_or(Error::NA)?;
+        if a.len() > 2 {
+            let (rows, cols) = m.size(&a[2]);
+            return Line::new(m, &a[2], rows >= cols, 0)?.item(i);
+        }
+        let last = if is_down { cols } else { rows } - 1;
+        Line::new(m, &a[1], is_down, last)?.item(i)
+    }),
+    f("MATCH", "srs", 2, 3, "value, range, [type]", "The place of a value in a row or column.", |m, a| {
+        let wanted = m.value(a, 0);
+        let kind = m.number_or(a, 2, 1.0)?;
+        let (rows, cols) = m.size(&a[1]);
+        if rows > 1 && cols > 1 {
+            return Err(Error::NA);
+        }
+        let line = Line::new(m, &a[1], cols == 1, 0)?;
+        let found = if kind == 0.0 {
+            exact(m, &line, &wanted, true)?
+        } else if kind > 0.0 {
+            nearest(m, &line, &wanted)?
+        } else {
+            // From large to small, the last one that isn't less.
+            let mut found = None;
+            for i in 0..line.count {
+                let value = line.value(m, i);
+                if !same_kind(&value, &wanted) {
+                    continue;
+                }
+                if compare(&value, &wanted).is_lt() {
+                    break;
+                }
+                found = Some(i);
+                if m.is_blocked() {
+                    break;
+                }
+            }
+            found
+        };
+        found.map_or(Err(Error::NA), |i| number(i as f64 + 1.0))
+    }),
+    volatile(f("OFFSET", "rssss", 3, 5, "reference, rows, columns, [height], [width]", "Cells that are some way from others.", |m, a| {
+        let Arg::Area(sheet, area) = &a[0] else {
+            return Err(Error::Value);
+        };
+        let (rows, cols) = (m.whole(a, 1)?, m.whole(a, 2)?);
+        let size = |m: &mut Machine, i: usize, usual: u32| match a.get(i) {
+            None | Some(Arg::Missing) => Ok(usual as i64),
+            _ => m.whole(a, i),
+        };
+        let (high, wide) = (size(m, 3, area.rows())?, size(m, 4, area.cols())?);
+        if high == 0 || wide == 0 {
+            return Err(Error::Ref);
+        }
+        let span = |start: i64, size: i64| if size > 0 { (start, start + size - 1) } else { (start + size + 1, start) };
+        let (top, bottom) = span(area.top as i64 + rows, high);
+        let (left, right) = span(area.left as i64 + cols, wide);
+        if top < 0 || left < 0 || bottom >= ROWS as i64 || right >= COLUMNS as i64 {
+            return Err(Error::Ref);
+        }
+        Ok(Arg::Area(*sheet, Area::between(At::new(top as u32, left as u32), At::new(bottom as u32, right as u32))))
+    })),
+    f("ROW", "r", 0, 1, "[reference]", "The number of a row.", |m, a| match a.first() {
+        None => number(m.host.row as f64 + 1.0),
+        Some(Arg::Area(_, area)) => numbers(area.top, area.rows(), true),
+        _ => Err(Error::Value),
+    }),
+    f("ROWS", "r", 1, 1, "array", "How many rows there are.", |_, a| match &a[0] {
+        Arg::Area(_, area) => number(area.rows() as f64),
+        Arg::Array(array) => number(array.rows as f64),
+        Arg::Value(Value::Error(error)) => Err(*error),
+        _ => number(1.0),
+    }),
+    f("SORT", "rsss", 1, 4, "array, [column], [order], [by_column]", "A table in order. An order of -1 is from high to low.", |m, a| {
+        let table = m.table(&a[0])?;
+        let (key, order, is_across) = (m.whole_or(a, 1, 1)?, m.whole_or(a, 2, 1)?, m.flag_or(a, 3, false)?);
+        let (count, keys) = if is_across { (table.cols, table.rows) } else { (table.rows, table.cols) };
+        if key < 1 || key > keys as i64 || order.abs() != 1 {
+            return Err(Error::Value);
+        }
+        let key = key as u32 - 1;
+        let values: Vec<Value> = (0..count).map(|i| if is_across { table.at(key, i) } else { table.at(i, key) }.clone()).collect();
+        lines(&table, &in_order(count, &[(values, order < 0)]), !is_across)
+    }),
+    f("SORTBY", "r*rs", 2, 253, "array, by1, [order1], …", "A table in the order of other values.", |m, a| {
+        let table = m.table(&a[0])?;
+        let mut keys = Vec::new();
+        let mut is_rows = true;
+        for (i, pair) in a[1..].chunks(2).enumerate() {
+            let by = m.table(&pair[0])?;
+            let order = if pair.len() > 1 { m.whole(pair, 1)? } else { 1 };
+            let own = by.cols == 1 && by.rows == table.rows;
+            if (!own && !(by.rows == 1 && by.cols == table.cols)) || (i > 0 && own != is_rows) || order.abs() != 1 {
+                return Err(Error::Value);
+            }
+            is_rows = own;
+            keys.push((by.data.clone(), order < 0));
+        }
+        let count = if is_rows { table.rows } else { table.cols };
+        lines(&table, &in_order(count, &keys), is_rows)
+    }),
+    f("TAKE", "rss", 2, 3, "array, rows, [columns]", "The first or last rows of a table.", |m, a| {
+        let table = m.table(&a[0])?;
+        let part = |n: i64, all: u32| {
+            let count = n.abs().min(all as i64) as u32;
+            (if n < 0 { all - count } else { 0 }, count)
+        };
+        let rows = if a[1] == Arg::Missing { (0, table.rows) } else { part(m.whole(a, 1)?, table.rows) };
+        let cols = if a.len() > 2 { part(m.whole(a, 2)?, table.cols) } else { (0, table.cols) };
+        cut(&table, rows, cols)
+    }),
+    f("TOCOL", "rss", 1, 3, "array, [ignore], [by_column]", "A table as one column.", |m, a| {
+        down(flat(m, a)?)
+    }),
+    f("TOROW", "rss", 1, 3, "array, [ignore], [by_column]", "A table as one row.", |m, a| {
+        let data = flat(m, a)?;
+        if data.is_empty() { Err(Error::Calc) } else { Ok(Arg::Array(Rc::new(Array { rows: 1, cols: data.len() as u32, data }))) }
+    }),
+    f("TRANSPOSE", "r", 1, 1, "array", "A table with its rows as columns.", |m, a| {
+        let table = m.table(&a[0])?;
+        let mut data = Vec::with_capacity(table.data.len());
+        for col in 0..table.cols {
+            for row in 0..table.rows {
+                data.push(table.at(row, col).clone());
+            }
+        }
+        Ok(Arg::Array(Rc::new(Array { rows: table.cols, cols: table.rows, data })))
+    }),
+    f("UNIQUE", "rss", 1, 3, "array, [by_column], [only_once]", "Every row once.", |m, a| {
+        let table = m.table(&a[0])?;
+        let (is_across, only_once) = (m.flag_or(a, 1, false)?, m.flag_or(a, 2, false)?);
+        let (count, size) = if is_across { (table.cols, table.rows) } else { (table.rows, table.cols) };
+        let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut keys = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut key = String::new();
+            for k in 0..size {
+                key.push_str(&crate::rules::key(if is_across { table.at(k, i) } else { table.at(i, k) }));
+                key.push('\u{1}');
+            }
+            *seen.entry(key.clone()).or_insert(0) += 1;
+            keys.push(key);
+        }
+        let mut keep = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let times = seen.get(key).copied().unwrap_or(0);
+            if times == 1 || (times > 1 && !only_once) {
+                keep.push(i as u32);
+                seen.insert(key.clone(), 0);
+            }
+        }
+        if keep.is_empty() { Err(Error::Calc) } else { lines(&table, &keep, !is_across) }
+    }),
+    f("VLOOKUP", "srss", 3, 4, "value, table, column, [any_nearest]", "Finds a value in a table's first column.", |m, a| table_lookup(m, a, true)),
+    f("VSTACK", "*r", 1, 254, "array1, [array2], …", "Tables below each other.", |m, a| stack(m, a, true)),
+    f("XLOOKUP", "srress", 3, 6, "value, lookup_range, return_range, [if_not_found], [match_mode], [search_mode]", "Finds a value, and gives what belongs to it.", |m, a| {
+        let wanted = m.value(a, 0);
+        let (rows, cols) = m.size(&a[1]);
+        if rows > 1 && cols > 1 {
+            return Err(Error::Value);
+        }
+        let is_down = cols == 1;
+        let line = Line::new(m, &a[1], is_down, 0)?;
+        let (matching, searching) = (m.whole_or(a, 4, 0)?, m.whole_or(a, 5, 1)?);
+        let found = search(m, &line, &wanted, matching, searching)?;
+        if m.is_blocked() {
+            return number(0.0);
+        }
+        let Some(i) = found else {
+            return if a.len() > 3 && a[3] != Arg::Missing { Ok(Arg::Value(m.value(a, 3))) } else { Err(Error::NA) };
+        };
+        match &a[2] {
+            Arg::Area(sheet, area) => {
+                if i >= if is_down { area.rows() } else { area.cols() } {
+                    return Err(Error::Value);
+                }
+                let part = if is_down { within(*area, i, 0, 1, area.cols()) } else { within(*area, 0, i, area.rows(), 1) };
+                Ok(Arg::Area(*sheet, part))
+            }
+            other => {
+                let table = m.table(other)?;
+                if i >= if is_down { table.rows } else { table.cols } { Err(Error::Value) } else { lines(&table, &[i], is_down) }
+            }
+        }
+    }),
+    f("XMATCH", "srss", 2, 4, "value, range, [match_mode], [search_mode]", "The place of a value in a row or column.", |m, a| {
+        let wanted = m.value(a, 0);
+        let (rows, cols) = m.size(&a[1]);
+        if rows > 1 && cols > 1 {
+            return Err(Error::Value);
+        }
+        let line = Line::new(m, &a[1], cols == 1, 0)?;
+        let (matching, searching) = (m.whole_or(a, 2, 0)?, m.whole_or(a, 3, 1)?);
+        search(m, &line, &wanted, matching, searching)?.map_or(Err(Error::NA), |i| number(i as f64 + 1.0))
+    }),
+];
+
+fn within(area: Area, top: u32, left: u32, rows: u32, cols: u32) -> Area {
+    let first = At::new(area.top + top, area.left + left);
+    Area { top: first.row, left: first.col, bottom: first.row + rows - 1, right: first.col + cols - 1 }
+}
+
+/// The numbers of some rows or columns.
+fn numbers(first: u32, count: u32, is_down: bool) -> Answer {
+    if count == 1 {
+        return number(first as f64 + 1.0);
+    }
+    let count = count.min(MOST as u32);
+    let data: Vec<Value> = (0..count).map(|i| Value::Number((first + i) as f64 + 1.0)).collect();
+    let (rows, cols) = if is_down { (count, 1) } else { (1, count) };
+    Ok(Arg::Array(Rc::new(Array { rows, cols, data })))
+}
+
+/// One column or row of an argument.
+struct Line {
+    arg: Arg,
+    is_down: bool,
+    /// Which one of them, if there are several.
+    which: u32,
+    count: u32,
+}
+
+impl Line {
+    fn new(m: &mut Machine, arg: &Arg, is_down: bool, which: u32) -> Result<Line, Error> {
+        let (rows, cols) = m.size(arg);
+        let count = if is_down { rows } else { cols };
+        let arg = match arg {
+            Arg::Area(sheet, area) => {
+                let part = if is_down { within(*area, 0, which, count, 1) } else { within(*area, which, 0, 1, count) };
+                return Ok(Line { arg: Arg::Area(*sheet, part), is_down, which: 0, count });
+            }
+            Arg::Value(Value::Error(error)) => return Err(*error),
+            other => Arg::Array(m.table(other)?),
+        };
+        Ok(Line { arg, is_down, which, count })
+    }
+
+    fn value(&self, m: &mut Machine, i: u32) -> Value {
+        match &self.arg {
+            Arg::Area(sheet, area) => {
+                let at = if self.is_down { At::new(area.top + i, area.left) } else { At::new(area.top, area.left + i) };
+                m.cell(*sheet, at).clone()
+            }
+            Arg::Array(table) => if self.is_down { table.at(i, self.which) } else { table.at(self.which, i) }.clone(),
+            _ => Value::Empty,
+        }
+    }
+
+    /// The same as a result, which stays a reference if it can.
+    fn item(&self, i: u32) -> Answer {
+        if i >= self.count {
+            return Err(Error::NA);
+        }
+        Ok(match &self.arg {
+            Arg::Area(sheet, area) => {
+                Arg::Area(*sheet, if self.is_down { within(*area, i, 0, 1, 1) } else { within(*area, 0, i, 1, 1) })
+            }
+            Arg::Array(table) => Arg::Value(if self.is_down { table.at(i, self.which) } else { table.at(self.which, i) }.clone()),
+            other => other.clone(),
+        })
+    }
+}
+
+fn same_kind(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_) | Value::Empty) => true,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// The place of the first equal value. With `knows_wild`, `*` and `?` in a text stand for any.
+fn exact(m: &mut Machine, line: &Line, wanted: &Value, knows_wild: bool) -> Result<Option<u32>, Error> {
+    if let Value::Text(pattern) = wanted {
+        if knows_wild && pattern.contains(['*', '?', '~']) {
+            let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+            let mut found: Option<u32> = None;
+            for i in 0..line.count {
+                if let Value::Text(value) = line.value(m, i) {
+                    if fits(&pattern, &value.to_lowercase().chars().collect::<Vec<char>>()) {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                if m.is_blocked() {
+                    break;
+                }
+            }
+            return Ok(found);
+        }
+    }
+    let zero = Value::Number(0.0);
+    let wanted = if wanted.is_empty() { &zero } else { wanted };
+    match &line.arg {
+        Arg::Area(..) => m.find(&line.arg, wanted),
+        _ => {
+            for i in 0..line.count {
+                let value = line.value(m, i);
+                if same_kind(&value, wanted) && compare(&value, wanted).is_eq() {
+                    return Ok(Some(i));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The last value that isn't more than the wanted one, in values that are in order. As Excel does it: by halves, and
+/// only among values of the same kind.
+fn nearest(m: &mut Machine, line: &Line, wanted: &Value) -> Result<Option<u32>, Error> {
+    if let Value::Error(error) = wanted {
+        return Err(*error);
+    }
+    let (mut low, mut high) = (0i64, line.count as i64 - 1);
+    let mut found = None;
+    while low <= high {
+        let middle = (low + high) / 2;
+        // Values of other kinds are skipped.
+        let mut at = middle;
+        let mut value = line.value(m, at as u32);
+        while !same_kind(&value, wanted) && at < high && !m.is_blocked() {
+            at += 1;
+            value = line.value(m, at as u32);
+        }
+        if m.is_blocked() {
+            return Ok(None);
+        }
+        if !same_kind(&value, wanted) {
+            high = middle - 1;
+            continue;
+        }
+        if compare(&value, wanted).is_gt() {
+            high = middle - 1;
+        } else {
+            found = Some(at as u32);
+            low = at + 1;
+        }
+    }
+    Ok(found)
+}
+
+/// How `XLOOKUP` looks: exactly (0), or for the next one below (-1) or above (1), or with wildcards (2).
+fn search(m: &mut Machine, line: &Line, wanted: &Value, matching: i64, searching: i64) -> Result<Option<u32>, Error> {
+    if !(-1..=2).contains(&matching) || !matches!(searching, 1 | -1 | 2 | -2) {
+        return Err(Error::Value);
+    }
+    if searching > 0 && (matching == 0 || matching == 2) {
+        return exact(m, line, wanted, matching == 2);
+    }
+    let pattern: Vec<char> = match wanted {
+        Value::Text(t) if matching == 2 => t.to_lowercase().chars().collect(),
+        _ => Vec::new(),
+    };
+    let mut best: Option<(u32, Value)> = None;
+    for step in 0..line.count {
+        let i = if searching < 0 { line.count - 1 - step } else { step };
+        let value = line.value(m, i);
+        if m.is_blocked() {
+            return Ok(None);
+        }
+        if !same_kind(&value, wanted) {
+            continue;
+        }
+        let order = compare(&value, wanted);
+        let is_like = match &value {
+            Value::Text(t) if matching == 2 => fits(&pattern, &t.to_lowercase().chars().collect::<Vec<char>>()),
+            _ => false,
+        };
+        if order.is_eq() || is_like {
+            return Ok(Some(i));
+        }
+        let is_nearer = match &best {
+            None => true,
+            Some((_, other)) => (compare(&value, other) == Ordering::Greater) == (matching < 0),
+        };
+        if ((matching == -1 && order.is_lt()) || (matching == 1 && order.is_gt())) && is_nearer {
+            if best.as_ref().map_or(true, |b| compare(&value, &b.1).is_ne()) {
+                best = Some((i, value));
+            }
+        }
+    }
+    Ok(best.map(|b| b.0))
+}
+
+fn table_lookup(m: &mut Machine, args: &[Arg], is_down: bool) -> Answer {
+    let wanted = m.value(args, 0);
+    let which = m.whole(args, 2)?;
+    let is_near = m.flag_or(args, 3, true)?;
+    let (rows, cols) = match &args[1] {
+        Arg::Area(_, area) => (area.rows(), area.cols()),
+        other => m.size(other),
+    };
+    if which < 1 {
+        return Err(Error::Value);
+    }
+    if which > if is_down { cols } else { rows } as i64 {
+        return Err(Error::Ref);
+    }
+    let line = Line::new(m, &args[1], is_down, 0)?;
+    let found = if is_near { nearest(m, &line, &wanted)? } else { exact(m, &line, &wanted, true)? };
+    let i = found.ok_or(Error::NA)?;
+    match &args[1] {
+        Arg::Area(sheet, area) => {
+            let at = if is_down { within(*area, i, which as u32 - 1, 1, 1) } else { within(*area, which as u32 - 1, i, 1, 1) };
+            Ok(Arg::Area(*sheet, at))
+        }
+        other => Line::new(m, other, is_down, which as u32 - 1)?.item(i),
+    }
+}
+
+// ---- Tables of others
+
+fn cut(table: &Array, rows: (u32, u32), cols: (u32, u32)) -> Answer {
+    if rows.1 == 0 || cols.1 == 0 {
+        return Err(Error::Calc);
+    }
+    let mut data = Vec::with_capacity(rows.1 as usize * cols.1 as usize);
+    for row in rows.0..rows.0 + rows.1 {
+        for col in cols.0..cols.0 + cols.1 {
+            data.push(table.at(row, col).clone());
+        }
+    }
+    Ok(Arg::Array(Rc::new(Array { rows: rows.1, cols: cols.1, data })))
+}
+
+/// Some rows or columns, in any order.
+fn lines(table: &Array, which: &[u32], is_rows: bool) -> Answer {
+    let (rows, cols) = if is_rows { (which.len() as u32, table.cols) } else { (table.rows, which.len() as u32) };
+    let mut data = Vec::with_capacity(rows as usize * cols as usize);
+    for row in 0..rows {
+        for col in 0..cols {
+            let value = if is_rows { table.at(which[row as usize], col) } else { table.at(row, which[col as usize]) };
+            data.push(value.clone());
+        }
+    }
+    Ok(Arg::Array(Rc::new(Array { rows, cols, data })))
+}
+
+fn pick_lines(m: &mut Machine, args: &[Arg], is_rows: bool) -> Answer {
+    let table = m.table(&args[0])?;
+    let count = if is_rows { table.rows } else { table.cols } as i64;
+    let mut which = Vec::new();
+    for i in 1..args.len() {
+        let n = m.whole(args, i)?;
+        if n == 0 || n.abs() > count {
+            return if m.is_blocked() { number(0.0) } else { Err(Error::Value) };
+        }
+        which.push(if n > 0 { n - 1 } else { count + n } as u32);
+    }
+    lines(&table, &which, is_rows)
+}
+
+/// Empty values are last, whichever way the order goes.
+pub fn order_of(a: &Value, b: &Value, is_down: bool) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => if is_down { compare(b, a) } else { compare(a, b) },
+    }
+}
+
+fn in_order(count: u32, keys: &[(Vec<Value>, bool)]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..count).collect();
+    order.sort_by(|a, b| {
+        for (values, is_down) in keys {
+            let own = order_of(&values[*a as usize], &values[*b as usize], *is_down);
+            if own.is_ne() {
+                return own;
+            }
+        }
+        Ordering::Equal
+    });
+    order
+}
+
+fn stack(m: &mut Machine, args: &[Arg], is_down: bool) -> Answer {
+    let mut tables = Vec::new();
+    let (mut rows, mut cols) = (0u32, 0u32);
+    for arg in args {
+        let table = m.table(arg)?;
+        if is_down {
+            rows += table.rows;
+            cols = cols.max(table.cols);
+        } else {
+            cols += table.cols;
+            rows = rows.max(table.rows);
+        }
+        tables.push(table);
+        if rows as u64 * cols as u64 > MOST {
+            return Err(Error::Num);
+        }
+    }
+    let mut data = vec![Value::Error(Error::NA); rows as usize * cols as usize];
+    let (mut top, mut left) = (0, 0);
+    for table in &tables {
+        for row in 0..table.rows {
+            for col in 0..table.cols {
+                data[((top + row) * cols + left + col) as usize] = table.at(row, col).clone();
+            }
+        }
+        if is_down {
+            top += table.rows;
+        } else {
+            left += table.cols;
+        }
+    }
+    Ok(Arg::Array(Rc::new(Array { rows, cols, data })))
+}
+
+fn flat(m: &mut Machine, args: &[Arg]) -> Result<Vec<Value>, Error> {
+    let table = m.table(&args[0])?;
+    let (ignore, by_column) = (m.whole_or(args, 1, 0)?, m.flag_or(args, 2, false)?);
+    if !(0..=3).contains(&ignore) {
+        return Err(Error::Value);
+    }
+    let mut found = Vec::with_capacity(table.data.len());
+    let mut take = |value: &Value| {
+        let is_out = (ignore & 1 == 1 && value.is_empty()) || (ignore & 2 == 2 && matches!(value, Value::Error(_)));
+        if !is_out {
+            found.push(value.clone());
+        }
+    };
+    if by_column {
+        for col in 0..table.cols {
+            for row in 0..table.rows {
+                take(table.at(row, col));
+            }
+        }
+    } else {
+        for value in &table.data {
+            take(value);
+        }
+    }
+    Ok(found)
+}

@@ -1,0 +1,137 @@
+//! Totals of the cells that meet conditions.
+
+use super::{Function, f};
+use crate::cell::{Area, Error, Value};
+use crate::eval::{Answer, Arg, Criterion, Machine, number};
+
+pub static ALL: &'static [Function] = &[
+    f("AVERAGEIF", "rer", 2, 3, "range, criteria, [average_range]", "The average of the cells that meet a condition.", |m, a| {
+        let found = chosen(m, &a[..2], Some(if a.len() > 2 { &a[2] } else { &a[0] }), true)?;
+        if found.count == 0 { Err(Error::Div0) } else { number(found.sum / found.count as f64) }
+    }),
+    f("AVERAGEIFS", "r*re", 3, 255, "average_range, range1, criteria1, …", "The average of the cells that meet all conditions.", |m, a| {
+        let found = chosen(m, &a[1..], Some(&a[0]), false)?;
+        if found.count == 0 { Err(Error::Div0) } else { number(found.sum / found.count as f64) }
+    }),
+    f("COUNTIF", "re", 2, 2, "range, criteria", "How many cells meet a condition.", |m, a| number(chosen(m, a, None, false)?.rows as f64)),
+    f("COUNTIFS", "*re", 2, 254, "range1, criteria1, …", "How many cells meet all conditions.", |m, a| {
+        number(chosen(m, a, None, false)?.rows as f64)
+    }),
+    f("MAXIFS", "r*re", 3, 255, "max_range, range1, criteria1, …", "The largest number that meets all conditions.", |m, a| {
+        let found = chosen(m, &a[1..], Some(&a[0]), false)?;
+        number(if found.count == 0 { 0.0 } else { found.most })
+    }),
+    f("MINIFS", "r*re", 3, 255, "min_range, range1, criteria1, …", "The smallest number that meets all conditions.", |m, a| {
+        let found = chosen(m, &a[1..], Some(&a[0]), false)?;
+        number(if found.count == 0 { 0.0 } else { found.least })
+    }),
+    f("SUMIF", "rer", 2, 3, "range, criteria, [sum_range]", "Adds the cells that meet a condition.", |m, a| {
+        number(chosen(m, &a[..2], Some(if a.len() > 2 { &a[2] } else { &a[0] }), true)?.sum)
+    }),
+    f("SUMIFS", "r*re", 3, 255, "sum_range, range1, criteria1, …", "Adds the cells that meet all conditions.", |m, a| {
+        number(chosen(m, &a[1..], Some(&a[0]), false)?.sum)
+    }),
+];
+
+struct Found {
+    /// The places that meet the conditions, and how many of them have numbers.
+    rows: u64,
+    count: u64,
+    sum: f64,
+    least: f64,
+    most: f64,
+}
+
+/// Goes through pairs of a range and a condition. The range of the numbers is made as large as the others if `is_loose`.
+fn chosen(m: &mut Machine, pairs: &[Arg], numbers: Option<&Arg>, is_loose: bool) -> Result<Found, Error> {
+    let mut ranges: Vec<(u32, Area)> = Vec::new();
+    for pair in pairs.chunks(2) {
+        match (&pair[0], pair.len()) {
+            (Arg::Area(sheet, area), 2) => ranges.push((*sheet, *area)),
+            (Arg::Value(Value::Error(error)), _) => return Err(*error),
+            _ => return Err(Error::Value),
+        }
+    }
+    let Some(first) = ranges.first().copied() else {
+        return Err(Error::Value);
+    };
+    let (rows, cols) = (first.1.rows(), first.1.cols());
+    let mut wanted = None;
+    if let Some(arg) = numbers {
+        let Arg::Area(sheet, area) = arg else {
+            return Err(Error::Value);
+        };
+        let mut area = *area;
+        if is_loose {
+            let last = area.first().step(rows as i64 - 1, cols as i64 - 1);
+            area = Area::between(area.first(), last);
+        }
+        wanted = Some((*sheet, area));
+    }
+    if ranges.iter().chain(&wanted).any(|r| r.1.rows() != rows || r.1.cols() != cols) {
+        // At the edge of the sheet a range that is made larger can end early.
+        if !is_loose {
+            return Err(Error::Value);
+        }
+    }
+
+    // Nothing below or to the right of the last cell that is used needs a look.
+    let (mut used_rows, mut used_cols) = (1, 1);
+    for (sheet, area) in ranges.iter().chain(&wanted) {
+        if let Some(used) = m.book.by_id(*sheet).and_then(|s| s.within_used(*area)) {
+            used_rows = used_rows.max(used.bottom - area.top + 1);
+            used_cols = used_cols.max(used.right - area.left + 1);
+        }
+    }
+    let part = |area: Area| Area {
+        bottom: area.bottom.min(area.top + used_rows - 1),
+        right: area.right.min(area.left + used_cols - 1),
+        ..area
+    };
+    let size = used_rows as usize * used_cols as usize;
+    let mut hits: Vec<bool> = Vec::new();
+    let mut finds_empty = true;
+    for (i, (sheet, area)) in ranges.iter().enumerate() {
+        let value = m.value(pairs, i * 2 + 1);
+        let criterion = Criterion::read(&value);
+        let is_empty_fine = criterion.finds_empty();
+        finds_empty &= is_empty_fine;
+        let mut own = vec![is_empty_fine; size];
+        m.each(*sheet, part(*area), |at, value| {
+            own[((at.row - area.top) * used_cols + at.col - area.left) as usize] = criterion.finds(value);
+        });
+        if hits.is_empty() {
+            hits = own;
+        } else {
+            for (hit, other) in hits.iter_mut().zip(&own) {
+                *hit &= *other;
+            }
+        }
+    }
+    let mut found = Found { rows: hits.iter().filter(|h| **h).count() as u64, count: 0, sum: 0.0, least: f64::INFINITY, most: f64::NEG_INFINITY };
+    if finds_empty {
+        found.rows += first.1.count() - size as u64;
+    }
+    if let Some((sheet, area)) = wanted {
+        let mut error = None;
+        m.each(sheet, part(area), |at, value| {
+            if !hits[((at.row - area.top) * used_cols + at.col - area.left) as usize] {
+                return;
+            }
+            match value {
+                Value::Number(n) => {
+                    found.count += 1;
+                    found.sum += n;
+                    found.least = found.least.min(*n);
+                    found.most = found.most.max(*n);
+                }
+                Value::Error(e) => error = error.or(Some(*e)),
+                _ => {}
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+    }
+    Ok(found)
+}

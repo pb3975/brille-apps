@@ -1,0 +1,730 @@
+//! Math: rounding, powers, angles, sums, whole numbers and matrices.
+
+use super::{Function, f, volatile};
+use crate::axis::FILTERED;
+use crate::cell::{Error, Value};
+use crate::eval::{Answer, Arg, MOST, Machine, number, power, text};
+use crate::format::Decimal;
+use crate::formula::{Array, Op};
+use crate::functions;
+use std::rc::Rc;
+
+pub static ALL: &'static [Function] = &[
+    f("ABS", "s", 1, 1, "number", "A number without its sign.", |m, a| number(m.number(a, 0)?.abs())),
+    f("ACOS", "s", 1, 1, "number", "The angle that has this cosine.", |m, a| real(m.number(a, 0)?.acos())),
+    f("ACOSH", "s", 1, 1, "number", "The inverse of COSH.", |m, a| real(m.number(a, 0)?.acosh())),
+    f("AGGREGATE", "ss*r", 3, 253, "function, options, range, …", "A total that can leave out hidden rows and errors.", aggregate),
+    f("ARABIC", "s", 1, 1, "text", "The number that a Roman numeral stands for.", arabic),
+    f("ASIN", "s", 1, 1, "number", "The angle that has this sine.", |m, a| real(m.number(a, 0)?.asin())),
+    f("ASINH", "s", 1, 1, "number", "The inverse of SINH.", |m, a| real(m.number(a, 0)?.asinh())),
+    f("ATAN", "s", 1, 1, "number", "The angle that has this tangent.", |m, a| real(m.number(a, 0)?.atan())),
+    f("ATAN2", "ss", 2, 2, "x, y", "The angle of a point.", |m, a| {
+        let (x, y) = (m.number(a, 0)?, m.number(a, 1)?);
+        if x == 0.0 && y == 0.0 { Err(Error::Div0) } else { real(y.atan2(x)) }
+    }),
+    f("ATANH", "s", 1, 1, "number", "The inverse of TANH.", |m, a| real(m.number(a, 0)?.atanh())),
+    f("BASE", "sss", 2, 3, "number, base, [length]", "A number as text in another base.", base),
+    f("BIN2DEC", "s", 1, 1, "text", "A binary number as a usual one.", |m, a| from_base(m, a, 2)),
+    f("BITAND", "ss", 2, 2, "number1, number2", "The bits that both numbers have.", |m, a| bits(m, a, |x, y| x & y)),
+    f("BITLSHIFT", "ss", 2, 2, "number, by", "A number with its bits moved to the left.", |m, a| shift(m, a, false)),
+    f("BITOR", "ss", 2, 2, "number1, number2", "The bits that either number has.", |m, a| bits(m, a, |x, y| x | y)),
+    f("BITRSHIFT", "ss", 2, 2, "number, by", "A number with its bits moved to the right.", |m, a| shift(m, a, true)),
+    f("BITXOR", "ss", 2, 2, "number1, number2", "The bits that only one of two numbers has.", |m, a| bits(m, a, |x, y| x ^ y)),
+    f("CEILING", "ss", 2, 2, "number, multiple", "Rounds up, away from 0, to a multiple.", |m, a| {
+        let (x, step) = (m.number(a, 0)?, m.number(a, 1)?);
+        if step == 0.0 || x == 0.0 {
+            return number(0.0);
+        }
+        if x > 0.0 && step < 0.0 { Err(Error::Num) } else { number(tidy(up(x / step) * step)) }
+    }),
+    f("CEILING.MATH", "sss", 1, 3, "number, [multiple], [mode]", "Rounds up to a multiple.", |m, a| {
+        let x = m.number(a, 0)?;
+        let step = m.number_or(a, 1, 1.0)?.abs();
+        let is_away = m.number_or(a, 2, 0.0)? != 0.0;
+        if step == 0.0 {
+            return number(0.0);
+        }
+        number(tidy(if x < 0.0 && is_away { down(x / step) } else { up(x / step) } * step))
+    }),
+    f("COMBIN", "ss", 2, 2, "number, chosen", "How many ways there are to choose some of a number of things.", |m, a| {
+        let (n, k) = (m.whole(a, 0)?, m.whole(a, 1)?);
+        combinations(n, k)
+    }),
+    f("COMBINA", "ss", 2, 2, "number, chosen", "The same, if each thing may be chosen more than once.", |m, a| {
+        let (n, k) = (m.whole(a, 0)?, m.whole(a, 1)?);
+        if n < 0 || k < 0 || (n == 0 && k > 0) {
+            return Err(Error::Num);
+        }
+        if k == 0 { number(1.0) } else { combinations(n + k - 1, k) }
+    }),
+    f("COS", "s", 1, 1, "angle", "The cosine of an angle in radians.", |m, a| real(m.number(a, 0)?.cos())),
+    f("COSH", "s", 1, 1, "number", "The hyperbolic cosine.", |m, a| real(m.number(a, 0)?.cosh())),
+    f("COT", "s", 1, 1, "angle", "The cotangent of an angle in radians.", |m, a| one_over(m.number(a, 0)?.tan())),
+    f("CSC", "s", 1, 1, "angle", "The cosecant of an angle in radians.", |m, a| one_over(m.number(a, 0)?.sin())),
+    f("DEC2BIN", "ss", 1, 2, "number, [length]", "A number in binary.", |m, a| to_base(m, a, 2, -512, 511)),
+    f("DEC2HEX", "ss", 1, 2, "number, [length]", "A number in hexadecimal.", |m, a| to_base(m, a, 16, -549_755_813_888, 549_755_813_887)),
+    f("DECIMAL", "ss", 2, 2, "text, base", "A text in another base as a number.", |m, a| {
+        let (digits, base) = (m.text(a, 0)?, m.whole(a, 1)?);
+        if !(2..=36).contains(&base) {
+            return Err(Error::Num);
+        }
+        let mut result = 0.0;
+        for c in digits.trim().chars() {
+            result = result * base as f64 + c.to_digit(base as u32).ok_or(Error::Num)? as f64;
+        }
+        number(result)
+    }),
+    f("DEGREES", "s", 1, 1, "angle", "An angle in degrees.", |m, a| number(m.number(a, 0)? * 180.0 / std::f64::consts::PI)),
+    f("EVEN", "s", 1, 1, "number", "Rounds away from 0 to an even number.", |m, a| {
+        let x = m.number(a, 0)?;
+        number(up(x.abs() / 2.0) * 2.0 * sign(x))
+    }),
+    f("EXP", "s", 1, 1, "number", "e to the power of a number.", |m, a| number(m.number(a, 0)?.exp())),
+    f("FACT", "s", 1, 1, "number", "The product of all whole numbers up to a number.", |m, a| {
+        let n = m.whole(a, 0)?;
+        if !(0..=170).contains(&n) { Err(Error::Num) } else { number(factorial(n)) }
+    }),
+    f("FACTDOUBLE", "s", 1, 1, "number", "The product of every other number up to a number.", |m, a| {
+        let mut n = m.whole(a, 0)?;
+        if !(-1..=300).contains(&n) {
+            return Err(Error::Num);
+        }
+        let mut result = 1.0;
+        while n > 1 {
+            result *= n as f64;
+            n -= 2;
+        }
+        number(result)
+    }),
+    f("FLOOR", "ss", 2, 2, "number, multiple", "Rounds down, towards 0, to a multiple.", |m, a| {
+        let (x, step) = (m.number(a, 0)?, m.number(a, 1)?);
+        if x == 0.0 {
+            return number(0.0);
+        }
+        if step == 0.0 {
+            return Err(Error::Div0);
+        }
+        if x > 0.0 && step < 0.0 { Err(Error::Num) } else { number(tidy(down(x / step) * step)) }
+    }),
+    f("FLOOR.MATH", "sss", 1, 3, "number, [multiple], [mode]", "Rounds down to a multiple.", |m, a| {
+        let x = m.number(a, 0)?;
+        let step = m.number_or(a, 1, 1.0)?.abs();
+        let is_away = m.number_or(a, 2, 0.0)? != 0.0;
+        if step == 0.0 {
+            return number(0.0);
+        }
+        number(tidy(if x < 0.0 && is_away { up(x / step) } else { down(x / step) } * step))
+    }),
+    f("GCD", "*r", 1, 255, "number1, [number2], …", "The largest number that divides all of them.", |m, a| {
+        let mut result = 0u64;
+        for n in whole_numbers(m, a)? {
+            result = divisor(result, n);
+        }
+        number(result as f64)
+    }),
+    f("HEX2DEC", "s", 1, 1, "text", "A hexadecimal number as a usual one.", |m, a| from_base(m, a, 16)),
+    f("INT", "s", 1, 1, "number", "Rounds down to a whole number.", |m, a| number(m.number(a, 0)?.floor())),
+    f("LCM", "*r", 1, 255, "number1, [number2], …", "The least number that all of them divide.", |m, a| {
+        let mut result = 1u64;
+        for n in whole_numbers(m, a)? {
+            if n == 0 {
+                return number(0.0);
+            }
+            result = (result / divisor(result, n)).checked_mul(n).filter(|r| *r < 1 << 53).ok_or(Error::Num)?;
+        }
+        number(result as f64)
+    }),
+    f("LN", "s", 1, 1, "number", "The natural logarithm.", |m, a| {
+        let x = m.number(a, 0)?;
+        if x > 0.0 { number(x.ln()) } else { Err(Error::Num) }
+    }),
+    f("LOG", "ss", 1, 2, "number, [base]", "The logarithm for a base, which is 10 if it isn't given.", |m, a| {
+        let (x, base) = (m.number(a, 0)?, m.number_or(a, 1, 10.0)?);
+        if x <= 0.0 || base <= 0.0 {
+            return Err(Error::Num);
+        }
+        if base == 1.0 {
+            return Err(Error::Div0);
+        }
+        number(if base == 10.0 { x.log10() } else if base == 2.0 { x.log2() } else { x.ln() / base.ln() })
+    }),
+    f("LOG10", "s", 1, 1, "number", "The logarithm for base 10.", |m, a| {
+        let x = m.number(a, 0)?;
+        if x > 0.0 { number(x.log10()) } else { Err(Error::Num) }
+    }),
+    f("MDETERM", "r", 1, 1, "matrix", "The determinant of a matrix.", |m, a| {
+        let mut rows = matrix(m, &a[0])?;
+        if rows.len() != rows[0].len() {
+            return Err(Error::Value);
+        }
+        number(eliminate(&mut rows))
+    }),
+    f("MINVERSE", "r", 1, 1, "matrix", "The matrix that undoes another.", inverse),
+    f("MMULT", "rr", 2, 2, "matrix1, matrix2", "The product of two matrices.", |m, a| {
+        let (x, y) = (matrix(m, &a[0])?, matrix(m, &a[1])?);
+        if x[0].len() != y.len() || x.len() * y[0].len() * y.len() > 200_000_000 {
+            return Err(Error::Value);
+        }
+        let mut result = vec![vec![0.0; y[0].len()]; x.len()];
+        for (row, own) in result.iter_mut().zip(&x) {
+            for (factor, other) in own.iter().zip(&y) {
+                for (sum, value) in row.iter_mut().zip(other) {
+                    *sum += factor * value;
+                }
+            }
+        }
+        from_matrix(&result)
+    }),
+    f("MOD", "ss", 2, 2, "number, divisor", "What is left after a division. It has the divisor's sign.", |m, a| {
+        let (x, by) = (m.number(a, 0)?, m.number(a, 1)?);
+        if by == 0.0 {
+            return Err(Error::Div0);
+        }
+        let rest = x % by;
+        number(if rest != 0.0 && (rest < 0.0) != (by < 0.0) { rest + by } else { rest })
+    }),
+    f("MROUND", "ss", 2, 2, "number, multiple", "Rounds to the nearest multiple.", |m, a| {
+        let (x, step) = (m.number(a, 0)?, m.number(a, 1)?);
+        if x == 0.0 || step == 0.0 {
+            return number(0.0);
+        }
+        if (x < 0.0) != (step < 0.0) { Err(Error::Num) } else { number(tidy(round(x / step, 0) * step)) }
+    }),
+    f("MUNIT", "s", 1, 1, "size", "A matrix with ones from corner to corner.", |m, a| {
+        let n = m.whole(a, 0)?;
+        if !(1..=1000).contains(&n) {
+            return Err(Error::Value);
+        }
+        let n = n as usize;
+        let mut result = vec![vec![0.0; n]; n];
+        for (i, row) in result.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        from_matrix(&result)
+    }),
+    f("ODD", "s", 1, 1, "number", "Rounds away from 0 to an odd number.", |m, a| {
+        let x = m.number(a, 0)?;
+        number((up((x.abs() + 1.0) / 2.0).max(1.0) * 2.0 - 1.0) * if x < 0.0 { -1.0 } else { 1.0 })
+    }),
+    f("PERMUT", "ss", 2, 2, "number, chosen", "How many ways there are to choose some things in order.", |m, a| {
+        let (n, k) = (m.whole(a, 0)?, m.whole(a, 1)?);
+        if n <= 0 || k < 0 || k > n || k > 10_000 {
+            return Err(Error::Num);
+        }
+        let mut result = 1.0;
+        for i in 0..k {
+            result *= (n - i) as f64;
+        }
+        number(result)
+    }),
+    f("PI", "", 0, 0, "", "The number π.", |_, _| number(std::f64::consts::PI)),
+    f("POWER", "ss", 2, 2, "number, power", "A number to the power of another.", |m, a| {
+        let (x, y) = (m.number(a, 0)?, m.number(a, 1)?);
+        Ok(Arg::Value(power(x, y)))
+    }),
+    f("PRODUCT", "*r", 1, 255, "number1, [number2], …", "Multiplies all numbers.", |m, a| {
+        let (mut result, mut count) = (1.0, 0);
+        for arg in a {
+            m.numbers(arg, |n| {
+                result *= n;
+                count += 1;
+            })?;
+        }
+        number(if count == 0 { 0.0 } else { result })
+    }),
+    f("QUOTIENT", "ss", 2, 2, "number, divisor", "The whole part of a division.", |m, a| {
+        let (x, by) = (m.number(a, 0)?, m.number(a, 1)?);
+        if by == 0.0 { Err(Error::Div0) } else { number((x / by).trunc()) }
+    }),
+    f("RADIANS", "s", 1, 1, "angle", "An angle in radians.", |m, a| number(m.number(a, 0)? * std::f64::consts::PI / 180.0)),
+    volatile(f("RAND", "", 0, 0, "", "Any number from 0 up to 1.", |m, _| number(m.random()))),
+    volatile(f("RANDARRAY", "sssss", 0, 5, "[rows], [columns], [least], [most], [whole]", "A table of any numbers.", |m, a| {
+        let (rows, cols) = (m.whole_or(a, 0, 1)?, m.whole_or(a, 1, 1)?);
+        let (least, most) = (m.number_or(a, 2, 0.0)?, m.number_or(a, 3, 1.0)?);
+        let is_whole = m.flag_or(a, 4, false)?;
+        if least > most {
+            return Err(Error::Value);
+        }
+        let (least, most) = if is_whole { (least.ceil(), most.floor() + 1.0) } else { (least, most) };
+        table(rows, cols, |_| {
+            let n = least + m.random() * (most - least);
+            if is_whole { n.floor() } else { n }
+        })
+    })),
+    volatile(f("RANDBETWEEN", "ss", 2, 2, "least, most", "Any whole number between two.", |m, a| {
+        let (least, most) = (m.number(a, 0)?.ceil(), m.number(a, 1)?.floor());
+        if least > most { Err(Error::Num) } else { number(least + (m.random() * (most - least + 1.0)).floor()) }
+    })),
+    f("ROMAN", "s", 1, 2, "number, [form]", "A number as a Roman numeral.", |m, a| {
+        let mut n = m.whole(a, 0)?;
+        if !(0..4000).contains(&n) {
+            return Err(Error::Value);
+        }
+        let mut result = String::new();
+        for (sign, value) in ROMAN {
+            while n >= value {
+                result.push_str(sign);
+                n -= value;
+            }
+        }
+        text(&result)
+    }),
+    f("ROUND", "ss", 2, 2, "number, digits", "Rounds to a number of digits after the point.", |m, a| {
+        let (x, places) = (m.number(a, 0)?, m.number(a, 1)?);
+        number(round(x, places.trunc().max(-400.0).min(400.0) as i32))
+    }),
+    f("ROUNDDOWN", "ss", 2, 2, "number, digits", "Cuts a number off after some digits.", |m, a| {
+        let (x, places) = (m.number(a, 0)?, m.number(a, 1)?);
+        number(cut(x, places, false))
+    }),
+    f("ROUNDUP", "ss", 2, 2, "number, digits", "Rounds away from 0.", |m, a| {
+        let (x, places) = (m.number(a, 0)?, m.number(a, 1)?);
+        number(cut(x, places, true))
+    }),
+    f("SEC", "s", 1, 1, "angle", "The secant of an angle in radians.", |m, a| one_over(m.number(a, 0)?.cos())),
+    f("SEQUENCE", "ssss", 1, 4, "rows, [columns], [start], [step]", "A table of numbers that go on.", |m, a| {
+        let (rows, cols) = (m.whole(a, 0)?, m.whole_or(a, 1, 1)?);
+        let (start, step) = (m.number_or(a, 2, 1.0)?, m.number_or(a, 3, 1.0)?);
+        table(rows, cols, |i| start + i as f64 * step)
+    }),
+    f("SIGN", "s", 1, 1, "number", "1, 0 or -1, by a number's sign.", |m, a| number(sign(m.number(a, 0)?))),
+    f("SIN", "s", 1, 1, "angle", "The sine of an angle in radians.", |m, a| real(m.number(a, 0)?.sin())),
+    f("SINH", "s", 1, 1, "number", "The hyperbolic sine.", |m, a| real(m.number(a, 0)?.sinh())),
+    f("SQRT", "s", 1, 1, "number", "The square root.", |m, a| real(m.number(a, 0)?.sqrt())),
+    f("SQRTPI", "s", 1, 1, "number", "The square root of a number times π.", |m, a| real((m.number(a, 0)? * std::f64::consts::PI).sqrt())),
+    f("SUBTOTAL", "s*r", 2, 254, "function, range, …", "A total of the rows that a filter shows.", |m, a| {
+        let which = m.whole(a, 0)?;
+        let (kind, hides) = if which > 100 { (which - 100, true) } else { (which, false) };
+        if !(1..=11).contains(&kind) {
+            return Err(Error::Value);
+        }
+        let numbers = shown_values(m, &a[1..], hides, false, true)?;
+        total(kind, &numbers)
+    }),
+    f("SUM", "*r", 1, 255, "number1, [number2], …", "Adds all numbers.", |m, a| {
+        let mut sum = 0.0;
+        for arg in a {
+            m.numbers(arg, |n| sum += n)?;
+        }
+        number(sum)
+    }),
+    f("SUMPRODUCT", "*r", 1, 255, "array1, [array2], …", "Multiplies what is at the same place, and adds that up.", |m, a| {
+        let first = m.table(&a[0])?;
+        let mut products = vec![1.0; first.data.len()];
+        for arg in a {
+            let table = m.table(arg)?;
+            if (table.rows, table.cols) != (first.rows, first.cols) {
+                return if m.is_blocked() { number(0.0) } else { Err(Error::Value) };
+            }
+            for (product, value) in products.iter_mut().zip(&table.data) {
+                *product *= match value {
+                    Value::Number(n) => *n,
+                    Value::Error(error) => return Err(*error),
+                    _ => 0.0,
+                };
+            }
+        }
+        number(products.iter().sum())
+    }),
+    f("SUMSQ", "*r", 1, 255, "number1, [number2], …", "Adds the squares of all numbers.", |m, a| {
+        let mut sum = 0.0;
+        for arg in a {
+            m.numbers(arg, |n| sum += n * n)?;
+        }
+        number(sum)
+    }),
+    f("SUMX2MY2", "rr", 2, 2, "array1, array2", "Adds the differences of squares.", |m, a| pairs(m, a, |x, y| x * x - y * y)),
+    f("SUMX2PY2", "rr", 2, 2, "array1, array2", "Adds the sums of squares.", |m, a| pairs(m, a, |x, y| x * x + y * y)),
+    f("SUMXMY2", "rr", 2, 2, "array1, array2", "Adds the squares of differences.", |m, a| pairs(m, a, |x, y| (x - y) * (x - y))),
+    f("TAN", "s", 1, 1, "angle", "The tangent of an angle in radians.", |m, a| real(m.number(a, 0)?.tan())),
+    f("TANH", "s", 1, 1, "number", "The hyperbolic tangent.", |m, a| real(m.number(a, 0)?.tanh())),
+    f("TRUNC", "ss", 1, 2, "number, [digits]", "Cuts a number off after some digits.", |m, a| {
+        let (x, places) = (m.number(a, 0)?, m.number_or(a, 1, 0.0)?);
+        number(cut(x, places, false))
+    }),
+];
+
+const ROMAN: [(&str, i64); 13] = [
+    ("M", 1000), ("CM", 900), ("D", 500), ("CD", 400), ("C", 100), ("XC", 90), ("L", 50), ("XL", 40), ("X", 10), ("IX", 9), ("V", 5),
+    ("IV", 4), ("I", 1),
+];
+
+fn real(x: f64) -> Answer {
+    if x.is_finite() { number(x) } else { Err(Error::Num) }
+}
+
+fn one_over(x: f64) -> Answer {
+    if x == 0.0 { Err(Error::Div0) } else { number(1.0 / x) }
+}
+
+pub fn sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// Rounds half away from 0, by the 15 digits that show, so that 1.005 becomes 1.01.
+pub fn round(x: f64, places: i32) -> f64 {
+    let mut decimal = Decimal::new(x.abs());
+    decimal.round(places);
+    sign(x) * decimal.value()
+}
+
+/// A number without what the last bits of a computation left over.
+fn tidy(x: f64) -> f64 {
+    sign(x) * Decimal::new(x.abs()).value()
+}
+
+/// The next whole number, but the number itself if it is one to 15 digits.
+fn up(x: f64) -> f64 {
+    let near = x.round();
+    if (x - near).abs() <= x.abs() * 1.0e-15 * 4.0 { near } else { x.ceil() }
+}
+
+fn down(x: f64) -> f64 {
+    let near = x.round();
+    if (x - near).abs() <= x.abs() * 1.0e-15 * 4.0 { near } else { x.floor() }
+}
+
+fn cut(x: f64, places: f64, is_up: bool) -> f64 {
+    let places = places.trunc().max(-308.0).min(308.0) as i32;
+    if places > 20 {
+        return x;
+    }
+    let factor = 10f64.powi(places.abs());
+    let size = x.abs();
+    let scaled = if places >= 0 { size * factor } else { size / factor };
+    if !scaled.is_finite() {
+        return x;
+    }
+    let whole = if is_up { up(scaled) } else { down(scaled) };
+    sign(x) * if places >= 0 { whole / factor } else { whole * factor }
+}
+
+pub fn factorial(n: i64) -> f64 {
+    let mut result = 1.0;
+    for i in 2..n + 1 {
+        result *= i as f64;
+    }
+    result
+}
+
+fn combinations(n: i64, k: i64) -> Answer {
+    if n < 0 || k < 0 || k > n {
+        return Err(Error::Num);
+    }
+    number(choose(n, k))
+}
+
+pub fn choose(n: i64, k: i64) -> f64 {
+    let k = k.min(n - k);
+    let mut result: f64 = 1.0;
+    for i in 1..k + 1 {
+        result = result * (n - k + i) as f64 / i as f64;
+        if result < 1.0e15 {
+            result = result.round();
+        }
+        if !result.is_finite() {
+            break;
+        }
+    }
+    result
+}
+
+fn whole_numbers(m: &mut Machine, args: &[Arg]) -> Result<Vec<u64>, Error> {
+    let mut result = Vec::new();
+    for n in m.all_numbers(args)? {
+        if n < 0.0 || n >= 9_007_199_254_740_992.0 {
+            return Err(Error::Num);
+        }
+        result.push(n as u64);
+    }
+    Ok(result)
+}
+
+fn divisor(a: u64, b: u64) -> u64 {
+    let (mut a, mut b) = (a, b);
+    while b > 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn bits(m: &mut Machine, args: &[Arg], f: fn(u64, u64) -> u64) -> Answer {
+    let (x, y) = (m.number(args, 0)?, m.number(args, 1)?);
+    let is_fine = |n: f64| n >= 0.0 && n == n.floor() && n < 281_474_976_710_656.0;
+    if is_fine(x) && is_fine(y) { number(f(x as u64, y as u64) as f64) } else { Err(Error::Num) }
+}
+
+fn shift(m: &mut Machine, args: &[Arg], is_right: bool) -> Answer {
+    let (x, by) = (m.number(args, 0)?, m.whole(args, 1)?);
+    if x < 0.0 || x != x.floor() || x >= 281_474_976_710_656.0 || by.abs() > 53 {
+        return Err(Error::Num);
+    }
+    let by = if is_right { -by } else { by };
+    let result = if by >= 0 { x * 2f64.powi(by as i32) } else { (x / 2f64.powi(-by as i32)).floor() };
+    if result < 281_474_976_710_656.0 { number(result) } else { Err(Error::Num) }
+}
+
+fn digits(n: u64, base: u64) -> String {
+    let mut rest = n;
+    let mut found: Vec<char> = Vec::new();
+    while rest > 0 || found.is_empty() {
+        found.push(char::from_digit((rest % base) as u32, base as u32).unwrap_or('0').to_ascii_uppercase());
+        rest /= base;
+    }
+    found.iter().rev().collect()
+}
+
+fn padded(digits: &str, length: i64) -> String {
+    let missing = (length - digits.len() as i64).max(0) as usize;
+    format!("{}{digits}", "0".repeat(missing))
+}
+
+fn base(m: &mut Machine, args: &[Arg]) -> Answer {
+    let (x, base, length) = (m.whole(args, 0)?, m.whole(args, 1)?, m.whole_or(args, 2, 0)?);
+    if !(0..1 << 53).contains(&x) || !(2..=36).contains(&base) || !(0..=255).contains(&length) {
+        return Err(Error::Num);
+    }
+    text(&padded(&digits(x as u64, base as u64), length))
+}
+
+/// Negative numbers are written with ten digits, as if they had wrapped around.
+fn to_base(m: &mut Machine, args: &[Arg], base: u64, least: i64, most: i64) -> Answer {
+    let (x, length) = (m.whole(args, 0)?, m.whole_or(args, 1, 0)?);
+    if x < least || x > most || !(0..=10).contains(&length) {
+        return Err(Error::Num);
+    }
+    if x < 0 {
+        return text(&digits((x + base.pow(10) as i64) as u64, base));
+    }
+    let result = digits(x as u64, base);
+    if length > 0 && result.len() as i64 > length { Err(Error::Num) } else { text(&padded(&result, length)) }
+}
+
+fn from_base(m: &mut Machine, args: &[Arg], base: u32) -> Answer {
+    let digits = m.text(args, 0)?;
+    if digits.len() > 10 {
+        return Err(Error::Num);
+    }
+    let mut result = 0i64;
+    for c in digits.chars() {
+        result = result * base as i64 + c.to_digit(base).ok_or(Error::Num)? as i64;
+    }
+    let all = (base as i64).pow(10);
+    number(if digits.len() == 10 && result >= all / 2 { result - all } else { result } as f64)
+}
+
+fn arabic(m: &mut Machine, args: &[Arg]) -> Answer {
+    let written = m.text(args, 0)?.trim().to_ascii_uppercase();
+    let (rest, factor) = match written.strip_prefix('-') {
+        Some(rest) => (rest.to_string(), -1.0),
+        None => (written, 1.0),
+    };
+    let mut values = Vec::new();
+    for c in rest.chars() {
+        let value = ROMAN.iter().find(|r| r.0.len() == 1 && r.0.starts_with(c)).ok_or(Error::Value)?.1;
+        values.push(value);
+    }
+    let mut result = 0;
+    for (i, value) in values.iter().enumerate() {
+        let is_less = values.get(i + 1).is_some_and(|next| next > value);
+        result += if is_less { -value } else { *value };
+    }
+    number(result as f64 * factor)
+}
+
+fn table<F: FnMut(u64) -> f64>(rows: i64, cols: i64, mut f: F) -> Answer {
+    if rows < 1 || cols < 1 {
+        return Err(if rows == 0 || cols == 0 { Error::Calc } else { Error::Value });
+    }
+    if rows as u64 > MOST || cols as u64 > MOST || rows as u64 * cols as u64 > MOST {
+        return Err(Error::Value);
+    }
+    let mut data = Vec::with_capacity((rows * cols) as usize);
+    for i in 0..(rows * cols) as u64 {
+        data.push(Value::Number(f(i)));
+    }
+    Ok(Arg::Array(Rc::new(Array { rows: rows as u32, cols: cols as u32, data })))
+}
+
+fn pairs(m: &mut Machine, args: &[Arg], f: fn(f64, f64) -> f64) -> Answer {
+    let (x, y) = (m.table(&args[0])?, m.table(&args[1])?);
+    if x.data.len() != y.data.len() {
+        return Err(Error::NA);
+    }
+    let mut sum = 0.0;
+    for (a, b) in x.data.iter().zip(&y.data) {
+        match (a, b) {
+            (Value::Number(a), Value::Number(b)) => sum += f(*a, *b),
+            (Value::Error(error), _) | (_, Value::Error(error)) => return Err(*error),
+            _ => {}
+        }
+    }
+    number(sum)
+}
+
+fn matrix(m: &mut Machine, arg: &Arg) -> Result<Vec<Vec<f64>>, Error> {
+    let table = m.table(arg)?;
+    let mut result = Vec::new();
+    for row in 0..table.rows {
+        let mut line = Vec::with_capacity(table.cols as usize);
+        for col in 0..table.cols {
+            match table.at(row, col) {
+                Value::Number(n) => line.push(*n),
+                Value::Error(error) => return Err(*error),
+                _ if m.is_blocked() => line.push(0.0),
+                _ => return Err(Error::Value),
+            }
+        }
+        result.push(line);
+    }
+    Ok(result)
+}
+
+fn from_matrix(rows: &[Vec<f64>]) -> Answer {
+    let data = rows.iter().flat_map(|row| row.iter().map(|n| Value::Number(*n))).collect();
+    Ok(Arg::Array(Rc::new(Array { rows: rows.len() as u32, cols: rows[0].len() as u32, data })))
+}
+
+/// Brings a matrix into steps, with whatever is right of its square part, and gives its determinant.
+fn eliminate(rows: &mut [Vec<f64>]) -> f64 {
+    let n = rows.len();
+    let mut result = 1.0;
+    for i in 0..n {
+        let mut best = i;
+        for k in i..n {
+            if rows[k][i].abs() > rows[best][i].abs() {
+                best = k;
+            }
+        }
+        if rows[best][i] == 0.0 {
+            return 0.0;
+        }
+        if best != i {
+            rows.swap(best, i);
+            result = -result;
+        }
+        result *= rows[i][i];
+        let own = rows[i].clone();
+        for row in rows.iter_mut().skip(i + 1) {
+            let factor = row[i] / own[i];
+            if factor != 0.0 {
+                for (value, other) in row.iter_mut().zip(&own).skip(i) {
+                    *value -= factor * other;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn inverse(m: &mut Machine, args: &[Arg]) -> Answer {
+    let mut rows = matrix(m, &args[0])?;
+    let n = rows.len();
+    if n != rows[0].len() || n > 500 {
+        return Err(Error::Value);
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        for k in 0..n {
+            row.push(if i == k { 1.0 } else { 0.0 });
+        }
+    }
+    if eliminate(&mut rows) == 0.0 {
+        return Err(Error::Num);
+    }
+    for i in (0..n).rev() {
+        let by = rows[i][i];
+        for value in rows[i].iter_mut() {
+            *value /= by;
+        }
+        let own = rows[i].clone();
+        for row in rows.iter_mut().take(i) {
+            let factor = row[i];
+            for (value, other) in row.iter_mut().zip(&own) {
+                *value -= factor * other;
+            }
+        }
+    }
+    let result: Vec<Vec<f64>> = rows.iter().map(|row| row[n..].to_vec()).collect();
+    from_matrix(&result)
+}
+
+/// The values for `SUBTOTAL` and `AGGREGATE`: without other totals, and without rows that a filter hides.
+fn shown_values(m: &mut Machine, args: &[Arg], no_hidden: bool, no_errors: bool, no_totals: bool) -> Result<Vec<Value>, Error> {
+    let totals = [functions::find("SUBTOTAL"), functions::find("AGGREGATE")];
+    let book = m.book;
+    let mut found = Vec::new();
+    for arg in args {
+        let Arg::Area(id, area) = arg else {
+            for value in &m.table(arg)?.data {
+                if !(no_errors && matches!(value, Value::Error(_))) {
+                    found.push(value.clone());
+                }
+            }
+            continue;
+        };
+        let Some(sheet) = book.by_id(*id) else {
+            continue;
+        };
+        m.each(*id, *area, |at, value| {
+            if !sheet.rows.is_shown(at.row) && (no_hidden || sheet.rows.hidden(at.row) & FILTERED != 0) {
+                return;
+            }
+            if no_errors && matches!(value, Value::Error(_)) {
+                return;
+            }
+            if no_totals {
+                if let Some(formula) = sheet.formula(at) {
+                    if formula.ops.iter().any(|op| matches!(op, Op::Call(id, _) if totals.contains(&Some(*id)))) {
+                        return;
+                    }
+                }
+            }
+            found.push(value.clone());
+        });
+    }
+    Ok(found)
+}
+
+fn total(kind: i64, values: &[Value]) -> Answer {
+    if kind == 3 {
+        return number(values.len() as f64);
+    }
+    let mut numbers = Vec::new();
+    for value in values {
+        match value {
+            Value::Number(n) => numbers.push(*n),
+            Value::Error(error) if kind != 2 => return Err(*error),
+            _ => {}
+        }
+    }
+    super::stats::total(kind, &mut numbers)
+}
+
+fn aggregate(m: &mut Machine, args: &[Arg]) -> Answer {
+    let (kind, option) = (m.whole(args, 0)?, m.whole(args, 1)?);
+    if !(1..=19).contains(&kind) || !(0..=7).contains(&option) {
+        return Err(Error::Value);
+    }
+    let has_k = kind >= 14;
+    if has_k && args.len() < 4 {
+        return Err(Error::Value);
+    }
+    let ranges = if has_k { &args[2..3] } else { &args[2..] };
+    let no_hidden = matches!(option, 1 | 3 | 5 | 7);
+    let no_errors = matches!(option, 2 | 3 | 6 | 7);
+    let values = shown_values(m, ranges, no_hidden, no_errors, option <= 3)?;
+    if !has_k {
+        return total(kind, &values);
+    }
+    let k = m.number(args, 3)?;
+    let mut numbers = Vec::new();
+    for value in &values {
+        match value {
+            Value::Number(n) => numbers.push(*n),
+            Value::Error(error) => return Err(*error),
+            _ => {}
+        }
+    }
+    numbers.sort_by(|a, b| a.total_cmp(b));
+    super::stats::by_order(kind, &numbers, k)
+}

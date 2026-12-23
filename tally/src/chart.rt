@@ -1,0 +1,45 @@
+//! Charts that sit on a sheet, and the numbers that they show.
+
+use crate::cell::{Area, At};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Column,
+    Bar,
+    Line,
+    Area,
+    Pie,
+    Scatter,
+}
+
+pub const SHAPES: [(Shape, &str); 6] = [
+    (Shape::Column, "Column"), (Shape::Bar, "Bar"), (Shape::Line, "Line"), (Shape::Area, "Area"), (Shape::Pie, "Pie"),
+    (Shape::Scatter, "Scatter"),
+];
+
+/// Cells of a sheet, by its number.
+pub type Cells = (u32, Area);
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Series {
+    /// The cell with its name.
+    pub name: Option<Cells>,
+    pub values: Cells,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Chart {
+    pub shape: Shape,
+    pub title: String,
+    /// The names along the axis, or the places of a scatter chart's points.
+    pub labels: Option<Cells>,
+    pub series: Vec<Series>,
+    pub is_stacked: bool,
+    pub has_legend: bool,
+    /// The cell that its corner is on, and how far from that cell's corner it is.
+    pub at: At,
+    pub dx: f32,
+    pub dy: f32,
+    pub w: f32,
+    pub h: f32,
+}

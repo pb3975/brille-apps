@@ -1,0 +1,187 @@
+//! Conditional formats: looks that cells have because of their values.
+
+use crate::cell::{Area, Value};
+use crate::formula::Formula;
+use std::rc::Rc;
+
+/// Where a scale or a bar has one of its ends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stop {
+    Least,
+    Most,
+    Number(f64),
+    /// Of the way from the least to the most, up to 100.
+    Percent(f64),
+    /// Of the values, in order, up to 100.
+    Percentile(f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Compare {
+    Less,
+    LessEqual,
+    More,
+    MoreEqual,
+    Equal,
+    NotEqual,
+    Between,
+    NotBetween,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Words {
+    Has,
+    HasNot,
+    Starts,
+    Ends,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Test {
+    /// Two or three colors, which are mixed between their places.
+    Scale(Vec<(Stop, u32)>),
+    Bar { color: u32, low: Stop, high: Stop },
+    /// With one formula, or two if it is between.
+    Value(Compare, Rc<Formula>, Option<Rc<Formula>>),
+    Text(Words, String),
+    /// The highest or the lowest few, or percent of all.
+    Rank { count: u32, percent: bool, lowest: bool },
+    Average { above: bool },
+    Repeated { unique: bool },
+    Formula(Rc<Formula>),
+}
+
+/// What a rule changes about a cell's look.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Look {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    pub color: Option<u32>,
+    pub fill: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Rule {
+    /// References in formulas are as from the first cell of the first area.
+    pub areas: Vec<Area>,
+    pub test: Test,
+    pub look: Look,
+    /// If it holds, the rules after it don't count.
+    pub stops: bool,
+}
+
+/// What a rule has to know about all of its cells before it can say anything about one.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Facts {
+    /// The numbers, in order, if the rule needs them.
+    pub sorted: Vec<f64>,
+    pub mean: f64,
+    /// Values that are there more than once, as text.
+    pub repeated: Vec<String>,
+}
+
+impl Rule {
+    pub fn has(&self, at: crate::cell::At) -> bool {
+        self.areas.iter().any(|a| a.has(at))
+    }
+
+    pub fn needs_facts(&self) -> bool {
+        matches!(self.test, Test::Scale(_) | Test::Bar { .. } | Test::Rank { .. } | Test::Average { .. } | Test::Repeated { .. })
+    }
+
+    /// Works out what it needs from its cells' values.
+    pub fn facts(&self, values: &[&Value]) -> Facts {
+        let mut facts = Facts::default();
+        if let Test::Repeated { .. } = self.test {
+            let mut all: Vec<String> = values.iter().map(|v| key(v)).filter(|k| !k.is_empty()).collect();
+            all.sort();
+            for i in 1..all.len() {
+                if all[i] == all[i - 1] && facts.repeated.last() != Some(&all[i]) {
+                    facts.repeated.push(all[i].clone());
+                }
+            }
+            return facts;
+        }
+        for value in values {
+            if let Value::Number(n) = value {
+                facts.sorted.push(*n);
+            }
+        }
+        facts.sorted.sort_by(|a, b| a.total_cmp(b));
+        if !facts.sorted.is_empty() {
+            facts.mean = facts.sorted.iter().sum::<f64>() / facts.sorted.len() as f64;
+        }
+        facts
+    }
+}
+
+/// A value as text by which equal ones are found.
+pub fn key(value: &Value) -> String {
+    match value {
+        Value::Empty => String::new(),
+        Value::Number(n) => format!("n{}", crate::format::full(*n)),
+        Value::Text(text) => format!("t{}", text.to_lowercase()),
+        Value::Bool(b) => format!("b{b}"),
+        Value::Error(e) => format!("e{}", e.name()),
+    }
+}
+
+impl Stop {
+    pub fn place(self, facts: &Facts) -> f64 {
+        let (least, most) = (facts.sorted.first().copied().unwrap_or(0.0), facts.sorted.last().copied().unwrap_or(0.0));
+        match self {
+            Stop::Least => least,
+            Stop::Most => most,
+            Stop::Number(n) => n,
+            Stop::Percent(p) => least + (most - least) * p / 100.0,
+            Stop::Percentile(p) => {
+                if facts.sorted.is_empty() {
+                    return 0.0;
+                }
+                let at = (facts.sorted.len() - 1) as f64 * (p / 100.0).max(0.0).min(1.0);
+                let i = at.floor() as usize;
+                let next = facts.sorted.get(i + 1).copied().unwrap_or(facts.sorted[i]);
+                facts.sorted[i] + (next - facts.sorted[i]) * (at - i as f64)
+            }
+        }
+    }
+}
+
+/// How far a value is along a scale: which two colors it is between, and how near the second.
+pub fn along(places: &[f64], value: f64) -> (usize, f64) {
+    let mut i = 0;
+    while i + 2 < places.len() && value > places[i + 1] {
+        i += 1;
+    }
+    let (from, to) = (places[i], places.get(i + 1).copied().unwrap_or(places[i]));
+    let part = if to > from { (value - from) / (to - from) } else if value >= to { 1.0 } else { 0.0 };
+    (i, part.max(0.0).min(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_have_places() {
+        let rule = Rule { areas: vec![], test: Test::Scale(vec![]), look: Look::default(), stops: false };
+        let values: Vec<Value> = [3.0, 1.0, 2.0, 10.0].iter().map(|n| Value::Number(*n)).collect();
+        let facts = rule.facts(&values.iter().collect::<Vec<&Value>>());
+        assert_eq!(facts.mean, 4.0);
+        let places = [Stop::Least, Stop::Percentile(50.0), Stop::Most, Stop::Percent(50.0), Stop::Number(7.0)].map(|s| s.place(&facts));
+        assert_eq!(places, [1.0, 2.5, 10.0, 5.5, 7.0]);
+        assert_eq!(along(&[1.0, 2.5, 10.0], 2.5), (0, 1.0));
+        assert_eq!(along(&[1.0, 2.0, 10.0], 6.0), (1, 0.5));
+        assert_eq!(along(&[1.0, 1.0], 1.0), (0, 1.0));
+        assert_eq!(along(&[1.0, 2.0], 99.0), (0, 1.0));
+    }
+
+    #[test]
+    fn values_that_are_there_twice() {
+        let rule = Rule { areas: vec![], test: Test::Repeated { unique: false }, look: Look::default(), stops: false };
+        let values = [Value::text("a"), Value::Number(1.0), Value::text("A"), Value::Empty, Value::Empty, Value::text("1")];
+        assert_eq!(rule.facts(&values.iter().collect::<Vec<&Value>>()).repeated, vec!["ta"]);
+    }
+}

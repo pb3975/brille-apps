@@ -1,0 +1,91 @@
+//! Logic. `IF` and `IFERROR` are steps of the formula itself, and only get here for arrays.
+
+use super::{Function, f};
+use crate::cell::{Error, Value};
+use crate::eval::{Answer, Arg, Machine, compare, flag, to_bool};
+
+pub static ALL: &'static [Function] = &[
+    f("AND", "*r", 1, 255, "logical1, [logical2], …", "Whether all of them are true.", |m, a| {
+        let (yes, all) = count(m, a)?;
+        flag(yes == all)
+    }),
+    f("FALSE", "", 0, 0, "", "The value FALSE.", |_, _| flag(false)),
+    f("IF", "see", 2, 3, "test, value_if_true, [value_if_false]", "One value if something is true, and another if not.", |m, a| {
+        let test = m.flag(a, 0)?;
+        let i = if test { 1 } else { 2 };
+        Ok(if a.len() > i { Arg::Value(m.value(a, i)) } else { Arg::Value(Value::Bool(false)) })
+    }),
+    f("IFERROR", "ee", 2, 2, "value, value_if_error", "A value, or another if it is an error.", |m, a| {
+        let value = m.value(a, 0);
+        Ok(Arg::Value(if matches!(value, Value::Error(_)) { m.value(a, 1) } else { value }))
+    }),
+    f("IFNA", "ee", 2, 2, "value, value_if_na", "A value, or another if it is #N/A.", |m, a| {
+        let value = m.value(a, 0);
+        Ok(Arg::Value(if value == Value::Error(Error::NA) { m.value(a, 1) } else { value }))
+    }),
+    f("IFS", "*ee", 2, 254, "test1, value1, [test2, value2], …", "The value of the first test that is true.", |m, a| {
+        for i in 0..a.len() / 2 {
+            if m.flag(a, i * 2)? {
+                return Ok(Arg::Value(m.value(a, i * 2 + 1)));
+            }
+        }
+        Err(if a.len() % 2 == 1 { Error::Value } else { Error::NA })
+    }),
+    f("NOT", "s", 1, 1, "logical", "TRUE for FALSE, and FALSE for TRUE.", |m, a| flag(!m.flag(a, 0)?)),
+    f("OR", "*r", 1, 255, "logical1, [logical2], …", "Whether any of them is true.", |m, a| {
+        let (yes, _) = count(m, a)?;
+        flag(yes > 0)
+    }),
+    f("SWITCH", "e*ee", 3, 254, "expression, value1, result1, …, [default]", "The result that belongs to a value.", |m, a| {
+        let wanted = m.value(a, 0);
+        if let Value::Error(error) = wanted {
+            return Err(error);
+        }
+        let rest = &a[1..];
+        for i in 0..rest.len() / 2 {
+            let value = m.value(rest, i * 2);
+            if let Value::Error(error) = value {
+                return Err(error);
+            }
+            if compare(&wanted, &value).is_eq() {
+                return Ok(Arg::Value(m.value(rest, i * 2 + 1)));
+            }
+        }
+        if rest.len() % 2 == 1 { Ok(Arg::Value(m.value(rest, rest.len() - 1))) } else { Err(Error::NA) }
+    }),
+    f("TRUE", "", 0, 0, "", "The value TRUE.", |_, _| flag(true)),
+    f("XOR", "*r", 1, 254, "logical1, [logical2], …", "Whether an odd number of them is true.", |m, a| {
+        let (yes, _) = count(m, a)?;
+        flag(yes % 2 == 1)
+    }),
+];
+
+/// How many values are true, and how many there are. Text in cells doesn't count.
+fn count(m: &mut Machine, args: &[Arg]) -> Result<(u64, u64), Error> {
+    let (mut yes, mut all) = (0u64, 0u64);
+    let mut error = None;
+    let mut take = |value: &Value| match value {
+        Value::Bool(_) | Value::Number(_) => {
+            all += 1;
+            yes += to_bool(value).unwrap_or(false) as u64;
+        }
+        Value::Error(e) => error = error.or(Some(*e)),
+        _ => {}
+    };
+    for arg in args {
+        match arg {
+            Arg::Area(sheet, area) => m.each(*sheet, *area, |_, value| take(value)),
+            Arg::Array(array) => {
+                for value in &array.data {
+                    take(value);
+                }
+            }
+            Arg::Value(value) => take(&Value::Bool(to_bool(value)?)),
+            _ => take(&Value::Bool(false)),
+        }
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if all == 0 { Err(Error::Value) } else { Ok((yes, all)) }
+}

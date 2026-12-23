@@ -1,0 +1,384 @@
+//! What typed text means: a number, a date, an amount of money, or only text.
+
+use crate::cell::{Error, Value};
+use crate::dates;
+
+/// A value, and the pattern that shows it the way that it was typed.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Typed {
+    pub value: Value,
+    pub pattern: Option<&'static str>,
+}
+
+fn plain(value: Value) -> Typed {
+    Typed { value, pattern: None }
+}
+
+/// Reads what was typed in a cell, but for formulas. An apostrophe in front makes anything text.
+pub fn read(text: &str) -> Typed {
+    if let Some(rest) = text.strip_prefix('\'') {
+        return plain(Value::text(rest));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return plain(if text.is_empty() { Value::Empty } else { Value::text(text) });
+    }
+    if let Some(typed) = number(trimmed) {
+        return typed;
+    }
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return plain(Value::Bool(trimmed.eq_ignore_ascii_case("true")));
+    }
+    if let Some(error) = Error::named(trimmed) {
+        return plain(Value::Error(error));
+    }
+    plain(Value::text(text))
+}
+
+/// A number in any of the ways that people write one, and dates and times.
+pub fn number(text: &str) -> Option<Typed> {
+    let text = text.trim();
+    let first = text.chars().next()?;
+    if !(first.is_ascii_digit() || "+-.($€£¥".contains(first) || first.is_alphabetic()) {
+        return None;
+    }
+    if text.len() > 60 {
+        return None;
+    }
+    if let Some(typed) = amount(text) {
+        return Some(typed);
+    }
+    let (serial, pattern) = moment(text)?;
+    Some(Typed { value: Value::Number(serial), pattern: Some(pattern) })
+}
+
+/// The same as only a number, for a formula that needs one and has text.
+pub fn to_number(text: &str) -> Option<f64> {
+    // Most text isn't a number, and this says so quickly.
+    match number(text)?.value {
+        Value::Number(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// `1,234.50`, `$5`, `(3)`, `12%`, `1e6` or `1 1/2`.
+fn amount(text: &str) -> Option<Typed> {
+    let mut rest = text;
+    let mut is_negative = false;
+    if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        is_negative = true;
+        rest = inner.trim();
+    }
+    let mut currency = None;
+    for _ in 0..2 {
+        if let Some(after) = rest.strip_prefix('-') {
+            if is_negative {
+                return None;
+            }
+            is_negative = true;
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix('+') {
+            rest = after.trim_start();
+        }
+        let sign = rest.chars().next().filter(|c| "$€£¥".contains(*c));
+        if let (Some(sign), None) = (sign, currency) {
+            currency = Some(sign);
+            rest = rest[sign.len_utf8()..].trim_start();
+        }
+    }
+    let mut is_percent = false;
+    if let Some(before) = rest.strip_suffix('%') {
+        is_percent = true;
+        rest = before.trim_end();
+    }
+    if let Some(before) = rest.strip_suffix('€').filter(|_| currency.is_none()) {
+        currency = Some('€');
+        rest = before.trim_end();
+    }
+
+    let has_groups = rest.contains(',');
+    let digits = if has_groups { without_groups(rest)? } else { rest.to_string() };
+    let is_plain = digits.bytes().any(|b| b.is_ascii_digit())
+        && digits.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        && digits.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'.');
+    let mut pattern = None;
+    let value = if is_plain {
+        digits.parse::<f64>().ok().filter(|v| v.is_finite())?
+    } else if currency.is_none() && !is_percent {
+        // A whole number and a fraction. A fraction alone would be a date.
+        let (whole, part) = digits.split_once(' ')?;
+        let (upper, lower) = part.trim().split_once('/')?;
+        let small = |t: &str| t.parse::<u32>().ok().filter(|_| t.len() < 6 && t.bytes().all(|b| b.is_ascii_digit()));
+        let (whole, upper, lower) = (small(whole)?, small(upper)?, small(lower).filter(|n| *n > 0)?);
+        pattern = Some("# ?/?");
+        whole as f64 + upper as f64 / lower as f64
+    } else {
+        return None;
+    };
+    let has_places = digits.contains('.');
+    let is_scientific = digits.contains('e') || digits.contains('E');
+    if is_percent {
+        pattern = Some(if has_places { "0.00%" } else { "0%" });
+    } else if let Some(sign) = currency {
+        pattern = Some(match (sign, has_places) {
+            ('€', true) => "€#,##0.00",
+            ('€', false) => "€#,##0",
+            ('£', true) => "£#,##0.00",
+            ('£', false) => "£#,##0",
+            ('¥', true) => "¥#,##0.00",
+            ('¥', false) => "¥#,##0",
+            (_, true) => "$#,##0.00",
+            (_, false) => "$#,##0",
+        });
+    } else if is_scientific {
+        pattern = Some("0.00E+00");
+    } else if has_groups {
+        pattern = Some(if has_places { "#,##0.00" } else { "#,##0" });
+    }
+    let value = if is_percent { value / 100.0 } else { value };
+    Some(Typed { value: Value::Number(if is_negative { -value } else { value }), pattern })
+}
+
+/// Takes out the commas, if there are three digits after each.
+fn without_groups(text: &str) -> Option<String> {
+    let (whole, rest) = match text.find('.') {
+        Some(at) => (&text[..at], &text[at..]),
+        None => (text, ""),
+    };
+    let mut out = String::new();
+    for (i, group) in whole.split(',').enumerate() {
+        let is_good = if i == 0 { !group.is_empty() && group.len() <= 3 } else { group.len() == 3 };
+        if !is_good || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push_str(group);
+    }
+    if rest.contains(',') {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// A date, a time or both.
+pub fn moment(text: &str) -> Option<(f64, &'static str)> {
+    let text = text.trim();
+    // Quickly past what can't be one.
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some((time, has_seconds, has_half)) = time(text) {
+        let pattern = match (has_seconds, has_half) {
+            _ if time >= 1.0 => "[h]:mm:ss",
+            (true, true) => "h:mm:ss AM/PM",
+            (true, false) => "h:mm:ss",
+            (false, true) => "h:mm AM/PM",
+            (false, false) => "h:mm",
+        };
+        return Some((time, pattern));
+    }
+    if let Some((day, pattern)) = day(text) {
+        return Some((day, pattern));
+    }
+    // Both, with a space or a T between.
+    for (at, c) in text.char_indices() {
+        if c == ' ' || c == 'T' {
+            if let (Some((day, _)), Some((time, _, _))) = (day(&text[..at]), time(&text[at + 1..])) {
+                if time < 1.0 {
+                    return Some((day + time, "m/d/yyyy h:mm"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn small(text: &str, most: usize) -> Option<i64> {
+    if text.is_empty() || text.len() > most || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+/// `15:04`, `3:04:05 pm` or `3 pm`: the share of a day, and whether it had seconds and a half of the day.
+fn time(text: &str) -> Option<(f64, bool, bool)> {
+    let lower = text.trim().to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut half = None;
+    for (ending, is_late) in [("am", false), ("pm", true), ("a", false), ("p", true)] {
+        if let Some(before) = rest.strip_suffix(ending) {
+            half = Some(is_late);
+            rest = before.trim_end();
+            break;
+        }
+    }
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() > 3 || (parts.len() == 1 && half.is_none()) {
+        return None;
+    }
+    let mut hour = small(parts[0], 4)?;
+    let minute = match parts.get(1) {
+        Some(part) => small(part, 2).filter(|m| *m < 60)?,
+        None => 0,
+    };
+    let second = match parts.get(2) {
+        Some(part) => {
+            let is_good = part.bytes().next().is_some_and(|b| b.is_ascii_digit()) && part.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            part.parse::<f64>().ok().filter(|s| is_good && *s < 60.0)?
+        }
+        None => 0.0,
+    };
+    if let Some(is_late) = half {
+        if hour < 1 || hour > 12 {
+            return None;
+        }
+        hour = hour % 12 + if is_late { 12 } else { 0 };
+    }
+    Some(((hour * 3600 + minute * 60) as f64 / 86_400.0 + second / 86_400.0, parts.len() == 3, half.is_some()))
+}
+
+fn month(text: &str) -> Option<i64> {
+    if text.len() < 3 || !text.is_ascii() {
+        return None;
+    }
+    let text = text.trim_end_matches('.').to_ascii_lowercase();
+    dates::MONTHS.iter().position(|m| {
+        let name = m.to_ascii_lowercase();
+        name == text || (text.len() == 3 && name.starts_with(text.as_str())) || (text == "sept" && name == "september")
+    }).map(|i| i as i64 + 1)
+}
+
+/// Two digits are from 1930 to 2029.
+fn year(text: &str) -> Option<i64> {
+    let year = small(text, 4)?;
+    match text.len() {
+        1 | 2 => Some(if year < 30 { year + 2000 } else { year + 1900 }),
+        4 => Some(year),
+        _ => None,
+    }
+}
+
+fn this_year() -> i64 {
+    dates::date(dates::now()).0
+}
+
+fn good(year: i64, month: i64, day: i64) -> Option<f64> {
+    if month < 1 || month > 12 || day < 1 || day > dates::days_in_month(year, month) {
+        return None;
+    }
+    dates::serial(year, month, day)
+}
+
+/// `2026-12-23`, `12/23/2026`, `23-Dec-26`, `Dec 23, 2026`, `23 December`, `Dec 2026` or `12/23`.
+fn day(text: &str) -> Option<(f64, &'static str)> {
+    let clean = text.trim().replace(',', " ");
+    let mut parts: Vec<&str> = clean.split(|c: char| c == '/' || c == '-' || c == ' ').filter(|p| !p.is_empty()).collect();
+    // A weekday in front says nothing new.
+    if parts.len() > 2 && parts[0].len() >= 3 && dates::DAYS.iter().any(|d| {
+        d.eq_ignore_ascii_case(parts[0]) || (parts[0].len() == 3 && d.is_char_boundary(3) && d[..3].eq_ignore_ascii_case(parts[0]))
+    }) {
+        parts.remove(0);
+    }
+    let has_name = parts.iter().any(|p| month(p).is_some());
+    // Numbers with only spaces between them aren't a date.
+    if !has_name && !(clean.contains('/') || clean.contains('-')) {
+        return None;
+    }
+    match parts.len() {
+        3 if parts[0].len() == 4 => {
+            let m = small(parts[1], 2).or(month(parts[1]))?;
+            Some((good(small(parts[0], 4)?, m, small(parts[2], 2)?)?, "yyyy-mm-dd"))
+        }
+        3 => {
+            if let Some(m) = month(parts[1]) {
+                return Some((good(year(parts[2])?, m, small(parts[0], 2)?)?, "d-mmm-yy"));
+            }
+            if let Some(m) = month(parts[0]) {
+                return Some((good(year(parts[2])?, m, small(parts[1], 2)?)?, "d-mmm-yy"));
+            }
+            Some((good(year(parts[2])?, small(parts[0], 2)?, small(parts[1], 2)?)?, "m/d/yyyy"))
+        }
+        2 => {
+            if let Some(m) = month(parts[1]) {
+                return Some((good(this_year(), m, small(parts[0], 2)?)?, "d-mmm"));
+            }
+            if let Some(m) = month(parts[0]) {
+                if let Some(d) = small(parts[1], 2).filter(|d| *d >= 1 && *d <= 31) {
+                    return Some((good(this_year(), m, d)?, "d-mmm"));
+                }
+                return Some((good(year(parts[1])?, m, 1)?, "mmm-yy"));
+            }
+            let (a, b) = (small(parts[0], 2)?, parts[1]);
+            if let Some(d) = small(b, 2) {
+                if let Some(day) = good(this_year(), a, d) {
+                    return Some((day, "d-mmm"));
+                }
+            }
+            Some((good(year(b).filter(|_| b.len() == 4)?, a, 1)?, "mmm-yy"))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(text: &str, number: f64, pattern: Option<&'static str>) {
+        let typed = read(text);
+        let Value::Number(found) = typed.value else {
+            panic!("{text} is {:?}", typed.value);
+        };
+        assert!((found - number).abs() < 1.0e-9, "{text} is {found}");
+        assert_eq!(typed.pattern, pattern, "{text}");
+    }
+
+    #[test]
+    fn numbers_as_people_write_them() {
+        check("42", 42.0, None);
+        check(" -1.5 ", -1.5, None);
+        check(".5", 0.5, None);
+        check("1,234,567.5", 1234567.5, Some("#,##0.00"));
+        check("$1,200", 1200.0, Some("$#,##0"));
+        check("-$3.50", -3.5, Some("$#,##0.00"));
+        check("$-3.50", -3.5, Some("$#,##0.00"));
+        check("($3)", -3.0, Some("$#,##0"));
+        check("12%", 0.12, Some("0%"));
+        check("12.5%", 0.125, Some("0.00%"));
+        check("1e3", 1000.0, Some("0.00E+00"));
+        check("2 1/4", 2.25, Some("# ?/?"));
+        check("5 €", 5.0, Some("€#,##0"));
+    }
+
+    #[test]
+    fn dates_and_times_as_people_write_them() {
+        let day = dates::serial(2026, 12, 23).unwrap();
+        check("2026-12-23", day, Some("yyyy-mm-dd"));
+        check("12/23/2026", day, Some("m/d/yyyy"));
+        check("12/23/26", day, Some("m/d/yyyy"));
+        check("23-Dec-26", day, Some("d-mmm-yy"));
+        check("December 23, 2026", day, Some("d-mmm-yy"));
+        check("Wed, 23 Dec 2026", day, Some("d-mmm-yy"));
+        check("Dec 2026", day - 22.0, Some("mmm-yy"));
+        check("15:30", 15.5 / 24.0, Some("h:mm"));
+        check("3:30 PM", 15.5 / 24.0, Some("h:mm AM/PM"));
+        check("12 am", 0.0, Some("h:mm AM/PM"));
+        check("30:00", 1.25, Some("[h]:mm:ss"));
+        check("2026-12-23 06:00", day + 0.25, Some("m/d/yyyy h:mm"));
+        check("2026-12-23T06:00:00", day + 0.25, Some("m/d/yyyy h:mm"));
+    }
+
+    #[test]
+    fn the_rest_is_text() {
+        for text in [
+            "hello", "12 apples", "1,23", "2026-13-01", "2/30/2026", "1.2.3", "--5", "e5", "555-1234", "A1", "1/2/3/4", "5 6", "$", "%",
+            "25:61", "13 pm", "+", "inf", "nan", "0x10", "Mayor 5", "1 2 2026", "é",
+        ] {
+            assert_eq!(read(text).value, Value::text(text), "{text}");
+        }
+        assert_eq!(read("'123").value, Value::text("123"));
+        assert_eq!(read("").value, Value::Empty);
+        assert_eq!(read("true").value, Value::Bool(true));
+        assert_eq!(read("#n/a").value, Value::Error(Error::NA));
+    }
+}

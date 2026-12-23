@@ -1,0 +1,286 @@
+//! Dates and times, which are numbers of days.
+
+use super::{Function, f, volatile};
+use crate::cell::{Error, Value};
+use crate::dates::{self, END, add_months, days_in_month, is_leap, serial};
+use crate::eval::{Answer, Arg, Machine, number, to_number};
+use crate::input;
+
+pub static ALL: &'static [Function] = &[
+    f("DATE", "sss", 3, 3, "year, month, day", "A date from its parts.", |m, a| {
+        let (year, month, day) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole(a, 2)?);
+        let year = if (0..1900).contains(&year) { year + 1900 } else { year };
+        if !(1900..=9999).contains(&year) || month.abs() > 200_000 || day.abs() > 4_000_000 {
+            return Err(Error::Num);
+        }
+        serial(year, month, day).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+    }),
+    f("DATEDIF", "sss", 3, 3, "start, end, unit", "The time between two dates in \"y\", \"m\", \"d\", \"ym\", \"md\" or \"yd\".", |m, a| {
+        let (from, to, unit) = (day(m, a, 0)?, day(m, a, 1)?, m.text(a, 2)?);
+        if from > to {
+            return Err(Error::Num);
+        }
+        let ((y1, m1, d1), (y2, m2, d2)) = (dates::date(from), dates::date(to));
+        let months = (y2 - y1) * 12 + m2 - m1 - (d2 < d1) as i64;
+        number(match unit.to_ascii_uppercase().as_str() {
+            "Y" => (months / 12) as f64,
+            "M" => months as f64,
+            "D" => to - from,
+            "YM" => (months % 12) as f64,
+            "MD" => {
+                if d2 >= d1 {
+                    (d2 - d1) as f64
+                } else {
+                    let (y, m) = if m2 == 1 { (y2 - 1, 12) } else { (y2, m2 - 1) };
+                    (days_in_month(y, m) - d1 + d2) as f64
+                }
+            }
+            "YD" => {
+                let same = serial(y2, m1, d1).unwrap_or(from);
+                let start = if same <= to { same } else { serial(y2 - 1, m1, d1).unwrap_or(from) };
+                to - start
+            }
+            _ => return Err(Error::Num),
+        })
+    }),
+    f("DATEVALUE", "s", 1, 1, "text", "The date that a text has.", |m, a| {
+        let written = m.text(a, 0)?;
+        input::moment(&written).map_or(Err(Error::Value), |found| number(found.0.floor()))
+    }),
+    f("DAY", "s", 1, 1, "date", "The day of the month.", |m, a| number(dates::date(day(m, a, 0)?).2 as f64)),
+    f("DAYS", "ss", 2, 2, "end, start", "The days between two dates.", |m, a| number(day(m, a, 0)? - day(m, a, 1)?)),
+    f("DAYS360", "sss", 2, 3, "start, end, [european]", "The days between two dates, with months of 30 days.", |m, a| {
+        let (from, to, is_european) = (day(m, a, 0)?, day(m, a, 1)?, m.flag_or(a, 2, false)?);
+        number(days_360(from, to, is_european, false))
+    }),
+    f("EDATE", "ss", 2, 2, "start, months", "The same day some months later.", |m, a| {
+        let (from, months) = (day(m, a, 0)?, m.number(a, 1)?.trunc());
+        if months.abs() > 120_000.0 {
+            return Err(Error::Num);
+        }
+        add_months(from, months as i64).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+    }),
+    f("EOMONTH", "ss", 2, 2, "start, months", "The last day of a month some months later.", |m, a| {
+        let (from, months) = (day(m, a, 0)?, m.number(a, 1)?.trunc());
+        if months.abs() > 120_000.0 {
+            return Err(Error::Num);
+        }
+        let (year, month, _) = dates::date(from);
+        serial(year, month + months as i64 + 1, 0).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+    }),
+    f("HOUR", "s", 1, 1, "time", "The hour, from 0 to 23.", |m, a| number(dates::time(moment(m, a, 0)?).0 as f64)),
+    f("ISOWEEKNUM", "s", 1, 1, "date", "The number of the week, as ISO 8601 has it.", |m, a| number(iso_week(day(m, a, 0)?))),
+    f("MINUTE", "s", 1, 1, "time", "The minute.", |m, a| number(dates::time(moment(m, a, 0)?).1 as f64)),
+    f("MONTH", "s", 1, 1, "date", "The month, from 1 to 12.", |m, a| number(dates::date(day(m, a, 0)?).1 as f64)),
+    f("NETWORKDAYS", "ssr", 2, 3, "start, end, [holidays]", "The working days between two dates.", |m, a| {
+        let free = holidays(m, a, 2)?;
+        number(work_days(day(m, a, 0)?, day(m, a, 1)?, WEEKEND, &free))
+    }),
+    f("NETWORKDAYS.INTL", "sssr", 2, 4, "start, end, [weekend], [holidays]", "The same, with another weekend.", |m, a| {
+        let (weekend, free) = (weekend(m, a, 2)?, holidays(m, a, 3)?);
+        number(work_days(day(m, a, 0)?, day(m, a, 1)?, weekend, &free))
+    }),
+    volatile(f("NOW", "", 0, 0, "", "The date and time now.", |m, _| number(m.now))),
+    f("SECOND", "s", 1, 1, "time", "The second.", |m, a| number(dates::time(moment(m, a, 0)?).2 as f64)),
+    f("TIME", "sss", 3, 3, "hour, minute, second", "A time from its parts.", |m, a| {
+        let (hour, minute, second) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole(a, 2)?);
+        if [hour, minute, second].iter().any(|n| n.abs() > 32_767) {
+            return Err(Error::Num);
+        }
+        let seconds = hour * 3600 + minute * 60 + second;
+        if seconds < 0 { Err(Error::Num) } else { number((seconds % 86_400) as f64 / 86_400.0) }
+    }),
+    f("TIMEVALUE", "s", 1, 1, "text", "The time that a text has.", |m, a| {
+        let written = m.text(a, 0)?;
+        input::moment(&written).map_or(Err(Error::Value), |found| number(found.0 - found.0.floor()))
+    }),
+    volatile(f("TODAY", "", 0, 0, "", "The date of today.", |m, _| number(m.now.floor()))),
+    f("WEEKDAY", "ss", 1, 2, "date, [type]", "The day of the week as a number. Sunday is 1.", |m, a| {
+        let (date, kind) = (day(m, a, 0)?, m.whole_or(a, 1, 1)?);
+        let from_monday = dates::weekday(date);
+        number(match kind {
+            1 | 17 => (from_monday + 1) % 7 + 1,
+            2 | 11 => from_monday + 1,
+            3 => from_monday,
+            12..=16 => (from_monday - (kind - 11) + 7) % 7 + 1,
+            _ => return Err(Error::Num),
+        } as f64)
+    }),
+    f("WEEKNUM", "ss", 1, 2, "date, [type]", "The number of the week in its year.", |m, a| {
+        let (date, kind) = (day(m, a, 0)?, m.whole_or(a, 1, 1)?);
+        let first = match kind {
+            1 | 17 => 6,
+            2 | 11 => 0,
+            12..=16 => kind - 11,
+            21 => return number(iso_week(date)),
+            _ => return Err(Error::Num),
+        };
+        let start = serial(dates::date(date).0, 1, 1).unwrap_or(1.0);
+        let before = (dates::weekday(start) - first + 7) % 7;
+        number(((date - start + before as f64) / 7.0).floor() + 1.0)
+    }),
+    f("WORKDAY", "ssr", 2, 3, "start, days, [holidays]", "The date that is so many working days later.", |m, a| {
+        let free = holidays(m, a, 2)?;
+        after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), WEEKEND, &free)
+    }),
+    f("WORKDAY.INTL", "sssr", 2, 4, "start, days, [weekend], [holidays]", "The same, with another weekend.", |m, a| {
+        let (weekend, free) = (weekend(m, a, 2)?, holidays(m, a, 3)?);
+        after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), weekend, &free)
+    }),
+    f("YEAR", "s", 1, 1, "date", "The year of a date.", |m, a| number(dates::date(day(m, a, 0)?).0 as f64)),
+    f("YEARFRAC", "sss", 2, 3, "start, end, [basis]", "The time between two dates in years.", |m, a| {
+        let (x, y, basis) = (day(m, a, 0)?, day(m, a, 1)?, m.whole_or(a, 2, 0)?);
+        let (from, to) = (x.min(y), x.max(y));
+        number(match basis {
+            0 => days_360(from, to, false, true) / 360.0,
+            1 => (to - from) / year_length(from, to),
+            2 => (to - from) / 360.0,
+            3 => (to - from) / 365.0,
+            4 => days_360(from, to, true, true) / 360.0,
+            _ => return Err(Error::Num),
+        })
+    }),
+];
+
+/// Which days are free, from Monday on.
+const WEEKEND: [bool; 7] = [false, false, false, false, false, true, true];
+
+fn moment(m: &mut Machine, args: &[Arg], i: usize) -> Result<f64, Error> {
+    let n = m.number(args, i)?;
+    if (0.0..END).contains(&n) { Ok(n) } else { Err(Error::Num) }
+}
+
+fn day(m: &mut Machine, args: &[Arg], i: usize) -> Result<f64, Error> {
+    Ok(moment(m, args, i)?.floor())
+}
+
+fn iso_week(date: f64) -> f64 {
+    // The week belongs to the year that its Thursday is in.
+    let thursday = date - dates::weekday(date) as f64 + 3.0;
+    let start = serial(dates::date(thursday).0, 1, 1).unwrap_or(1.0);
+    ((thursday - start) / 7.0).floor() + 1.0
+}
+
+fn days_360(from: f64, to: f64, is_european: bool, knows_february: bool) -> f64 {
+    let ((y1, m1, mut d1), (y2, m2, mut d2)) = (dates::date(from), dates::date(to));
+    if is_european {
+        d1 = d1.min(30);
+        d2 = d2.min(30);
+    } else {
+        let is_last = |y: i64, m: i64, d: i64| m == 2 && d == days_in_month(y, m);
+        if knows_february && is_last(y1, m1, d1) {
+            if is_last(y2, m2, d2) {
+                d2 = 30;
+            }
+            d1 = 30;
+        } else if !knows_february && d1 == days_in_month(y1, m1) {
+            d1 = 30;
+        }
+        if d2 == 31 && d1 >= 30 {
+            d2 = 30;
+        }
+        d1 = d1.min(30);
+    }
+    ((y2 - y1) * 360 + (m2 - m1) * 30 + d2 - d1) as f64
+}
+
+/// How long a year is on average between two dates.
+fn year_length(from: f64, to: f64) -> f64 {
+    let ((y1, m1, d1), (y2, m2, d2)) = (dates::date(from), dates::date(to));
+    let is_within_year = y1 == y2 || (y2 == y1 + 1 && (m1 > m2 || (m1 == m2 && d1 >= d2)));
+    if is_within_year {
+        let has_leap_day = if y1 == y2 {
+            is_leap(y1)
+        } else {
+            (is_leap(y1) && (m1, d1) <= (2, 29)) || (is_leap(y2) && (m2, d2) >= (2, 29))
+        };
+        return if has_leap_day { 366.0 } else { 365.0 };
+    }
+    let mut days = 0;
+    for year in y1..y2 + 1 {
+        days += if is_leap(year) { 366 } else { 365 };
+    }
+    days as f64 / (y2 - y1 + 1) as f64
+}
+
+fn holidays(m: &mut Machine, args: &[Arg], i: usize) -> Result<Vec<f64>, Error> {
+    let mut found = Vec::new();
+    if let Some(arg) = args.get(i).filter(|a| **a != Arg::Missing) {
+        for value in &m.table(arg)?.data {
+            if !value.is_empty() {
+                found.push(to_number(value)?.floor());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.total_cmp(b));
+    found.dedup();
+    Ok(found)
+}
+
+fn weekend(m: &mut Machine, args: &[Arg], i: usize) -> Result<[bool; 7], Error> {
+    if i >= args.len() || args[i] == Arg::Missing {
+        return Ok(WEEKEND);
+    }
+    let mut free = [false; 7];
+    if let Value::Text(days) = m.value(args, i) {
+        if days.len() != 7 || days.chars().any(|c| c != '0' && c != '1') || &**days == "1111111" {
+            return Err(Error::Value);
+        }
+        for (day, c) in free.iter_mut().zip(days.chars()) {
+            *day = c == '1';
+        }
+        return Ok(free);
+    }
+    match m.whole(args, i)? {
+        // Two days, from Saturday and Sunday on.
+        n if (1..=7).contains(&n) => {
+            free[(n as usize + 4) % 7] = true;
+            free[(n as usize + 5) % 7] = true;
+        }
+        // One day, from Sunday on.
+        n if (11..=17).contains(&n) => free[(n as usize - 11 + 6) % 7] = true,
+        _ => return Err(Error::Num),
+    }
+    Ok(free)
+}
+
+fn work_days(from: f64, to: f64, weekend: [bool; 7], free: &[f64]) -> f64 {
+    let (first, last, sign) = if from <= to { (from, to, 1.0) } else { (to, from, -1.0) };
+    let days = (last - first) as i64 + 1;
+    let start = dates::weekday(first);
+    let per_week = weekend.iter().filter(|w| !**w).count() as i64;
+    let mut count = days / 7 * per_week;
+    for i in 0..days % 7 {
+        count += !weekend[((start + i) % 7) as usize] as i64;
+    }
+    for day in free {
+        if *day >= first && *day <= last && !weekend[dates::weekday(*day) as usize] {
+            count -= 1;
+        }
+    }
+    count as f64 * sign
+}
+
+fn after_work_days(from: f64, days: f64, weekend: [bool; 7], free: &[f64]) -> Answer {
+    let step = if days < 0.0 { -1.0 } else { 1.0 };
+    let mut left = days.abs();
+    let mut date = from;
+    // Whole weeks at once, as long as no holiday can be in between.
+    let per_week = weekend.iter().filter(|w| !**w).count() as f64;
+    if free.is_empty() && left > per_week * 2.0 {
+        let weeks = (left / per_week).floor() - 1.0;
+        date += weeks * 7.0 * step;
+        left -= weeks * per_week;
+    }
+    while left > 0.0 {
+        date += step;
+        if !(0.0..END).contains(&date) {
+            return Err(Error::Num);
+        }
+        let is_free = weekend[dates::weekday(date) as usize] || free.binary_search_by(|d| d.total_cmp(&date)).is_ok();
+        if !is_free {
+            left -= 1.0;
+        }
+    }
+    if (0.0..END).contains(&date) { number(date) } else { Err(Error::Num) }
+}

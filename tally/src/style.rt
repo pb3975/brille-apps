@@ -1,0 +1,197 @@
+//! How cells look. Each look is kept once, and a cell has its number.
+
+use crate::format::Format;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Across {
+    /// Text to the left, numbers to the right, and the rest in the middle.
+    #[default]
+    Usual,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Down {
+    Top,
+    Middle,
+    #[default]
+    Bottom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Line {
+    #[default]
+    None,
+    Thin,
+    Medium,
+    Thick,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+/// A line along one side of a cell. With no color it has that of text.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Edge {
+    pub line: Line,
+    pub color: Option<u32>,
+}
+
+/// The sides, as places in `Style::edges`.
+pub const LEFT: usize = 0;
+pub const TOP: usize = 1;
+pub const RIGHT: usize = 2;
+pub const BOTTOM: usize = 3;
+
+/// The size of text, if a style says no other.
+pub const SIZE: u16 = 26;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// In half points of the screen.
+    pub size: u16,
+    /// `0xRRGGBB`, or none for the usual one.
+    pub color: Option<u32>,
+    pub fill: Option<u32>,
+    pub across: Across,
+    pub down: Down,
+    pub wrap: bool,
+    pub indent: u8,
+    /// A place in `Styles::formats`.
+    pub format: u32,
+    pub edges: [Edge; 4],
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            size: SIZE,
+            color: None,
+            fill: None,
+            across: Across::Usual,
+            down: Down::Bottom,
+            wrap: false,
+            indent: 0,
+            format: 0,
+            edges: [Edge::default(); 4],
+        }
+    }
+}
+
+struct Pattern {
+    text: String,
+    format: Rc<Format>,
+}
+
+/// All the styles and number formats that a workbook uses. They are only ever added, so the numbers stay good in the
+/// history. Number 0 of both is the usual one.
+pub struct Styles {
+    all: Vec<Style>,
+    index: HashMap<Style, u32>,
+    patterns: Vec<Pattern>,
+    pattern_index: HashMap<String, u32>,
+}
+
+/// More than any file needs. Beyond it, cells get the usual style.
+const MOST: usize = 200_000;
+
+impl Styles {
+    pub fn new() -> Styles {
+        let mut styles = Styles { all: Vec::new(), index: HashMap::new(), patterns: Vec::new(), pattern_index: HashMap::new() };
+        styles.format("General");
+        styles.add(Style::default());
+        styles
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    pub fn get(&self, id: u32) -> &Style {
+        match self.all.get(id as usize) {
+            Some(style) => style,
+            None => &self.all[0],
+        }
+    }
+
+    pub fn add(&mut self, style: Style) -> u32 {
+        if let Some(id) = self.index.get(&style) {
+            return *id;
+        }
+        if self.all.len() >= MOST {
+            return 0;
+        }
+        let id = self.all.len() as u32;
+        self.all.push(style);
+        self.index.insert(style, id);
+        id
+    }
+
+    /// The number of a pattern such as `0.00`.
+    pub fn format(&mut self, pattern: &str) -> u32 {
+        if let Some(id) = self.pattern_index.get(pattern) {
+            return *id;
+        }
+        if self.patterns.len() >= MOST {
+            return 0;
+        }
+        let id = self.patterns.len() as u32;
+        self.patterns.push(Pattern { text: pattern.to_string(), format: Rc::new(Format::read(pattern)) });
+        self.pattern_index.insert(pattern.to_string(), id);
+        id
+    }
+
+    pub fn pattern(&self, id: u32) -> &str {
+        match self.patterns.get(id as usize) {
+            Some(pattern) => &pattern.text,
+            None => "General",
+        }
+    }
+
+    pub fn format_of(&self, style: &Style) -> &Rc<Format> {
+        match self.patterns.get(style.format as usize) {
+            Some(pattern) => &pattern.format,
+            None => &self.patterns[0].format,
+        }
+    }
+
+    pub fn patterns(&self) -> usize {
+        self.patterns.len()
+    }
+
+    /// The same look with something changed.
+    pub fn changed<F: Fn(&mut Style)>(&mut self, id: u32, change: F) -> u32 {
+        let mut style = *self.get(id);
+        change(&mut style);
+        self.add(style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_is_kept_once() {
+        let mut styles = Styles::new();
+        let bold = styles.changed(0, |s| s.bold = true);
+        assert!(bold != 0);
+        assert_eq!(styles.changed(0, |s| s.bold = true), bold);
+        assert_eq!(styles.changed(bold, |s| s.bold = false), 0);
+        let money = styles.format("0.00");
+        assert_eq!((styles.format("0.00"), styles.pattern(money), styles.pattern(0)), (money, "0.00", "General"));
+        assert!(!styles.get(bold).italic && styles.get(9999) == styles.get(0));
+    }
+}

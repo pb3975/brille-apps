@@ -1,0 +1,315 @@
+//! Loans, savings, investments and what things are worth over time.
+
+use super::{Function, f};
+use crate::cell::{Error, Value};
+use crate::eval::{Answer, Arg, Machine, number};
+
+pub static ALL: &'static [Function] = &[
+    f("CUMIPMT", "ssssss", 6, 6, "rate, periods, present, first, last, type", "The interest paid over some periods of a loan.", |m, a| {
+        number(paid(m, a)?.0)
+    }),
+    f("CUMPRINC", "ssssss", 6, 6, "rate, periods, present, first, last, type", "What is paid back over some periods of a loan.", |m, a| {
+        number(paid(m, a)?.1)
+    }),
+    f("DB", "sssss", 4, 5, "cost, salvage, life, period, [months]", "What a thing loses in a period, by a fixed part.", |m, a| {
+        let (cost, salvage, life) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (period, months) = (m.whole(a, 3)?, m.whole_or(a, 4, 12)?);
+        let last = life.min(1.0e9) as i64 + (months < 12) as i64;
+        if cost < 0.0 || salvage < 0.0 || life <= 0.0 || life > 100_000.0 || period < 1 || period > last || !(1..=12).contains(&months) {
+            return Err(Error::Num);
+        }
+        if cost == 0.0 {
+            return number(0.0);
+        }
+        let rate = super::math::round(1.0 - (salvage / cost).powf(1.0 / life), 3);
+        let mut loss = cost * rate * months as f64 / 12.0;
+        let mut total = loss;
+        for i in 2..period + 1 {
+            loss = if i == life as i64 + 1 { (cost - total) * rate * (12 - months) as f64 / 12.0 } else { (cost - total) * rate };
+            total += loss;
+        }
+        number(loss)
+    }),
+    f("DDB", "sssss", 4, 5, "cost, salvage, life, period, [factor]", "What a thing loses in a period, twice as fast at first.", |m, a| {
+        let (cost, salvage, life) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (period, factor) = (m.number(a, 3)?, m.number_or(a, 4, 2.0)?);
+        if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period < 1.0 || period > life || factor <= 0.0 {
+            return Err(Error::Num);
+        }
+        let rate = (factor / life).min(1.0);
+        let before = cost * (1.0 - rate).powf(period - 1.0);
+        number((before * rate).min(before - salvage).max(0.0))
+    }),
+    f("EFFECT", "ss", 2, 2, "nominal_rate, periods", "The yearly rate with interest on interest.", |m, a| {
+        let (rate, n) = (m.number(a, 0)?, m.whole(a, 1)?);
+        if rate <= 0.0 || n < 1 { Err(Error::Num) } else { number((1.0 + rate / n as f64).powf(n as f64) - 1.0) }
+    }),
+    f("FV", "sssss", 3, 5, "rate, periods, payment, [present], [type]", "What savings are worth at the end.", |m, a| {
+        let (rate, n, payment) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (present, start) = (m.number_or(a, 3, 0.0)?, m.number_or(a, 4, 0.0)? != 0.0);
+        number(future(rate, n, payment, present, start))
+    }),
+    f("FVSCHEDULE", "sr", 2, 2, "principal, rates", "What savings are worth with changing rates.", |m, a| {
+        let mut worth = m.number(a, 0)?;
+        m.numbers(&a[1], |rate| worth *= 1.0 + rate)?;
+        number(worth)
+    }),
+    f("IPMT", "ssssss", 4, 6, "rate, period, periods, present, [future], [type]", "The interest in one payment of a loan.", |m, a| {
+        number(parts(m, a)?.0)
+    }),
+    f("IRR", "rs", 1, 2, "values, [guess]", "The rate at which payments are worth nothing in total.", |m, a| {
+        let values = in_order(m, &a[..1])?;
+        let guess = m.number_or(a, 1, 0.1)?;
+        let times: Vec<f64> = (0..values.len()).map(|i| i as f64).collect();
+        rate_of(&values, &times, guess)
+    }),
+    f("ISPMT", "ssss", 4, 4, "rate, period, periods, present", "The interest of a loan that is paid back evenly.", |m, a| {
+        let (rate, per, n, present) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?, m.number(a, 3)?);
+        if n == 0.0 { Err(Error::Div0) } else { number(present * rate * (per / n - 1.0)) }
+    }),
+    f("MIRR", "rss", 3, 3, "values, finance_rate, reinvest_rate", "The rate of return if what comes in is invested again.", |m, a| {
+        let values = in_order(m, &a[..1])?;
+        let (cost, gain) = (m.number(a, 1)?, m.number(a, 2)?);
+        let n = values.len() as f64;
+        let (mut paid, mut got) = (0.0, 0.0);
+        for (i, value) in values.iter().enumerate() {
+            if *value < 0.0 {
+                paid += value / (1.0 + cost).powf(i as f64);
+            } else {
+                got += value * (1.0 + gain).powf(n - 1.0 - i as f64);
+            }
+        }
+        if paid == 0.0 || got == 0.0 || n < 2.0 { Err(Error::Div0) } else { number((got / -paid).powf(1.0 / (n - 1.0)) - 1.0) }
+    }),
+    f("NOMINAL", "ss", 2, 2, "effective_rate, periods", "The yearly rate without interest on interest.", |m, a| {
+        let (rate, n) = (m.number(a, 0)?, m.whole(a, 1)?);
+        if rate <= 0.0 || n < 1 { Err(Error::Num) } else { number(((1.0 + rate).powf(1.0 / n as f64) - 1.0) * n as f64) }
+    }),
+    f("NPER", "sssss", 3, 5, "rate, payment, present, [future], [type]", "How many payments a loan needs.", |m, a| {
+        let (rate, payment, present) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (future, start) = (m.number_or(a, 3, 0.0)?, m.number_or(a, 4, 0.0)? != 0.0);
+        if rate == 0.0 {
+            return if payment == 0.0 { Err(Error::Num) } else { number(-(present + future) / payment) };
+        }
+        let each = payment * if start { 1.0 + rate } else { 1.0 } / rate;
+        let ratio = (each - future) / (each + present);
+        if ratio <= 0.0 || rate <= -1.0 { Err(Error::Num) } else { number(ratio.ln() / (1.0 + rate).ln()) }
+    }),
+    f("NPV", "s*r", 2, 255, "rate, value1, [value2], …", "What later payments are worth now.", |m, a| {
+        let rate = m.number(a, 0)?;
+        if rate == -1.0 {
+            return Err(Error::Div0);
+        }
+        let mut sum = 0.0;
+        for (i, value) in in_order(m, &a[1..])?.iter().enumerate() {
+            sum += value / (1.0 + rate).powf(i as f64 + 1.0);
+        }
+        number(sum)
+    }),
+    f("PDURATION", "sss", 3, 3, "rate, present, future", "How long savings need to reach a value.", |m, a| {
+        let (rate, present, future) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        if rate <= 0.0 || present <= 0.0 || future <= 0.0 { Err(Error::Num) } else { number((future / present).ln() / (1.0 + rate).ln()) }
+    }),
+    f("PMT", "sssss", 3, 5, "rate, periods, present, [future], [type]", "The payment that pays a loan back.", |m, a| {
+        let (rate, n, present) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (future, start) = (m.number_or(a, 3, 0.0)?, m.number_or(a, 4, 0.0)? != 0.0);
+        if n == 0.0 { Err(Error::Num) } else { number(payment(rate, n, present, future, start)) }
+    }),
+    f("PPMT", "ssssss", 4, 6, "rate, period, periods, present, [future], [type]", "What one payment of a loan pays back.", |m, a| {
+        number(parts(m, a)?.1)
+    }),
+    f("PV", "sssss", 3, 5, "rate, periods, payment, [future], [type]", "What later payments are worth now.", |m, a| {
+        let (rate, n, payment) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        let (future, start) = (m.number_or(a, 3, 0.0)?, m.number_or(a, 4, 0.0)? != 0.0);
+        if rate == 0.0 {
+            return number(-(future + payment * n));
+        }
+        let growth = (1.0 + rate).powf(n);
+        number(-(future + payment * if start { 1.0 + rate } else { 1.0 } * (growth - 1.0) / rate) / growth)
+    }),
+    f("RATE", "ssssss", 3, 6, "periods, payment, present, [future], [type], [guess]", "The rate of a loan.", rate),
+    f("RRI", "sss", 3, 3, "periods, present, future", "The rate at which savings grow to a value.", |m, a| {
+        let (n, present, future) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        if n <= 0.0 || present == 0.0 { Err(Error::Num) } else { number((future / present).powf(1.0 / n) - 1.0) }
+    }),
+    f("SLN", "sss", 3, 3, "cost, salvage, life", "What a thing loses in each period, evenly.", |m, a| {
+        let (cost, salvage, life) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        if life == 0.0 { Err(Error::Div0) } else { number((cost - salvage) / life) }
+    }),
+    f("SYD", "ssss", 4, 4, "cost, salvage, life, period", "What a thing loses in a period, less each time.", |m, a| {
+        let (cost, salvage, life, per) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?, m.number(a, 3)?);
+        if life <= 0.0 || per < 1.0 || per > life { Err(Error::Num) } else { number((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0))) }
+    }),
+    f("XIRR", "rrs", 2, 3, "values, dates, [guess]", "The rate of return of payments at any dates.", |m, a| {
+        let (values, times) = dated(m, a, 0)?;
+        let guess = m.number_or(a, 2, 0.1)?;
+        rate_of(&values, &times, guess)
+    }),
+    f("XNPV", "srr", 3, 3, "rate, values, dates", "What payments at any dates are worth now.", |m, a| {
+        let rate = m.number(a, 0)?;
+        let (values, times) = dated(m, a, 1)?;
+        if rate <= -1.0 {
+            return Err(Error::Num);
+        }
+        number(worth(&values, &times, rate).0)
+    }),
+];
+
+fn payment(rate: f64, n: f64, present: f64, future: f64, start: bool) -> f64 {
+    if rate == 0.0 {
+        return -(present + future) / n;
+    }
+    let growth = (1.0 + rate).powf(n);
+    -(present * growth + future) * rate / (if start { 1.0 + rate } else { 1.0 } * (growth - 1.0))
+}
+
+fn future(rate: f64, n: f64, payment: f64, present: f64, start: bool) -> f64 {
+    if rate == 0.0 {
+        return -(present + payment * n);
+    }
+    let growth = (1.0 + rate).powf(n);
+    -(present * growth + payment * if start { 1.0 + rate } else { 1.0 } * (growth - 1.0) / rate)
+}
+
+/// The interest in a payment, and what of it pays back.
+fn split(rate: f64, period: f64, n: f64, present: f64, last: f64, start: bool) -> (f64, f64) {
+    let all = payment(rate, n, present, last, start);
+    let interest = if start && period == 1.0 {
+        0.0
+    } else {
+        let owed = future(rate, period - 1.0, all, present, start) * rate;
+        if start { owed / (1.0 + rate) } else { owed }
+    };
+    (interest, all - interest)
+}
+
+fn parts(m: &mut Machine, args: &[Arg]) -> Result<(f64, f64), Error> {
+    let (rate, period, n, present) = (m.number(args, 0)?, m.number(args, 1)?, m.number(args, 2)?, m.number(args, 3)?);
+    let (last, start) = (m.number_or(args, 4, 0.0)?, m.number_or(args, 5, 0.0)? != 0.0);
+    if period < 1.0 || period > n {
+        return Err(Error::Num);
+    }
+    Ok(split(rate, period, n, present, last, start))
+}
+
+fn paid(m: &mut Machine, args: &[Arg]) -> Result<(f64, f64), Error> {
+    let (rate, n, present) = (m.number(args, 0)?, m.number(args, 1)?, m.number(args, 2)?);
+    let (first, last, start) = (m.whole(args, 3)?, m.whole(args, 4)?, m.number(args, 5)? != 0.0);
+    if rate <= 0.0 || n <= 0.0 || present <= 0.0 || first < 1 || last < first || last as f64 > n || last - first > 1_000_000 {
+        return Err(Error::Num);
+    }
+    let (mut interest, mut back) = (0.0, 0.0);
+    for period in first..last + 1 {
+        let (a, b) = split(rate, period as f64, n, present, 0.0, start);
+        interest += a;
+        back += b;
+    }
+    Ok((interest, back))
+}
+
+/// The numbers of arguments, row by row.
+fn in_order(m: &mut Machine, args: &[Arg]) -> Result<Vec<f64>, Error> {
+    let mut found = Vec::new();
+    for arg in args {
+        if !m.is_many(arg) {
+            m.numbers(arg, |n| found.push(n))?;
+            continue;
+        }
+        for value in &m.table(arg)?.data {
+            match value {
+                Value::Number(n) => found.push(*n),
+                Value::Error(error) => return Err(*error),
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Payments, and the years from the first to each.
+fn dated(m: &mut Machine, args: &[Arg], i: usize) -> Result<(Vec<f64>, Vec<f64>), Error> {
+    let (values, days) = (in_order(m, &args[i..i + 1])?, in_order(m, &args[i + 1..i + 2])?);
+    if values.len() != days.len() || values.is_empty() {
+        return Err(Error::Num);
+    }
+    let first = days[0].floor();
+    if days.iter().any(|d| d.floor() < first) {
+        return Err(Error::Num);
+    }
+    Ok((values, days.iter().map(|d| (d.floor() - first) / 365.0).collect()))
+}
+
+/// What payments are worth at a rate, and how fast that changes with the rate.
+fn worth(values: &[f64], times: &[f64], rate: f64) -> (f64, f64) {
+    let (mut sum, mut slope) = (0.0, 0.0);
+    for (value, time) in values.iter().zip(times) {
+        let part = value / (1.0 + rate).powf(*time);
+        sum += part;
+        slope -= time * part / (1.0 + rate);
+    }
+    (sum, slope)
+}
+
+fn rate_of(values: &[f64], times: &[f64], guess: f64) -> Answer {
+    if !values.iter().any(|v| *v > 0.0) || !values.iter().any(|v| *v < 0.0) || guess <= -1.0 {
+        return Err(Error::Num);
+    }
+    let mut rate = guess;
+    for _ in 0..60 {
+        let (sum, slope) = worth(values, times, rate);
+        if slope == 0.0 || !sum.is_finite() {
+            break;
+        }
+        // Never to -100% or below, where nothing is worth anything.
+        let next = (rate - sum / slope).max((rate - 1.0) / 2.0);
+        if (next - rate).abs() < 1.0e-13 * (1.0 + rate.abs()) {
+            return number(next);
+        }
+        rate = next;
+    }
+    // Where it changes its sign, if the quick way went astray.
+    let mut from = -0.99;
+    let mut before = worth(values, times, from).0;
+    for i in 0..400 {
+        let to = -0.99 + 1.02f64.powi(i) * 0.02 * (i + 1) as f64;
+        let now = worth(values, times, to).0;
+        if before.is_finite() && now.is_finite() && (before < 0.0) != (now < 0.0) {
+            let (mut low, mut high) = (from, to);
+            for _ in 0..200 {
+                let middle = (low + high) / 2.0;
+                if (worth(values, times, middle).0 < 0.0) == (before < 0.0) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            return number((low + high) / 2.0);
+        }
+        (from, before) = (to, now);
+    }
+    Err(Error::Num)
+}
+
+fn rate(m: &mut Machine, args: &[Arg]) -> Answer {
+    let (n, each, present) = (m.number(args, 0)?, m.number(args, 1)?, m.number(args, 2)?);
+    let (last, start, guess) = (m.number_or(args, 3, 0.0)?, m.number_or(args, 4, 0.0)? != 0.0, m.number_or(args, 5, 0.1)?);
+    if n <= 0.0 {
+        return Err(Error::Num);
+    }
+    let off = |rate: f64| -future(rate, n, each, present, start) + last;
+    let (mut a, mut b) = (guess, guess * 1.1 + 0.001);
+    let (mut at_a, mut at_b) = (off(a), off(b));
+    for _ in 0..100 {
+        if at_b == at_a {
+            break;
+        }
+        let next = (b - at_b * (b - a) / (at_b - at_a)).max((b - 1.0) / 2.0);
+        (a, at_a) = (b, at_b);
+        b = next;
+        at_b = off(b);
+        if (b - a).abs() < 1.0e-14 || at_b == 0.0 {
+            return if b.is_finite() { number(b) } else { Err(Error::Num) };
+        }
+    }
+    if at_b.abs() < 1.0e-6 && b.is_finite() { number(b) } else { Err(Error::Num) }
+}

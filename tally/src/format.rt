@@ -1,0 +1,1153 @@
+//! Number formats: how a value looks by a pattern such as `#,##0.00` or `yyyy-mm-dd`, as Excel reads them.
+
+use crate::cell::Value;
+use crate::dates;
+
+/// A number's digits in base ten, at most 15 of them, which is as many as Excel has.
+///
+/// The value is `0.d1d2d3.. * 10^point`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decimal {
+    digits: Vec<u8>,
+    pub point: i32,
+}
+
+impl Decimal {
+    /// Of a number that is positive or 0, which has no digits.
+    pub fn new(value: f64) -> Decimal {
+        if value == 0.0 || !value.is_finite() {
+            return Decimal { digits: Vec::new(), point: 0 };
+        }
+        // Whole numbers that are small are most of them.
+        if value < 1.0e9 && value == value.floor() {
+            let mut rest = value as u32;
+            let mut digits = Vec::with_capacity(10);
+            while rest > 0 {
+                digits.push((rest % 10) as u8);
+                rest /= 10;
+            }
+            digits.reverse();
+            let point = digits.len() as i32;
+            let mut decimal = Decimal { digits, point };
+            decimal.trim();
+            return decimal;
+        }
+        let text = format!("{value:.14e}");
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let digits = mantissa.bytes().filter(|b| b.is_ascii_digit()).map(|b| b - b'0').collect();
+        let mut decimal = Decimal { digits, point: exponent.parse::<i32>().unwrap_or(0) + 1 };
+        decimal.trim();
+        decimal
+    }
+
+    fn trim(&mut self) {
+        while self.digits.last() == Some(&0) {
+            self.digits.pop();
+        }
+        if self.digits.is_empty() {
+            self.point = 0;
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.digits.is_empty()
+    }
+
+    /// Rounds to this many digits after the point, halves away from 0. Fewer than 0 rounds to tens and so on.
+    pub fn round(&mut self, places: i32) {
+        let keep = self.point.saturating_add(places);
+        if keep < 0 {
+            self.digits.clear();
+        } else if (keep as usize) < self.digits.len() {
+            let up = self.digits[keep as usize] >= 5;
+            self.digits.truncate(keep as usize);
+            if up {
+                let mut i = self.digits.len();
+                loop {
+                    if i == 0 {
+                        self.digits.insert(0, 1);
+                        self.point += 1;
+                        break;
+                    }
+                    i -= 1;
+                    if self.digits[i] < 9 {
+                        self.digits[i] += 1;
+                        break;
+                    }
+                    self.digits[i] = 0;
+                }
+            }
+        }
+        self.trim();
+    }
+
+    /// The digit at 10^`place`, where 0 is the ones and -1 the tenths.
+    fn digit(&self, place: i32) -> u8 {
+        let i = self.point - 1 - place;
+        if i < 0 { 0 } else { self.digits.get(i as usize).copied().unwrap_or(0) }
+    }
+
+    /// How many digits come after the point.
+    fn places(&self) -> i32 {
+        (self.digits.len() as i32 - self.point).max(0)
+    }
+
+    /// As in `1234.5`, with as many digits after the point as there are.
+    fn plain(&self) -> String {
+        let mut out = String::new();
+        for place in (0..self.point.max(1)).rev() {
+            out.push((b'0' + self.digit(place)) as char);
+        }
+        let places = self.places();
+        if places > 0 {
+            out.push('.');
+            for place in 1..places + 1 {
+                out.push((b'0' + self.digit(-place)) as char);
+            }
+        }
+        out
+    }
+
+    /// As in `1.5E+20`, with at most this many digits after the point.
+    fn scientific(&self, places: i32) -> String {
+        let mut short = self.clone();
+        short.round(places + 1 - self.point);
+        let exponent = short.point - 1;
+        let mantissa = Decimal { digits: short.digits.clone(), point: 1 };
+        format!("{}E{}{:02}", mantissa.plain(), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+
+    /// Back to a number.
+    pub fn value(&self) -> f64 {
+        if self.digits.is_empty() {
+            return 0.0;
+        }
+        let mut text = String::with_capacity(24);
+        for digit in &self.digits {
+            text.push((b'0' + digit) as char);
+        }
+        text.push('e');
+        text.push_str(&(self.point - self.digits.len() as i32).to_string());
+        text.parse::<f64>().unwrap_or(f64::INFINITY)
+    }
+}
+
+/// A number with all its digits, as the formula bar shows it and as `&` joins it.
+pub fn full(value: f64) -> String {
+    if !value.is_finite() {
+        return "#NUM!".to_string();
+    }
+    let decimal = Decimal::new(value.abs());
+    let sign = if value < 0.0 && !decimal.is_zero() { "-" } else { "" };
+    let is_plain = decimal.is_zero() || (decimal.point <= 21 && decimal.places() <= 20);
+    format!("{sign}{}", if is_plain { decimal.plain() } else { decimal.scientific(14) })
+}
+
+/// A number as General shows it in a cell that has room for this many characters. It has 11 at most. `None` if there
+/// isn't enough room.
+pub fn general(value: f64, room: usize) -> Option<String> {
+    if !value.is_finite() {
+        return Some("#NUM!".to_string());
+    }
+    let mut decimal = Decimal::new(value.abs());
+    if decimal.is_zero() {
+        return Some("0".to_string());
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let room = room.saturating_sub(sign.len()).min(11) as i32;
+    let whole = decimal.point.max(1);
+    let exact = whole + if decimal.places() > 0 { decimal.places() + 1 } else { 0 };
+    let is_tiny = decimal.point < -3;
+    if exact <= room || (whole <= room && !is_tiny) {
+        decimal.round((room - whole - 1).max(0));
+        let text = decimal.plain();
+        // Rounding may have made it longer, as 999.96 becomes 1000.
+        if text.len() as i32 <= room && !(decimal.is_zero() && room < 3) {
+            return Some(format!("{sign}{text}"));
+        }
+    }
+    let exponent = Decimal::new(value.abs()).point - 1;
+    let tail = if exponent.abs() >= 100 { 5 } else { 4 };
+    let places = room - 1 - tail - 1;
+    if places < 0 && room < 1 + tail {
+        return None;
+    }
+    let text = Decimal::new(value.abs()).scientific(places.max(0));
+    if text.len() as i32 <= room { Some(format!("{sign}{text}")) } else { None }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Test {
+    Less,
+    LessEqual,
+    More,
+    MoreEqual,
+    Equal,
+    NotEqual,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Part {
+    Text(String),
+    /// Between digits it makes groups, and after them it divides by 1000.
+    Comma,
+    /// `0`, `#` or `?`.
+    Digit(char),
+    Point,
+    Percent,
+    /// `E+` or `E-`: whether a plus is shown.
+    Exponent(bool),
+    /// The line of a fraction.
+    Slash,
+    /// The text itself.
+    At,
+    /// The character that fills what room is left in the cell.
+    Fill(char),
+    /// As much room as this character takes.
+    Pad(char),
+    Year(u8),
+    Month(u8),
+    Day(u8),
+    Hour(u8),
+    Minute(u8),
+    Second(u8),
+    /// This many digits of a second's part, with the point.
+    Part(u8),
+    /// Hours, minutes or seconds in all, which may be more than a day.
+    AllHours(u8),
+    AllMinutes(u8),
+    AllSeconds(u8),
+    /// Whether it is `A/P`, and not `AM/PM`.
+    Half(bool),
+    General,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Number,
+    Fraction,
+    Date,
+    Text,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Section {
+    parts: Vec<Part>,
+    kind: Kind,
+    color: Option<u32>,
+    test: Option<(Test, f64)>,
+    /// Whether there are separators between thousands.
+    groups: bool,
+    /// Digits before the point, after it, and after the E.
+    whole: usize,
+    places: usize,
+    exponent: usize,
+    /// How many times it is divided by 1000, and multiplied by 100.
+    thousands: i32,
+    percents: i32,
+    /// It shows seconds without their parts, so times are rounded to one.
+    has_half: bool,
+    /// Digits that seconds have after the point.
+    parts_of_second: u8,
+}
+
+/// A pattern that has been read.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Format {
+    sections: Vec<Section>,
+    is_general: bool,
+}
+
+/// How a value looks.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Shown {
+    pub text: String,
+    /// The color that the pattern asks for.
+    pub color: Option<u32>,
+    /// Where the pattern puts the room that is left, in bytes, and what fills it.
+    pub fill: Option<(usize, char)>,
+    /// Keep as much room at the end as this character takes.
+    pub pad: Option<char>,
+    /// It has no room to be shown as a number.
+    pub is_too_long: bool,
+}
+
+const COLORS: [(&str, u32); 8] = [
+    ("black", 0x000000), ("blue", 0x2563c9), ("cyan", 0x0e8fa3), ("green", 0x1a8a4a), ("magenta", 0xb03ab0),
+    ("red", 0xd13438), ("white", 0xffffff), ("yellow", 0xc79a00),
+];
+
+impl Section {
+    fn new() -> Section {
+        Section {
+            parts: Vec::new(),
+            kind: Kind::Number,
+            color: None,
+            test: None,
+            groups: false,
+            whole: 0,
+            places: 0,
+            exponent: 0,
+            thousands: 0,
+            percents: 0,
+            has_half: false,
+            parts_of_second: 0,
+        }
+    }
+
+    fn add_text(&mut self, c: char) {
+        if let Some(Part::Text(text)) = self.parts.last_mut() {
+            text.push(c);
+        } else {
+            self.parts.push(Part::Text(c.to_string()));
+        }
+    }
+
+    /// What is in square brackets.
+    fn bracket(&mut self, inner: &str) {
+        let lower = inner.to_ascii_lowercase();
+        for (name, color) in COLORS {
+            if name == lower.as_str() {
+                self.color = Some(color);
+                return;
+            }
+        }
+        let count = lower.len().min(2) as u8;
+        if !lower.is_empty() && lower.bytes().all(|b| b == b'h') {
+            self.parts.push(Part::AllHours(count));
+        } else if !lower.is_empty() && lower.bytes().all(|b| b == b'm') {
+            self.parts.push(Part::AllMinutes(count));
+        } else if !lower.is_empty() && lower.bytes().all(|b| b == b's') {
+            self.parts.push(Part::AllSeconds(count));
+        } else if let Some(currency) = inner.strip_prefix('$') {
+            // A currency's sign, and then where it is from.
+            for c in currency.split('-').next().unwrap_or("").chars() {
+                self.add_text(c);
+            }
+        } else {
+            let tests = [
+                ("<=", Test::LessEqual), (">=", Test::MoreEqual), ("<>", Test::NotEqual), ("<", Test::Less), (">", Test::More),
+                ("=", Test::Equal),
+            ];
+            for (sign, test) in tests {
+                if let Some(number) = inner.strip_prefix(sign) {
+                    if let Ok(number) = number.trim().parse::<f64>() {
+                        self.test = Some((test, number));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn read(pattern: &[char]) -> Section {
+        let mut section = Section::new();
+        let mut i = 0;
+        let mut is_date = false;
+        while i < pattern.len() {
+            let c = pattern[i];
+            let lower = c.to_ascii_lowercase();
+            let mut run = 1;
+            while i + run < pattern.len() && pattern[i + run].to_ascii_lowercase() == lower {
+                run += 1;
+            }
+            let size = run.min(5) as u8;
+            let rest: String = pattern[i..].iter().take(8).collect::<String>().to_ascii_lowercase();
+            match lower {
+                '"' => {
+                    i += 1;
+                    while i < pattern.len() && pattern[i] != '"' {
+                        section.add_text(pattern[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                '\\' => {
+                    if let Some(next) = pattern.get(i + 1) {
+                        section.add_text(*next);
+                    }
+                    i += 2;
+                    continue;
+                }
+                '_' | '*' => {
+                    if let Some(next) = pattern.get(i + 1) {
+                        section.parts.push(if c == '_' { Part::Pad(*next) } else { Part::Fill(*next) });
+                    }
+                    i += 2;
+                    continue;
+                }
+                '[' => {
+                    let end = pattern[i..].iter().position(|c| *c == ']').unwrap_or(pattern.len() - i);
+                    let inner: String = pattern[i + 1..i + end].iter().collect();
+                    section.bracket(&inner);
+                    is_date |= matches!(section.parts.last(), Some(Part::AllHours(_) | Part::AllMinutes(_) | Part::AllSeconds(_)));
+                    i += end + 1;
+                    continue;
+                }
+                _ if rest.starts_with("general") => {
+                    section.parts.push(Part::General);
+                    i += 7;
+                    continue;
+                }
+                _ if rest.starts_with("am/pm") => {
+                    section.parts.push(Part::Half(false));
+                    section.has_half = true;
+                    i += 5;
+                    continue;
+                }
+                _ if rest.starts_with("a/p") => {
+                    section.parts.push(Part::Half(true));
+                    section.has_half = true;
+                    i += 3;
+                    continue;
+                }
+                'y' | 'm' | 'd' | 'h' | 's' => {
+                    is_date = true;
+                    // A month after hours or before seconds is a minute, which is known once all is read.
+                    section.parts.push(match lower {
+                        'y' => Part::Year(if run > 2 { 4 } else { 2 }),
+                        'm' => Part::Month(size),
+                        'd' => Part::Day(size.min(4)),
+                        'h' => Part::Hour(size.min(2)),
+                        _ => Part::Second(size.min(2)),
+                    });
+                    i += run;
+                    continue;
+                }
+                '0' if is_date && matches!(section.parts.last(), Some(Part::Point)) => {
+                    section.parts.pop();
+                    section.parts.push(Part::Part(run.min(3) as u8));
+                    section.parts_of_second = run.min(3) as u8;
+                    i += run;
+                    continue;
+                }
+                '0' | '#' | '?' => section.parts.push(Part::Digit(c)),
+                '.' => section.parts.push(Part::Point),
+                '%' => {
+                    section.parts.push(Part::Percent);
+                    section.percents += 1;
+                }
+                ',' => section.parts.push(Part::Comma),
+                'e' if matches!(pattern.get(i + 1), Some('+' | '-')) => {
+                    section.parts.push(Part::Exponent(pattern[i + 1] == '+'));
+                    i += 2;
+                    continue;
+                }
+                '/' if !is_date => section.parts.push(Part::Slash),
+                '@' => section.parts.push(Part::At),
+                _ => section.add_text(c),
+            }
+            i += 1;
+        }
+        section.settle(is_date);
+        section
+    }
+
+    /// Works out what the parts mean together.
+    fn settle(&mut self, is_date: bool) {
+        if is_date {
+            self.kind = Kind::Date;
+            let is_time = |part: &Part| matches!(part, Part::Hour(_) | Part::AllHours(_));
+            let is_second = |part: &Part| matches!(part, Part::Second(_) | Part::AllSeconds(_));
+            let timed: Vec<usize> = (0..self.parts.len())
+                .filter(|i| !matches!(self.parts[*i], Part::Text(_) | Part::Pad(_) | Part::Fill(_) | Part::Half(_) | Part::Point | Part::Part(_) | Part::Comma))
+                .collect();
+            for k in 0..timed.len() {
+                let Part::Month(size) = self.parts[timed[k]] else {
+                    continue;
+                };
+                let after_hour = k > 0 && is_time(&self.parts[timed[k - 1]]);
+                let before_second = k + 1 < timed.len() && is_second(&self.parts[timed[k + 1]]);
+                if size <= 2 && (after_hour || before_second) {
+                    self.parts[timed[k]] = Part::Minute(size);
+                }
+            }
+            for part in self.parts.iter_mut() {
+                match part {
+                    Part::Point => *part = Part::Text(".".to_string()),
+                    Part::Slash => *part = Part::Text("/".to_string()),
+                    Part::Digit(c) => *part = Part::Text(c.to_string()),
+                    Part::Comma => *part = Part::Text(",".to_string()),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.parts.iter().any(|p| *p == Part::At) {
+            self.kind = Kind::Text;
+            return;
+        }
+
+        // Commas between digits make groups, and those after the last digit divide.
+        let last_digit = self.parts.iter().rposition(|p| matches!(p, Part::Digit(_)));
+        let first_digit = self.parts.iter().position(|p| matches!(p, Part::Digit(_)));
+        let mut kept = Vec::with_capacity(self.parts.len());
+        let mut follows = false;
+        for i in 0..self.parts.len() {
+            let part = self.parts[i].clone();
+            let is_comma = part == Part::Comma;
+            if let (Some(first), Some(last), true) = (first_digit, last_digit, is_comma) {
+                if i > first && i < last {
+                    let before_point = !self.parts[..i].iter().any(|p| *p == Part::Point);
+                    if before_point && self.parts[i + 1..].iter().take_while(|p| **p != Part::Point).any(|p| matches!(p, Part::Digit(_))) {
+                        self.groups = true;
+                    } else {
+                        self.thousands += 1;
+                    }
+                    continue;
+                }
+                if i > last && follows {
+                    self.thousands += 1;
+                    continue;
+                }
+            }
+            follows = matches!(part, Part::Digit(_) | Part::Point) || (is_comma && follows);
+            kept.push(part);
+        }
+        self.parts = kept;
+
+        let slash = self.parts.iter().position(|p| *p == Part::Slash);
+        if let Some(at) = slash {
+            if matches!(self.parts.get(at.wrapping_sub(1)), Some(Part::Digit(_))) {
+                self.kind = Kind::Fraction;
+                return;
+            }
+            for part in self.parts.iter_mut() {
+                if *part == Part::Slash {
+                    *part = Part::Text("/".to_string());
+                }
+            }
+        }
+        let mut stage = 0;
+        for part in &self.parts {
+            match part {
+                Part::Point if stage == 0 => stage = 1,
+                Part::Exponent(_) => stage = 2,
+                Part::Digit(_) if stage == 0 => self.whole += 1,
+                Part::Digit(_) if stage == 1 => self.places += 1,
+                Part::Digit(_) => self.exponent += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn takes(&self, value: f64) -> Option<bool> {
+        let (test, number) = self.test?;
+        Some(match test {
+            Test::Less => value < number,
+            Test::LessEqual => value <= number,
+            Test::More => value > number,
+            Test::MoreEqual => value >= number,
+            Test::Equal => value == number,
+            Test::NotEqual => value != number,
+        })
+    }
+
+    /// Adds what isn't a digit, and gives whether it did.
+    fn put(&self, part: &Part, out: &mut Shown, is_last: bool) -> bool {
+        match part {
+            Part::Text(text) => out.text.push_str(text),
+            Part::Percent => out.text.push('%'),
+            Part::Comma => out.text.push(','),
+            Part::Fill(c) => out.fill = Some((out.text.len(), *c)),
+            Part::Pad(c) => {
+                if is_last {
+                    out.pad = Some(*c);
+                } else {
+                    out.text.push(' ');
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `value` is positive or 0. `sign` goes in front.
+    fn number(&self, value: f64, sign: bool, room: usize) -> Shown {
+        let mut out = Shown { color: self.color, ..Shown::default() };
+        if sign {
+            out.text.push('-');
+        }
+        let mut decimal = Decimal::new(value);
+        if !decimal.is_zero() {
+            decimal.point += self.percents * 2 - self.thousands * 3;
+        }
+        let mut exponent = 0;
+        let has_exponent = self.exponent > 0;
+        if has_exponent && !decimal.is_zero() {
+            // With several digits before the point, the exponent goes in steps of as many.
+            let step = self.whole.max(1) as i32;
+            let shift = |d: &Decimal| if step == 1 { d.point - 1 } else { (d.point - 1).div_euclid(step) * step };
+            exponent = shift(&decimal);
+            decimal.point -= exponent;
+            decimal.round(self.places as i32);
+            let more = shift(&decimal);
+            if more != 0 {
+                decimal.point -= more;
+                exponent += more;
+            }
+        } else {
+            decimal.round(self.places as i32);
+        }
+
+        let whole = decimal.point.max(0) as usize;
+        let last = self.parts.len().saturating_sub(1);
+        let mut left = self.whole;
+        let mut place = 0;
+        let mut stage = 0;
+        let mut has_started = false;
+        let mut in_exponent = self.exponent;
+        for (i, part) in self.parts.iter().enumerate() {
+            if self.put(part, &mut out, i == last) {
+                continue;
+            }
+            match part {
+                Part::General => {
+                    let text = general(value, room);
+                    out.is_too_long |= text.is_none();
+                    out.text.push_str(&text.unwrap_or_default());
+                }
+                Part::Point if stage == 0 => {
+                    stage = 1;
+                    if self.whole == 0 && whole > 0 {
+                        self.digits(&decimal, whole, 0, &mut out.text);
+                    }
+                    out.text.push('.');
+                }
+                Part::Point => out.text.push('.'),
+                Part::Exponent(plus) => {
+                    stage = 2;
+                    out.text.push('E');
+                    if exponent < 0 {
+                        out.text.push('-');
+                    } else if *plus {
+                        out.text.push('+');
+                    }
+                }
+                Part::Digit(c) if stage == 0 => {
+                    left -= 1;
+                    // The first one takes all the digits for which there is no place.
+                    if !has_started && whole > left {
+                        self.digits(&decimal, whole, left, &mut out.text);
+                        has_started = true;
+                    } else if has_started || left < whole || *c == '0' {
+                        self.digits(&decimal, left + 1, left, &mut out.text);
+                        has_started = true;
+                    } else if *c == '?' {
+                        out.text.push(' ');
+                    }
+                }
+                Part::Digit(c) if stage == 1 => {
+                    place += 1;
+                    if *c == '0' || place <= decimal.places() {
+                        out.text.push((b'0' + decimal.digit(-place)) as char);
+                    } else if *c == '?' {
+                        out.text.push(' ');
+                    }
+                }
+                Part::Digit(c) => {
+                    in_exponent -= 1;
+                    let digits = exponent.abs().to_string();
+                    if in_exponent + 1 == self.exponent && digits.len() > self.exponent {
+                        out.text.push_str(&digits[..digits.len() - in_exponent]);
+                    } else if digits.len() > in_exponent {
+                        let at = digits.len() - in_exponent - 1;
+                        out.text.push_str(&digits[at..at + 1]);
+                    } else if *c == '0' {
+                        out.text.push('0');
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The digits from 10^(`from`-1) down to 10^`to`, with separators if there are any.
+    fn digits(&self, decimal: &Decimal, from: usize, to: usize, out: &mut String) {
+        for place in (to..from).rev() {
+            out.push((b'0' + decimal.digit(place as i32)) as char);
+            if self.groups && place > 0 && place % 3 == 0 {
+                out.push(',');
+            }
+        }
+    }
+
+    fn fraction(&self, value: f64, sign: bool) -> Shown {
+        let mut out = Shown { color: self.color, ..Shown::default() };
+        if sign {
+            out.text.push('-');
+        }
+        let slash = self.parts.iter().position(|p| *p == Part::Slash).unwrap_or(0);
+        let is_digit = |p: &Part| matches!(p, Part::Digit(_));
+        let mut top = slash;
+        while top > 0 && is_digit(&self.parts[top - 1]) {
+            top -= 1;
+        }
+        let has_whole = self.parts[..top].iter().any(is_digit);
+        // The lower side is places for digits, or a number of its own such as 8.
+        let mut below = String::new();
+        let mut end = slash + 1;
+        while end < self.parts.len() {
+            match &self.parts[end] {
+                Part::Digit(c) => below.push(*c),
+                Part::Text(text) if text.bytes().all(|b| b.is_ascii_digit()) => below.push_str(text),
+                _ => break,
+            }
+            end += 1;
+        }
+        let fixed = below.parse::<u64>().ok().filter(|n| *n > 0 && *n < 1_000_000);
+        let whole = if has_whole { value.floor() } else { 0.0 };
+        let rest = value - whole;
+        let (mut upper, lower) = match fixed {
+            Some(lower) => ((rest * lower as f64).round() as u64, lower),
+            None => nearest(rest, 10u64.pow(below.len().min(5) as u32) - 1),
+        };
+        let mut whole = whole;
+        if has_whole && upper == lower {
+            whole += 1.0;
+            upper = 0;
+        }
+        let width = below.len();
+        let last = self.parts.len() - 1;
+        let mut has_whole_shown = false;
+        for (i, part) in self.parts.iter().enumerate() {
+            if i >= top && i < end {
+                if i == top {
+                    let text = if upper == 0 && has_whole { " ".repeat(width * 2 + 1) } else { format!("{upper:>width$}/{lower:<width$}") };
+                    out.text.push_str(&text);
+                }
+            } else if is_digit(part) {
+                if !has_whole_shown && (whole > 0.0 || upper == 0 || *part == Part::Digit('0')) {
+                    out.text.push_str(&full(whole));
+                }
+                has_whole_shown = true;
+            } else {
+                self.put(part, &mut out, i == last);
+            }
+        }
+        out
+    }
+
+    fn date(&self, value: f64) -> Shown {
+        let mut out = Shown { color: self.color, ..Shown::default() };
+        if value < 0.0 || value >= dates::END {
+            out.is_too_long = true;
+            return out;
+        }
+        // Round first, so that 59.9996 seconds aren't shown as 60.
+        let unit = 86_400.0 * 10f64.powi(self.parts_of_second as i32);
+        let units = ((value - value.floor()) * unit).round();
+        let (mut day, mut units) = (value.floor(), units);
+        if units >= unit {
+            day += 1.0;
+            units = 0.0;
+        }
+        let ticks = 10f64.powi(self.parts_of_second as i32);
+        let seconds = (units / ticks).floor();
+        let (year, month, date) = dates::date(day);
+        let (hour, minute, second) = ((seconds / 3600.0) as i64, (seconds / 60.0) as i64 % 60, seconds as i64 % 60);
+        let shown_hour = if self.has_half { (hour + 11) % 12 + 1 } else { hour };
+        let all = day * 86_400.0 + seconds;
+        let last = self.parts.len().saturating_sub(1);
+        let two = |n: i64, size: u8| if size > 1 { format!("{n:02}") } else { n.to_string() };
+        let name = |names: &[&str], i: i64, long: bool| {
+            let name = names[i.rem_euclid(names.len() as i64) as usize];
+            if long { name.to_string() } else { name[..3].to_string() }
+        };
+        for (i, part) in self.parts.iter().enumerate() {
+            if self.put(part, &mut out, i == last) {
+                continue;
+            }
+            let text = match part {
+                Part::Year(4) => format!("{year:04}"),
+                Part::Year(_) => format!("{:02}", year % 100),
+                Part::Month(5) => dates::MONTHS[(month - 1).max(0) as usize % 12][..1].to_string(),
+                Part::Month(size) if *size >= 3 => name(&dates::MONTHS, month - 1, *size == 4),
+                Part::Month(size) => two(month, *size),
+                Part::Day(size) if *size >= 3 => name(&dates::DAYS, dates::weekday(day), *size == 4),
+                Part::Day(size) => two(date, *size),
+                Part::Hour(size) => two(shown_hour, *size),
+                Part::Minute(size) => two(minute, *size),
+                Part::Second(size) => two(second, *size),
+                Part::Part(size) => format!(".{:0width$}", (units % ticks) as i64, width = *size as usize),
+                Part::AllHours(size) => two((all / 3600.0).floor() as i64, *size),
+                Part::AllMinutes(size) => two((all / 60.0).floor() as i64, *size),
+                Part::AllSeconds(size) => two(all as i64, *size),
+                Part::Half(is_short) => {
+                    let half = if hour < 12 { "AM" } else { "PM" };
+                    if *is_short { half[..1].to_string() } else { half.to_string() }
+                }
+                _ => String::new(),
+            };
+            out.text.push_str(&text);
+        }
+        out
+    }
+
+    fn text(&self, text: &str) -> Shown {
+        let mut out = Shown { color: self.color, ..Shown::default() };
+        let last = self.parts.len().saturating_sub(1);
+        for (i, part) in self.parts.iter().enumerate() {
+            if !self.put(part, &mut out, i == last) && (*part == Part::At || *part == Part::General) {
+                out.text.push_str(text);
+            }
+        }
+        out
+    }
+}
+
+/// The fraction that is nearest, with its lower side at most `most`.
+fn nearest(value: f64, most: u64) -> (u64, u64) {
+    let mut best = (value.round() as u64, 1);
+    let mut distance = (value - value.round()).abs();
+    for lower in 2..most.min(9999) + 1 {
+        let upper = (value * lower as f64).round();
+        let off = (value - upper / lower as f64).abs();
+        if off < distance - 1.0e-12 {
+            best = (upper as u64, lower);
+            distance = off;
+        }
+    }
+    best
+}
+
+impl Format {
+    pub fn read(pattern: &str) -> Format {
+        let all: Vec<char> = pattern.chars().take(400).collect();
+        let mut sections = Vec::new();
+        let (mut start, mut i, mut quoted) = (0, 0, false);
+        while i < all.len() {
+            match all[i] {
+                '"' => quoted = !quoted,
+                '\\' if !quoted => i += 1,
+                ';' if !quoted && sections.len() < 3 => {
+                    sections.push(Section::read(&all[start..i]));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        sections.push(Section::read(&all[start.min(all.len())..]));
+        let is_general = pattern.is_empty() || pattern.eq_ignore_ascii_case("general");
+        Format { sections, is_general }
+    }
+
+    pub fn is_general(&self) -> bool {
+        self.is_general
+    }
+
+    /// Whether it shows numbers as dates or times.
+    pub fn is_date(&self) -> bool {
+        self.sections.first().is_some_and(|s| s.kind == Kind::Date)
+    }
+
+    /// Whether it shows a number as the text that was typed.
+    pub fn is_text(&self) -> bool {
+        self.sections.len() == 1 && self.sections[0].parts == vec![Part::At]
+    }
+
+    pub fn is_percent(&self) -> bool {
+        self.sections.first().is_some_and(|s| s.percents > 0)
+    }
+
+    /// How a number looks. `room` is how many characters a cell has for one without a pattern.
+    pub fn number(&self, value: f64, room: usize) -> Shown {
+        if !value.is_finite() {
+            return Shown { text: "#NUM!".to_string(), ..Shown::default() };
+        }
+        if self.is_general {
+            return match general(value, room) {
+                Some(text) => Shown { text, ..Shown::default() },
+                None => Shown { is_too_long: true, ..Shown::default() },
+            };
+        }
+        let (section, keeps_sign) = self.pick(value);
+        let Some(section) = section else {
+            return Shown { is_too_long: true, ..Shown::default() };
+        };
+        let sign = value < 0.0 && keeps_sign;
+        match section.kind {
+            Kind::Number => section.number(value.abs(), sign, room),
+            Kind::Fraction => section.fraction(value.abs(), sign),
+            Kind::Date => section.date(value),
+            Kind::Text => {
+                let text = general(value, 11).unwrap_or_default();
+                section.text(&text)
+            }
+        }
+    }
+
+    /// The part of the pattern for a number, and whether a minus is shown.
+    fn pick(&self, value: f64) -> (Option<&Section>, bool) {
+        let numbers = if self.sections.len() > 3 { 3 } else { self.sections.len() };
+        let sections = &self.sections[..numbers];
+        if sections.iter().any(|s| s.test.is_some()) {
+            for (i, section) in sections.iter().enumerate() {
+                let is_last = i + 1 == sections.len();
+                if section.takes(value).unwrap_or(is_last || (i == 1 && value < 0.0)) {
+                    // A part that is only for negative numbers shows no sign.
+                    let only_negative = matches!(section.test, Some((Test::Less | Test::LessEqual, n)) if n <= 0.0);
+                    return (Some(section), !only_negative || i == 0);
+                }
+            }
+            return (None, true);
+        }
+        match sections.len() {
+            0 | 1 => (sections.first(), true),
+            2 => if value < 0.0 { (sections.get(1), false) } else { (sections.first(), true) },
+            _ => {
+                if value > 0.0 {
+                    (sections.first(), true)
+                } else if value < 0.0 {
+                    (sections.get(1), false)
+                } else {
+                    (sections.get(2), true)
+                }
+            }
+        }
+    }
+
+    pub fn text(&self, text: &str) -> Shown {
+        let section = if self.sections.len() == 4 {
+            self.sections.get(3)
+        } else {
+            self.sections.last().filter(|s| s.kind == Kind::Text)
+        };
+        match section {
+            Some(section) => section.text(text),
+            None => Shown { text: text.to_string(), ..Shown::default() },
+        }
+    }
+
+    pub fn value(&self, value: &Value, room: usize) -> Shown {
+        match value {
+            Value::Empty => Shown::default(),
+            Value::Number(number) => self.number(*number, room),
+            Value::Text(text) => self.text(text),
+            Value::Bool(value) => Shown { text: if *value { "TRUE" } else { "FALSE" }.to_string(), ..Shown::default() },
+            Value::Error(error) => Shown { text: error.name().to_string(), ..Shown::default() },
+        }
+    }
+}
+
+/// The same pattern with one digit more or fewer after the point.
+pub fn with_places(pattern: &str, more: bool, shown: &str) -> String {
+    if pattern.is_empty() || pattern.eq_ignore_ascii_case("general") {
+        let now = shown.split_once('.').map_or(0, |(_, after)| after.bytes().take_while(|b| b.is_ascii_digit()).count());
+        let places = if more { now + 1 } else { now.saturating_sub(1) };
+        return if places == 0 { "0".to_string() } else { format!("0.{}", "0".repeat(places.min(15))) };
+    }
+    if Format::read(pattern).is_date() {
+        return pattern.to_string();
+    }
+    let mut out = String::new();
+    let mut characters = pattern.chars().peekable();
+    let (mut quoted, mut in_number, mut has_point, mut places) = (false, false, false, 0);
+    // The end of a number is where a digit is added, or where one was taken.
+    let end = |out: &mut String, has_point: bool, places: usize| {
+        if more && places < 15 {
+            if !has_point {
+                out.push('.');
+            }
+            out.push('0');
+        } else if !more && has_point && places > 0 {
+            out.pop();
+            if places == 1 {
+                out.pop();
+            }
+        }
+    };
+    while let Some(c) = characters.next() {
+        let is_digit = !quoted && (c == '0' || c == '#' || c == '?');
+        let is_point = !quoted && c == '.' && (in_number || matches!(characters.peek(), Some('0' | '#' | '?')));
+        let is_comma = !quoted && c == ',' && in_number && !has_point;
+        if in_number && !is_digit && !is_point && !is_comma {
+            end(&mut out, has_point, places);
+            in_number = false;
+            (has_point, places) = (false, 0);
+            // What follows an exponent isn't a number of its own.
+            if c == 'E' || c == 'e' {
+                out.push(c);
+                while let Some(next) = characters.next_if(|n| matches!(n, '+' | '-' | '0' | '#')) {
+                    out.push(next);
+                }
+                continue;
+            }
+        }
+        if is_digit || is_point {
+            in_number = true;
+            has_point |= is_point;
+            if is_digit && has_point {
+                places += 1;
+            }
+        }
+        out.push(c);
+        match c {
+            '"' => quoted = !quoted,
+            '\\' | '_' | '*' if !quoted => {
+                if let Some(next) = characters.next() {
+                    out.push(next);
+                }
+            }
+            '[' if !quoted => {
+                while let Some(next) = characters.next() {
+                    out.push(next);
+                    if next == ']' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_number {
+        end(&mut out, has_point, places);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(value: f64, pattern: &str) -> String {
+        Format::read(pattern).number(value, 11).text
+    }
+
+    #[test]
+    fn numbers() {
+        for (value, pattern, wanted) in [
+            (1234.567, "0", "1235"), (1234.567, "0.00", "1234.57"), (1234.567, "#,##0.00", "1,234.57"),
+            (1234567.0, "#,##0", "1,234,567"), (0.0, "#,##0", "0"), (0.0, "#", ""), (0.5, "#.##", ".5"), (5.0, "#.##", "5."),
+            (0.256, "0%", "26%"), (0.256, "0.0%", "25.6%"), (-3.5, "0.0", "-3.5"), (2.675, "0.00", "2.68"), (1.005, "0.00", "1.01"),
+            (12345.0, "0,", "12"), (12_345_678.0, "0.0,,", "12.3"), (12_345_678.0, "#,##0.0,\"K\"", "12,345.7K"),
+            (5.0, "000", "005"), (123456789.0, "000-00-0000", "123-45-6789"), (5551234567.0, "(000) 000-0000", "(555) 123-4567"),
+            (1.5, "0.00??", "1.50  "), (3.0, "$#,##0.00", "$3.00"), (-3.0, "$#,##0.00", "-$3.00"),
+            (12.5, "0 \"items\"", "13 items"), (999.996, "0.00", "1000.00"), (7.0, "\\#0", "#7"), (1.0e15, "#,##0", "1,000,000,000,000,000"),
+            (1234.5, "[$€-407] #,##0.00", "€ 1,234.50"), (0.1 + 0.2, "0.0000000000000000", "0.3000000000000000"),
+        ] {
+            assert_eq!(show(value, pattern), wanted, "{value} {pattern}");
+        }
+    }
+
+    #[test]
+    fn exponents() {
+        for (value, pattern, wanted) in [
+            (12345.0, "0.00E+00", "1.23E+04"), (0.00012, "0.00E+00", "1.20E-04"), (12345.0, "##0.0E+0", "12.3E+3"),
+            (0.0, "0.00E+00", "0.00E+00"), (9.999, "0.0E+0", "1.0E+1"), (1.0e120, "0E+00", "1E+120"), (12345.0, "0.0E-0", "1.2E4"),
+        ] {
+            assert_eq!(show(value, pattern), wanted, "{value} {pattern}");
+        }
+    }
+
+    #[test]
+    fn parts_for_each_sign() {
+        let pattern = "0.0;(0.0);\"zero\";\"<\"@\">\"";
+        assert_eq!((show(1.0, pattern), show(-1.0, pattern), show(0.0, pattern)), ("1.0".into(), "(1.0)".into(), "zero".into()));
+        assert_eq!(Format::read(pattern).text("a").text, "<a>");
+        assert_eq!(show(-5.0, "0;[Red]0"), "5");
+        assert_eq!(Format::read("0;[Red]0").number(-5.0, 11).color, Some(0xd13438));
+        assert_eq!(show(-5.0, ";;"), "");
+        for (value, wanted) in [(50.0, "50 low"), (100.0, "100 mid"), (5000.0, "5 K")] {
+            assert_eq!(show(value, "[<100]0 \"low\";[<1000]0 \"mid\";0, \"K\""), wanted);
+        }
+    }
+
+    #[test]
+    fn accounting_has_a_fill_and_a_pad() {
+        let format = Format::read("_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)");
+        let shown = format.number(1234.5, 11);
+        assert_eq!((shown.text.as_str(), shown.fill, shown.pad), (" $1,234.50", Some((2, ' ')), Some(')')));
+        assert_eq!(format.number(-1234.5, 11).text, " $(1,234.50)");
+        assert_eq!(format.number(0.0, 11).text, " $-  ");
+        assert_eq!(format.text("a").text, " a");
+    }
+
+    #[test]
+    fn dates_and_times() {
+        let value = 45_351.0 + (15.0 * 3600.0 + 4.0 * 60.0 + 9.0) / 86_400.0;
+        for (pattern, wanted) in [
+            ("yyyy-mm-dd", "2024-02-29"), ("m/d/yyyy", "2/29/2024"), ("d-mmm-yy", "29-Feb-24"), ("dddd, mmmm d", "Thursday, February 29"),
+            ("h:mm", "15:04"), ("h:mm AM/PM", "3:04 PM"), ("hh:mm:ss", "15:04:09"), ("mm:ss", "04:09"), ("mmmmm", "F"), ("ddd", "Thu"),
+            ("yyyy-mm-dd hh:mm", "2024-02-29 15:04"), ("[h]:mm", "1088439:04"), ("h a/p", "3 P"), ("mm:ss.00", "04:09.00"),
+            ("\"Week of\" d mmm", "Week of 29 Feb"),
+        ] {
+            assert_eq!(show(value, pattern), wanted, "{pattern}");
+        }
+        assert_eq!(show(1.5, "[h]:mm:ss"), "36:00:00");
+        assert_eq!(show(0.999999, "h:mm:ss"), "0:00:00");
+        assert_eq!(show(0.0, "h:mm AM/PM"), "12:00 AM");
+        assert!(Format::read("m/d/yyyy").number(-1.0, 11).is_too_long);
+        assert!(Format::read("[$-409]d-mmm-yy;@").is_date());
+    }
+
+    #[test]
+    fn fractions() {
+        for (value, pattern, wanted) in [
+            (1.5, "# ?/?", "1 1/2"), (0.333, "# ?/?", " 1/3"), (3.14159, "# ??/??", "3 14/99"), (3.5, "# ??/??", "3  1/2 "), (2.0, "# ?/?", "2    "),
+            (0.75, "?/?", "3/4"), (1.3, "# ?/8", "1 2/8"),
+        ] {
+            assert_eq!(show(value, pattern), wanted, "{value} {pattern}");
+        }
+    }
+
+    #[test]
+    fn general_fits_its_room() {
+        for (value, wanted) in [
+            (0.0, "0"), (1.0 / 3.0, "0.333333333"), (0.1 + 0.2, "0.3"), (1234567890.0, "1234567890"), (12345678901.0, "12345678901"),
+            (123456789012.0, "1.23457E+11"), (1.0e11, "1E+11"), (0.00001, "0.00001"), (0.0000123456789, "1.23457E-05"),
+            (-1.5, "-1.5"), (1234567.891234, "1234567.891"), (0.000123456789, "0.000123457"), (1.0e-10, "1E-10"), (100.0, "100"),
+        ] {
+            assert_eq!(general(value, 12).as_deref(), Some(wanted), "{value}");
+        }
+        assert_eq!(general(1.0 / 3.0, 5).as_deref(), Some("0.333"));
+        assert_eq!(general(1234.5678, 6).as_deref(), Some("1234.6"));
+        assert_eq!(general(123456789.0, 6).as_deref(), Some("1E+08"));
+        assert_eq!(general(123456789.0, 4), None);
+        assert_eq!(general(0.96, 3).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn all_digits() {
+        for (value, wanted) in [
+            (0.1 + 0.2, "0.3"), (1.0 / 3.0, "0.333333333333333"), (1.0e20, "100000000000000000000"), (1.5e21, "1.5E+21"), (-2.5, "-2.5"), (123456789012345.0, "123456789012345"),
+            (1.0e-7, "0.0000001"), (1.5e-20, "1.5E-20"), (0.0, "0"), (-0.0, "0"), (1.7976931348623157e308, "1.79769313486232E+308"), (20.0, "20"),
+        ] {
+            assert_eq!(full(value), wanted);
+        }
+    }
+
+    #[test]
+    fn digits_after_the_point() {
+        for (pattern, more, wanted) in [
+            ("0", true, "0.0"), ("0.00", false, "0.0"), ("0.0", false, "0"), ("#,##0.00", true, "#,##0.000"), ("0%", true, "0.0%"),
+            ("$#,##0.00;($#,##0.00)", false, "$#,##0.0;($#,##0.0)"), ("General", true, "0.00"), ("0.00E+00", true, "0.000E+00"),
+            ("0 \"0.0\"", true, "0.0 \"0.0\""), ("m/d/yyyy", true, "m/d/yyyy"), ("_(* #,##0_)", true, "_(* #,##0.0_)"),
+        ] {
+            assert_eq!(with_places(pattern, more, "1.5"), wanted, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_strange_pattern_does_no_harm() {
+        let mut seed: u32 = 5;
+        let signs: Vec<char> = "0#?.,%E+-/@*_[]\";\\ymdhsAPG$x1<>=é".chars().collect();
+        for _ in 0..20_000 {
+            let mut pattern = String::new();
+            for _ in 0..12 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                pattern.push(signs[(seed >> 9) as usize % signs.len()]);
+            }
+            let format = Format::read(&pattern);
+            for value in [0.0, -1.5, 1234567.891, 1.0e300, 1.0e-300, 45_000.4] {
+                format.number(value, 9);
+            }
+            format.text("a");
+            with_places(&pattern, true, "");
+            with_places(&pattern, false, "");
+        }
+    }
+}

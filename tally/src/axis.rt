@@ -1,0 +1,436 @@
+//! How wide columns are and how tall rows, and where each starts.
+//!
+//! There are a million rows, so only runs of those that differ from the usual size are kept.
+
+/// Why a row or a column doesn't show.
+pub const HIDDEN: u8 = 1;
+/// Hidden by a filter.
+pub const FILTERED: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Run {
+    /// The first, and the one after the last.
+    from: u32,
+    to: u32,
+    /// `None` is the usual size.
+    size: Option<f32>,
+    hidden: u8,
+    /// Where `from` starts.
+    start: f64,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Axis {
+    pub count: u32,
+    /// The usual size, in points.
+    pub usual: f32,
+    /// In order, with none that is empty or usual, and no two that touch and are alike.
+    runs: Vec<Run>,
+}
+
+impl Axis {
+    pub fn new(count: u32, usual: f32) -> Axis {
+        Axis { count, usual, runs: Vec::new() }
+    }
+
+    fn shown(&self, run: &Run) -> f64 {
+        if run.hidden != 0 { 0.0 } else { run.size.unwrap_or(self.usual) as f64 }
+    }
+
+    /// The last run that starts at or before `i`.
+    fn before(&self, i: u32) -> Option<&Run> {
+        let at = self.runs.partition_point(|r| r.from <= i);
+        if at == 0 { None } else { self.runs.get(at - 1) }
+    }
+
+    fn run_of(&self, i: u32) -> Option<&Run> {
+        self.before(i).filter(|r| i < r.to)
+    }
+
+    /// Where the row or column starts, in points. `count` gives the end of the last.
+    pub fn start(&self, i: u32) -> f64 {
+        match self.before(i) {
+            None => i as f64 * self.usual as f64,
+            Some(run) => {
+                let within = i.min(run.to) - run.from;
+                run.start + within as f64 * self.shown(run) + (i - run.from - within) as f64 * self.usual as f64
+            }
+        }
+    }
+
+    /// As it shows, so 0 if it is hidden.
+    pub fn size(&self, i: u32) -> f32 {
+        match self.run_of(i) {
+            Some(run) => self.shown(run) as f32,
+            None => self.usual,
+        }
+    }
+
+    /// The size that it has once it isn't hidden.
+    pub fn full_size(&self, i: u32) -> f32 {
+        self.run_of(i).and_then(|r| r.size).unwrap_or(self.usual)
+    }
+
+    pub fn has_own_size(&self, i: u32) -> bool {
+        self.run_of(i).is_some_and(|r| r.size.is_some())
+    }
+
+    pub fn hidden(&self, i: u32) -> u8 {
+        self.run_of(i).map_or(0, |r| r.hidden)
+    }
+
+    pub fn is_shown(&self, i: u32) -> bool {
+        self.hidden(i) == 0
+    }
+
+    pub fn total(&self) -> f64 {
+        self.start(self.count)
+    }
+
+    /// The one that covers this place, never one that is hidden unless all after it are.
+    pub fn at(&self, place: f64) -> u32 {
+        if place <= 0.0 {
+            return self.next_shown(0).unwrap_or(0);
+        }
+        // The last run that starts before the place.
+        let k = self.runs.partition_point(|r| r.start <= place);
+        let (from, start) = if k == 0 {
+            (0, 0.0)
+        } else {
+            let run = &self.runs[k - 1];
+            let size = self.shown(run);
+            let end = run.start + (run.to - run.from) as f64 * size;
+            if place < end && size > 0.0 {
+                let i = run.from + ((place - run.start) / size) as u32;
+                return i.min(run.to - 1);
+            }
+            (run.to, end)
+        };
+        let i = from as f64 + ((place - start) / self.usual.max(0.01) as f64).max(0.0);
+        let i = (i as u32).min(self.count - 1);
+        self.next_shown(i).unwrap_or(i)
+    }
+
+    /// The first that shows from here on.
+    pub fn next_shown(&self, i: u32) -> Option<u32> {
+        let mut i = i;
+        while i < self.count {
+            match self.run_of(i) {
+                Some(run) if run.hidden != 0 => i = run.to,
+                _ => return Some(i),
+            }
+        }
+        None
+    }
+
+    /// The last that shows, going back from here.
+    pub fn last_shown(&self, i: u32) -> Option<u32> {
+        let mut i = i.min(self.count - 1);
+        loop {
+            match self.run_of(i) {
+                Some(run) if run.hidden != 0 => {
+                    if run.from == 0 {
+                        return None;
+                    }
+                    i = run.from - 1;
+                }
+                _ => return Some(i),
+            }
+        }
+    }
+
+    /// Goes this many that show from here, up or down, and stops at the ends.
+    pub fn step(&self, i: u32, by: i64) -> u32 {
+        let mut at = i;
+        if self.runs.iter().all(|r| r.hidden == 0) {
+            return (i as i64 + by).max(0).min(self.count as i64 - 1) as u32;
+        }
+        for _ in 0..by.abs() {
+            let next = if by > 0 {
+                self.next_shown(at + 1)
+            } else if at > 0 {
+                self.last_shown(at - 1)
+            } else {
+                None
+            };
+            match next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// The runs of hidden ones, as pairs of the first and the one after the last.
+    pub fn hidden_runs(&self) -> Vec<(u32, u32)> {
+        self.runs.iter().filter(|r| r.hidden != 0).map(|r| (r.from, r.to)).collect()
+    }
+
+    /// Every run that isn't usual: the first, the one after the last, its own size if it has one, and why it is hidden.
+    pub fn runs(&self) -> Vec<(u32, u32, Option<f32>, u8)> {
+        self.runs.iter().map(|r| (r.from, r.to, r.size, r.hidden)).collect()
+    }
+
+    fn put(&mut self, mut runs: Vec<Run>) {
+        let mut kept: Vec<Run> = Vec::with_capacity(runs.len());
+        let (mut start, mut at) = (0.0, 0u32);
+        for run in runs.iter_mut() {
+            if run.from >= run.to || (run.size.is_none() && run.hidden == 0) {
+                continue;
+            }
+            start += (run.from - at) as f64 * self.usual as f64;
+            run.start = start;
+            start += (run.to - run.from) as f64 * self.shown(run);
+            at = run.to;
+            if let Some(last) = kept.last_mut() {
+                if last.to == run.from && last.size == run.size && last.hidden == run.hidden {
+                    last.to = run.to;
+                    continue;
+                }
+            }
+            kept.push(*run);
+        }
+        self.runs = kept;
+    }
+
+    /// Changes all from `from` up to `to`, by their size and why they are hidden.
+    fn change<F: Fn(Option<f32>, u8) -> (Option<f32>, u8)>(&mut self, from: u32, to: u32, f: F) {
+        let to = to.min(self.count);
+        if from >= to {
+            return;
+        }
+        let mut runs = Vec::with_capacity(self.runs.len() + 2);
+        let mut at = from;
+        let mut add = |from: u32, to: u32, was: (Option<f32>, u8), runs: &mut Vec<Run>| {
+            let (size, hidden) = f(was.0, was.1);
+            runs.push(Run { from, to, size, hidden, start: 0.0 });
+        };
+        for run in &self.runs {
+            if run.to <= from {
+                runs.push(*run);
+                continue;
+            }
+            if run.from < from {
+                runs.push(Run { to: from, ..*run });
+            }
+            let (inner, end) = (run.from.max(from), run.to.min(to));
+            if inner < end {
+                if at < inner {
+                    add(at, inner, (None, 0), &mut runs);
+                }
+                add(inner, end, (run.size, run.hidden), &mut runs);
+                at = end;
+            } else if at < to && run.from >= to {
+                add(at, to, (None, 0), &mut runs);
+                at = to;
+            }
+            if run.to > to {
+                if at < to {
+                    add(at, to, (None, 0), &mut runs);
+                    at = to;
+                }
+                runs.push(Run { from: run.from.max(to), ..*run });
+            }
+        }
+        if at < to {
+            add(at, to, (None, 0), &mut runs);
+        }
+        self.put(runs);
+    }
+
+    /// `None` gives them the usual size again.
+    pub fn set_size(&mut self, from: u32, to: u32, size: Option<f32>) {
+        let size = size.map(|s| s.max(0.0).min(2000.0));
+        self.change(from, to, |_, hidden| (size, hidden));
+    }
+
+    pub fn hide(&mut self, from: u32, to: u32, why: u8, hides: bool) {
+        self.change(from, to, |size, hidden| (size, if hides { hidden | why } else { hidden & !why }));
+    }
+
+    /// Hides many at once: `rows` are in order.
+    pub fn hide_only(&mut self, from: u32, to: u32, why: u8, rows: &[u32]) {
+        self.hide(from, to, why, false);
+        if rows.is_empty() {
+            return;
+        }
+        // One pass over both lists, since a filter may hide every other row of a million.
+        let mut runs: Vec<Run> = Vec::with_capacity(self.runs.len() + rows.len());
+        let mut next = 0;
+        let mut at = 0;
+        while at < rows.len() {
+            let mut end = at + 1;
+            while end < rows.len() && rows[end] == rows[end - 1] + 1 {
+                end += 1;
+            }
+            let (mut first, last) = (rows[at], rows[end - 1] + 1);
+            while next < self.runs.len() && self.runs[next].to <= first {
+                runs.push(self.runs[next]);
+                next += 1;
+            }
+            while next < self.runs.len() && self.runs[next].from < last {
+                let run = self.runs[next];
+                if run.from < first {
+                    runs.push(Run { to: first, ..run });
+                } else if run.from > first {
+                    runs.push(Run { from: first, to: run.from, size: None, hidden: why, start: 0.0 });
+                    first = run.from;
+                }
+                let stop = run.to.min(last);
+                runs.push(Run { from: first, to: stop, hidden: run.hidden | why, ..run });
+                first = stop;
+                if run.to > last {
+                    self.runs[next].from = last;
+                    break;
+                }
+                next += 1;
+            }
+            if first < last {
+                runs.push(Run { from: first, to: last, size: None, hidden: why, start: 0.0 });
+            }
+            at = end;
+        }
+        runs.extend_from_slice(&self.runs[next..]);
+        self.put(runs);
+    }
+
+    /// Makes room for `count` more before `at`, which are like the one before them.
+    pub fn insert(&mut self, at: u32, count: u32) {
+        let like = if at > 0 { self.run_of(at - 1).and_then(|r| r.size) } else { None };
+        let mut runs = Vec::with_capacity(self.runs.len() + 2);
+        for run in &self.runs {
+            if run.to <= at {
+                runs.push(*run);
+            } else if run.from >= at {
+                runs.push(Run { from: run.from.saturating_add(count), to: run.to.saturating_add(count), ..*run });
+            } else {
+                runs.push(Run { to: at, ..*run });
+                runs.push(Run { from: at + count, to: run.to.saturating_add(count), ..*run });
+            }
+        }
+        for run in runs.iter_mut() {
+            run.from = run.from.min(self.count);
+            run.to = run.to.min(self.count);
+        }
+        self.put(runs);
+        if like.is_some() {
+            self.set_size(at, at.saturating_add(count), like);
+        }
+    }
+
+    pub fn remove(&mut self, at: u32, count: u32) {
+        let end = at.saturating_add(count);
+        let mut runs = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            let shift = |i: u32| if i <= at { i } else if i >= end { i - count } else { at };
+            runs.push(Run { from: shift(run.from), to: shift(run.to), ..*run });
+        }
+        self.put(runs);
+    }
+
+    pub fn set_usual(&mut self, usual: f32) {
+        self.usual = usual.max(1.0).min(2000.0);
+        let runs = self.runs.clone();
+        self.put(runs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an axis should be, written out for each row.
+    struct Plain {
+        sizes: Vec<(Option<f32>, u8)>,
+    }
+
+    impl Plain {
+        fn check(&self, axis: &Axis) {
+            let mut start = 0.0;
+            for (i, (size, hidden)) in self.sizes.iter().enumerate() {
+                let i = i as u32;
+                let shown = if *hidden != 0 { 0.0 } else { size.unwrap_or(axis.usual) };
+                assert_eq!((axis.start(i), axis.size(i), axis.hidden(i)), (start, shown, *hidden), "{i} {axis:?}");
+                assert_eq!(axis.full_size(i), size.unwrap_or(axis.usual));
+                if shown > 0.0 {
+                    assert_eq!(axis.at(start), i, "{axis:?}");
+                    assert_eq!(axis.at(start + shown as f64 - 0.01), i, "{axis:?}");
+                }
+                start += shown as f64;
+            }
+            assert_eq!(axis.total(), start);
+            for pair in axis.runs.windows(2) {
+                assert!(pair[0].to <= pair[1].from);
+            }
+        }
+    }
+
+    #[test]
+    fn runs_agree_with_a_plain_list() {
+        let mut seed: u32 = 99;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 10) % below
+        };
+        for _ in 0..200 {
+            let mut axis = Axis::new(30, 10.0);
+            let mut plain = Plain { sizes: vec![(None, 0); 30] };
+            for _ in 0..12 {
+                let from = next(30);
+                let to = (from + 1 + next(8)).min(30);
+                match next(6) {
+                    0 | 1 => {
+                        let size = if next(4) == 0 { None } else { Some(4.0 + next(3) as f32 * 7.0) };
+                        axis.set_size(from, to, size);
+                        for i in from..to {
+                            plain.sizes[i as usize].0 = size;
+                        }
+                    }
+                    2 => {
+                        let (why, hides) = (1 + next(2) as u8, next(3) > 0);
+                        axis.hide(from, to, why, hides);
+                        for i in from..to {
+                            let hidden = &mut plain.sizes[i as usize].1;
+                            *hidden = if hides { *hidden | why } else { *hidden & !why };
+                        }
+                    }
+                    3 => {
+                        let rows: Vec<u32> = (from..30).filter(|i| i % 3 != 1).collect();
+                        axis.hide_only(from, 30, FILTERED, &rows);
+                        for i in from..30 {
+                            let hidden = &mut plain.sizes[i as usize].1;
+                            *hidden = if rows.contains(&i) { *hidden | FILTERED } else { *hidden & !FILTERED };
+                        }
+                    }
+                    4 => {
+                        axis.insert(from, to - from);
+                        let like = if from > 0 { plain.sizes[from as usize - 1].0 } else { None };
+                        for _ in from..to {
+                            plain.sizes.insert(from as usize, (like, 0));
+                        }
+                        plain.sizes.truncate(30);
+                    }
+                    _ => {
+                        axis.remove(from, to - from);
+                        for _ in from..to {
+                            plain.sizes.remove(from as usize);
+                            plain.sizes.push((None, 0));
+                        }
+                    }
+                }
+                plain.check(&axis);
+            }
+        }
+    }
+
+    #[test]
+    fn steps_pass_over_what_is_hidden() {
+        let mut axis = Axis::new(100, 10.0);
+        axis.hide(5, 8, HIDDEN, true);
+        axis.hide(0, 2, HIDDEN, true);
+        assert_eq!((axis.step(4, 1), axis.step(8, -1), axis.step(3, -5), axis.step(98, 9)), (8, 4, 2, 99));
+        assert_eq!(axis.at(0.0), 2);
+        assert_eq!(axis.at(30.0), 8);
+        assert_eq!(axis.at(1.0e12), 99);
+    }
+}

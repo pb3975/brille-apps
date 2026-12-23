@@ -1,0 +1,38 @@
+//! Which rows of a table show, by the values in its columns.
+
+use crate::cell::Area;
+
+/// What a column has to have for its row to show.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Pick {
+    /// Text as it shows, in order, and whether empty cells count too.
+    Values { keep: Vec<String>, blanks: bool },
+    /// Conditions such as `>5`, of which all have to hold, or only one.
+    Tests { tests: Vec<String>, all: bool },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Filter {
+    /// The first row has the names of the columns.
+    pub area: Area,
+    /// Each with its distance from the first column.
+    pub picks: Vec<(u32, Pick)>,
+}
+
+impl Filter {
+    pub fn new(area: Area) -> Filter {
+        Filter { area, picks: Vec::new() }
+    }
+
+    pub fn pick(&self, col: u32) -> Option<&Pick> {
+        self.picks.iter().find(|p| p.0 == col).map(|p| &p.1)
+    }
+
+    pub fn set(&mut self, col: u32, pick: Option<Pick>) {
+        self.picks.retain(|p| p.0 != col);
+        if let Some(pick) = pick {
+            self.picks.push((col, pick));
+            self.picks.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+}

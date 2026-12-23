@@ -1,0 +1,334 @@
+//! What a cell can hold, and how cells are named.
+
+use std::rc::Rc;
+
+pub const ROWS: u32 = 1_048_576;
+pub const COLUMNS: u32 = 16_384;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Error {
+    Null,
+    Div0,
+    Value,
+    Ref,
+    Name,
+    Num,
+    NA,
+    Spill,
+    Calc,
+    /// A formula that depends on itself. Excel has no error for that and shows 0.
+    Circle,
+}
+
+pub const ERRORS: [Error; 10] = [
+    Error::Null, Error::Div0, Error::Value, Error::Ref, Error::Name, Error::Num, Error::NA, Error::Spill, Error::Calc,
+    Error::Circle,
+];
+
+impl Error {
+    pub fn name(self) -> &'static str {
+        match self {
+            Error::Null => "#NULL!",
+            Error::Div0 => "#DIV/0!",
+            Error::Value => "#VALUE!",
+            Error::Ref => "#REF!",
+            Error::Name => "#NAME?",
+            Error::Num => "#NUM!",
+            Error::NA => "#N/A",
+            Error::Spill => "#SPILL!",
+            Error::Calc => "#CALC!",
+            Error::Circle => "#CIRC!",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Error> {
+        for error in ERRORS {
+            if error.name().eq_ignore_ascii_case(name) {
+                return Some(error);
+            }
+        }
+        None
+    }
+
+    /// What to tell a person who wonders about it.
+    pub fn about(self) -> &'static str {
+        match self {
+            Error::Null => "These ranges have no cell in common.",
+            Error::Div0 => "This divides by zero, or by an empty cell.",
+            Error::Value => "A value here is of the wrong kind, such as text where a number is needed.",
+            Error::Ref => "This refers to a cell that isn't there anymore.",
+            Error::Name => "There is no function or name like this. Check the spelling.",
+            Error::Num => "This number is too large, or it has no answer.",
+            Error::NA => "What this looks for wasn't found.",
+            Error::Spill => "The results need more cells than are empty here.",
+            Error::Calc => "This list of results is empty.",
+            Error::Circle => "This formula depends on itself.",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Empty,
+    Number(f64),
+    Text(Rc<String>),
+    Bool(bool),
+    Error(Error),
+}
+
+impl Value {
+    pub fn text(text: &str) -> Value {
+        Value::Text(Rc::new(text.to_string()))
+    }
+
+    pub fn string(text: String) -> Value {
+        Value::Text(Rc::new(text))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Value::Empty)
+    }
+
+    pub fn is_number(&self) -> bool {
+        matches!(self, Value::Number(_))
+    }
+}
+
+/// A cell of a sheet, counted from 0.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct At {
+    pub row: u32,
+    pub col: u32,
+}
+
+impl At {
+    pub const fn new(row: u32, col: u32) -> At {
+        At { row, col }
+    }
+
+    /// As in `B3`.
+    pub fn name(self) -> String {
+        format!("{}{}", column_name(self.col), self.row + 1)
+    }
+
+    /// This many cells down and to the right, but not beyond the sheet's edges.
+    pub fn step(self, rows: i64, cols: i64) -> At {
+        let row = (self.row as i64 + rows).max(0).min(ROWS as i64 - 1);
+        let col = (self.col as i64 + cols).max(0).min(COLUMNS as i64 - 1);
+        At { row: row as u32, col: col as u32 }
+    }
+}
+
+/// A box of cells. All four sides are in it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Area {
+    pub top: u32,
+    pub left: u32,
+    pub bottom: u32,
+    pub right: u32,
+}
+
+impl Area {
+    pub const ALL: Area = Area { top: 0, left: 0, bottom: ROWS - 1, right: COLUMNS - 1 };
+
+    /// The box with these two at its corners, whichever they are.
+    pub fn between(a: At, b: At) -> Area {
+        Area { top: a.row.min(b.row), left: a.col.min(b.col), bottom: a.row.max(b.row), right: a.col.max(b.col) }
+    }
+
+    pub fn one(at: At) -> Area {
+        Area::between(at, at)
+    }
+
+    pub fn first(self) -> At {
+        At { row: self.top, col: self.left }
+    }
+
+    pub fn last(self) -> At {
+        At { row: self.bottom, col: self.right }
+    }
+
+    pub fn rows(self) -> u32 {
+        self.bottom - self.top + 1
+    }
+
+    pub fn cols(self) -> u32 {
+        self.right - self.left + 1
+    }
+
+    pub fn count(self) -> u64 {
+        self.rows() as u64 * self.cols() as u64
+    }
+
+    pub fn is_one(self) -> bool {
+        self.top == self.bottom && self.left == self.right
+    }
+
+    pub fn has(self, at: At) -> bool {
+        at.row >= self.top && at.row <= self.bottom && at.col >= self.left && at.col <= self.right
+    }
+
+    pub fn covers(self, other: Area) -> bool {
+        self.has(other.first()) && self.has(other.last())
+    }
+
+    pub fn meets(self, other: Area) -> bool {
+        self.top <= other.bottom && other.top <= self.bottom && self.left <= other.right && other.left <= self.right
+    }
+
+    /// What both have, if anything.
+    pub fn common(self, other: Area) -> Option<Area> {
+        if !self.meets(other) {
+            return None;
+        }
+        Some(Area {
+            top: self.top.max(other.top),
+            left: self.left.max(other.left),
+            bottom: self.bottom.min(other.bottom),
+            right: self.right.min(other.right),
+        })
+    }
+
+    /// The smallest box around both.
+    pub fn with(self, other: Area) -> Area {
+        Area {
+            top: self.top.min(other.top),
+            left: self.left.min(other.left),
+            bottom: self.bottom.max(other.bottom),
+            right: self.right.max(other.right),
+        }
+    }
+
+    pub fn is_whole_columns(self) -> bool {
+        self.top == 0 && self.bottom == ROWS - 1
+    }
+
+    pub fn is_whole_rows(self) -> bool {
+        self.left == 0 && self.right == COLUMNS - 1
+    }
+
+    /// As in `A1`, `A1:B3`, `A:C` or `2:5`.
+    pub fn name(self) -> String {
+        if self.is_one() {
+            self.first().name()
+        } else if self.is_whole_columns() {
+            format!("{}:{}", column_name(self.left), column_name(self.right))
+        } else if self.is_whole_rows() {
+            format!("{}:{}", self.top + 1, self.bottom + 1)
+        } else {
+            format!("{}:{}", self.first().name(), self.last().name())
+        }
+    }
+
+    /// Reads what `name` writes, with or without dollar signs.
+    pub fn read(text: &str) -> Option<Area> {
+        let clean: String = text.trim().chars().filter(|c| *c != '$').collect();
+        let (from, to) = match clean.split_once(':') {
+            Some((from, to)) => (from.to_string(), to.to_string()),
+            None => {
+                let at = read_at(&clean)?;
+                return Some(Area::one(at));
+            }
+        };
+        if let (Some(a), Some(b)) = (read_at(&from), read_at(&to)) {
+            return Some(Area::between(a, b));
+        }
+        if let (Some(a), Some(b)) = (read_column(&from), read_column(&to)) {
+            return Some(Area { top: 0, bottom: ROWS - 1, left: a.min(b), right: a.max(b) });
+        }
+        let (a, b) = (read_row(&from)?, read_row(&to)?);
+        Some(Area { top: a.min(b), bottom: a.max(b), left: 0, right: COLUMNS - 1 })
+    }
+}
+
+/// `A` to `XFD`.
+pub fn column_name(col: u32) -> String {
+    let mut letters = Vec::new();
+    let mut rest = col + 1;
+    while rest > 0 {
+        letters.push((b'A' + ((rest - 1) % 26) as u8) as char);
+        rest = (rest - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+/// Reads a column's letters, in either case.
+pub fn read_column(text: &str) -> Option<u32> {
+    if text.is_empty() || text.len() > 3 {
+        return None;
+    }
+    let mut col = 0;
+    for b in text.bytes() {
+        if !b.is_ascii_alphabetic() {
+            return None;
+        }
+        col = col * 26 + (b.to_ascii_uppercase() - b'A') as u32 + 1;
+    }
+    if col <= COLUMNS { Some(col - 1) } else { None }
+}
+
+/// Reads a row's number, which counts from 1.
+pub fn read_row(text: &str) -> Option<u32> {
+    if text.is_empty() || text.len() > 7 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row = text.parse::<u32>().ok()?;
+    if row >= 1 && row <= ROWS { Some(row - 1) } else { None }
+}
+
+/// Reads a cell's name, such as `b3`.
+pub fn read_at(text: &str) -> Option<At> {
+    let split = text.bytes().position(|b| b.is_ascii_digit())?;
+    Some(At { row: read_row(&text[split..])?, col: read_column(&text[..split])? })
+}
+
+/// Which cell of which sheet, as one number that a map takes. The sheet is its lasting number, and not its place.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct Place(pub u64);
+
+impl Place {
+    pub fn new(sheet: u32, at: At) -> Place {
+        Place((sheet as u64) << 34 | (at.col as u64) << 20 | at.row as u64)
+    }
+
+    pub fn sheet(self) -> u32 {
+        (self.0 >> 34) as u32
+    }
+
+    pub fn at(self) -> At {
+        At { row: (self.0 & 0xfffff) as u32, col: (self.0 >> 20 & 0x3fff) as u32 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_have_letters() {
+        for (col, name) in [(0, "A"), (25, "Z"), (26, "AA"), (701, "ZZ"), (702, "AAA"), (16_383, "XFD")] {
+            assert_eq!(column_name(col), name);
+            assert_eq!(read_column(name), Some(col));
+        }
+        assert_eq!(read_column("XFE"), None);
+        assert_eq!(read_column("ab"), Some(27));
+    }
+
+    #[test]
+    fn areas_have_names() {
+        for name in ["A1", "B2:D9", "A:C", "3:7", "XFD1048576"] {
+            assert_eq!(Area::read(name).unwrap().name(), name);
+        }
+        assert_eq!(Area::read("$d$9:B2").unwrap().name(), "B2:D9");
+        for bad in ["", "A", "A0", "A1048577", "XFE1", "A1:", "1:B2", "A1:B2:C3", "AAAA1", "é1"] {
+            assert_eq!(Area::read(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_place_keeps_all_three_numbers() {
+        let at = At::new(ROWS - 1, COLUMNS - 1);
+        let place = Place::new(70_000, at);
+        assert_eq!((place.sheet(), place.at()), (70_000, at));
+    }
+}

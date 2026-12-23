@@ -1,0 +1,1039 @@
+//! Computes one formula.
+//!
+//! A formula that reads a cell which isn't computed yet stops there and says which it waits for. `recompute.rt` then
+//! computes that one first, so nothing here calls itself, however long a chain of cells is.
+
+use crate::cell::{Area, At, Error, Place, Value};
+use crate::format::{self, Format};
+use crate::formula::{Array, Formula, HERE, Op, Two};
+use crate::functions;
+use crate::input;
+use crate::sheet::{Book, NOTHING};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// What is on the stack, and what a function gets.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Arg {
+    Value(Value),
+    /// Cells, by their sheet's number.
+    Area(u32, Area),
+    Array(Rc<Array>),
+    /// An argument that was left out.
+    Missing,
+    /// In place of an `IF`'s condition once that has been decided.
+    Decided,
+}
+
+pub type Answer = Result<Arg, Error>;
+
+/// The most values that a formula may give or have at once.
+pub const MOST: u64 = 4_000_000;
+
+/// How deep names may stand for each other.
+const DEEPEST: u32 = 16;
+
+/// What an exact search looks for.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Wanted {
+    Number(u64),
+    Text(String),
+    Bool(bool),
+}
+
+impl Wanted {
+    pub fn new(value: &Value) -> Option<Wanted> {
+        Some(match value {
+            Value::Number(n) => Wanted::Number(if *n == 0.0 { 0 } else { n.to_bits() }),
+            Value::Text(text) => Wanted::Text(text.to_lowercase()),
+            Value::Bool(b) => Wanted::Bool(*b),
+            _ => return None,
+        })
+    }
+}
+
+/// What formulas share while they are computed.
+#[derive(Default)]
+pub struct Cache {
+    stack: Vec<Arg>,
+    patterns: HashMap<String, Rc<Format>>,
+    /// Where each value of a range is first, for searches that come again. How often each range was searched.
+    places: HashMap<(u32, Area), (u32, Rc<HashMap<Wanted, u32>>)>,
+}
+
+impl Cache {
+    /// Forgets what depends on the cells' values.
+    pub fn start(&mut self) {
+        self.places.clear();
+        if self.patterns.len() > 1000 {
+            self.patterns.clear();
+        }
+    }
+}
+
+pub struct Machine<'a> {
+    pub book: &'a Book,
+    cache: &'a mut Cache,
+    /// The formula's sheet and cell.
+    pub sheet: u32,
+    pub host: At,
+    pub now: f64,
+    /// For `RAND`. It is never 0.
+    pub seed: &'a mut u64,
+    /// What has to be computed first. Once there is any, the result means nothing.
+    pub waits: Vec<Place>,
+    /// Whether it computed with whole ranges at once.
+    pub uses_arrays: bool,
+    depth: u32,
+}
+
+impl<'a> Machine<'a> {
+    pub fn new(book: &'a Book, cache: &'a mut Cache, seed: &'a mut u64, now: f64) -> Machine<'a> {
+        Machine { book, cache, sheet: 1, host: At::default(), now, seed, waits: Vec::new(), uses_arrays: false, depth: 0 }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        !self.waits.is_empty()
+    }
+
+    // ---- Reading cells
+
+    pub fn cell(&mut self, sheet: u32, at: At) -> &'a Value {
+        if self.is_blocked() {
+            return NOTHING;
+        }
+        let book = self.book;
+        match book.by_id(sheet).and_then(|s| s.cell(at)) {
+            Some(cell) => {
+                if cell.is_dirty() {
+                    self.waits.push(self.source(sheet, at, cell.is_spilled()));
+                    return NOTHING;
+                }
+                &cell.value
+            }
+            None => NOTHING,
+        }
+    }
+
+    /// The formula that has to run for a cell.
+    fn source(&self, sheet: u32, at: At, is_spilled: bool) -> Place {
+        let source = if is_spilled { self.book.by_id(sheet).and_then(|s| s.source(at)) } else { None };
+        Place::new(sheet, source.unwrap_or(at))
+    }
+
+    /// Runs for each cell of an area that has a value, column by column.
+    pub fn each<F: FnMut(At, &'a Value)>(&mut self, sheet: u32, area: Area, mut f: F) {
+        if self.is_blocked() {
+            return;
+        }
+        let book = self.book;
+        let Some(cells) = book.by_id(sheet) else {
+            return;
+        };
+        if area.is_one() {
+            let value = self.cell(sheet, area.first());
+            if !value.is_empty() {
+                f(area.first(), value);
+            }
+            return;
+        }
+        let mut waits: Vec<Place> = Vec::new();
+        cells.each_lasting(area, &mut |at: At, cell: &'a crate::sheet::Cell| {
+            if cell.is_dirty() {
+                waits.push(Place::new(sheet, if cell.is_spilled() { cells.source(at).unwrap_or(at) } else { at }));
+            } else if !cell.value.is_empty() {
+                f(at, &cell.value);
+            }
+        });
+        waits.dedup();
+        self.waits = waits;
+    }
+
+    /// The part of an area that can have values. At least its first cell.
+    pub fn trimmed(&self, sheet: u32, area: Area) -> Area {
+        let first = Area::one(area.first());
+        match self.book.by_id(sheet).and_then(|s| s.within_used(area)) {
+            Some(used) => first.with(used),
+            None => first,
+        }
+    }
+
+    /// Any argument as a table of values. Whole columns end where the cells do.
+    pub fn table(&mut self, arg: &Arg) -> Result<Rc<Array>, Error> {
+        match arg {
+            Arg::Array(array) => Ok(array.clone()),
+            Arg::Value(value) => Ok(Rc::new(Array { rows: 1, cols: 1, data: vec![value.clone()] })),
+            Arg::Missing | Arg::Decided => Ok(Rc::new(Array { rows: 1, cols: 1, data: vec![Value::Empty] })),
+            Arg::Area(sheet, area) => {
+                let is_whole = area.is_whole_columns() || area.is_whole_rows();
+                let area = if is_whole { self.trimmed(*sheet, *area) } else { *area };
+                if area.count() > MOST {
+                    return Err(Error::Num);
+                }
+                let cols = area.cols();
+                let mut data = vec![Value::Empty; area.count() as usize];
+                self.each(*sheet, area, |at, value| {
+                    data[((at.row - area.top) * cols + at.col - area.left) as usize] = value.clone();
+                });
+                Ok(Rc::new(Array { rows: area.rows(), cols, data }))
+            }
+        }
+    }
+
+    /// The size of an argument, in rows and columns.
+    pub fn size(&self, arg: &Arg) -> (u32, u32) {
+        match arg {
+            Arg::Area(sheet, area) => {
+                let is_whole = area.is_whole_columns() || area.is_whole_rows();
+                let area = if is_whole { self.trimmed(*sheet, *area) } else { *area };
+                (area.rows(), area.cols())
+            }
+            Arg::Array(array) => (array.rows, array.cols),
+            _ => (1, 1),
+        }
+    }
+
+    pub fn is_many(&self, arg: &Arg) -> bool {
+        match arg {
+            Arg::Area(_, area) => !area.is_one(),
+            Arg::Array(array) => array.data.len() != 1,
+            _ => false,
+        }
+    }
+
+    /// The one value of an argument.
+    pub fn one(&mut self, arg: &Arg) -> Value {
+        match arg {
+            Arg::Value(value) => value.clone(),
+            Arg::Area(sheet, area) if area.is_one() => self.cell(*sheet, area.first()).clone(),
+            Arg::Area(..) => Value::Error(Error::Value),
+            Arg::Array(array) => array.data.first().cloned().unwrap_or(Value::Empty),
+            Arg::Missing | Arg::Decided => Value::Empty,
+        }
+    }
+
+    // ---- Arguments of functions. `i` counts from 0
+
+    pub fn value(&mut self, args: &[Arg], i: usize) -> Value {
+        match args.get(i) {
+            Some(arg) => self.one(arg),
+            None => Value::Empty,
+        }
+    }
+
+    pub fn number(&mut self, args: &[Arg], i: usize) -> Result<f64, Error> {
+        match args.get(i) {
+            Some(Arg::Value(Value::Number(n))) => Ok(*n),
+            Some(arg) => {
+                let value = self.one(arg);
+                to_number(&value)
+            }
+            None => Ok(0.0),
+        }
+    }
+
+    /// The same with another value for an argument that isn't there. An empty one, as in `F(1,)`, is 0.
+    pub fn number_or(&mut self, args: &[Arg], i: usize, usual: f64) -> Result<f64, Error> {
+        if i < args.len() { self.number(args, i) } else { Ok(usual) }
+    }
+
+    pub fn whole(&mut self, args: &[Arg], i: usize) -> Result<i64, Error> {
+        let n = self.number(args, i)?;
+        if n.abs() < 1.0e15 { Ok(n.floor() as i64) } else { Err(Error::Num) }
+    }
+
+    pub fn whole_or(&mut self, args: &[Arg], i: usize, usual: i64) -> Result<i64, Error> {
+        if i < args.len() { self.whole(args, i) } else { Ok(usual) }
+    }
+
+    pub fn text(&mut self, args: &[Arg], i: usize) -> Result<Rc<String>, Error> {
+        let value = self.value(args, i);
+        to_text(&value)
+    }
+
+    pub fn flag(&mut self, args: &[Arg], i: usize) -> Result<bool, Error> {
+        let value = self.value(args, i);
+        to_bool(&value)
+    }
+
+    pub fn flag_or(&mut self, args: &[Arg], i: usize, usual: bool) -> Result<bool, Error> {
+        if i < args.len() { self.flag(args, i) } else { Ok(usual) }
+    }
+
+    /// Every number of an argument, as `SUM` takes them: of cells only those that are numbers, but text that was
+    /// typed in the formula counts if it can be read as one.
+    pub fn numbers<F: FnMut(f64)>(&mut self, arg: &Arg, mut f: F) -> Result<(), Error> {
+        let mut error = None;
+        let mut take = |value: &Value| match value {
+            Value::Number(n) => f(*n),
+            Value::Error(e) => {
+                if error.is_none() {
+                    error = Some(*e);
+                }
+            }
+            _ => {}
+        };
+        match arg {
+            Arg::Area(sheet, area) => self.each(*sheet, *area, |_, value| take(value)),
+            Arg::Array(array) => {
+                for value in &array.data {
+                    take(value);
+                }
+            }
+            Arg::Value(Value::Empty) => {}
+            Arg::Value(value) => take(&Value::Number(to_number(value)?)),
+            Arg::Missing => take(&Value::Number(0.0)),
+            Arg::Decided => {}
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// All the numbers of all arguments, in a list.
+    pub fn all_numbers(&mut self, args: &[Arg]) -> Result<Vec<f64>, Error> {
+        let mut found = Vec::new();
+        for arg in args {
+            self.numbers(arg, |n| found.push(n))?;
+        }
+        Ok(found)
+    }
+
+    /// Every value that there is in the arguments, by rows, with those that are empty.
+    pub fn all_values(&mut self, args: &[Arg]) -> Result<Vec<Value>, Error> {
+        let mut found = Vec::new();
+        for arg in args {
+            match arg {
+                Arg::Value(value) => found.push(value.clone()),
+                Arg::Missing => found.push(Value::Empty),
+                _ => found.extend(self.table(arg)?.data.iter().cloned()),
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn pattern(&mut self, text: &str) -> Rc<Format> {
+        if let Some(known) = self.cache.patterns.get(text) {
+            return known.clone();
+        }
+        let format = Rc::new(Format::read(text));
+        self.cache.patterns.insert(text.to_string(), format.clone());
+        format
+    }
+
+    /// A number from 0 up to 1.
+    pub fn random(&mut self) -> f64 {
+        let mut x = *self.seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *self.seed = x;
+        (x >> 11) as f64 / 9_007_199_254_740_992.0
+    }
+
+    /// Where a value is first in a column or a row, counted from 0. The second search of a range makes an index of it.
+    pub fn find(&mut self, arg: &Arg, wanted: &Value) -> Result<Option<u32>, Error> {
+        let Some(key) = Wanted::new(wanted) else {
+            return Ok(None);
+        };
+        let Arg::Area(sheet, area) = arg else {
+            let table = self.table(arg)?;
+            return Ok(table.data.iter().position(|v| Wanted::new(v).as_ref() == Some(&key)).map(|i| i as u32));
+        };
+        let place = |at: At| if area.cols() == 1 { at.row - area.top } else { at.col - area.left };
+        let known = self.cache.places.get(&(*sheet, *area)).map(|k| (k.0, k.1.clone()));
+        let (searches, index) = known.unwrap_or((0, Rc::new(HashMap::new())));
+        if searches > 1 {
+            return Ok(index.get(&key).copied());
+        }
+        if searches == 1 {
+            let mut index: HashMap<Wanted, u32> = HashMap::new();
+            self.each(*sheet, *area, |at, value| {
+                if let Some(key) = Wanted::new(value) {
+                    index.entry(key).or_insert(place(at));
+                }
+            });
+            if self.is_blocked() {
+                return Ok(None);
+            }
+            let found = index.get(&key).copied();
+            self.cache.places.insert((*sheet, *area), (2, Rc::new(index)));
+            return Ok(found);
+        }
+        let mut found: Option<u32> = None;
+        self.each(*sheet, *area, |at, value| {
+            if found.is_none() && matches(&key, value) {
+                found = Some(place(at));
+            }
+        });
+        if !self.is_blocked() {
+            self.cache.places.insert((*sheet, *area), (1, index));
+        }
+        Ok(found)
+    }
+
+    // ---- Running
+
+    /// Computes a formula for a cell. The result means nothing if it `is_blocked` afterwards.
+    pub fn run(&mut self, formula: &Formula, sheet: u32, host: At) -> Arg {
+        self.sheet = sheet;
+        self.host = host;
+        self.waits.clear();
+        self.uses_arrays = false;
+        let mut stack = std::mem::take(&mut self.cache.stack);
+        stack.clear();
+        let result = self.steps(formula, host, &mut stack);
+        self.cache.stack = stack;
+        match result {
+            Ok(arg) => arg,
+            Err(error) => Arg::Value(Value::Error(error)),
+        }
+    }
+
+    fn steps(&mut self, formula: &Formula, host: At, stack: &mut Vec<Arg>) -> Answer {
+        let own = |sheet: u32, here: u32| if sheet == HERE { here } else { sheet };
+        let ops = &formula.ops;
+        let mut i = 0;
+        while i < ops.len() {
+            let op = &ops[i];
+            i += 1;
+            let result = match op {
+                Op::Number(n) => Arg::Value(Value::Number(*n)),
+                Op::Text(text) => Arg::Value(Value::Text(text.clone())),
+                Op::Bool(value) => Arg::Value(Value::Bool(*value)),
+                Op::Error(error) => Arg::Value(Value::Error(*error)),
+                Op::Array(array) => Arg::Array(array.clone()),
+                Op::Missing => Arg::Missing,
+                Op::Cell(sheet, spot) => match spot.at(host) {
+                    Some(at) => Arg::Area(own(*sheet, self.sheet), Area::one(at)),
+                    None => Arg::Value(Value::Error(Error::Ref)),
+                },
+                Op::Area(sheet, from, to) => match (from.at(host), to.at(host)) {
+                    (Some(a), Some(b)) => Arg::Area(own(*sheet, self.sheet), Area::between(a, b)),
+                    _ => Arg::Value(Value::Error(Error::Ref)),
+                },
+                Op::Name(name) => self.name(name)?,
+                Op::Paren => continue,
+                Op::Two(two) => {
+                    let (Some(right), Some(left)) = (stack.pop(), stack.pop()) else {
+                        return Err(Error::Value);
+                    };
+                    self.two(*two, &left, &right, i == ops.len())
+                }
+                Op::Negative | Op::Percent | Op::Positive => {
+                    let arg = stack.pop().unwrap_or(Arg::Missing);
+                    self.each_value(&arg, |value| match op {
+                        Op::Positive => value.clone(),
+                        _ => match to_number(value) {
+                            Ok(n) => Value::Number(if *op == Op::Percent { n / 100.0 } else { -n }),
+                            Err(error) => Value::Error(error),
+                        },
+                    })
+                }
+                Op::Single => {
+                    let arg = stack.pop().unwrap_or(Arg::Missing);
+                    self.single(&arg, host)
+                }
+                Op::Spilled => match stack.pop() {
+                    Some(Arg::Area(sheet, area)) => {
+                        self.cell(sheet, area.first());
+                        let found = self.book.by_id(sheet).and_then(|s| s.spills.iter().find(|s| s.first() == area.first()).copied());
+                        match found {
+                            Some(all) => Arg::Area(sheet, all),
+                            None => Arg::Value(Value::Error(Error::Ref)),
+                        }
+                    }
+                    _ => Arg::Value(Value::Error(Error::Ref)),
+                },
+                Op::Call(id, count) => {
+                    let from = stack.len().saturating_sub(*count as usize);
+                    let result = self.call(*id, &stack[from..]);
+                    stack.truncate(from);
+                    result
+                }
+                Op::Unknown(_, count) => {
+                    let from = stack.len().saturating_sub(*count as usize);
+                    stack.truncate(from);
+                    Arg::Value(Value::Error(Error::Name))
+                }
+                Op::Unless(to) => {
+                    let condition = stack.pop().unwrap_or(Arg::Missing);
+                    if self.is_many(&condition) {
+                        stack.push(condition);
+                        continue;
+                    }
+                    let value = self.one(&condition);
+                    match to_bool(&value) {
+                        Ok(true) => {}
+                        Ok(false) => i = *to as usize,
+                        Err(error) => {
+                            // The value is the error, whatever comes after.
+                            stack.push(Arg::Decided);
+                            stack.push(Arg::Value(Value::Error(error)));
+                            i = self.end_of(ops, *to as usize);
+                            continue;
+                        }
+                    }
+                    Arg::Decided
+                }
+                Op::IfError(end, only_na) => {
+                    let first = stack.pop().unwrap_or(Arg::Missing);
+                    if self.is_many(&first) {
+                        stack.push(first);
+                        continue;
+                    }
+                    let value = self.one(&first);
+                    let is_caught = matches!(value, Value::Error(error) if !*only_na || error == Error::NA);
+                    if !is_caught {
+                        stack.push(first);
+                        i = *end as usize;
+                        continue;
+                    }
+                    Arg::Decided
+                }
+                Op::Else => {
+                    if stack.last() != Some(&Arg::Decided) {
+                        continue;
+                    }
+                    Arg::Value(Value::Bool(false))
+                }
+                Op::Jump(end) => {
+                    let below = stack.len().wrapping_sub(2);
+                    if stack.get(below) == Some(&Arg::Decided) {
+                        stack.remove(below);
+                        i = *end as usize;
+                    }
+                    continue;
+                }
+            };
+            if self.is_blocked() {
+                return Err(Error::Value);
+            }
+            stack.push(result);
+        }
+        Ok(stack.pop().unwrap_or(Arg::Missing))
+    }
+
+    /// The jump at the end of the part that starts here, so that it runs next.
+    fn end_of(&self, ops: &[Op], from: usize) -> usize {
+        let mut last = from;
+        // The step before the other part is the jump that ends the first.
+        if from > 0 && matches!(ops.get(from - 1), Some(Op::Jump(_))) {
+            last = from - 1;
+        }
+        last
+    }
+
+    fn name(&mut self, name: &str) -> Answer {
+        let book = self.book;
+        let Some(found) = book.name(name, self.sheet) else {
+            return Ok(Arg::Value(Value::Error(Error::Name)));
+        };
+        if self.depth >= DEEPEST {
+            return Ok(Arg::Value(Value::Error(Error::Circle)));
+        }
+        self.depth += 1;
+        let mut stack = Vec::new();
+        let result = self.steps(&found.formula, self.host, &mut stack);
+        self.depth -= 1;
+        result
+    }
+
+    /// The one cell of a range that is in the formula's own row or column.
+    fn single(&mut self, arg: &Arg, host: At) -> Arg {
+        match arg {
+            Arg::Area(sheet, area) => {
+                let row = if area.rows() == 1 { area.top } else { host.row };
+                let col = if area.cols() == 1 { area.left } else { host.col };
+                let at = At::new(row, col);
+                if area.has(at) { Arg::Area(*sheet, Area::one(at)) } else { Arg::Value(Value::Error(Error::Value)) }
+            }
+            Arg::Array(_) => Arg::Value(self.one(arg)),
+            other => other.clone(),
+        }
+    }
+
+    fn call(&mut self, id: u16, args: &[Arg]) -> Arg {
+        let function = functions::get(id);
+        // A function of single values that gets several gives as many results.
+        let mut is_many = false;
+        for (i, arg) in args.iter().enumerate() {
+            if function.takes_one(i) && self.is_many(arg) {
+                is_many = true;
+            }
+        }
+        if is_many {
+            self.uses_arrays = true;
+            return self.call_each(function, args);
+        }
+        self.call_one(function, args)
+    }
+
+    fn call_one(&mut self, function: &functions::Function, args: &[Arg]) -> Arg {
+        for (i, arg) in args.iter().enumerate() {
+            if function.passes_errors(i) {
+                let error = match arg {
+                    Arg::Value(Value::Error(error)) => Some(*error),
+                    Arg::Area(sheet, area) if area.is_one() => match self.cell(*sheet, area.first()) {
+                        Value::Error(error) => Some(*error),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    return Arg::Value(Value::Error(error));
+                }
+                if self.is_blocked() {
+                    return Arg::Missing;
+                }
+            }
+        }
+        match (function.run)(self, args) {
+            Ok(Arg::Value(Value::Number(n))) if !n.is_finite() => Arg::Value(Value::Error(Error::Num)),
+            Ok(arg) => arg,
+            Err(error) => Arg::Value(Value::Error(error)),
+        }
+    }
+
+    fn call_each(&mut self, function: &functions::Function, args: &[Arg]) -> Arg {
+        let mut tables: Vec<Option<Rc<Array>>> = Vec::new();
+        let (mut rows, mut cols) = (1, 1);
+        for (i, arg) in args.iter().enumerate() {
+            if function.takes_one(i) && self.is_many(arg) {
+                match self.table(arg) {
+                    Ok(table) => {
+                        rows = rows.max(table.rows);
+                        cols = cols.max(table.cols);
+                        tables.push(Some(table));
+                    }
+                    Err(error) => return Arg::Value(Value::Error(error)),
+                }
+            } else {
+                tables.push(None);
+            }
+        }
+        if rows as u64 * cols as u64 > MOST {
+            return Arg::Value(Value::Error(Error::Num));
+        }
+        let mut own: Vec<Arg> = args.to_vec();
+        let mut data = Vec::with_capacity((rows * cols) as usize);
+        for row in 0..rows {
+            for col in 0..cols {
+                for (i, table) in tables.iter().enumerate() {
+                    if let Some(table) = table {
+                        own[i] = Arg::Value(spread(table, row, col).clone());
+                    }
+                }
+                let result = self.call_one(function, &own);
+                // Only one value has room in each place.
+                data.push(match &result {
+                    Arg::Area(sheet, area) => self.cell(*sheet, area.first()).clone(),
+                    other => self.one(other),
+                });
+                if self.is_blocked() {
+                    return Arg::Missing;
+                }
+            }
+        }
+        Arg::Array(Rc::new(Array { rows, cols, data }))
+    }
+
+    /// Does the same to each value.
+    pub fn each_value<F: Fn(&Value) -> Value>(&mut self, arg: &Arg, f: F) -> Arg {
+        if !self.is_many(arg) {
+            let value = self.one(arg);
+            return Arg::Value(f(&value));
+        }
+        self.uses_arrays = true;
+        match self.table(arg) {
+            Ok(table) => {
+                let data = table.data.iter().map(|v| f(v)).collect();
+                Arg::Array(Rc::new(Array { rows: table.rows, cols: table.cols, data }))
+            }
+            Err(error) => Arg::Value(Value::Error(error)),
+        }
+    }
+
+    /// Two values with a sign between them, or as many as there are on both sides.
+    fn two(&mut self, two: Two, left: &Arg, right: &Arg, is_last: bool) -> Arg {
+        if two == Two::Range || two == Two::Common {
+            return match (left, right) {
+                (Arg::Area(a, first), Arg::Area(b, second)) if a == b => {
+                    if two == Two::Range {
+                        return Arg::Area(*a, first.with(*second));
+                    }
+                    match first.common(*second) {
+                        Some(area) => Arg::Area(*a, area),
+                        None => Arg::Value(Value::Error(Error::Null)),
+                    }
+                }
+                (Arg::Value(Value::Error(error)), _) | (_, Arg::Value(Value::Error(error))) => Arg::Value(Value::Error(*error)),
+                _ => Arg::Value(Value::Error(Error::Value)),
+            };
+        }
+        if !self.is_many(left) && !self.is_many(right) {
+            // References to single cells are most of them, and needn't be copied.
+            let nothing = Value::Empty;
+            let kept;
+            let a: &Value = match left {
+                Arg::Value(value) => value,
+                Arg::Area(sheet, area) => self.cell(*sheet, area.first()),
+                Arg::Array(_) => {
+                    kept = self.one(left);
+                    &kept
+                }
+                _ => &nothing,
+            };
+            let kept;
+            let b: &Value = match right {
+                Arg::Value(value) => value,
+                Arg::Area(sheet, area) => self.cell(*sheet, area.first()),
+                Arg::Array(_) => {
+                    kept = self.one(right);
+                    &kept
+                }
+                _ => &nothing,
+            };
+            return Arg::Value(compute(two, a, b, is_last));
+        }
+        self.uses_arrays = true;
+        let (a, b) = match (self.table(left), self.table(right)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(error), _) | (_, Err(error)) => return Arg::Value(Value::Error(error)),
+        };
+        let (rows, cols) = (a.rows.max(b.rows), a.cols.max(b.cols));
+        if rows as u64 * cols as u64 > MOST {
+            return Arg::Value(Value::Error(Error::Num));
+        }
+        let mut data = Vec::with_capacity((rows * cols) as usize);
+        for row in 0..rows {
+            for col in 0..cols {
+                data.push(compute(two, spread(&a, row, col), spread(&b, row, col), is_last));
+            }
+        }
+        Arg::Array(Rc::new(Array { rows, cols, data }))
+    }
+}
+
+const NOT_THERE: &Value = &Value::Error(Error::NA);
+
+/// A value of a table that is stretched over a larger one: a single row or column is there again and again.
+pub fn spread(table: &Array, row: u32, col: u32) -> &Value {
+    let row = if table.rows == 1 { 0 } else { row };
+    let col = if table.cols == 1 { 0 } else { col };
+    if row < table.rows && col < table.cols { table.at(row, col) } else { NOT_THERE }
+}
+
+fn matches(key: &Wanted, value: &Value) -> bool {
+    match (key, value) {
+        (Wanted::Number(bits), Value::Number(n)) => *bits == n.to_bits() || (*bits == 0 && *n == 0.0),
+        (Wanted::Text(text), Value::Text(other)) => text == &**other || *text == other.to_lowercase(),
+        (Wanted::Bool(a), Value::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+// ---- Values as other kinds
+
+pub fn to_number(value: &Value) -> Result<f64, Error> {
+    match value {
+        Value::Number(n) => Ok(*n),
+        Value::Empty => Ok(0.0),
+        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::Text(text) => input::to_number(text).ok_or(Error::Value),
+        Value::Error(error) => Err(*error),
+    }
+}
+
+pub fn to_text(value: &Value) -> Result<Rc<String>, Error> {
+    Ok(match value {
+        Value::Text(text) => text.clone(),
+        Value::Empty => Rc::new(String::new()),
+        Value::Number(n) => Rc::new(format::full(*n)),
+        Value::Bool(b) => Rc::new(if *b { "TRUE" } else { "FALSE" }.to_string()),
+        Value::Error(error) => return Err(*error),
+    })
+}
+
+pub fn to_bool(value: &Value) -> Result<bool, Error> {
+    match value {
+        Value::Bool(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Empty => Ok(false),
+        Value::Text(text) => {
+            if text.eq_ignore_ascii_case("true") {
+                Ok(true)
+            } else if text.eq_ignore_ascii_case("false") {
+                Ok(false)
+            } else {
+                Err(Error::Value)
+            }
+        }
+        Value::Error(error) => Err(*error),
+    }
+}
+
+fn compute(two: Two, a: &Value, b: &Value, is_last: bool) -> Value {
+    if let (Value::Number(x), Value::Number(y)) = (a, b) {
+        return arithmetic(two, *x, *y, is_last);
+    }
+    if let Value::Error(error) = a {
+        return Value::Error(*error);
+    }
+    if let Value::Error(error) = b {
+        return Value::Error(*error);
+    }
+    match two {
+        Two::Join => match (to_text(a), to_text(b)) {
+            (Ok(a), Ok(b)) => {
+                if a.len() + b.len() > 32_767 {
+                    return Value::Error(Error::Value);
+                }
+                Value::string(format!("{a}{b}"))
+            }
+            (Err(error), _) | (_, Err(error)) => Value::Error(error),
+        },
+        Two::Equal | Two::NotEqual | Two::Less | Two::LessEqual | Two::More | Two::MoreEqual => {
+            Value::Bool(holds(two, compare(a, b)))
+        }
+        _ => match (to_number(a), to_number(b)) {
+            (Ok(x), Ok(y)) => arithmetic(two, x, y, is_last),
+            (Err(error), _) | (_, Err(error)) => Value::Error(error),
+        },
+    }
+}
+
+fn holds(two: Two, order: std::cmp::Ordering) -> bool {
+    match two {
+        Two::Equal => order.is_eq(),
+        Two::NotEqual => order.is_ne(),
+        Two::Less => order.is_lt(),
+        Two::LessEqual => order.is_le(),
+        Two::More => order.is_gt(),
+        _ => order.is_ge(),
+    }
+}
+
+fn arithmetic(two: Two, x: f64, y: f64, is_last: bool) -> Value {
+    let result = match two {
+        Two::Plus | Two::Minus => {
+            let y = if two == Two::Minus { -y } else { y };
+            let sum = x + y;
+            // As in Excel, what is left of two numbers that differ only in their last bits is 0, if it is the result.
+            if is_last && sum != 0.0 && sum.abs() < x.abs() * 3.6e-15 { 0.0 } else { sum }
+        }
+        Two::Times => x * y,
+        Two::Over => {
+            if y == 0.0 {
+                return Value::Error(Error::Div0);
+            }
+            x / y
+        }
+        Two::Power => return power(x, y),
+        Two::Join => return Value::string(format!("{}{}", format::full(x), format::full(y))),
+        _ => return Value::Bool(holds(two, compare_numbers(x, y))),
+    };
+    if result.is_finite() { Value::Number(result) } else { Value::Error(Error::Num) }
+}
+
+pub fn power(x: f64, y: f64) -> Value {
+    if x == 0.0 && y == 0.0 {
+        return Value::Error(Error::Num);
+    }
+    if x == 0.0 && y < 0.0 {
+        return Value::Error(Error::Div0);
+    }
+    // Small whole powers are exact this way.
+    let result = if y == y.floor() && y.abs() <= 64.0 { whole_power(x, y as i32) } else { x.powf(y) };
+    if result.is_finite() { Value::Number(result) } else { Value::Error(Error::Num) }
+}
+
+fn whole_power(x: f64, y: i32) -> f64 {
+    let mut result = 1.0;
+    let mut square = x;
+    let mut rest = y.unsigned_abs();
+    while rest > 0 {
+        if rest & 1 == 1 {
+            result *= square;
+        }
+        square *= square;
+        rest >>= 1;
+    }
+    if y < 0 { 1.0 / result } else { result }
+}
+
+/// Excel compares 15 digits, so 0.1+0.2 is 0.3.
+pub fn compare_numbers(x: f64, y: f64) -> std::cmp::Ordering {
+    if x == y {
+        return std::cmp::Ordering::Equal;
+    }
+    let difference = (x - y).abs();
+    let size = x.abs().max(y.abs());
+    if difference < size * 1.0e-14 && format::full(x) == format::full(y) {
+        return std::cmp::Ordering::Equal;
+    }
+    x.total_cmp(&y)
+}
+
+/// The order of any two values: numbers, then text, then booleans. An empty one is like a 0, "" or FALSE.
+pub fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let rank = |value: &Value| match value {
+        Value::Empty | Value::Number(_) => 0,
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Error(_) => 3,
+    };
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => compare_numbers(*x, *y),
+        (Value::Text(x), Value::Text(y)) => compare_text(x, y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Empty, Value::Empty) => std::cmp::Ordering::Equal,
+        (Value::Empty, Value::Text(y)) => compare_text("", y),
+        (Value::Text(x), Value::Empty) => compare_text(x, ""),
+        (Value::Empty, Value::Bool(y)) => false.cmp(y),
+        (Value::Bool(x), Value::Empty) => x.cmp(&false),
+        (Value::Empty, Value::Number(y)) => compare_numbers(0.0, *y),
+        (Value::Number(x), Value::Empty) => compare_numbers(*x, 0.0),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// Without a difference between capital and small letters.
+pub fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        for (x, y) in a.bytes().zip(b.bytes()) {
+            let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if order.is_ne() {
+                return order;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// What `COUNTIF` and the like look for, such as `>5`, `a*` or 7.
+#[derive(Clone, Debug)]
+pub struct Criterion {
+    two: Two,
+    wanted: Value,
+    /// The text in small letters, if it has `*` or `?`.
+    wild: Option<Vec<char>>,
+}
+
+impl Criterion {
+    pub fn read(value: &Value) -> Criterion {
+        let Value::Text(text) = value else {
+            let wanted = if value.is_empty() { Value::Number(0.0) } else { value.clone() };
+            return Criterion { two: Two::Equal, wanted, wild: None };
+        };
+        let signs = [
+            ("<=", Two::LessEqual), (">=", Two::MoreEqual), ("<>", Two::NotEqual), ("<", Two::Less), (">", Two::More), ("=", Two::Equal),
+        ];
+        let mut two = Two::Equal;
+        let mut rest: &str = text;
+        let mut has_sign = false;
+        for (sign, meaning) in signs {
+            if let Some(after) = text.strip_prefix(sign) {
+                (two, rest, has_sign) = (meaning, after, true);
+                break;
+            }
+        }
+        let wanted = if rest.is_empty() {
+            // `=` finds cells that are empty, and `""` also those with an empty text.
+            if has_sign { Value::Empty } else { Value::text("") }
+        } else {
+            match input::read(rest).value {
+                Value::Text(_) => Value::text(rest),
+                other => other,
+            }
+        };
+        let is_wild = matches!(two, Two::Equal | Two::NotEqual) && matches!(wanted, Value::Text(_)) && rest.contains(['*', '?', '~']);
+        let wild = if is_wild { Some(rest.to_lowercase().chars().collect()) } else { None };
+        Criterion { two, wanted, wild }
+    }
+
+    /// Whether it finds a cell with nothing in it.
+    pub fn finds_empty(&self) -> bool {
+        self.finds(&Value::Empty)
+    }
+
+    pub fn finds(&self, value: &Value) -> bool {
+        let is_not = self.two == Two::NotEqual;
+        if let Some(pattern) = &self.wild {
+            return match value {
+                Value::Text(text) => fits(pattern, &text.to_lowercase().chars().collect::<Vec<char>>()) != is_not,
+                _ => is_not,
+            };
+        }
+        match (&self.wanted, value) {
+            (Value::Empty, _) => value.is_empty() != is_not,
+            (Value::Text(text), Value::Empty) if text.is_empty() => !is_not,
+            (_, Value::Empty) => is_not,
+            (Value::Number(_), Value::Text(text)) if matches!(self.two, Two::Equal | Two::NotEqual) => {
+                let found = input::to_number(text).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
+                found != is_not
+            }
+            _ => {
+                let same_kind = std::mem::discriminant(&self.wanted) == std::mem::discriminant(value);
+                if same_kind { holds(self.two, compare(value, &self.wanted)) } else { is_not }
+            }
+        }
+    }
+}
+
+/// Whether a text is like a pattern in which `*` is any text, `?` any character, and `~` takes the next as it is.
+pub fn fits(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        let is_plain = pattern.get(p) == Some(&'~') && p + 1 < pattern.len();
+        let wanted = if is_plain { pattern.get(p + 1) } else { pattern.get(p) };
+        if !is_plain && wanted == Some(&'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if wanted == Some(&text[t]) || (!is_plain && wanted == Some(&'?')) {
+            p += if is_plain { 2 } else { 1 };
+            t += 1;
+        } else if let Some((at, from)) = star {
+            p = at + 1;
+            t = from + 1;
+            star = Some((at, from + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The first place where a pattern starts to fit, for `SEARCH`.
+pub fn find_wild(pattern: &str, text: &str, from: usize) -> Option<usize> {
+    let mut wanted: Vec<char> = pattern.to_lowercase().chars().collect();
+    wanted.push('*');
+    let text: Vec<char> = text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    (from..text.len() + 1).find(|at| fits(&wanted, &text[*at..]))
+}
+
+/// A list down one column.
+pub fn down(data: Vec<Value>) -> Answer {
+    if data.is_empty() {
+        return Err(Error::Calc);
+    }
+    Ok(Arg::Array(Rc::new(Array { rows: data.len() as u32, cols: 1, data })))
+}
+
+pub fn number(n: f64) -> Answer {
+    Ok(Arg::Value(Value::Number(n)))
+}
+
+pub fn text(text: &str) -> Answer {
+    Ok(Arg::Value(Value::text(text)))
+}
+
+pub fn flag(value: bool) -> Answer {
+    Ok(Arg::Value(Value::Bool(value)))
+}

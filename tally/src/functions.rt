@@ -1,0 +1,119 @@
+//! The functions that formulas can use, by what they are for.
+
+mod cond;
+mod dates;
+mod finance;
+mod info;
+mod logic;
+mod lookup;
+mod math;
+mod stats;
+mod text;
+#[cfg(test)]
+mod tests;
+
+use crate::eval::{Answer, Arg, Machine};
+
+pub struct Function {
+    pub name: &'static str,
+    /// What each argument is. `s` is a single value, whose error is the result. `e` is a single value that may be an
+    /// error. `r` is anything. The ones after a star come again and again.
+    kinds: &'static str,
+    pub min: u8,
+    pub max: u8,
+    /// The arguments' names, for the hint while a formula is typed.
+    pub args: &'static str,
+    pub about: &'static str,
+    /// Whether the result can change by itself.
+    pub is_volatile: bool,
+    pub run: fn(&mut Machine, &[Arg]) -> Answer,
+}
+
+const fn f(
+    name: &'static str, kinds: &'static str, min: u8, max: u8, args: &'static str, about: &'static str,
+    run: fn(&mut Machine, &[Arg]) -> Answer,
+) -> Function {
+    Function { name, kinds, min, max, args, about, is_volatile: false, run }
+}
+
+const fn volatile(function: Function) -> Function {
+    Function { is_volatile: true, ..function }
+}
+
+/// Groups with their names, as the list of all functions shows them.
+pub static GROUPS: [(&str, &'static [Function]); 9] = [
+    ("Math", math::ALL),
+    ("Statistics", stats::ALL),
+    ("Conditional", cond::ALL),
+    ("Logic", logic::ALL),
+    ("Text", text::ALL),
+    ("Date and time", dates::ALL),
+    ("Lookup", lookup::ALL),
+    ("Information", info::ALL),
+    ("Finance", finance::ALL),
+];
+
+/// A function's number, by its name in capital letters.
+pub fn find(name: &str) -> Option<u16> {
+    for (g, group) in GROUPS.iter().enumerate() {
+        for (i, function) in group.1.iter().enumerate() {
+            if function.name == name {
+                return Some((g as u16) << 8 | i as u16);
+            }
+        }
+    }
+    None
+}
+
+pub fn get(id: u16) -> &'static Function {
+    &GROUPS[(id >> 8) as usize].1[(id & 255) as usize]
+}
+
+/// Those whose names start like this, for the list below a formula.
+pub fn starting(start: &str) -> Vec<&'static Function> {
+    let start = start.to_ascii_uppercase();
+    let mut found: Vec<&'static Function> = Vec::new();
+    for group in &GROUPS {
+        for function in group.1 {
+            if function.name.starts_with(&start) {
+                found.push(function);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(b.name));
+    found
+}
+
+/// Functions that came after the file format, and have a prefix in it.
+const NEW: &str = " IFNA IFS SWITCH XOR CONCAT TEXTJOIN MAXIFS MINIFS XLOOKUP XMATCH SORTBY UNIQUE SEQUENCE RANDARRAY TAKE DROP \
+    CHOOSECOLS CHOOSEROWS VSTACK HSTACK TOCOL TOROW TEXTBEFORE TEXTAFTER TEXTSPLIT CEILING.MATH FLOOR.MATH DAYS ISOWEEKNUM \
+    NUMBERVALUE UNICHAR UNICODE BASE DECIMAL ARABIC COMBINA BITAND BITOR BITXOR BITLSHIFT BITRSHIFT MUNIT SEC CSC COT \
+    ISFORMULA FORMULATEXT SHEET SHEETS RRI PDURATION AGGREGATE MODE.SNGL STDEV.S STDEV.P VAR.S VAR.P RANK.EQ RANK.AVG \
+    PERCENTILE.INC PERCENTILE.EXC QUARTILE.INC QUARTILE.EXC PERCENTRANK.INC COVARIANCE.P COVARIANCE.S NORM.DIST NORM.S.DIST \
+    NORM.INV NORM.S.INV CONFIDENCE.NORM BINOM.DIST POISSON.DIST EXPON.DIST FORECAST.LINEAR ";
+
+impl Function {
+    fn kind(&self, i: usize) -> u8 {
+        let kinds = self.kinds.as_bytes();
+        let Some(star) = self.kinds.find('*') else {
+            return kinds.get(i).copied().unwrap_or(b's');
+        };
+        if i < star { kinds[i] } else { kinds[star + 1 + (i - star) % (kinds.len() - star - 1)] }
+    }
+
+    /// Whether this argument is a single value, so that several of them give several results.
+    pub fn takes_one(&self, i: usize) -> bool {
+        self.kind(i) != b'r'
+    }
+
+    pub fn passes_errors(&self, i: usize) -> bool {
+        self.kind(i) == b's'
+    }
+
+    pub fn file_prefix(&self) -> &'static str {
+        if self.name == "FILTER" || self.name == "SORT" {
+            return "_xlfn._xlws.";
+        }
+        if NEW.split_ascii_whitespace().any(|n| n == self.name) { "_xlfn." } else { "" }
+    }
+}

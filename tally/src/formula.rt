@@ -1,0 +1,1207 @@
+//! Formulas: reading them, writing them, and what happens to their references when cells move.
+//!
+//! A formula is kept as steps in the order in which they are computed, so `1+2*3` is `1 2 3 * +`. That needs no
+//! recursion, neither here nor when it runs, so no formula can be too deep. References are kept as distances from the
+//! formula's own cell, unless a dollar sign fixes them. So a formula that was filled down is the same one in each row.
+
+use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, column_name, read_at, read_column, read_row};
+use crate::functions;
+use std::rc::Rc;
+
+/// Excel's own limits.
+pub const LONGEST: usize = 8192;
+const DEEPEST: usize = 256;
+const MOST_ARGUMENTS: usize = 255;
+
+/// The sheet that the formula is on, where a reference names none.
+pub const HERE: u32 = 0;
+
+/// One corner of a reference. A side that isn't fixed is a distance from the formula's cell.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Spot {
+    pub row: i32,
+    pub col: i32,
+    pub row_fixed: bool,
+    pub col_fixed: bool,
+}
+
+impl Spot {
+    pub fn new(at: At, host: At, row_fixed: bool, col_fixed: bool) -> Spot {
+        Spot {
+            row: at.row as i32 - if row_fixed { 0 } else { host.row as i32 },
+            col: at.col as i32 - if col_fixed { 0 } else { host.col as i32 },
+            row_fixed,
+            col_fixed,
+        }
+    }
+
+    /// Where that is, unless it is beyond the sheet's edge.
+    pub fn at(self, host: At) -> Option<At> {
+        let row = self.row as i64 + if self.row_fixed { 0 } else { host.row as i64 };
+        let col = self.col as i64 + if self.col_fixed { 0 } else { host.col as i64 };
+        if row >= 0 && row < ROWS as i64 && col >= 0 && col < COLUMNS as i64 { Some(At::new(row as u32, col as u32)) } else { None }
+    }
+
+    fn name(self, at: At) -> String {
+        format!("{}{}{}{}", dollar(self.col_fixed), column_name(at.col), dollar(self.row_fixed), at.row + 1)
+    }
+}
+
+fn dollar(is_fixed: bool) -> &'static str {
+    if is_fixed { "$" } else { "" }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Two {
+    Range,
+    Common,
+    Power,
+    Times,
+    Over,
+    Plus,
+    Minus,
+    Join,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    More,
+    MoreEqual,
+}
+
+impl Two {
+    fn sign(self) -> &'static str {
+        match self {
+            Two::Range => ":",
+            Two::Common => " ",
+            Two::Power => "^",
+            Two::Times => "*",
+            Two::Over => "/",
+            Two::Plus => "+",
+            Two::Minus => "-",
+            Two::Join => "&",
+            Two::Equal => "=",
+            Two::NotEqual => "<>",
+            Two::Less => "<",
+            Two::LessEqual => "<=",
+            Two::More => ">",
+            Two::MoreEqual => ">=",
+        }
+    }
+
+    /// Which goes first: the higher. A minus in front has 7, and a percent sign after 6.
+    fn rank(self) -> u8 {
+        match self {
+            Two::Range => 9,
+            Two::Common => 8,
+            Two::Power => 5,
+            Two::Times | Two::Over => 4,
+            Two::Plus | Two::Minus => 3,
+            Two::Join => 2,
+            _ => 1,
+        }
+    }
+}
+
+const NEGATIVE_RANK: u8 = 7;
+const PERCENT_RANK: u8 = 6;
+
+/// A table of values, by rows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Array {
+    pub rows: u32,
+    pub cols: u32,
+    pub data: Vec<Value>,
+}
+
+impl Array {
+    pub fn at(&self, row: u32, col: u32) -> &Value {
+        &self.data[row as usize * self.cols as usize + col as usize]
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Op {
+    Number(f64),
+    Text(Rc<String>),
+    Bool(bool),
+    Error(Error),
+    Array(Rc<Array>),
+    /// An argument that was left out, as in `IF(A1,,2)`.
+    Missing,
+    Cell(u32, Spot),
+    Area(u32, Spot, Spot),
+    Name(Rc<String>),
+    Negative,
+    Positive,
+    Percent,
+    /// All that a cell's formula gives, as in `A1#`.
+    Spilled,
+    /// The one of a range that is in the formula's row or column, as in `@A:A`.
+    Single,
+    Two(Two),
+    /// Parentheses that were typed. They compute nothing.
+    Paren,
+    /// The function, as `functions::find` numbers them, and how many arguments it gets.
+    Call(u16, u8),
+    Unknown(Rc<String>, u8),
+
+    // The rest only decides what is computed, and isn't written.
+    /// After the condition of an `IF`: if it doesn't hold, go on there.
+    Unless(u32),
+    /// After the first argument of an `IFERROR`, or of an `IFNA`, which only looks for that error.
+    IfError(u32, bool),
+    /// After one of several values: the rest isn't needed, so go on there.
+    Jump(u32),
+    /// The value of an `IF` that has none for this.
+    Else,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Formula {
+    pub ops: Vec<Op>,
+    /// Its value may change by itself, as that of `NOW()` does, or what it reads is only known once it runs.
+    pub is_volatile: bool,
+    /// The text of a formula from a file that can't be read here. It keeps its value.
+    pub raw: Option<String>,
+}
+
+/// Why a formula can't be read, and the byte where that shows.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Problem {
+    pub at: usize,
+    pub what: String,
+}
+
+fn problem<T>(at: usize, what: &str) -> Result<T, Problem> {
+    Err(Problem { at, what: what.to_string() })
+}
+
+/// What a formula needs to know of the workbook.
+pub trait Sheets {
+    /// The number of the sheet with this name.
+    fn sheet_named(&self, name: &str) -> Option<u32>;
+    fn sheet_name(&self, id: u32) -> Option<String>;
+}
+
+// ---- Tokens
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Number,
+    Text,
+    Error,
+    Bool,
+    /// With its sheet, and both ends of a range.
+    Reference,
+    /// A name that a parenthesis follows.
+    Function,
+    Name,
+    Operator,
+    Open,
+    Close,
+    Comma,
+    Semicolon,
+    OpenBrace,
+    CloseBrace,
+    Space,
+    Bad,
+}
+
+/// A part of a formula's text, from one byte up to another.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Token {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?' | '$')
+}
+
+/// The end of a run of characters that a name can have.
+fn name_end(text: &str, from: usize) -> usize {
+    text[from..].find(|c: char| !is_name_char(c)).map_or(text.len(), |n| from + n)
+}
+
+/// The end of `A1`, `A1:B2`, `A:B` or `1:2` from here, if there is one. Nothing that could be a longer name counts.
+fn reference_end(text: &str, from: usize) -> Option<usize> {
+    let end = name_end(text, from);
+    let first = &text[from..end];
+    let is_cell = |t: &str| read_corner(t).is_some();
+    let second = text[end..].strip_prefix(':').map(|_| {
+        let to = name_end(text, end + 1);
+        (&text[end + 1..to], to)
+    });
+    if let Some((second, to)) = second {
+        // `A1:OFFSET(..)` is two references with a sign between them.
+        let is_function = text[to..].starts_with('(');
+        let is_pair = (is_cell(first) && is_cell(second)) || read_line(first).zip(read_line(second)).is_some_and(|(a, b)| a.0 == b.0);
+        if is_pair && !is_function {
+            return Some(to);
+        }
+    }
+    if is_cell(first) && !text[end..].starts_with('(') { Some(end) } else { None }
+}
+
+/// A cell's name with its dollar signs: the cell, and whether the row and the column are fixed.
+fn read_corner(text: &str) -> Option<(At, bool, bool)> {
+    let (col_fixed, rest) = match text.strip_prefix('$') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let split = rest.bytes().position(|b| !b.is_ascii_alphabetic())?;
+    let (letters, rest) = (&rest[..split], &rest[split..]);
+    let (row_fixed, digits) = match rest.strip_prefix('$') {
+        Some(digits) => (true, digits),
+        None => (false, rest),
+    };
+    let row = read_row(digits)?;
+    let col = read_column(letters)?;
+    Some((At::new(row, col), row_fixed, col_fixed))
+}
+
+/// One side of `A:B` or `1:2`: whether it is a column, its number, and whether it is fixed.
+fn read_line(text: &str) -> Option<(bool, u32, bool)> {
+    let (is_fixed, rest) = match text.strip_prefix('$') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if let Some(col) = read_column(rest) {
+        return Some((true, col, is_fixed));
+    }
+    Some((false, read_row(rest)?, is_fixed))
+}
+
+/// Splits a formula, without its equals sign, into parts. Nothing is left out, so what isn't understood is `Bad`.
+pub fn tokens(text: &str) -> Vec<Token> {
+    let mut found: Vec<Token> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < text.len() {
+        let start = at;
+        let c = text[at..].chars().next().unwrap_or(' ');
+        let next = |n: usize| bytes.get(start + n).copied().unwrap_or(0);
+        let mut kind = Kind::Operator;
+        at += c.len_utf8();
+        match c {
+            ' ' | '\n' | '\t' | '\r' | '\u{a0}' => {
+                kind = Kind::Space;
+                while let Some(c) = text[at..].chars().next().filter(|c| c.is_whitespace()) {
+                    at += c.len_utf8();
+                }
+            }
+            '"' => {
+                kind = Kind::Bad;
+                while at < text.len() {
+                    if bytes[at] == b'"' {
+                        if bytes.get(at + 1) == Some(&b'"') {
+                            at += 1;
+                        } else {
+                            at += 1;
+                            kind = Kind::Text;
+                            break;
+                        }
+                    }
+                    at += 1;
+                }
+            }
+            '\'' => {
+                // A sheet's name in quotes, and then what is on it.
+                kind = Kind::Bad;
+                let mut end = at;
+                while end < text.len() {
+                    if bytes[end] == b'\'' {
+                        if bytes.get(end + 1) != Some(&b'\'') {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    end += 1;
+                }
+                if text.is_char_boundary((end + 2).min(text.len())) && text[end.min(text.len())..].starts_with("'!") {
+                    if let Some(to) = reference_end(text, end + 2) {
+                        kind = Kind::Reference;
+                        at = to;
+                    } else if text[end + 2..].starts_with("#REF!") {
+                        kind = Kind::Error;
+                        at = end + 7;
+                    }
+                }
+            }
+            '#' => {
+                let rest = &text[start..];
+                let error = crate::cell::ERRORS.iter().find(|e| {
+                    let name = e.name();
+                    rest.len() >= name.len() && rest.is_char_boundary(name.len()) && rest[..name.len()].eq_ignore_ascii_case(name)
+                });
+                if let Some(error) = error {
+                    kind = Kind::Error;
+                    at = start + error.name().len();
+                }
+            }
+            '0'..='9' | '.' => {
+                kind = Kind::Number;
+                if let Some(to) = reference_end(text, start) {
+                    kind = Kind::Reference;
+                    at = to;
+                } else {
+                    while at < text.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'.') {
+                        at += 1;
+                    }
+                    let has_exponent = at < text.len() && matches!(bytes[at], b'e' | b'E');
+                    if has_exponent {
+                        let sign = if matches!(bytes.get(at + 1), Some(b'+' | b'-')) { 1 } else { 0 };
+                        if bytes.get(at + 1 + sign).is_some_and(|b| b.is_ascii_digit()) {
+                            at += 1 + sign;
+                            while at < text.len() && bytes[at].is_ascii_digit() {
+                                at += 1;
+                            }
+                        }
+                    }
+                    if text[start..at].parse::<f64>().is_err() {
+                        kind = Kind::Bad;
+                    }
+                }
+            }
+            '(' => kind = Kind::Open,
+            ')' => kind = Kind::Close,
+            ',' => kind = Kind::Comma,
+            ';' => kind = Kind::Semicolon,
+            '{' => kind = Kind::OpenBrace,
+            '}' => kind = Kind::CloseBrace,
+            '<' if next(1) == b'>' || next(1) == b'=' => at += 1,
+            '>' if next(1) == b'=' => at += 1,
+            '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | '%' | ':' | '@' => {}
+            _ if is_name_char(c) => {
+                let end = name_end(text, start);
+                at = end;
+                let word = &text[start..end];
+                if text[end..].starts_with('!') {
+                    kind = Kind::Bad;
+                    if let Some(to) = reference_end(text, end + 1) {
+                        kind = Kind::Reference;
+                        at = to;
+                    } else if text[end + 1..].starts_with("#REF!") {
+                        kind = Kind::Error;
+                        at = end + 6;
+                    }
+                } else if text[end..].starts_with('(') {
+                    kind = Kind::Function;
+                } else if let Some(to) = reference_end(text, start) {
+                    kind = Kind::Reference;
+                    at = to;
+                } else if word.eq_ignore_ascii_case("true") || word.eq_ignore_ascii_case("false") {
+                    kind = Kind::Bool;
+                } else {
+                    kind = if word.contains('$') { Kind::Bad } else { Kind::Name };
+                }
+            }
+            _ => kind = Kind::Bad,
+        }
+        found.push(Token { kind, start, end: at });
+    }
+    found
+}
+
+/// A reference as it is written.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Written {
+    pub sheet: Option<String>,
+    pub from: (At, bool, bool),
+    pub to: Option<(At, bool, bool)>,
+}
+
+impl Written {
+    pub fn area(&self) -> Area {
+        Area::between(self.from.0, self.to.map_or(self.from.0, |to| to.0))
+    }
+
+    /// Reads a token that is a `Reference`.
+    pub fn read(text: &str) -> Option<Written> {
+        let (sheet, rest) = split_sheet(text);
+        let Some((a, b)) = rest.split_once(':') else {
+            return Some(Written { sheet, from: read_corner(rest)?, to: None });
+        };
+        if let (Some(from), Some(to)) = (read_corner(a), read_corner(b)) {
+            return Some(Written { sheet, from, to: Some(to) });
+        }
+        let (from, to) = (read_line(a)?, read_line(b)?);
+        // The sides of whole columns and rows that aren't written are fixed.
+        let ends = if from.0 {
+            ((At::new(0, from.1), true, from.2), (At::new(ROWS - 1, to.1), true, to.2))
+        } else {
+            ((At::new(from.1, 0), from.2, true), (At::new(to.1, COLUMNS - 1), to.2, true))
+        };
+        Some(Written { sheet, from: ends.0, to: Some(ends.1) })
+    }
+}
+
+fn split_sheet(text: &str) -> (Option<String>, &str) {
+    match text.rfind('!') {
+        Some(at) => {
+            let name = &text[..at];
+            let name = match name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) {
+                Some(inner) => inner.replace("''", "'"),
+                None => name.to_string(),
+            };
+            (Some(name), &text[at + 1..])
+        }
+        None => (None, text),
+    }
+}
+
+/// A sheet's name as a formula writes it, with quotes if it needs them.
+pub fn quoted(name: &str) -> String {
+    let is_plain = !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        && !name.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && read_at(name).is_none()
+        && !matches!(name.to_ascii_uppercase().as_str(), "TRUE" | "FALSE" | "R" | "C");
+    if is_plain { name.to_string() } else { format!("'{}'", name.replace('\'', "''")) }
+}
+
+// ---- Reading
+
+/// What waits for its right side or its end.
+enum Waiting {
+    Negative,
+    Positive,
+    Single,
+    Two(Two),
+    Paren(usize),
+    Call { name: String, start: usize, count: usize, jumps: Vec<usize>, unless: Option<usize> },
+}
+
+struct Reader<'a> {
+    text: &'a str,
+    host: At,
+    ops: Vec<Op>,
+    waiting: Vec<Waiting>,
+}
+
+impl<'a> Reader<'a> {
+    /// Finishes everything that goes before what has this rank.
+    fn finish(&mut self, rank: u8) {
+        loop {
+            let (own, op) = match self.waiting.last() {
+                Some(Waiting::Negative) => (NEGATIVE_RANK, Op::Negative),
+                Some(Waiting::Positive) => (NEGATIVE_RANK, Op::Positive),
+                Some(Waiting::Single) => (NEGATIVE_RANK, Op::Single),
+                Some(Waiting::Two(two)) => (two.rank(), Op::Two(*two)),
+                _ => return,
+            };
+            if own < rank {
+                return;
+            }
+            self.waiting.pop();
+            self.ops.push(op);
+        }
+    }
+
+    fn wait(&mut self, what: Waiting, at: usize) -> Result<(), Problem> {
+        if self.waiting.len() >= DEEPEST {
+            return problem(at, "This formula has too many levels inside each other.");
+        }
+        self.waiting.push(what);
+        Ok(())
+    }
+
+    /// After an argument: what decides whether the next is computed.
+    fn end_argument(&mut self, is_last: bool) {
+        let here = self.ops.len();
+        let Some(Waiting::Call { name, count, jumps, unless, .. }) = self.waiting.last_mut() else {
+            return;
+        };
+        match (name.as_str(), *count) {
+            ("IF", 1) if !is_last => {
+                *unless = Some(here);
+                self.ops.push(Op::Unless(0));
+            }
+            ("IF", 2 | 3) => {
+                jumps.push(here);
+                self.ops.push(Op::Jump(0));
+                if *count == 2 {
+                    if let Some(at) = unless.take() {
+                        self.ops[at] = Op::Unless(here as u32 + 1);
+                    }
+                    if is_last {
+                        self.ops.push(Op::Else);
+                        jumps.push(here + 2);
+                        self.ops.push(Op::Jump(0));
+                    }
+                }
+            }
+            ("IFERROR" | "IFNA", 1) if !is_last => {
+                jumps.push(here);
+                self.ops.push(Op::IfError(0, name == "IFNA"));
+            }
+            ("IFERROR" | "IFNA", 2) => {
+                jumps.push(here);
+                self.ops.push(Op::Jump(0));
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&mut self, at: usize, is_empty: bool) -> Result<(), Problem> {
+        self.finish(0);
+        match self.waiting.last_mut() {
+            Some(Waiting::Paren(_)) => {
+                self.waiting.pop();
+                self.ops.push(Op::Paren);
+                return Ok(());
+            }
+            Some(Waiting::Call { count, .. }) => {
+                if !is_empty {
+                    *count += 1;
+                }
+            }
+            _ => return problem(at, "There is a closing parenthesis too many."),
+        }
+        self.end_argument(true);
+        let Some(Waiting::Call { name, start, count, jumps, .. }) = self.waiting.pop() else {
+            return Ok(());
+        };
+        if count > MOST_ARGUMENTS {
+            return problem(start, "This function has too many arguments.");
+        }
+        // These two are how files write `@A:A` and `A1#`.
+        let sign = match name.as_str() {
+            "SINGLE" if count == 1 => Some(Op::Single),
+            "ANCHORARRAY" if count == 1 => Some(Op::Spilled),
+            _ => None,
+        };
+        if let Some(op) = sign {
+            self.ops.push(op);
+            return Ok(());
+        }
+        let op = match functions::find(&name) {
+            Some(id) => {
+                let function = functions::get(id);
+                if count < function.min as usize {
+                    return problem(start, &format!("{} needs more arguments: {}({})", function.name, function.name, function.args));
+                }
+                if count > function.max as usize {
+                    return problem(start, &format!("{} has too many arguments: {}({})", function.name, function.name, function.args));
+                }
+                Op::Call(id, count as u8)
+            }
+            None => Op::Unknown(Rc::new(name), count as u8),
+        };
+        self.ops.push(op);
+        let end = self.ops.len() as u32;
+        for at in jumps {
+            self.ops[at] = match self.ops[at] {
+                Op::IfError(_, only_na) => Op::IfError(end, only_na),
+                _ => Op::Jump(end),
+            };
+        }
+        Ok(())
+    }
+
+    fn reference(&mut self, token: Token, sheets: &dyn Sheets) -> Result<(), Problem> {
+        let text = &self.text[token.start..token.end];
+        let Some(written) = Written::read(text) else {
+            return problem(token.start, "This isn't a cell.");
+        };
+        let sheet = match &written.sheet {
+            None => HERE,
+            Some(name) => match sheets.sheet_named(name) {
+                Some(id) => id,
+                None => return problem(token.start, &format!("There is no sheet called {name}.")),
+            },
+        };
+        let spot = |corner: (At, bool, bool)| Spot::new(corner.0, self.host, corner.1, corner.2);
+        self.ops.push(match written.to {
+            None => Op::Cell(sheet, spot(written.from)),
+            Some(to) => {
+                // The corners may be typed in any order.
+                let (a, b) = (written.from, to);
+                let rows = if a.0.row <= b.0.row { ((a.0.row, a.1), (b.0.row, b.1)) } else { ((b.0.row, b.1), (a.0.row, a.1)) };
+                let cols = if a.0.col <= b.0.col { ((a.0.col, a.2), (b.0.col, b.2)) } else { ((b.0.col, b.2), (a.0.col, a.2)) };
+                Op::Area(
+                    sheet,
+                    spot((At::new(rows.0.0, cols.0.0), rows.0.1, cols.0.1)),
+                    spot((At::new(rows.1.0, cols.1.0), rows.1.1, cols.1.1)),
+                )
+            }
+        });
+        Ok(())
+    }
+
+    /// `{1,2;3,4}`, from after the brace. It gives how many tokens it used.
+    fn array(&mut self, all: &[Token]) -> Result<usize, Problem> {
+        let start = all.first().map_or(self.text.len(), |t| t.start);
+        let mut data = Vec::new();
+        let (mut rows, mut cols, mut in_row) = (1u32, 0u32, 0u32);
+        let mut is_negative = false;
+        let mut wants_value = true;
+        for (i, token) in all.iter().enumerate() {
+            let text = &self.text[token.start..token.end];
+            let value = match token.kind {
+                Kind::Space => continue,
+                Kind::Operator if wants_value && (text == "-" || text == "+") => {
+                    is_negative ^= text == "-";
+                    continue;
+                }
+                Kind::Number => Value::Number(text.parse::<f64>().unwrap_or(0.0) * if is_negative { -1.0 } else { 1.0 }),
+                Kind::Text => Value::string(unquote(text)),
+                Kind::Bool => Value::Bool(text.eq_ignore_ascii_case("true")),
+                Kind::Error => Value::Error(Error::named(text).unwrap_or(Error::Ref)),
+                Kind::Comma | Kind::Semicolon | Kind::CloseBrace if !wants_value => {
+                    if token.kind != Kind::Comma {
+                        if rows > 1 && in_row != cols {
+                            return problem(token.start, "The rows of this list aren't equally long.");
+                        }
+                        cols = in_row;
+                        in_row = 0;
+                    }
+                    if token.kind == Kind::Semicolon {
+                        rows += 1;
+                    }
+                    if token.kind == Kind::CloseBrace {
+                        self.ops.push(Op::Array(Rc::new(Array { rows, cols, data })));
+                        return Ok(i + 1);
+                    }
+                    wants_value = true;
+                    continue;
+                }
+                _ => return problem(token.start, "A list in braces can only hold values."),
+            };
+            if !wants_value {
+                return problem(token.start, "There is a comma missing here.");
+            }
+            data.push(value);
+            in_row += 1;
+            is_negative = false;
+            wants_value = false;
+        }
+        problem(start, "This list has no closing brace.")
+    }
+}
+
+/// The text within quotes, where two of them stand for one.
+fn unquote(text: &str) -> String {
+    text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).replace("\"\"", "\"")
+}
+
+/// The names that newer functions have in files.
+fn without_prefix(name: &str) -> &str {
+    let name = name.strip_prefix("_XLFN.").unwrap_or(name);
+    let name = name.strip_prefix("_XLWS.").unwrap_or(name);
+    name.strip_prefix("_XLUDF.").unwrap_or(name)
+}
+
+impl Formula {
+    /// Reads a formula without its equals sign, for a cell. Parentheses that are left open at the end are closed.
+    pub fn read(text: &str, host: At, sheets: &dyn Sheets) -> Result<Formula, Problem> {
+        if text.len() > LONGEST * 4 || text.chars().count() > LONGEST {
+            return problem(LONGEST.min(text.len()), "This formula is too long.");
+        }
+        let all = tokens(text);
+        let mut r = Reader { text, host, ops: Vec::with_capacity(all.len()), waiting: Vec::new() };
+        let mut wants_value = true;
+        // Whether a function or an argument has just started, so that it may be empty.
+        let mut is_fresh = false;
+        let mut is_volatile = false;
+        let mut i = 0;
+        while i < all.len() {
+            let token = all[i];
+            let part = &text[token.start..token.end];
+            i += 1;
+            if token.kind == Kind::Space {
+                // Between two references a space means what they have in common.
+                let starts_reference = all.get(i).is_some_and(|t| matches!(t.kind, Kind::Reference | Kind::Name | Kind::Function));
+                let ends_reference = matches!(r.ops.last(), Some(Op::Cell(..) | Op::Area(..) | Op::Name(_) | Op::Call(..)));
+                if !wants_value && starts_reference && ends_reference {
+                    r.finish(Two::Common.rank());
+                    r.wait(Waiting::Two(Two::Common), token.start)?;
+                    wants_value = true;
+                }
+                continue;
+            }
+            let was_fresh = is_fresh;
+            is_fresh = false;
+            if wants_value {
+                match token.kind {
+                    Kind::Number => r.ops.push(Op::Number(part.parse::<f64>().unwrap_or(0.0))),
+                    Kind::Text => r.ops.push(Op::Text(Rc::new(unquote(part)))),
+                    Kind::Bool => r.ops.push(Op::Bool(part.eq_ignore_ascii_case("true"))),
+                    Kind::Error => r.ops.push(Op::Error(Error::named(part).unwrap_or(Error::Ref))),
+                    Kind::Reference => r.reference(token, sheets)?,
+                    Kind::Name => r.ops.push(Op::Name(Rc::new(part.to_string()))),
+                    Kind::Open => {
+                        r.wait(Waiting::Paren(token.start), token.start)?;
+                        continue;
+                    }
+                    Kind::OpenBrace => i += r.array(&all[i..])?,
+                    Kind::Function => {
+                        let upper = part.to_uppercase();
+                        let name = without_prefix(&upper).to_string();
+                        is_volatile |= functions::find(&name).is_some_and(|id| functions::get(id).is_volatile);
+                        r.wait(Waiting::Call { name, start: token.start, count: 0, jumps: Vec::new(), unless: None }, token.start)?;
+                        // Its parenthesis is the next token.
+                        i += 1;
+                        is_fresh = true;
+                        continue;
+                    }
+                    Kind::Operator if part == "-" => {
+                        r.wait(Waiting::Negative, token.start)?;
+                        continue;
+                    }
+                    Kind::Operator if part == "+" => {
+                        r.wait(Waiting::Positive, token.start)?;
+                        continue;
+                    }
+                    Kind::Operator if part == "@" => {
+                        r.wait(Waiting::Single, token.start)?;
+                        continue;
+                    }
+                    Kind::Close if was_fresh => {
+                        // `NOW()` has no argument, but in `IF(A1,)` the last one is empty.
+                        let is_empty = matches!(r.waiting.last(), Some(Waiting::Call { count: 0, .. }));
+                        if !is_empty {
+                            r.ops.push(Op::Missing);
+                        }
+                        r.close(token.start, is_empty)?;
+                    }
+                    Kind::Comma if was_fresh => {
+                        r.ops.push(Op::Missing);
+                        if let Some(Waiting::Call { count, .. }) = r.waiting.last_mut() {
+                            *count += 1;
+                        }
+                        r.end_argument(false);
+                        is_fresh = true;
+                        continue;
+                    }
+                    Kind::Bad => return problem(token.start, &format!("This can't be read: {part}")),
+                    _ => return problem(token.start, &format!("There is a value missing before {part}")),
+                }
+                wants_value = false;
+                continue;
+            }
+            match token.kind {
+                Kind::Operator if part == "%" => {
+                    r.finish(PERCENT_RANK + 1);
+                    r.ops.push(Op::Percent);
+                }
+                Kind::Operator if part == "#" && matches!(r.ops.last(), Some(Op::Cell(..))) => {
+                    r.ops.push(Op::Spilled);
+                }
+                Kind::Operator => {
+                    let two = match part {
+                        ":" => Two::Range,
+                        "^" => Two::Power,
+                        "*" => Two::Times,
+                        "/" => Two::Over,
+                        "+" => Two::Plus,
+                        "-" => Two::Minus,
+                        "&" => Two::Join,
+                        "=" => Two::Equal,
+                        "<>" => Two::NotEqual,
+                        "<" => Two::Less,
+                        "<=" => Two::LessEqual,
+                        ">" => Two::More,
+                        ">=" => Two::MoreEqual,
+                        _ => return problem(token.start, &format!("There is a sign missing before {part}")),
+                    };
+                    r.finish(two.rank());
+                    r.wait(Waiting::Two(two), token.start)?;
+                    wants_value = true;
+                }
+                Kind::Close => r.close(token.start, false)?,
+                Kind::Comma => {
+                    r.finish(0);
+                    match r.waiting.last_mut() {
+                        Some(Waiting::Call { count, .. }) => *count += 1,
+                        _ => return problem(token.start, "A comma can only be between the arguments of a function."),
+                    }
+                    r.end_argument(false);
+                    wants_value = true;
+                    is_fresh = true;
+                }
+                Kind::Bad => return problem(token.start, &format!("This can't be read: {part}")),
+                _ => return problem(token.start, &format!("There is a sign missing before {part}")),
+            }
+        }
+        if wants_value && !is_fresh {
+            return problem(text.len(), "The formula ends too early.");
+        }
+        let mut is_fresh = is_fresh;
+        while !r.waiting.is_empty() {
+            r.finish(0);
+            match r.waiting.last() {
+                Some(Waiting::Call { count, .. }) => {
+                    let is_empty = is_fresh && *count == 0;
+                    if is_fresh && !is_empty {
+                        r.ops.push(Op::Missing);
+                    }
+                    r.close(text.len(), is_empty)?;
+                }
+                Some(Waiting::Paren(_)) => r.close(text.len(), false)?,
+                _ => {}
+            }
+            is_fresh = false;
+        }
+        Ok(Formula { ops: r.ops, is_volatile, raw: None })
+    }
+
+    /// Only a name for text from a file that isn't understood.
+    pub fn unread(text: &str) -> Formula {
+        Formula { ops: Vec::new(), is_volatile: false, raw: Some(text.to_string()) }
+    }
+
+    // ---- Writing
+
+    /// The formula's text without an equals sign. `for_file` gives new functions the names that files have.
+    pub fn write(&self, host: At, sheets: &dyn Sheets, for_file: bool) -> String {
+        if let Some(raw) = &self.raw {
+            return raw.clone();
+        }
+        let mut stack: Vec<String> = Vec::new();
+        for op in &self.ops {
+            let text = match op {
+                Op::Number(value) => crate::format::full(*value),
+                Op::Text(text) => format!("\"{}\"", text.replace('"', "\"\"")),
+                Op::Bool(value) => if *value { "TRUE" } else { "FALSE" }.to_string(),
+                Op::Error(error) => error.name().to_string(),
+                Op::Array(array) => write_array(array),
+                Op::Missing => String::new(),
+                Op::Cell(sheet, spot) => match spot.at(host) {
+                    Some(at) => format!("{}{}", prefix(*sheet, sheets), spot.name(at)),
+                    None => Error::Ref.name().to_string(),
+                },
+                Op::Area(sheet, from, to) => match (from.at(host), to.at(host)) {
+                    (Some(a), Some(b)) => format!("{}{}", prefix(*sheet, sheets), write_area(*from, a, *to, b)),
+                    _ => Error::Ref.name().to_string(),
+                },
+                Op::Name(name) => name.to_string(),
+                Op::Negative | Op::Positive | Op::Percent | Op::Paren | Op::Single | Op::Spilled => {
+                    let inner = stack.pop().unwrap_or_default();
+                    match op {
+                        Op::Negative => format!("-{inner}"),
+                        Op::Positive => format!("+{inner}"),
+                        Op::Percent => format!("{inner}%"),
+                        Op::Single if for_file => format!("_xlfn.SINGLE({inner})"),
+                        Op::Single => format!("@{inner}"),
+                        Op::Spilled if for_file => format!("_xlfn.ANCHORARRAY({inner})"),
+                        Op::Spilled => format!("{inner}#"),
+                        _ => format!("({inner})"),
+                    }
+                }
+                Op::Two(two) => {
+                    let right = stack.pop().unwrap_or_default();
+                    let left = stack.pop().unwrap_or_default();
+                    format!("{left}{}{right}", two.sign())
+                }
+                Op::Call(id, count) => {
+                    let function = functions::get(*id);
+                    let from = stack.len().saturating_sub(*count as usize);
+                    let inner = stack.split_off(from).join(",");
+                    let before = if for_file { function.file_prefix() } else { "" };
+                    format!("{before}{}({inner})", function.name)
+                }
+                Op::Unknown(name, count) => {
+                    let from = stack.len().saturating_sub(*count as usize);
+                    let inner = stack.split_off(from).join(",");
+                    format!("{name}({inner})")
+                }
+                Op::Unless(_) | Op::IfError(..) | Op::Jump(_) | Op::Else => continue,
+            };
+            stack.push(text);
+        }
+        stack.pop().unwrap_or_default()
+    }
+
+    // ---- References
+
+    /// The cells that it names, each with its sheet's number. Those beyond the sheet's edge aren't there.
+    pub fn areas(&self, host: At) -> Vec<(u32, Area)> {
+        let mut found = Vec::new();
+        for op in &self.ops {
+            match op {
+                Op::Cell(sheet, spot) => {
+                    if let Some(at) = spot.at(host) {
+                        found.push((*sheet, Area::one(at)));
+                    }
+                }
+                Op::Area(sheet, from, to) => {
+                    if let (Some(a), Some(b)) = (from.at(host), to.at(host)) {
+                        found.push((*sheet, Area::between(a, b)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    pub fn names(&self) -> Vec<Rc<String>> {
+        let mut found = Vec::new();
+        for op in &self.ops {
+            if let Op::Name(name) = op {
+                found.push(name.clone());
+            }
+        }
+        found
+    }
+
+    /// The same formula in another cell, whose references are those that `follow` gives for the old ones. A reference
+    /// for which it gives none is lost. `None` if the steps are the same as before, as they often are.
+    pub fn moved<F>(&self, host: At, to: At, mut follow: F) -> Option<Formula>
+    where
+        F: FnMut(u32, Area) -> Option<(u32, Area)>,
+    {
+        let mut has_changed = false;
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            let new = match op {
+                Op::Cell(sheet, spot) => {
+                    let place = spot.at(host).and_then(|at| follow(*sheet, Area::one(at)));
+                    match place {
+                        Some((sheet, area)) => Op::Cell(sheet, Spot::new(area.first(), to, spot.row_fixed, spot.col_fixed)),
+                        None => Op::Error(Error::Ref),
+                    }
+                }
+                Op::Area(sheet, from, last) => {
+                    let place = match (from.at(host), last.at(host)) {
+                        (Some(a), Some(b)) => follow(*sheet, Area::between(a, b)),
+                        _ => None,
+                    };
+                    match place {
+                        Some((sheet, area)) => Op::Area(
+                            sheet,
+                            Spot::new(area.first(), to, from.row_fixed, from.col_fixed),
+                            Spot::new(area.last(), to, last.row_fixed, last.col_fixed),
+                        ),
+                        None => Op::Error(Error::Ref),
+                    }
+                }
+                other => other.clone(),
+            };
+            has_changed |= new != *op;
+            ops.push(new);
+        }
+        if has_changed { Some(Formula { ops, is_volatile: self.is_volatile, raw: self.raw.clone() }) } else { None }
+    }
+
+    /// Whether every reference is on the sheet, if the formula is in this cell.
+    pub fn fits(&self, host: At) -> bool {
+        self.ops.iter().all(|op| match op {
+            Op::Cell(_, spot) => spot.at(host).is_some(),
+            Op::Area(_, from, to) => from.at(host).is_some() && to.at(host).is_some(),
+            _ => true,
+        })
+    }
+
+    /// The same with the references that would be beyond the edge as errors, for a cell that it was copied to.
+    pub fn copied_to(formula: &Rc<Formula>, host: At) -> Rc<Formula> {
+        if formula.fits(host) {
+            return formula.clone();
+        }
+        let mut new = (**formula).clone();
+        for op in new.ops.iter_mut() {
+            let is_lost = match op {
+                Op::Cell(_, spot) => spot.at(host).is_none(),
+                Op::Area(_, from, to) => from.at(host).is_none() || to.at(host).is_none(),
+                _ => false,
+            };
+            if is_lost {
+                *op = Op::Error(Error::Ref);
+            }
+        }
+        Rc::new(new)
+    }
+}
+
+fn prefix(sheet: u32, sheets: &dyn Sheets) -> String {
+    if sheet == HERE {
+        return String::new();
+    }
+    match sheets.sheet_name(sheet) {
+        Some(name) => format!("{}!", quoted(&name)),
+        None => "#REF!".to_string(),
+    }
+}
+
+fn write_area(from: Spot, a: At, to: Spot, b: At) -> String {
+    if a.row == 0 && b.row == ROWS - 1 && from.row_fixed && to.row_fixed {
+        return format!("{}{}:{}{}", dollar(from.col_fixed), column_name(a.col), dollar(to.col_fixed), column_name(b.col));
+    }
+    if a.col == 0 && b.col == COLUMNS - 1 && from.col_fixed && to.col_fixed {
+        return format!("{}{}:{}{}", dollar(from.row_fixed), a.row + 1, dollar(to.row_fixed), b.row + 1);
+    }
+    format!("{}:{}", from.name(a), to.name(b))
+}
+
+fn write_array(array: &Array) -> String {
+    let mut out = "{".to_string();
+    for (i, value) in array.data.iter().enumerate() {
+        if i > 0 {
+            out.push(if i % array.cols.max(1) as usize == 0 { ';' } else { ',' });
+        }
+        match value {
+            Value::Number(value) => out.push_str(&crate::format::full(*value)),
+            Value::Text(text) => out.push_str(&format!("\"{}\"", text.replace('"', "\"\""))),
+            Value::Bool(value) => out.push_str(if *value { "TRUE" } else { "FALSE" }),
+            Value::Error(error) => out.push_str(error.name()),
+            Value::Empty => {}
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// What F4 does to a reference: `A1`, `$A$1`, `A$1`, `$A1`, and around.
+pub fn next_fixed(text: &str) -> Option<String> {
+    let written = Written::read(text)?;
+    let before = match text.rfind('!') {
+        Some(at) => &text[..at + 1],
+        None => "",
+    };
+    let whole = &text[before.len()..];
+    if whole.contains(':') && whole.split(':').all(|side| read_line(side).is_some()) {
+        let clean: String = whole.chars().filter(|c| *c != '$').collect();
+        return Some(if whole.contains('$') {
+            format!("{before}{clean}")
+        } else {
+            let sides: Vec<String> = clean.split(':').map(|side| format!("${side}")).collect();
+            format!("{before}{}", sides.join(":"))
+        });
+    }
+    let (row, col) = match (written.from.1, written.from.2) {
+        (false, false) => (true, true),
+        (true, true) => (true, false),
+        (true, false) => (false, true),
+        (false, true) => (false, false),
+    };
+    let name = |at: At| Spot::new(at, at, row, col).name(at);
+    let mut out = format!("{before}{}", name(written.from.0));
+    if let Some(to) = written.to {
+        out.push(':');
+        out.push_str(&name(to.0));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Book;
+
+    impl Sheets for Book {
+        fn sheet_named(&self, name: &str) -> Option<u32> {
+            ["", "Sheet1", "My Data", "It's"].iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| i as u32).filter(|i| *i > 0)
+        }
+
+        fn sheet_name(&self, id: u32) -> Option<String> {
+            ["", "Sheet1", "My Data", "It's"].get(id as usize).map(|n| n.to_string())
+        }
+    }
+
+    const HOST: At = At::new(4, 2);
+
+    fn read(text: &str) -> Formula {
+        match Formula::read(text, HOST, &Book) {
+            Ok(formula) => formula,
+            Err(problem) => panic!("{text}: {problem:?}"),
+        }
+    }
+
+    #[test]
+    fn what_is_read_is_written_again() {
+        for text in [
+            "1+2*3", "(1+2)*3", "-A1^2", "A1:B2", "$A$1:B$2", "SUM(A:A,3:4,$B:$C)", "\"a \"\"b\"\"\"&A1", "IF(A1>=2,\"x\",)", "IF(A1,2)",
+            "IFERROR(A1/B1,0)", "Sheet1!A1+'My Data'!B2:C3+'It''s'!$A:$A", "{1,2;-3,\"a\"}", "NOW()", "50%", "-5%", "A1<>B1", "TRUE", "#N/A",
+            "FOO(1,2)", "Tax", "1.5E+30", "A1:INDEX(B:B,3)", "@A1:A9", "A1#", "SUM(A1:B2 B1:C2)", "IF(IF(A1,B1),C1,D1)", "2^-1", "--A1",
+            "VLOOKUP(A1,B:C,2,FALSE)", "SUM(IFERROR(A1:A3,0))", "XFD1048576",
+        ] {
+            assert_eq!(read(text).write(HOST, &Book, false), text);
+        }
+        assert_eq!(read(" sum( a1 , B2:a1 ) ").write(HOST, &Book, false), "SUM(A1,A1:B2)");
+        assert_eq!(read("SUM(A1,(B1+2").write(HOST, &Book, false), "SUM(A1,(B1+2))");
+        assert_eq!(read("_xlfn.XLOOKUP(1,A:A,B:B)").write(HOST, &Book, true), "_xlfn.XLOOKUP(1,A:A,B:B)");
+    }
+
+    #[test]
+    fn signs_go_in_excels_order() {
+        let order = |text: &str| -> String {
+            read(text).ops.iter().map(|op| match op {
+                Op::Number(n) => n.to_string(),
+                Op::Two(two) => two.sign().to_string(),
+                Op::Negative => "neg".to_string(),
+                Op::Percent => "%".to_string(),
+                _ => "?".to_string(),
+            }).collect::<Vec<String>>().join(" ")
+        };
+        assert_eq!(order("-2^2"), "2 neg 2 ^");
+        assert_eq!(order("2^3^2"), "2 3 ^ 2 ^");
+        assert_eq!(order("1+2*3-4"), "1 2 3 * + 4 -");
+        assert_eq!(order("2^-3%"), "2 3 neg % ^");
+        assert_eq!(order("1&2+3=4"), "1 2 3 + & 4 =");
+        assert_eq!(order("6/2*3"), "6 2 / 3 *");
+    }
+
+    #[test]
+    fn what_is_wrong_is_said_with_its_place() {
+        for (text, at) in [
+            ("1+", 2), ("", 0), ("1 2", 2), (")", 0), ("SUM(1))", 6), ("(1,2)", 2), ("Nowhere!A1", 0), ("\"a", 0), ("{1,2;3}", 6), ("{1,A1}", 3),
+            ("A1 + * 2", 5), ("PMT(1)", 0), ("PI(3)", 0), ("$x", 0), ("1.2.3", 0), ("'a'", 0), ("A1!", 0), ("é!A1", 0),
+        ] {
+            let found = Formula::read(text, HOST, &Book).expect_err(text);
+            assert_eq!(found.at, at, "{text}: {}", found.what);
+        }
+        assert!(Formula::read(&"(".repeat(1000), HOST, &Book).is_err());
+        assert!(Formula::read(&"1+".repeat(5000), HOST, &Book).is_err());
+        assert!(Formula::read(&format!("1{}", "+1".repeat(4000)), HOST, &Book).is_ok());
+    }
+
+    #[test]
+    fn a_filled_formula_is_the_same_one() {
+        let one = Formula::read("A1+$B$2+C$3", At::new(0, 3), &Book).unwrap();
+        let two = Formula::read("A9+$B$2+C$3", At::new(8, 3), &Book).unwrap();
+        assert_eq!(one, two);
+        assert_eq!(one.write(At::new(3, 5), &Book, false), "C4+$B$2+E$3");
+        let up = Formula::copied_to(&Rc::new(two), At::new(0, 0));
+        assert_eq!(up.write(At::new(0, 0), &Book, false), "#REF!+$B$2+#REF!");
+    }
+
+    #[test]
+    fn f4_goes_around() {
+        let mut text = "Sheet1!A1:B2".to_string();
+        for wanted in ["Sheet1!$A$1:$B$2", "Sheet1!A$1:B$2", "Sheet1!$A1:$B2", "Sheet1!A1:B2"] {
+            text = next_fixed(&text).unwrap();
+            assert_eq!(text, wanted);
+        }
+        assert_eq!(next_fixed("A:B").as_deref(), Some("$A:$B"));
+        assert_eq!(next_fixed("$3:$4").as_deref(), Some("3:4"));
+        assert_eq!(next_fixed("x"), None);
+    }
+
+    #[test]
+    fn any_text_can_be_split_and_read() {
+        let mut seed: u32 = 3;
+        let parts = [
+            "A1", "$B$2", ":", "SUM(", ")", ",", "IF(", "\"", "'", "!", "#REF!", "é", "{", "}", ";", "1", ".5", "E", " ", "+", "-", "<", ">", "=",
+            "%", "@", "#", "Sheet1", "$", "IFERROR(", "NOW(", "&", "^", "\n",
+        ];
+        for _ in 0..30_000 {
+            let mut text = String::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                text.push_str(parts[(seed >> 9) as usize % parts.len()]);
+            }
+            let all = tokens(&text);
+            let joined: String = all.iter().map(|t| &text[t.start..t.end]).collect();
+            assert_eq!(joined, text);
+            if let Ok(formula) = Formula::read(&text, HOST, &Book) {
+                let written = formula.write(HOST, &Book, false);
+                let again = read(&written);
+                assert_eq!(again.write(HOST, &Book, false), written, "{text}");
+            }
+        }
+    }
+}

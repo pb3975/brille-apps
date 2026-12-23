@@ -1,0 +1,599 @@
+//! Statistics: counts, averages, order, spread, lines through points, and the usual distributions.
+
+use super::{Function, f};
+use crate::cell::{Error, Value};
+use crate::eval::{Answer, Arg, Machine, down, number, to_number};
+
+pub static ALL: &'static [Function] = &[
+    f("AVEDEV", "*r", 1, 255, "number1, [number2], …", "How far numbers are from their average, on average.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        let mean = average(&numbers).ok_or(Error::Num)?;
+        number(numbers.iter().map(|n| (n - mean).abs()).sum::<f64>() / numbers.len() as f64)
+    }),
+    f("AVERAGE", "*r", 1, 255, "number1, [number2], …", "The average of all numbers.", |m, a| {
+        let (mut sum, mut count) = (0.0, 0u64);
+        for arg in a {
+            m.numbers(arg, |n| {
+                sum += n;
+                count += 1;
+            })?;
+        }
+        if count == 0 { Err(Error::Div0) } else { number(sum / count as f64) }
+    }),
+    f("AVERAGEA", "*r", 1, 255, "value1, [value2], …", "The average, where text counts as 0 and TRUE as 1.", |m, a| {
+        average(&with_text(m, a)?).map_or(Err(Error::Div0), number)
+    }),
+    f("BINOM.DIST", "ssss", 4, 4, "successes, trials, chance, cumulative", "The chance of a number of successes.", |m, a| {
+        let (k, n, p) = (m.whole(a, 0)?, m.whole(a, 1)?, m.number(a, 2)?);
+        let is_total = m.flag(a, 3)?;
+        if k < 0 || k > n || !(0.0..=1.0).contains(&p) || n > 1_000_000 {
+            return Err(Error::Num);
+        }
+        let mut sum = 0.0;
+        for i in (if is_total { 0 } else { k })..k + 1 {
+            sum += binomial(i, n, p);
+        }
+        number(sum.min(1.0))
+    }),
+    f("CONFIDENCE.NORM", "sss", 3, 3, "alpha, deviation, size", "How far from the average the true one can be.", |m, a| {
+        let (alpha, deviation, size) = (m.number(a, 0)?, m.number(a, 1)?, m.whole(a, 2)?);
+        if alpha <= 0.0 || alpha >= 1.0 || deviation <= 0.0 || size < 1 {
+            return Err(Error::Num);
+        }
+        number(normal_inverse(1.0 - alpha / 2.0) * deviation / (size as f64).sqrt())
+    }),
+    f("CORREL", "rr", 2, 2, "array1, array2", "How closely two rows of numbers go together.", |m, a| {
+        let line = Line::new(m, a, 0, 1)?;
+        if line.xx == 0.0 || line.yy == 0.0 { Err(Error::Div0) } else { number(line.xy / (line.xx * line.yy).sqrt()) }
+    }),
+    f("COUNT", "*r", 1, 255, "value1, [value2], …", "How many numbers there are.", |m, a| {
+        let mut count = 0u64;
+        for arg in a {
+            match arg {
+                Arg::Value(value) => count += to_number(value).is_ok() as u64,
+                Arg::Area(sheet, area) => m.each(*sheet, *area, |_, value| count += value.is_number() as u64),
+                Arg::Array(array) => count += array.data.iter().filter(|v| v.is_number()).count() as u64,
+                _ => count += 1,
+            }
+        }
+        number(count as f64)
+    }),
+    f("COUNTA", "*r", 1, 255, "value1, [value2], …", "How many cells aren't empty.", |m, a| {
+        let mut count = 0u64;
+        for arg in a {
+            match arg {
+                Arg::Area(sheet, area) => m.each(*sheet, *area, |_, _| count += 1),
+                Arg::Array(array) => count += array.data.len() as u64,
+                _ => count += 1,
+            }
+        }
+        number(count as f64)
+    }),
+    f("COUNTBLANK", "r", 1, 1, "range", "How many cells are empty.", |m, a| {
+        let Arg::Area(sheet, area) = &a[0] else {
+            return Err(Error::Value);
+        };
+        let mut filled = 0u64;
+        m.each(*sheet, *area, |_, value| filled += !matches!(value, Value::Text(t) if t.is_empty()) as u64);
+        number((area.count() - filled) as f64)
+    }),
+    f("COVAR", "rr", 2, 2, "array1, array2", "How two rows of numbers vary together.", |m, a| {
+        let line = Line::new(m, a, 0, 1)?;
+        number(line.xy / line.count)
+    }),
+    f("COVARIANCE.P", "rr", 2, 2, "array1, array2", "How two rows of numbers vary together, for all of them.", |m, a| {
+        let line = Line::new(m, a, 0, 1)?;
+        number(line.xy / line.count)
+    }),
+    f("COVARIANCE.S", "rr", 2, 2, "array1, array2", "How two rows of numbers vary together, for a sample.", |m, a| {
+        let line = Line::new(m, a, 0, 1)?;
+        if line.count < 2.0 { Err(Error::Div0) } else { number(line.xy / (line.count - 1.0)) }
+    }),
+    f("DEVSQ", "*r", 1, 255, "number1, [number2], …", "The sum of the squared distances from the average.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        average(&numbers).map_or(Err(Error::Num), |mean| number(squares(&numbers, mean)))
+    }),
+    f("EXPON.DIST", "sss", 3, 3, "x, rate, cumulative", "The exponential distribution.", |m, a| {
+        let (x, rate) = (m.number(a, 0)?, m.number(a, 1)?);
+        if x < 0.0 || rate <= 0.0 {
+            return Err(Error::Num);
+        }
+        number(if m.flag(a, 2)? { 1.0 - (-rate * x).exp() } else { rate * (-rate * x).exp() })
+    }),
+    f("FORECAST", "srr", 3, 3, "x, known_y, known_x", "Where a line through points is at x.", forecast),
+    f("FORECAST.LINEAR", "srr", 3, 3, "x, known_y, known_x", "Where a line through points is at x.", forecast),
+    f("FREQUENCY", "rr", 2, 2, "data, limits", "How many numbers there are up to each limit.", |m, a| {
+        let data = m.all_numbers(&a[..1])?;
+        let limits = m.all_numbers(&a[1..])?;
+        let mut order: Vec<usize> = (0..limits.len()).collect();
+        order.sort_by(|x, y| limits[*x].total_cmp(&limits[*y]));
+        let mut counts = vec![0u32; limits.len() + 1];
+        for n in data {
+            let place = order.iter().find(|i| n <= limits[**i]).copied().unwrap_or(limits.len());
+            counts[place] += 1;
+        }
+        down(counts.iter().map(|c| Value::Number(*c as f64)).collect())
+    }),
+    f("GEOMEAN", "*r", 1, 255, "number1, [number2], …", "The average by multiplying.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        if numbers.is_empty() || numbers.iter().any(|n| *n <= 0.0) {
+            return Err(Error::Num);
+        }
+        number((numbers.iter().map(|n| n.ln()).sum::<f64>() / numbers.len() as f64).exp())
+    }),
+    f("HARMEAN", "*r", 1, 255, "number1, [number2], …", "The average of rates.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        if numbers.is_empty() || numbers.iter().any(|n| *n <= 0.0) {
+            return Err(Error::Num);
+        }
+        number(numbers.len() as f64 / numbers.iter().map(|n| 1.0 / n).sum::<f64>())
+    }),
+    f("INTERCEPT", "rr", 2, 2, "known_y, known_x", "Where a line through points crosses the axis.", |m, a| {
+        let line = Line::new(m, a, 1, 0)?;
+        if line.xx == 0.0 { Err(Error::Div0) } else { number(line.y - line.xy / line.xx * line.x) }
+    }),
+    f("KURT", "*r", 1, 255, "number1, [number2], …", "How far the outliers are out.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        let n = numbers.len() as f64;
+        let mean = average(&numbers).ok_or(Error::Div0)?;
+        let deviation = (squares(&numbers, mean) / (n - 1.0)).sqrt();
+        if n < 4.0 || deviation == 0.0 {
+            return Err(Error::Div0);
+        }
+        let sum: f64 = numbers.iter().map(|x| ((x - mean) / deviation).powi(4)).sum();
+        number(n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * sum - 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0)))
+    }),
+    f("LARGE", "rs", 2, 2, "array, k", "The k-th largest number.", |m, a| ordered(m, a, 14)),
+    f("MAX", "*r", 1, 255, "number1, [number2], …", "The largest number.", |m, a| {
+        let mut most = f64::NEG_INFINITY;
+        for arg in a {
+            m.numbers(arg, |n| most = most.max(n))?;
+        }
+        number(if most.is_finite() { most } else { 0.0 })
+    }),
+    f("MAXA", "*r", 1, 255, "value1, [value2], …", "The largest value, where text counts as 0 and TRUE as 1.", |m, a| {
+        let values = with_text(m, a)?;
+        number(values.iter().copied().reduce(f64::max).unwrap_or(0.0))
+    }),
+    f("MEDIAN", "*r", 1, 255, "number1, [number2], …", "The number in the middle.", |m, a| {
+        let mut numbers = m.all_numbers(a)?;
+        median(&mut numbers)
+    }),
+    f("MIN", "*r", 1, 255, "number1, [number2], …", "The smallest number.", |m, a| {
+        let mut least = f64::INFINITY;
+        for arg in a {
+            m.numbers(arg, |n| least = least.min(n))?;
+        }
+        number(if least.is_finite() { least } else { 0.0 })
+    }),
+    f("MINA", "*r", 1, 255, "value1, [value2], …", "The smallest value, where text counts as 0 and TRUE as 1.", |m, a| {
+        let values = with_text(m, a)?;
+        number(values.iter().copied().reduce(f64::min).unwrap_or(0.0))
+    }),
+    f("MODE", "*r", 1, 255, "number1, [number2], …", "The number that is there most often.", most_common),
+    f("MODE.SNGL", "*r", 1, 255, "number1, [number2], …", "The number that is there most often.", most_common),
+    f("NORM.DIST", "ssss", 4, 4, "x, mean, deviation, cumulative", "The normal distribution.", normal),
+    f("NORM.INV", "sss", 3, 3, "chance, mean, deviation", "Where the normal distribution reaches a chance.", normal_at),
+    f("NORM.S.DIST", "ss", 2, 2, "z, cumulative", "The standard normal distribution.", |m, a| {
+        let z = m.number(a, 0)?;
+        number(if m.flag(a, 1)? { normal_total(z) } else { normal_density(z) })
+    }),
+    f("NORM.S.INV", "s", 1, 1, "chance", "Where the standard normal distribution reaches a chance.", standard_at),
+    f("NORMDIST", "ssss", 4, 4, "x, mean, deviation, cumulative", "The normal distribution.", normal),
+    f("NORMINV", "sss", 3, 3, "chance, mean, deviation", "Where the normal distribution reaches a chance.", normal_at),
+    f("NORMSDIST", "s", 1, 1, "z", "The standard normal distribution.", |m, a| number(normal_total(m.number(a, 0)?))),
+    f("NORMSINV", "s", 1, 1, "chance", "Where the standard normal distribution reaches a chance.", standard_at),
+    f("PEARSON", "rr", 2, 2, "array1, array2", "How closely two rows of numbers go together.", |m, a| {
+        let line = Line::new(m, a, 0, 1)?;
+        if line.xx == 0.0 || line.yy == 0.0 { Err(Error::Div0) } else { number(line.xy / (line.xx * line.yy).sqrt()) }
+    }),
+    f("PERCENTILE", "rs", 2, 2, "array, k", "The value below which a part from 0 to 1 is.", |m, a| ordered(m, a, 16)),
+    f("PERCENTILE.EXC", "rs", 2, 2, "array, k", "The same, without 0 and 1.", |m, a| ordered(m, a, 18)),
+    f("PERCENTILE.INC", "rs", 2, 2, "array, k", "The value below which a part from 0 to 1 is.", |m, a| ordered(m, a, 16)),
+    f("PERCENTRANK", "rss", 2, 3, "array, x, [digits]", "Which part of the numbers is below x.", percent_rank),
+    f("PERCENTRANK.INC", "rss", 2, 3, "array, x, [digits]", "Which part of the numbers is below x.", percent_rank),
+    f("POISSON.DIST", "sss", 3, 3, "count, mean, cumulative", "The chance of a number of events.", |m, a| {
+        let (k, mean) = (m.whole(a, 0)?, m.number(a, 1)?);
+        let is_total = m.flag(a, 2)?;
+        if k < 0 || mean < 0.0 || k > 1_000_000 {
+            return Err(Error::Num);
+        }
+        let mut sum = 0.0;
+        let (mut log, step) = (-mean, mean.ln());
+        for i in 0..k + 1 {
+            if i > 0 {
+                log += step - (i as f64).ln();
+            }
+            if is_total || i == k {
+                sum += if mean == 0.0 { (i == 0) as u8 as f64 } else { log.exp() };
+            }
+        }
+        number(sum)
+    }),
+    f("QUARTILE", "rs", 2, 2, "array, quarter", "The value below which so many quarters are.", |m, a| ordered(m, a, 17)),
+    f("QUARTILE.EXC", "rs", 2, 2, "array, quarter", "The same, without 0 and 4.", |m, a| ordered(m, a, 19)),
+    f("QUARTILE.INC", "rs", 2, 2, "array, quarter", "The value below which so many quarters are.", |m, a| ordered(m, a, 17)),
+    f("RANK", "srs", 2, 3, "number, range, [order]", "A number's place among others.", |m, a| rank(m, a, false)),
+    f("RANK.AVG", "srs", 2, 3, "number, range, [order]", "The same, with the average place for equal ones.", |m, a| rank(m, a, true)),
+    f("RANK.EQ", "srs", 2, 3, "number, range, [order]", "A number's place among others.", |m, a| rank(m, a, false)),
+    f("RSQ", "rr", 2, 2, "known_y, known_x", "How well a line fits points.", |m, a| {
+        let line = Line::new(m, a, 1, 0)?;
+        if line.xx == 0.0 || line.yy == 0.0 { Err(Error::Div0) } else { number(line.xy * line.xy / (line.xx * line.yy)) }
+    }),
+    f("SKEW", "*r", 1, 255, "number1, [number2], …", "To which side numbers lean.", |m, a| {
+        let numbers = m.all_numbers(a)?;
+        let n = numbers.len() as f64;
+        let mean = average(&numbers).ok_or(Error::Div0)?;
+        let deviation = (squares(&numbers, mean) / (n - 1.0)).sqrt();
+        if n < 3.0 || deviation == 0.0 {
+            return Err(Error::Div0);
+        }
+        number(n / ((n - 1.0) * (n - 2.0)) * numbers.iter().map(|x| ((x - mean) / deviation).powi(3)).sum::<f64>())
+    }),
+    f("SLOPE", "rr", 2, 2, "known_y, known_x", "How steep a line through points is.", |m, a| {
+        let line = Line::new(m, a, 1, 0)?;
+        if line.xx == 0.0 { Err(Error::Div0) } else { number(line.xy / line.xx) }
+    }),
+    f("SMALL", "rs", 2, 2, "array, k", "The k-th smallest number.", |m, a| ordered(m, a, 15)),
+    f("STANDARDIZE", "sss", 3, 3, "x, mean, deviation", "How many deviations a value is from the average.", |m, a| {
+        let (x, mean, deviation) = (m.number(a, 0)?, m.number(a, 1)?, m.number(a, 2)?);
+        if deviation <= 0.0 { Err(Error::Num) } else { number((x - mean) / deviation) }
+    }),
+    f("STDEV", "*r", 1, 255, "number1, [number2], …", "The standard deviation of a sample.", |m, a| spread(m, a, 7)),
+    f("STDEV.P", "*r", 1, 255, "number1, [number2], …", "The standard deviation of all values.", |m, a| spread(m, a, 8)),
+    f("STDEV.S", "*r", 1, 255, "number1, [number2], …", "The standard deviation of a sample.", |m, a| spread(m, a, 7)),
+    f("STDEVP", "*r", 1, 255, "number1, [number2], …", "The standard deviation of all values.", |m, a| spread(m, a, 8)),
+    f("STEYX", "rr", 2, 2, "known_y, known_x", "How far points are from a line through them.", |m, a| {
+        let line = Line::new(m, a, 1, 0)?;
+        if line.xx == 0.0 || line.count < 3.0 {
+            return Err(Error::Div0);
+        }
+        number(((line.yy - line.xy * line.xy / line.xx).max(0.0) / (line.count - 2.0)).sqrt())
+    }),
+    f("TREND", "rrr", 2, 3, "known_y, known_x, [new_x]", "Where a line through points is at each x.", |m, a| {
+        let line = Line::new(m, a, 1, 0)?;
+        if line.xx == 0.0 {
+            return Err(Error::Div0);
+        }
+        let new = if a.len() > 2 { &a[2] } else { &a[1] };
+        let slope = line.xy / line.xx;
+        Ok(m.each_value(new, |value| match to_number(value) {
+            Ok(x) => Value::Number(line.y + slope * (x - line.x)),
+            Err(error) => Value::Error(error),
+        }))
+    }),
+    f("TRIMMEAN", "rs", 2, 2, "array, part", "The average without a part of the highest and lowest.", |m, a| {
+        let mut numbers = m.all_numbers(&a[..1])?;
+        let part = m.number(a, 1)?;
+        if !(0.0..1.0).contains(&part) || numbers.is_empty() {
+            return Err(Error::Num);
+        }
+        numbers.sort_by(|x, y| x.total_cmp(y));
+        let less = (numbers.len() as f64 * part / 2.0).floor() as usize;
+        average(&numbers[less..numbers.len() - less]).map_or(Err(Error::Num), number)
+    }),
+    f("VAR", "*r", 1, 255, "number1, [number2], …", "The variance of a sample.", |m, a| spread(m, a, 10)),
+    f("VAR.P", "*r", 1, 255, "number1, [number2], …", "The variance of all values.", |m, a| spread(m, a, 11)),
+    f("VAR.S", "*r", 1, 255, "number1, [number2], …", "The variance of a sample.", |m, a| spread(m, a, 10)),
+    f("VARP", "*r", 1, 255, "number1, [number2], …", "The variance of all values.", |m, a| spread(m, a, 11)),
+];
+
+pub fn average(numbers: &[f64]) -> Option<f64> {
+    if numbers.is_empty() { None } else { Some(numbers.iter().sum::<f64>() / numbers.len() as f64) }
+}
+
+fn squares(numbers: &[f64], mean: f64) -> f64 {
+    numbers.iter().map(|n| (n - mean) * (n - mean)).sum()
+}
+
+/// For the functions that also count text and booleans in cells.
+fn with_text(m: &mut Machine, args: &[Arg]) -> Result<Vec<f64>, Error> {
+    let mut found = Vec::new();
+    let mut error = None;
+    for arg in args {
+        let mut take = |value: &Value| match value {
+            Value::Empty => {}
+            Value::Text(_) => found.push(0.0),
+            Value::Error(e) => error = error.or(Some(*e)),
+            other => found.push(to_number(other).unwrap_or(0.0)),
+        };
+        match arg {
+            Arg::Area(sheet, area) => m.each(*sheet, *area, |_, value| take(value)),
+            Arg::Array(array) => {
+                for value in &array.data {
+                    take(value);
+                }
+            }
+            Arg::Value(value) => take(&Value::Number(to_number(value)?)),
+            _ => take(&Value::Number(0.0)),
+        }
+    }
+    error.map_or(Ok(found), Err)
+}
+
+fn spread(m: &mut Machine, args: &[Arg], kind: i64) -> Answer {
+    let mut numbers = m.all_numbers(args)?;
+    total(kind, &mut numbers)
+}
+
+/// The totals of `SUBTOTAL`, by their numbers.
+pub fn total(kind: i64, numbers: &mut Vec<f64>) -> Answer {
+    let count = numbers.len() as f64;
+    let mean = average(numbers);
+    let variance = |less: f64| match mean {
+        Some(mean) if count > less => Ok(squares(numbers, mean) / (count - less)),
+        _ => Err(Error::Div0),
+    };
+    match kind {
+        1 => mean.map_or(Err(Error::Div0), number),
+        2 => number(count),
+        4 => number(numbers.iter().copied().reduce(f64::max).unwrap_or(0.0)),
+        5 => number(numbers.iter().copied().reduce(f64::min).unwrap_or(0.0)),
+        6 => number(if numbers.is_empty() { 0.0 } else { numbers.iter().product() }),
+        7 => number(variance(1.0)?.sqrt()),
+        8 => number(variance(0.0)?.sqrt()),
+        9 => number(numbers.iter().sum()),
+        10 => number(variance(1.0)?),
+        11 => number(variance(0.0)?),
+        12 => median(numbers),
+        13 => mode(numbers),
+        _ => Err(Error::Value),
+    }
+}
+
+fn median(numbers: &mut Vec<f64>) -> Answer {
+    if numbers.is_empty() {
+        return Err(Error::Num);
+    }
+    numbers.sort_by(|a, b| a.total_cmp(b));
+    let middle = numbers.len() / 2;
+    number(if numbers.len() % 2 == 1 { numbers[middle] } else { (numbers[middle - 1] + numbers[middle]) / 2.0 })
+}
+
+fn mode(numbers: &[f64]) -> Answer {
+    let mut order: Vec<usize> = (0..numbers.len()).collect();
+    order.sort_by(|a, b| numbers[*a].total_cmp(&numbers[*b]).then(a.cmp(b)));
+    // The first of the most common ones wins.
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < order.len() {
+        let mut end = i + 1;
+        while end < order.len() && numbers[order[end]] == numbers[order[i]] {
+            end += 1;
+        }
+        let count = end - i;
+        if count > 1 && best.map_or(true, |(c, at)| count > c || (count == c && order[i] < at)) {
+            best = Some((count, order[i]));
+        }
+        i = end;
+    }
+    best.map_or(Err(Error::NA), |b| number(numbers[b.1]))
+}
+
+fn most_common(m: &mut Machine, args: &[Arg]) -> Answer {
+    // By rows, since the first one counts.
+    let mut numbers = Vec::new();
+    for value in m.all_values(args)? {
+        match value {
+            Value::Number(n) => numbers.push(n),
+            Value::Error(error) => return Err(error),
+            _ => {}
+        }
+    }
+    mode(&numbers)
+}
+
+fn ordered(m: &mut Machine, args: &[Arg], kind: i64) -> Answer {
+    let mut numbers = m.all_numbers(&args[..1])?;
+    let k = m.number(args, 1)?;
+    numbers.sort_by(|a, b| a.total_cmp(b));
+    by_order(kind, &numbers, k)
+}
+
+/// The totals of `AGGREGATE` that need numbers in order: large, small, percentiles and quartiles.
+pub fn by_order(kind: i64, numbers: &[f64], k: f64) -> Answer {
+    let count = numbers.len();
+    if count == 0 {
+        return Err(Error::Num);
+    }
+    match kind {
+        14 | 15 => {
+            let k = k.ceil();
+            if k < 1.0 || k > count as f64 {
+                return Err(Error::Num);
+            }
+            number(if kind == 14 { numbers[count - k as usize] } else { numbers[k as usize - 1] })
+        }
+        16 | 17 => {
+            let part = if kind == 17 { k.trunc() / 4.0 } else { k };
+            if !(0.0..=1.0).contains(&part) {
+                return Err(Error::Num);
+            }
+            number(between(numbers, part * (count - 1) as f64))
+        }
+        _ => {
+            let part = if kind == 19 { k.trunc() / 4.0 } else { k };
+            let place = part * (count + 1) as f64 - 1.0;
+            if part <= 0.0 || part >= 1.0 || place < 0.0 || place > (count - 1) as f64 {
+                return Err(Error::Num);
+            }
+            number(between(numbers, place))
+        }
+    }
+}
+
+fn between(numbers: &[f64], place: f64) -> f64 {
+    let i = place.floor() as usize;
+    let next = numbers.get(i + 1).copied().unwrap_or(numbers[i]);
+    numbers[i] + (next - numbers[i]) * (place - i as f64)
+}
+
+fn rank(m: &mut Machine, args: &[Arg], is_average: bool) -> Answer {
+    let x = m.number(args, 0)?;
+    let is_up = m.number_or(args, 2, 0.0)? != 0.0;
+    let (mut before, mut same) = (0u64, 0u64);
+    m.numbers(&args[1], |n| {
+        before += (if is_up { n < x } else { n > x }) as u64;
+        same += (n == x) as u64;
+    })?;
+    if same == 0 {
+        return Err(Error::NA);
+    }
+    number(before as f64 + 1.0 + if is_average { (same - 1) as f64 / 2.0 } else { 0.0 })
+}
+
+fn percent_rank(m: &mut Machine, args: &[Arg]) -> Answer {
+    let mut numbers = m.all_numbers(&args[..1])?;
+    let (x, digits) = (m.number(args, 1)?, m.whole_or(args, 2, 3)?);
+    numbers.sort_by(|a, b| a.total_cmp(b));
+    if digits < 1 || numbers.is_empty() {
+        return Err(Error::Num);
+    }
+    if x < numbers[0] || x > numbers[numbers.len() - 1] {
+        return Err(Error::NA);
+    }
+    if numbers.len() == 1 {
+        return number(1.0);
+    }
+    let below = numbers.iter().filter(|n| **n < x).count();
+    let place = if numbers[below] == x {
+        below as f64
+    } else {
+        below as f64 - 1.0 + (x - numbers[below - 1]) / (numbers[below] - numbers[below - 1])
+    };
+    let factor = 10f64.powi(digits.min(15) as i32);
+    number((place / (numbers.len() - 1) as f64 * factor + 1.0e-9).floor() / factor)
+}
+
+/// Sums for a straight line through points.
+struct Line {
+    count: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    yy: f64,
+    xy: f64,
+}
+
+impl Line {
+    /// Of the arguments that have the x and the y. Only pairs of numbers count.
+    fn new(m: &mut Machine, args: &[Arg], x: usize, y: usize) -> Result<Line, Error> {
+        let (a, b) = (m.table(&args[x])?, m.table(&args[y])?);
+        if a.data.len() != b.data.len() {
+            return Err(Error::NA);
+        }
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        for (x, y) in a.data.iter().zip(&b.data) {
+            match (x, y) {
+                (Value::Number(x), Value::Number(y)) => points.push((*x, *y)),
+                (Value::Error(error), _) | (_, Value::Error(error)) => return Err(*error),
+                _ => {}
+            }
+        }
+        if points.is_empty() {
+            return Err(Error::Div0);
+        }
+        let count = points.len() as f64;
+        let (mut sum_x, mut sum_y) = (0.0, 0.0);
+        for (x, y) in &points {
+            sum_x += x;
+            sum_y += y;
+        }
+        let mut line = Line { count, x: sum_x / count, y: sum_y / count, xx: 0.0, yy: 0.0, xy: 0.0 };
+        for (x, y) in &points {
+            let (dx, dy) = (x - line.x, y - line.y);
+            line.xx += dx * dx;
+            line.yy += dy * dy;
+            line.xy += dx * dy;
+        }
+        Ok(line)
+    }
+}
+
+fn forecast(m: &mut Machine, args: &[Arg]) -> Answer {
+    let x = m.number(args, 0)?;
+    let line = Line::new(m, args, 2, 1)?;
+    if line.xx == 0.0 { Err(Error::Div0) } else { number(line.y + line.xy / line.xx * (x - line.x)) }
+}
+
+fn binomial(k: i64, n: i64, p: f64) -> f64 {
+    if p == 0.0 || p == 1.0 {
+        return if (p == 0.0 && k == 0) || (p == 1.0 && k == n) { 1.0 } else { 0.0 };
+    }
+    let ways = super::math::choose(n, k);
+    if ways < 1.0e200 && n < 500 {
+        return ways * p.powi(k as i32) * (1.0 - p).powi((n - k) as i32);
+    }
+    let mut log = k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln();
+    for i in 1..k.min(n - k) + 1 {
+        log += ((n - k.min(n - k) + i) as f64 / i as f64).ln();
+    }
+    log.exp()
+}
+
+// ---- The normal distribution
+
+fn normal_density(z: f64) -> f64 {
+    (-z * z / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// The part of the standard normal distribution below z.
+pub fn normal_total(z: f64) -> f64 {
+    let x = z.abs();
+    let tail = if x < 3.0 {
+        // All terms have the same sign, so nothing is lost.
+        let (mut term, mut sum) = (x, x);
+        let mut n = 1.0;
+        while term > sum * 1.0e-17 && n < 400.0 {
+            n += 2.0;
+            term *= x * x / n;
+            sum += term;
+        }
+        0.5 - normal_density(x) * sum
+    } else {
+        let mut fraction = 0.0;
+        for i in (1..200).rev() {
+            fraction = i as f64 / (x + fraction);
+        }
+        normal_density(x) / (x + fraction)
+    };
+    if z > 0.0 { 1.0 - tail } else { tail }
+}
+
+pub fn normal_inverse(p: f64) -> f64 {
+    if p == 0.5 {
+        return 0.0;
+    }
+    // A rough start in the tail, then a few steps closer.
+    let q = p.min(1.0 - p);
+    let t = (-2.0 * q.ln()).sqrt();
+    let mut z = -(t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t));
+    for _ in 0..8 {
+        let off = (normal_total(z) - q) / normal_density(z);
+        let step = off / (1.0 + z * off / 2.0);
+        z -= step;
+        if step.abs() < 1.0e-16 {
+            break;
+        }
+    }
+    if p < 0.5 { z } else { -z }
+}
+
+fn normal(m: &mut Machine, args: &[Arg]) -> Answer {
+    let (x, mean, deviation) = (m.number(args, 0)?, m.number(args, 1)?, m.number(args, 2)?);
+    if deviation <= 0.0 {
+        return Err(Error::Num);
+    }
+    let z = (x - mean) / deviation;
+    number(if m.flag(args, 3)? { normal_total(z) } else { normal_density(z) / deviation })
+}
+
+fn normal_at(m: &mut Machine, args: &[Arg]) -> Answer {
+    let (p, mean, deviation) = (m.number(args, 0)?, m.number(args, 1)?, m.number(args, 2)?);
+    if p <= 0.0 || p >= 1.0 || deviation <= 0.0 { Err(Error::Num) } else { number(mean + deviation * normal_inverse(p)) }
+}
+
+fn standard_at(m: &mut Machine, args: &[Arg]) -> Answer {
+    let p = m.number(args, 0)?;
+    if p <= 0.0 || p >= 1.0 { Err(Error::Num) } else { number(normal_inverse(p)) }
+}

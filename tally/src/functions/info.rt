@@ -1,0 +1,78 @@
+//! What kind of value something is.
+
+use super::{Function, f};
+use crate::cell::{Error, Value};
+use crate::eval::{Answer, Arg, Machine, flag, number};
+
+pub static ALL: &'static [Function] = &[
+    f("ERROR.TYPE", "e", 1, 1, "error", "A number for the kind of an error.", |m, a| {
+        let kind = match m.value(a, 0) {
+            Value::Error(error) => error,
+            _ => return Err(Error::NA),
+        };
+        number(match kind {
+            Error::Null => 1.0,
+            Error::Div0 => 2.0,
+            Error::Value => 3.0,
+            Error::Ref => 4.0,
+            Error::Name => 5.0,
+            Error::Num => 6.0,
+            Error::NA => 7.0,
+            Error::Spill => 9.0,
+            Error::Calc => 14.0,
+            Error::Circle => return Err(Error::NA),
+        })
+    }),
+    f("ISBLANK", "e", 1, 1, "value", "Whether a cell is empty.", |m, a| flag(m.value(a, 0).is_empty() && a[0] != Arg::Missing)),
+    f("ISERR", "e", 1, 1, "value", "Whether a value is an error other than #N/A.", |m, a| {
+        flag(matches!(m.value(a, 0), Value::Error(error) if error != Error::NA))
+    }),
+    f("ISERROR", "e", 1, 1, "value", "Whether a value is an error.", |m, a| flag(matches!(m.value(a, 0), Value::Error(_)))),
+    f("ISEVEN", "s", 1, 1, "number", "Whether a number is even.", |m, a| flag(m.number(a, 0)?.trunc() % 2.0 == 0.0)),
+    f("ISFORMULA", "r", 1, 1, "reference", "Whether a cell has a formula.", |m, a| match &a[0] {
+        Arg::Area(sheet, area) => flag(m.book.by_id(*sheet).is_some_and(|s| s.formula(area.first()).is_some())),
+        _ => Err(Error::Value),
+    }),
+    f("ISLOGICAL", "e", 1, 1, "value", "Whether a value is TRUE or FALSE.", |m, a| flag(matches!(m.value(a, 0), Value::Bool(_)))),
+    f("ISNA", "e", 1, 1, "value", "Whether a value is #N/A.", |m, a| flag(m.value(a, 0) == Value::Error(Error::NA))),
+    f("ISNONTEXT", "e", 1, 1, "value", "Whether a value isn't text.", |m, a| flag(!matches!(m.value(a, 0), Value::Text(_)))),
+    f("ISNUMBER", "e", 1, 1, "value", "Whether a value is a number.", |m, a| flag(m.value(a, 0).is_number())),
+    f("ISODD", "s", 1, 1, "number", "Whether a number is odd.", |m, a| flag(m.number(a, 0)?.trunc() % 2.0 != 0.0)),
+    f("ISREF", "r", 1, 1, "value", "Whether something is a reference.", |_, a| flag(matches!(a[0], Arg::Area(..)))),
+    f("ISTEXT", "e", 1, 1, "value", "Whether a value is text.", |m, a| flag(matches!(m.value(a, 0), Value::Text(_)))),
+    f("N", "s", 1, 1, "value", "A value as a number. Text is 0.", |m, a| {
+        number(match m.value(a, 0) {
+            Value::Number(n) => n,
+            Value::Bool(true) => 1.0,
+            _ => 0.0,
+        })
+    }),
+    f("NA", "", 0, 0, "", "The error #N/A.", |_, _| Err(Error::NA)),
+    f("SHEET", "r", 0, 1, "[reference]", "The number of a sheet, from the left.", |m, a| {
+        let id = match a.first() {
+            None => m.sheet,
+            Some(Arg::Area(sheet, _)) => *sheet,
+            Some(other) => {
+                let name = match other {
+                    Arg::Value(Value::Text(name)) => name.clone(),
+                    _ => return Err(Error::NA),
+                };
+                let found = m.book.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(&name));
+                found.map(|s| s.id).ok_or(Error::NA)?
+            }
+        };
+        m.book.position(id).map_or(Err(Error::Ref), |i| number(i as f64 + 1.0))
+    }),
+    f("SHEETS", "", 0, 0, "", "How many sheets there are.", |m, _| number(m.book.sheets.len() as f64)),
+    f("TYPE", "r", 1, 1, "value", "A number for the kind of a value.", |m, a| {
+        if m.is_many(&a[0]) {
+            return number(64.0);
+        }
+        number(match m.value(a, 0) {
+            Value::Empty | Value::Number(_) => 1.0,
+            Value::Text(_) => 2.0,
+            Value::Bool(_) => 4.0,
+            Value::Error(_) => 16.0,
+        })
+    }),
+];

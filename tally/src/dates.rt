@@ -1,0 +1,201 @@
+//! Days as Excel counts them: 1 is the first of January 1900, and the time is the part after the point.
+//!
+//! Excel has a 29th of February in 1900, which there wasn't, and gives it the number 60. So do we.
+
+/// The first day after what can be shown, which is in the year 10000.
+pub const END: f64 = 2_958_466.0;
+
+/// Days since 1970, by the calendar that goes on forever both ways.
+fn civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let of_era = y - era * 400;
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+fn from_civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let of_era = z - era * 146_097;
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    (year + era * 400 + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+/// 1970's first day, as Excel counts.
+const EPOCH: i64 = 25_569;
+
+/// The number of a day. The month may be any, as 13 is January of the next year, and so may the day. `None` if that is
+/// before 1900 or after 9999.
+pub fn serial(year: i64, month: i64, day: i64) -> Option<f64> {
+    if year.abs() > 100_000 || month.abs() > 1_000_000 || day.abs() > 10_000_000 {
+        return None;
+    }
+    let months = year * 12 + month - 1;
+    let (y, m) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+    let mut days = civil(y, m, 1) + EPOCH;
+    // From March 1900 on the numbers are the right ones. Before that they are one less.
+    if days < 61 {
+        days -= 1;
+    }
+    days += day - 1;
+    let days = days as f64;
+    if days >= 0.0 && days < END { Some(days) } else { None }
+}
+
+/// The year, the month and the day. Day 0 is shown as the 0th of January 1900.
+pub fn date(serial: f64) -> (i64, i64, i64) {
+    let day = serial.floor() as i64;
+    match day {
+        0 => (1900, 1, 0),
+        60 => (1900, 2, 29),
+        _ => from_civil(if day < 60 { day + 1 - EPOCH } else { day - EPOCH }),
+    }
+}
+
+/// Monday is 0.
+pub fn weekday(serial: f64) -> i64 {
+    // As Excel has it, 1900 started on a Sunday.
+    (serial.floor() as i64 + 5).rem_euclid(7)
+}
+
+pub fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if is_leap(year) || year == 1900 { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The hour, the minute and the second of the part after the point, rounded to a second.
+pub fn time(serial: f64) -> (i64, i64, i64) {
+    let seconds = ((serial - serial.floor()) * 86_400.0).round() as i64;
+    let seconds = seconds.min(86_399);
+    (seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/// The same day of another month, or that month's last if it has no such day.
+pub fn add_months(serial_: f64, months: i64) -> Option<f64> {
+    let (y, m, d) = date(serial_);
+    let all = y * 12 + m - 1 + months;
+    let (y, m) = (all.div_euclid(12), all.rem_euclid(12) + 1);
+    serial(y, m, d.min(days_in_month(y, m)))
+}
+
+/// Now, in the time zone of `TZ`'s file or the machine's.
+pub fn now() -> f64 {
+    let seconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(passed) => passed.as_secs() as i64,
+        Err(_) => 0,
+    };
+    (seconds + local_offset(seconds)) as f64 / 86_400.0 + EPOCH as f64
+}
+
+/// The local time's distance from UTC in seconds, from the machine's time zone file. 0 if there is none.
+fn local_offset(now: i64) -> i64 {
+    let path = match std::env::var("TZ") {
+        Ok(name) if name.is_empty() => return 0,
+        Ok(name) => format!("/usr/share/zoneinfo/{}", name.trim_start_matches(':')),
+        Err(_) => "/etc/localtime".to_string(),
+    };
+    match std::fs::read(&path) {
+        Ok(data) => zone_offset(&data, now).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Reads the second part of a time zone file, which has times of 64 bits.
+fn zone_offset(data: &[u8], now: i64) -> Option<i64> {
+    let long = |at: usize| -> Option<i64> {
+        let b = data.get(at..at.checked_add(4)?)?;
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64)
+    };
+    let counts = |start: usize| -> Option<[usize; 6]> {
+        if data.get(start..start + 4)? != &b"TZif"[..] {
+            return None;
+        }
+        let mut found = [0; 6];
+        for i in 0..6 {
+            found[i] = long(start + 20 + i * 4)?.max(0).min(100_000) as usize;
+        }
+        Some(found)
+    };
+    let [utc, standard, leaps, times, types, letters] = counts(0)?;
+    let second = 44 + times * 5 + types * 6 + letters + leaps * 8 + standard + utc;
+    let [_, _, _, times, types, _] = counts(second)?;
+    let start = second + 44;
+    let mut kind = 0;
+    for i in 0..times {
+        let at = start + i * 8;
+        let when = long(at)? << 32 | (long(at + 4)? & 0xffff_ffff);
+        if when <= now {
+            kind = *data.get(start + times * 8 + i)? as usize;
+        }
+    }
+    if kind < types { long(start + times * 9 + kind * 6) } else { None }
+}
+
+pub const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+/// From Monday on.
+pub const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_have_excels_numbers() {
+        for (y, m, d, number) in [
+            (1900, 1, 1, 1.0), (1900, 2, 28, 59.0), (1900, 3, 1, 61.0), (1970, 1, 1, 25_569.0), (2008, 1, 1, 39_448.0),
+            (2024, 2, 29, 45_351.0), (2026, 12, 23, 46_379.0), (9999, 12, 31, 2_958_465.0),
+        ] {
+            assert_eq!(serial(y, m, d), Some(number), "{y}-{m}-{d}");
+            assert_eq!(date(number), (y, m, d));
+        }
+        assert_eq!(serial(2024, 14, 1), serial(2025, 2, 1));
+        assert_eq!(serial(2024, 3, 0), serial(2024, 2, 29));
+        assert_eq!(serial(1899, 12, 31), Some(0.0));
+        assert_eq!(serial(10_000, 1, 1), None);
+        assert_eq!(date(60.0), (1900, 2, 29));
+    }
+
+    #[test]
+    fn every_day_comes_back() {
+        for day in 61..200_000 {
+            let (y, m, d) = date(day as f64);
+            assert_eq!(serial(y, m, d), Some(day as f64));
+        }
+    }
+
+    #[test]
+    fn weekdays() {
+        // The 23rd of December 2026 is a Wednesday.
+        assert_eq!(weekday(46_379.0), 2);
+        assert_eq!(weekday(1.0), 6);
+    }
+
+    #[test]
+    fn months_are_added_without_going_over() {
+        assert_eq!(add_months(serial(2024, 1, 31).unwrap(), 1), serial(2024, 2, 29));
+        assert_eq!(add_months(serial(2024, 3, 31).unwrap(), -13), serial(2023, 2, 28));
+    }
+
+    #[test]
+    fn a_time_zone_file_that_is_damaged_does_no_harm() {
+        let mut data = b"TZif2".to_vec();
+        data.extend_from_slice(&[0xff; 200]);
+        assert_eq!(zone_offset(&data, 0), None);
+        assert_eq!(zone_offset(b"", 0), None);
+        assert_eq!(zone_offset(b"TZif", 0), None);
+    }
+}
