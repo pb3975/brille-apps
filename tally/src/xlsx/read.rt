@@ -872,13 +872,15 @@ impl Reader {
         let (from, to) = (from - 1, to.min(COLUMNS));
         let style = self.look(a, "style");
         let sheet = self.book.sheet(place);
-        if let Some(width) = number(a, "width") {
+        // One without any width is hidden. It has to get the usual one if somebody shows it again.
+        let width = number(a, "width");
+        if let Some(width) = width.filter(|w| *w > 0.0) {
             let width = from_width(width);
             if flag(a, "customWidth", false) || width != sheet.cols.usual {
                 sheet.cols.set_size(from, to, Some(width));
             }
         }
-        if flag(a, "hidden", false) {
+        if flag(a, "hidden", false) || width.is_some_and(|w| w <= 0.0) {
             sheet.cols.hide(from, to, HIDDEN, true);
         }
         if style != 0 {
@@ -908,7 +910,8 @@ impl Reader {
                     if row >= ROWS {
                         continue;
                     }
-                    add_row(if flag(a, "hidden", false) { &mut rows.hidden } else { &mut rows.shown }, row, ());
+                    let height = number(a, "ht");
+                    add_row(if flag(a, "hidden", false) || height.is_some_and(|h| h <= 0.0) { &mut rows.hidden } else { &mut rows.shown }, row, ());
                     if whole(a, "outlineLevel").is_some_and(|level| level > 0) {
                         self.lose("groups of rows and columns");
                     }
@@ -920,7 +923,7 @@ impl Reader {
                     }
                     // Excel makes a row as high as its text needs, which has to be kept too, as Tally doesn't do that by itself.
                     let usual = self.book.sheets[place].rows.usual;
-                    let height = number(a, "ht").map(from_height).filter(|h| flag(a, "customHeight", false) || *h != usual);
+                    let height = height.filter(|h| *h > 0.0).map(from_height).filter(|h| flag(a, "customHeight", false) || *h != usual);
                     if let Some(height) = height {
                         add_row(&mut rows.sizes, row, height);
                     }
