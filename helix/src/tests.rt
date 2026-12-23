@@ -591,6 +591,17 @@ fn unusual_molecules_get_all_their_bonds() {
     assert_eq!(bonds_of("C 0 0 0; H 0.63 0.63 0.63; H 0.63 -0.63 -0.63; H -0.63 0.63 -0.63; H -0.63 -0.63 0.63; H 1.1 1.1 1.1"), 4);
     // Water stays water, also around a metal.
     assert_eq!(bonds_of("O 0 0 0; H 0.757 0.586 0; H -0.757 0.586 0; O 0 -2.8 0; H 0 -1.84 0; H 0.93 -3.03 0"), 4);
+    // Calcium is held by the two oxygens of an acid, as in calmodulin, and not by the carbon between them.
+    let acetate = "Ca 0 0 0; O 2.23 1.1 0; O 2.23 -1.1 0; C 2.82 0 0; C 4.32 0 0";
+    assert_eq!(bonds_of(acetate), 5);
+    // Ferrocene: iron holds ten carbons.
+    let mut ferrocene = "Fe 0 0 0".to_string();
+    for k in 0..10 {
+        let (sin, cos) = (k as f32 * 72.0).to_radians().sin_cos();
+        let z = if k < 5 { 1.66 } else { -1.66 };
+        ferrocene.push_str(&format!("; C {} {} {z}; H {} {} {z}", 1.21 * cos, 1.21 * sin, 2.29 * cos, 2.29 * sin));
+    }
+    assert_eq!(bonds_of(&ferrocene), 30);
 }
 
 #[test]

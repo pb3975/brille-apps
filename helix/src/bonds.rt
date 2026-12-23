@@ -5,12 +5,14 @@ use std::collections::HashSet;
 
 const MIN_BOND_DIST: f32 = 0.4;
 const COVALENT_TOL: f32 = 0.42;
+/// Between a metal and a carbon it is less, or calcium would also hold the carbon between the two oxygens of an acid.
+const METAL_CARBON_TOL: f32 = 0.2;
 const MAX_COVALENT_DIST: f32 = 3.2;
 /// Only cells that touch are compared, so a cell is as wide as the longest bond.
 const CELL_SIZE: f32 = MAX_COVALENT_DIST;
 /// Two hydrogens closer than this are a hydrogen molecule.
 const MAX_H2_DIST: f32 = 0.9;
-/// The nearest candidates that are kept for each atom. No atom has more than 8 bonds, and this bounds the memory.
+/// The nearest candidates that are kept for each atom. No atom has more than 10 bonds, and this bounds the memory.
 const MAX_CANDIDATES: usize = 16;
 
 fn is_metal(z: u8) -> bool {
@@ -23,6 +25,7 @@ fn most_bonds(z: u8, other: u8) -> u16 {
         1 if other == 5 || is_metal(other) => 2, // A hydrogen between two borons, as in diborane.
         8 if other == 1 => 3,                    // Hydronium.
         7 | 8 | 9 if is_metal(other) => 6,       // Crystals such as magnesium oxide.
+        _ if other == 6 && is_metal(z) => 10,    // Iron between the two rings of ferrocene.
         _ => element(z).max_valence as u16,
     }
 }
@@ -122,10 +125,12 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
                             }
                         }
                         let is_h2 = ai.z == 1 && aj.z == 1;
+                        let is_metal_carbon = (ai.z == 6 && is_metal(aj.z)) || (aj.z == 6 && is_metal(ai.z));
+                        let tolerance = if is_metal_carbon { METAL_CARBON_TOL } else { COVALENT_TOL };
                         let max_d = if is_h2 {
                             MAX_H2_DIST
                         } else {
-                            (ei.covalent + ej.covalent + COVALENT_TOL).min(MAX_COVALENT_DIST)
+                            (ei.covalent + ej.covalent + tolerance).min(MAX_COVALENT_DIST)
                         };
                         let dxp = ai.pos.x - aj.pos.x;
                         let dyp = ai.pos.y - aj.pos.y;
