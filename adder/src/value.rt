@@ -24,6 +24,9 @@ const MOST_FRACTION_BITS: usize = 4_000;
 /// The longest number that can be read has this many digits, which is more than any result has.
 const MOST_DIGITS: usize = 25_000;
 
+/// The natural logarithm of 2.
+pub const LN_2: &str = "0.693147180559945309417232121458176568075500134360255254120680009493393621969694715605863326996418687542147932140170819";
+
 pub const TOO_LARGE: &str = "That is too large";
 /// Shown rather than 0, which would look exact.
 pub const TOO_SMALL: &str = "That is too small";
@@ -137,6 +140,9 @@ fn real(value: f64) -> Result<Value, String> {
         Err(NOT_REAL.to_string())
     } else if value.is_infinite() {
         Err(TOO_LARGE.to_string())
+    } else if value != 0.0 && !value.is_normal() {
+        // So close to 0, a float has only some of its digits.
+        Err(TOO_SMALL.to_string())
     } else {
         // Without the sign that a float's zero may have.
         Ok(Value::Real(value + 0.0))
@@ -298,9 +304,8 @@ impl Value {
     pub fn exp(&self) -> Result<Value, String> {
         if let Value::Exact(_) = self {
             // As a power of two, and what is left of it.
-            let two = "0.693147180559945309417232121458176568075500134360255254120680009493393621969694715605863326996418687542147932140170819";
             if self.to_real().abs() < 1000.0 {
-                let (twice, rest) = self.split(&Value::read(two).ok_or(NOT_REAL)?)?;
+                let (twice, rest) = self.split(&Value::read(LN_2).ok_or(NOT_REAL)?)?;
                 return scaled((rest.exp(), twice.to_i128().unwrap_or(0) as i32));
             }
         }

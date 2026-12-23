@@ -1,8 +1,8 @@
 //! The functions that have names.
 
-use super::value::{NOT_REAL, TOO_LARGE, TOO_SMALL, Value};
+use super::value::{self, NOT_REAL, TOO_LARGE, TOO_SMALL, Value};
 use super::whole::Whole;
-use std::f64::consts::{LN_2, LN_10};
+use std::f64::consts::{FRAC_PI_2, LN_2, LN_10, PI};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Func {
@@ -205,7 +205,7 @@ impl Func {
             Func::Ln | Func::Log | Func::Log2 if x.is_zero() || x.is_negative() => {
                 return Err("A logarithm needs a number above 0".to_string());
             }
-            Func::Asin | Func::Acos if x.to_real().abs() > 1.0 => {
+            Func::Asin | Func::Acos if Value::whole(1).minus(x)?.is_negative() || x.plus(&Value::whole(1))?.is_negative() => {
                 return Err(format!("{} needs a number from −1 to 1", self.name()));
             }
             Func::Exp if !x.is_zero() => return x.exp(),
@@ -224,6 +224,8 @@ impl Func {
                 }
                 x.log(|x| x.ln(), 1.0) / base.log(|x| x.ln(), 1.0)
             }
+            (Func::Sinh | Func::Cosh, _) if x.to_real().abs() >= 1.0 => self.of_power(x)?,
+            (Func::Asin | Func::Acos, _) if x.to_real().abs() > 0.5 => self.near_the_end(x, is_degrees)?,
             _ => self.float(&[x.to_real()], is_degrees),
         };
         // A whole number that is right when it is put to the test is exact.
@@ -270,6 +272,29 @@ impl Func {
             (_, 2) => -rest.sin(),
             _ => -rest.cos(),
         })
+    }
+
+    /// The hyperbolic sine or cosine, from e^x ÷ 2. That is worked out from the exact number, since in a large one a float
+    /// drops digits that count here.
+    fn of_power(self, x: &Value) -> Result<f64, String> {
+        let size = if x.is_negative() { x.negated() } else { x.clone() };
+        let half = size.minus(&Value::read(value::LN_2).ok_or(NOT_REAL)?)?.exp()?.to_real();
+        let rest = 0.25 / half;
+        Ok(if self == Func::Cosh { half + rest } else if x.is_negative() { rest - half } else { half - rest })
+    }
+
+    /// The angle with a sine or cosine close to 1 or −1. It depends on how far from that the exact number is, and a float
+    /// drops most of that.
+    fn near_the_end(self, x: &Value, is_degrees: bool) -> Result<f64, String> {
+        let size = if x.is_negative() { x.negated() } else { x.clone() };
+        let left = 2.0 * Value::whole(1).minus(&size)?.over(&Value::whole(2))?.root()?.to_real().asin();
+        let angle = match (self, x.is_negative()) {
+            (Func::Acos, false) => left,
+            (Func::Acos, true) => PI - left,
+            (_, false) => FRAC_PI_2 - left,
+            (_, true) => left - FRAC_PI_2,
+        };
+        Ok(if is_degrees { angle.to_degrees() } else { angle })
     }
 
     /// The exact value for an angle that is a multiple of a twelfth of a turn, or an eighth, if it is a fraction.
