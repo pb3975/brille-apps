@@ -183,9 +183,20 @@ pub fn moment(text: &str) -> Option<(f64, &'static str)> {
     // Both, with a space or a T between.
     for (at, c) in text.char_indices() {
         if c == ' ' || c == 'T' {
-            if let (Some((day, _)), Some((time, _, _))) = (day(&text[..at]), time(&text[at + 1..])) {
+            let own = &text[at + 1..];
+            if let (Some((day, pattern)), Some((time, has_seconds, _))) = (day(&text[..at]), time(own)) {
                 if time < 1.0 {
-                    return Some((day + time, "m/d/yyyy h:mm"));
+                    // It goes on to look as it was typed, so that a file keeps its dates.
+                    let is_wide = own.len() > 4 && own.as_bytes()[2] == b':';
+                    let pattern = match (pattern, is_wide, has_seconds) {
+                        ("yyyy-mm-dd", true, true) => "yyyy-mm-dd hh:mm:ss",
+                        ("yyyy-mm-dd", true, false) => "yyyy-mm-dd hh:mm",
+                        ("yyyy-mm-dd", false, true) => "yyyy-mm-dd h:mm:ss",
+                        ("yyyy-mm-dd", false, false) => "yyyy-mm-dd h:mm",
+                        (_, _, true) => "m/d/yyyy h:mm:ss",
+                        (_, _, false) => "m/d/yyyy h:mm",
+                    };
+                    return Some((day + time, pattern));
                 }
             }
         }
@@ -364,8 +375,10 @@ mod tests {
         check("3:30 PM", 15.5 / 24.0, Some("h:mm AM/PM"));
         check("12 am", 0.0, Some("h:mm AM/PM"));
         check("30:00", 1.25, Some("[h]:mm:ss"));
-        check("2026-12-23 06:00", day + 0.25, Some("m/d/yyyy h:mm"));
-        check("2026-12-23T06:00:00", day + 0.25, Some("m/d/yyyy h:mm"));
+        check("2026-12-23 06:00", day + 0.25, Some("yyyy-mm-dd hh:mm"));
+        check("2026-12-23 6:00", day + 0.25, Some("yyyy-mm-dd h:mm"));
+        check("2026-12-23T06:00:00", day + 0.25, Some("yyyy-mm-dd hh:mm:ss"));
+        check("12/23/2026 6:00", day + 0.25, Some("m/d/yyyy h:mm"));
     }
 
     #[test]

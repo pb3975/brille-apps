@@ -493,6 +493,7 @@ fn formula_bar(s: &State, cx: &Cx) -> El<State> {
     // What the bar shows, as if it were typed.
     let shown = match &s.editor {
         Some(editor) => editor.clone(),
+        None if s.chart.is_some() => Editor::new(s.doc.id(), s.doc.cursor(), "", true),
         None => {
             let at = s.doc.cursor();
             let source = s.sheet().source(at).unwrap_or(at);
@@ -607,8 +608,8 @@ fn typing_help(s: &State, cx: &Cx) -> Option<El<State>> {
             continue;
         }
         let is_on = i == own;
-        let shown = if i + 1 < parts.len() { format!("{part}, ") } else { part.to_string() };
-        words = words.child(text(&shown).font(if is_on { Font::new(Font::SEMIBOLD, 13.0, 18.0) } else { ui::SMALL }).color(if is_on { t.text } else { t.muted }));
+        words = words.child(text(part).font(if is_on { Font::new(Font::SEMIBOLD, 13.0, 18.0) } else { ui::SMALL }).color(if is_on { t.text } else { t.muted }))
+            .maybe((i + 1 < parts.len()).then(|| text(", ").font(ui::SMALL).color(t.muted)));
     }
     words = words.child(text(")").font(ui::SMALL).color(t.muted));
     Some(float("hint").role("tooltip").px(10.0).py(7.0).gap(2.0).child(words).child(text(function.about).font(ui::CAPTION).color(t.faint)))
@@ -621,9 +622,10 @@ fn below(cx: &Cx, key: &str, anchor: &str) -> El<State> {
     let t = cx.theme;
     col().key(key).p(5.0).radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow)
         .anchored(anchor, Side::Below, Align::Start, 5.0).enter(0.0, -4.0, motion::QUICK).modal()
-        .on_dismiss(|s: &mut State| {
+        .on_dismiss_tx(|s: &mut State, tx: &mut Tx| {
             s.popup = None;
             s.filter = None;
+            tx.focus(SHEET_KEY);
         })
 }
 

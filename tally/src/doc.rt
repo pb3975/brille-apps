@@ -21,7 +21,7 @@ mod tests;
 /// How many steps can be undone.
 const STEPS: usize = 200;
 /// How many old cells the steps may keep together. The last step always stays.
-const OLD_CELLS: u64 = 6_000_000;
+const OLD_CELLS: u64 = 4_000_000;
 
 /// Cells that a change with one by one may touch, so that nothing takes forever.
 pub const MOST_CELLS: u64 = 5_000_000;

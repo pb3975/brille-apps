@@ -75,7 +75,7 @@ fn main() -> u8 {
         .fonts(fonts)
         .every(0.5, State::tick)
         .on_frame(State::step)
-        .on_open(|s: &mut State, path: &str| s.open_path(path))
+        .on_open(|s: &mut State, path: &str, tx: &mut Tx| s.go_on(After::OpenPath(path.to_string()), tx))
         .on_close(|s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx));
     for (name, set) in samples::SCENES {
         app = app.scene(name, set);

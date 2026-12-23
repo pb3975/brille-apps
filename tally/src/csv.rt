@@ -76,9 +76,9 @@ pub fn sign(text: &str) -> char {
     best.0
 }
 
-/// A cell as a file needs it.
+/// A cell as a file needs it. Quotes are also around what could pass for the sign between the cells.
 pub fn quoted(text: &str, between: char) -> String {
-    if text.contains([between, '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ') {
+    if text.contains([between, '"', '\n', '\r', ',', ';', '\t', '|']) || text.starts_with(' ') || text.ends_with(' ') {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_string()

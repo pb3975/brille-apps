@@ -434,7 +434,7 @@ fn heavy_steps_are_forgotten_but_never_the_last() {
         count += 1;
         assert_eq!(doc.now().value(At::new(777, 1)), doc.now().value(At::new(0, 2)));
     }
-    assert!(count >= 20 && count < 40, "{count}");
+    assert!(count >= 15 && count < 40, "{count}");
     while doc.redo() {}
     assert_eq!(doc.now().value(At::new(199_999, 1)), &Value::Number(39.0));
 }

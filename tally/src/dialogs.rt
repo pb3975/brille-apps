@@ -46,7 +46,10 @@ fn dialog(cx: &Cx, key: &str, title: &str, width: f32, body: El<State>, actions:
     let t = cx.theme;
     let panel = col().key(key).role("dialog").label(title).w((cx.width - 32.0).min(width)).p(20.0).gap(12.0)
         .radius(radius::DIALOG).fill(t.raised).border(1.0, t.border).shadow(16.0, 48.0, t.shadow)
-        .enter(0.0, 12.0, motion::SNAPPY).modal().on_dismiss(close)
+        .enter(0.0, 12.0, motion::SNAPPY).modal().on_dismiss_tx(|s: &mut State, tx: &mut Tx| {
+            close(s);
+            tx.focus(SHEET_KEY);
+        })
         .child(text(title).font(ui::TITLE).wrap()).child(body)
         .child(row().pt(6.0).gap(8.0).justify(brille::Justify::End).children(actions));
     row().key(&format!("{key}/scrim")).cover().center().fill(t.scrim).enter(0.0, 0.0, motion::QUICK).child(panel)
@@ -190,9 +193,9 @@ fn sort(s: &State, cx: &Cx, form: &SortForm) -> El<State> {
                 let next = (0..f.area.cols()).find(|c| !f.keys.iter().any(|k| k.0 == *c)).unwrap_or(0);
                 f.keys.push((next, false));
             });
-        })).child(spacer()).child(checkbox(cx, "sort/header", "The first row has names", form.has_header, |s: &mut State, is_on| {
+        })).child(spacer()).child(row().child(checkbox(cx, "sort/header", "The first row has names", form.has_header, |s: &mut State, is_on| {
             change_sort(s, |f| f.has_header = is_on);
-        })));
+        }))));
     dialog(cx, "sort", "Sort", 460.0, body, vec![cancel(cx), accept(cx, "Sort", State::apply_sort)])
 }
 
