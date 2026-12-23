@@ -753,7 +753,7 @@ impl Reader {
                     pane = raw(a, "activePane").unwrap_or("topLeft").to_string();
                     if matches!(raw(a, "state"), Some("frozen" | "frozenSplit")) {
                         let count = |name: &str, most: u32| number(a, name).unwrap_or(0.0).max(0.0).min(most as f64) as u32;
-                        self.book.sheet(place).frozen = (count("ySplit", 1000), count("xSplit", 200));
+                        self.book.sheet(place).frozen = (count("ySplit", ROWS - 1), count("xSplit", COLUMNS - 1));
                     }
                 }
                 "sheetFormatPr" => {

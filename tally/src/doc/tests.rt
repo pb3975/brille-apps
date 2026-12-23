@@ -1061,7 +1061,7 @@ fn frozen_lines_stay_within_the_sheet() {
     own.freeze(1, 1);
     own.change_lines(true, 0, ROWS, true).unwrap();
     own.change_lines(false, 0, COLUMNS, true).unwrap();
-    assert_eq!(own.now().frozen, (ROWS, COLUMNS));
+    assert_eq!(own.now().frozen, (ROWS - 1, COLUMNS - 1));
 }
 
 #[test]

@@ -361,7 +361,7 @@ impl Doc {
         sheet.charts = Rc::new(charts);
         let (frozen, most) = if is_rows { (&mut sheet.frozen.0, ROWS) } else { (&mut sheet.frozen.1, COLUMNS) };
         if at < *frozen {
-            *frozen = if comes { (*frozen + count).min(most) } else { at + frozen.saturating_sub(at + count) };
+            *frozen = if comes { (*frozen + count).min(most - 1) } else { at + frozen.saturating_sub(at + count) };
         }
         let before = |to: At| {
             let line = if is_rows { to.row } else { to.col };

@@ -635,6 +635,17 @@ fn a_chart_whose_cells_are_gone_stays_empty() {
 }
 
 #[test]
+fn as_much_stays_frozen_as_there_was() {
+    let mut doc = Doc::new();
+    doc.freeze(1500, 300);
+    let back = |doc: &Doc| read(&write(doc, false).unwrap()).unwrap().doc().now().frozen;
+    assert_eq!(back(&doc), (1500, 300));
+    // One row is always left to scroll, however many come in.
+    doc.change_lines(true, 0, crate::cell::ROWS - 10, true).unwrap();
+    assert_eq!((doc.now().frozen, back(&doc)), ((crate::cell::ROWS - 1, 300), (crate::cell::ROWS - 1, 300)));
+}
+
+#[test]
 fn a_rule_is_as_from_the_corner_of_all_its_areas() {
     let names = |rule: &Rule| rule.areas.iter().map(|a| a.name()).collect::<Vec<String>>().join(" ");
     // What a rule says for one cell.
