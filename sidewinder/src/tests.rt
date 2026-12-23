@@ -17,8 +17,8 @@ fn games() {
 use crate::{scores::Scores, Ball, Game, Key, State};
 use std::cell::RefCell;
 
-fn run(hz: u32) -> Game {
-    let mut state = State {
+fn state() -> State {
+    State {
         g: Game::new(),
         scores: Scores::load(None),
         rest: 0.,
@@ -27,7 +27,10 @@ fn run(hz: u32) -> Game {
         demo: false,
         still: false,
         cache: RefCell::new(None),
-    };
+    }
+}
+fn run(hz: u32) -> Game {
+    let mut state = state();
     for i in 0..hz * 6 {
         if i == 0 || i == hz {
             state.input(Key::Char(' '), i == 0);
@@ -140,4 +143,95 @@ fn tip_is_faster_than_heel() {
         -ball.v
     };
     assert!(strike(215.) > strike(165.) * 2.);
+}
+
+/// Lets time pass with some keys held. The display repeats the last of them.
+fn hold(s: &mut State, seconds: f32, key: Option<Key>) {
+    for _ in 0..(seconds * 60.) as u32 {
+        if let Some(key) = key {
+            s.input(key, true);
+        }
+        s.frame(1. / 60.);
+    }
+}
+/// A game whose last ball for now drains at once.
+fn draining(number: u32) -> State {
+    let mut s = state();
+    s.g.number = number;
+    s.g.balls.push(Ball::new(250., 760., 0., 100.));
+    s
+}
+const SPACE: Key = Key::Char(' ');
+
+#[test]
+fn space_held_during_the_bonus_pulls_the_plunger() {
+    let mut s = draining(1);
+    hold(&mut s, 0.5, None);
+    assert!(s.g.settle > 0);
+    hold(&mut s, 3., Some(SPACE));
+    assert!(s.g.ready() && s.g.charging && s.g.charge > 900);
+    s.input(SPACE, false);
+    assert!(s.g.balls.len() == 1 && !s.g.charging);
+    // One that came up in time pulls nothing.
+    let mut s = draining(1);
+    hold(&mut s, 0.5, Some(SPACE));
+    s.input(SPACE, false);
+    hold(&mut s, 3., None);
+    assert!(s.g.ready() && !s.g.charging && s.g.balls.is_empty());
+}
+#[test]
+fn space_held_through_a_pause_pulls_again() {
+    let mut s = state();
+    hold(&mut s, 0.5, Some(SPACE));
+    for _ in 0..2 {
+        s.input(Key::F(3), true);
+        s.input(Key::F(3), false);
+        assert!(!s.g.charging && s.g.charge == 0);
+    }
+    hold(&mut s, 0.5, None);
+    assert!(s.g.charging && s.g.charge > 400);
+    // It came up during a pause, so the plunger stays where it is.
+    s.input(Key::F(3), true);
+    s.input(SPACE, false);
+    s.input(Key::F(3), false);
+    s.input(Key::F(3), true);
+    hold(&mut s, 0.5, None);
+    assert!(!s.g.charging && s.g.balls.is_empty());
+}
+#[test]
+fn what_is_held_counts_in_a_new_game() {
+    let mut s = state();
+    s.input(SPACE, true);
+    s.input(Key::LeftShift, true);
+    s.input(Key::F(2), true);
+    s.input(Key::F(2), false);
+    hold(&mut s, 0.5, None);
+    assert!(s.g.charging && s.g.lift == [1., 0.]);
+    s.input(Key::LeftShift, false);
+    s.input(SPACE, false);
+    hold(&mut s, 0.5, None);
+    assert!(s.g.balls.len() == 1 && s.g.lift == [0.; 2]);
+}
+#[test]
+fn a_flipper_held_at_the_end_types_nothing() {
+    for (key, repeats) in [(Key::Char('z'), Key::Char('z')), (Key::Char('z'), Key::Char('Z'))] {
+        let mut s = draining(3);
+        s.input(key, true);
+        hold(&mut s, 3., Some(repeats));
+        assert!(s.g.over);
+        assert_eq!(s.scores.initials, "");
+        s.input(key, false);
+        s.input(key, true);
+        assert_eq!(s.scores.initials, "Z");
+    }
+}
+#[test]
+fn shift_leaves_no_flipper_up() {
+    let mut s = state();
+    s.input(Key::Char('z'), true);
+    s.input(Key::RightShift, true);
+    s.input(Key::Char('Z'), true);
+    s.input(Key::RightShift, false);
+    s.input(Key::Char('z'), false);
+    assert_eq!(s.g.held, [false; 2]);
 }

@@ -14,24 +14,48 @@ struct State {
     g: Game,
     scores: scores::Scores,
     rest: f64,
+    /// All that is held, each as `plain` gives it.
     keys: Vec<Key>,
     pointer: Option<Key>,
     demo: bool,
     still: bool,
     cache: RefCell<Option<(f32, Picture)>>,
 }
+/// A key as it is without Shift. Shift is a flipper too, and a key that is held repeats under another name once it is
+/// down, but comes up under its first.
+fn plain(k: Key) -> Key {
+    match k {
+        Key::Char('?') => Key::Char('/'),
+        Key::Char('>') => Key::Char('.'),
+        Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
+        _ => k,
+    }
+}
 fn control(k: Key) -> Key {
     match k {
-        Key::LeftShift | Key::Char('z') | Key::Char('Z') => Key::Left,
-        Key::RightShift | Key::Char('/') | Key::Char('?') => Key::Right,
-        Key::Char('X') => Key::Char('x'),
-        Key::Char('>') => Key::Char('.'),
+        Key::LeftShift | Key::Char('z') => Key::Left,
+        Key::RightShift | Key::Char('/') => Key::Right,
         _ => k,
     }
 }
 impl State {
+    fn holds(&self, k: Key) -> bool {
+        self.keys.iter().any(|held| control(*held) == k)
+    }
     fn input(&mut self, key: Key, on: bool) {
-        if self.g.over && key != Key::F(2) {
+        let key = plain(key);
+        // A held key repeats, and only its first press counts. A flipper that is still up when the game ends would
+        // fill in the initials.
+        if on && self.keys.contains(&key) {
+            return;
+        }
+        self.keys.retain(|k| *k != key);
+        let k = control(key);
+        let is_held_twice = self.holds(k);
+        if on {
+            self.keys.push(key);
+        }
+        if self.g.over && k != Key::F(2) {
             if on && !self.scores.saved {
                 match key {
                     Key::Char(c) if c.is_ascii_alphabetic() && self.scores.initials.len() < 3 => {
@@ -44,26 +68,16 @@ impl State {
                     _ => {}
                 }
             }
-            if !on {
-                self.keys.retain(|k| *k != key);
-            }
             return;
         }
-        if on {
-            if self.keys.contains(&key) {
-                return;
-            }
-            self.keys.push(key);
-        } else {
-            self.keys.retain(|k| *k != key);
-        }
-        let k = control(key);
-        if self.keys.iter().any(|held| *held != key && control(*held) == k) {
+        if is_held_twice {
             return;
         }
         if on && k == Key::F(2) {
             self.g = Game::new();
-            self.keys.retain(|k| *k == Key::F(2));
+            // What was held before goes on in the new game.
+            self.g.held = [self.holds(Key::Left), self.holds(Key::Right)];
+            self.g.plunger = self.holds(Key::Char(' '));
             self.scores.saved = false;
             self.scores.initials.clear();
             self.demo = false;

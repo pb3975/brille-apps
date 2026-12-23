@@ -18,6 +18,8 @@ pub struct Game {
     pub balls: Vec<Ball>,
     pub lift: [f32; 2],
     pub held: [bool; 2],
+    /// Whether the plunger is held. That may be before there is a ball to charge.
+    pub plunger: bool,
     pub charging: bool,
     pub charge: u32,
     pub score: u32,
@@ -55,6 +57,7 @@ impl Game {
             balls: Vec::new(),
             lift: [0.; 2],
             held: [false; 2],
+            plunger: false,
             charging: false,
             charge: 0,
             score: 0,
@@ -95,6 +98,7 @@ impl Game {
         self.until = self.time + 2100;
     }
     pub fn pull(&mut self, on: bool) {
+        self.plunger = on;
         if self.ready() && !self.pause {
             if self.charging && !on {
                 self.balls
@@ -268,6 +272,10 @@ impl Game {
             if self.reset == 0 {
                 self.drops = 0;
             }
+        }
+        // It may have gone down during the bonus or a pause.
+        if self.plunger && self.ready() {
+            self.charging = true;
         }
         if self.charging {
             self.charge = (self.charge + 1).min(960);
