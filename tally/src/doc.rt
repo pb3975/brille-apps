@@ -724,12 +724,21 @@ impl Doc {
                     continue;
                 }
                 self.keep_first(*area);
+                self.touch_spills(*area);
                 merges.push(*area);
             }
         }
         self.book.sheet(i).merges = Rc::new(merges);
         self.selection.cursor = self.selection.last().first();
         self.finish();
+    }
+
+    /// Has results computed again that fill cells of an area, since they have no room where cells are merged.
+    pub fn touch_spills(&mut self, area: Area) {
+        let id = self.id();
+        for spill in self.book.sheets[self.sheet].spills.iter().filter(|s| s.meets(area)) {
+            self.engine.touch(Place::new(id, spill.first()));
+        }
     }
 
     /// Moves the first thing in an area to its first cell and empties the others.

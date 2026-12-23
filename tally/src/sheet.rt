@@ -7,7 +7,7 @@ use crate::axis::Axis;
 use crate::cell::{Area, At, COLUMNS, Place, ROWS, Value};
 use crate::chart::Chart;
 use crate::filter::Filter;
-use crate::formula::{Formula, Sheets};
+use crate::formula::{Formula, Op, Sheets};
 use crate::rules::Rule;
 use std::rc::Rc;
 
@@ -840,6 +840,28 @@ impl Book {
             }
         }
         found
+    }
+
+    /// The formulas of all names that a formula uses, and of those that these use.
+    pub fn named(&self, formula: &Formula, sheet: u32) -> Vec<Rc<Formula>> {
+        let mut all: Vec<Rc<Formula>> = Vec::new();
+        let mut next: Option<Rc<Formula>> = None;
+        let mut i = 0;
+        loop {
+            for op in &next.as_deref().unwrap_or(formula).ops {
+                let Op::Name(name) = op else {
+                    continue;
+                };
+                if let Some(found) = self.name(name, sheet).filter(|n| !all.iter().any(|a| Rc::ptr_eq(a, &n.formula))) {
+                    all.push(found.formula.clone());
+                }
+            }
+            let Some(name) = all.get(i) else {
+                return all;
+            };
+            next = Some(name.clone());
+            i += 1;
+        }
     }
 }
 

@@ -33,6 +33,9 @@ pub const MOST: u64 = 4_000_000;
 /// How deep names may stand for each other.
 const DEEPEST: u32 = 16;
 
+/// How often one formula may work out names. Only those with random numbers in them count more than once.
+const MOST_NAMES: u32 = 10_000;
+
 /// What an exact search looks for.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Wanted {
@@ -59,6 +62,10 @@ pub struct Cache {
     patterns: HashMap<String, Rc<Format>>,
     /// Where each value of a range is first, for searches that come again. How often each range was searched.
     places: HashMap<(u32, Area), (u32, Rc<HashMap<Wanted, u32>>)>,
+    /// Areas that the last formula doesn't name, but found by itself.
+    pub sought: Vec<(u32, Area)>,
+    /// What names are, once they were used in the formula. A name that is still being worked out is a circle.
+    names: Vec<(Rc<Formula>, Answer)>,
 }
 
 impl Cache {
@@ -84,12 +91,18 @@ pub struct Machine<'a> {
     pub waits: Vec<Place>,
     /// Whether it computed with whole ranges at once.
     pub uses_arrays: bool,
+    /// The formula that it computes.
+    running: Option<&'a Formula>,
     depth: u32,
+    names_left: u32,
 }
 
 impl<'a> Machine<'a> {
     pub fn new(book: &'a Book, cache: &'a mut Cache, seed: &'a mut u64, now: f64) -> Machine<'a> {
-        Machine { book, cache, sheet: 1, host: At::default(), now, seed, waits: Vec::new(), uses_arrays: false, depth: 0 }
+        Machine {
+            book, cache, sheet: 1, host: At::default(), now, seed, waits: Vec::new(), uses_arrays: false,
+            running: None, depth: 0, names_left: 0,
+        }
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -150,12 +163,26 @@ impl<'a> Machine<'a> {
     }
 
     /// The part of an area that can have values. At least its first cell.
+    ///
+    /// It goes as far as the cells of any sheet that the formula names, so that columns of different ones fit together.
     pub fn trimmed(&self, sheet: u32, area: Area) -> Area {
-        let first = Area::one(area.first());
-        match self.book.by_id(sheet).and_then(|s| s.within_used(area)) {
-            Some(used) => first.with(used),
-            None => first,
+        let mut sheets = vec![sheet];
+        if let Some(formula) = self.running {
+            let names = self.book.named(formula, self.sheet);
+            for op in names.iter().map(|n| &**n).chain([formula]).flat_map(|f| &f.ops) {
+                if let Op::Cell(sheet, _) | Op::Area(sheet, ..) = op {
+                    sheets.push(if *sheet == HERE { self.sheet } else { *sheet });
+                }
+            }
+            sheets.sort();
+            sheets.dedup();
         }
+        let mut result = Area::one(area.first());
+        for used in sheets.iter().filter_map(|id| self.book.by_id(*id)?.used()) {
+            let last = At::new(used.bottom.min(area.bottom).max(area.top), used.right.min(area.right).max(area.left));
+            result = result.with(Area::one(last));
+        }
+        result
     }
 
     /// Any argument as a table of values. Whole columns end where the cells do.
@@ -376,11 +403,15 @@ impl<'a> Machine<'a> {
     // ---- Running
 
     /// Computes a formula for a cell. The result means nothing if it `is_blocked` afterwards.
-    pub fn run(&mut self, formula: &Formula, sheet: u32, host: At) -> Arg {
+    pub fn run(&mut self, formula: &'a Formula, sheet: u32, host: At) -> Arg {
         self.sheet = sheet;
         self.host = host;
+        self.running = Some(formula);
+        self.cache.names.clear();
+        self.names_left = MOST_NAMES;
         self.waits.clear();
         self.uses_arrays = false;
+        self.cache.sought.clear();
         let mut stack = std::mem::take(&mut self.cache.stack);
         stack.clear();
         let result = self.steps(formula, host, &mut stack);
@@ -530,13 +561,28 @@ impl<'a> Machine<'a> {
         let Some(found) = book.name(name, self.sheet) else {
             return Ok(Arg::Value(Value::Error(Error::Name)));
         };
-        if self.depth >= DEEPEST {
-            return Ok(Arg::Value(Value::Error(Error::Circle)));
+        if let Some(known) = self.cache.names.iter().find(|n| Rc::ptr_eq(&n.0, &found.formula)) {
+            return known.1.clone();
         }
+        let circle = Ok(Arg::Value(Value::Error(Error::Circle)));
+        if self.depth >= DEEPEST || self.names_left == 0 {
+            return circle;
+        }
+        self.names_left -= 1;
         self.depth += 1;
+        let i = self.cache.names.len();
+        self.cache.names.push((found.formula.clone(), circle));
+        let seed = *self.seed;
         let mut stack = Vec::new();
         let result = self.steps(&found.formula, self.host, &mut stack);
         self.depth -= 1;
+        self.cache.names.truncate(i + 1);
+        if *self.seed == seed {
+            self.cache.names[i].1 = result.clone();
+        } else {
+            // Each use of a name for a random number is another number.
+            self.cache.names.pop();
+        }
         result
     }
 
@@ -591,6 +637,11 @@ impl<'a> Machine<'a> {
         }
         match (function.run)(self, args) {
             Ok(Arg::Value(Value::Number(n))) if !n.is_finite() => Arg::Value(Value::Error(Error::Num)),
+            // Only `OFFSET` and `INDIRECT` are volatile and give cells.
+            Ok(Arg::Area(sheet, area)) if function.is_volatile => {
+                self.cache.sought.push((sheet, area));
+                Arg::Area(sheet, area)
+            }
             Ok(arg) => arg,
             Err(error) => Arg::Value(Value::Error(error)),
         }
@@ -661,6 +712,7 @@ impl<'a> Machine<'a> {
             return match (left, right) {
                 (Arg::Area(a, first), Arg::Area(b, second)) if a == b => {
                     if two == Two::Range {
+                        self.cache.sought.push((*a, first.with(*second)));
                         return Arg::Area(*a, first.with(*second));
                     }
                     match first.common(*second) {

@@ -260,6 +260,7 @@ impl Doc {
     /// Takes the selected cells away, and moves what is below or to the right of them there.
     pub fn delete_cells(&mut self, comes_up: bool) {
         self.begin("Deleting cells");
+        self.drop_spills(self.sheet);
         let area = self.selection.last();
         let used = self.now().used().unwrap_or(area);
         let id = self.id();
@@ -518,6 +519,9 @@ impl Doc {
                     }
                 }
             }
+        }
+        if !merges.is_empty() {
+            self.touch_spills(target);
         }
         let i = self.sheet;
         let sheet = self.book.sheet(i);

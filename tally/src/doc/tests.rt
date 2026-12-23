@@ -212,6 +212,29 @@ fn cells_come_in_and_go() {
 }
 
 #[test]
+fn cells_that_a_formula_fills() {
+    // Deleting the formula with its row's cells takes what it filled away too.
+    let mut doc = self::doc(&[("A1", "=SEQUENCE(5)"), ("C1", "=SUM(A1:A9)"), ("B1", "7")]);
+    assert_eq!(doc.all("A5 C1"), "5 15");
+    doc.selection = Selection::one(at("A1"));
+    doc.delete_cells(true);
+    assert_eq!((doc.all("A1 A2 A3 A4 A5"), doc.all("B1 C1")), ("    ".into(), "7 0".into()));
+    doc.undo();
+    assert_eq!(doc.all("A1 A5 C1"), "1 5 15");
+    doc.selection = Selection::one(at("A1"));
+    doc.delete_cells(false);
+    assert_eq!((doc.all("A1 A2 A5 B1"), doc.src("B1")), ("7   7".into(), "=SUM(A1:A9)".into()));
+
+    // It has no room where cells are merged.
+    let mut doc = self::doc(&[("A1", "=SEQUENCE(3)")]);
+    doc.selection = Selection::area(area("A3:B4"));
+    doc.toggle_merge();
+    assert_eq!(doc.all("A1 A2 A3"), "#SPILL!  ");
+    doc.toggle_merge();
+    assert_eq!(doc.all("A1 A2 A3"), "1 2 3");
+}
+
+#[test]
 fn sorting_and_filtering() {
     let mut doc = doc(&[
         ("A1", "Name"), ("B1", "Count"), ("C1", "Twice"), ("A2", "pear"), ("B2", "10"), ("C2", "=B2*2"), ("A3", "Apple"), ("B3", "9"), ("C3", "=B3*2"),
