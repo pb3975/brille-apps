@@ -1183,6 +1183,59 @@ fn an_exported_picture_is_smooth_at_every_size() {
     assert_eq!(a, b);
 }
 
+#[test]
+fn a_bond_is_drawn_whole_from_any_side_and_from_afar() {
+    // 100 pairs of atoms, each turned a little more than the one before, seen from as far as a whole protein is.
+    let mut atoms = Vec::new();
+    let mut bonds = Vec::new();
+    for k in 0..100 {
+        let (x, y) = ((k % 10) as f32 * 4.0 - 18.0, (k / 10) as f32 * 4.0 - 18.0);
+        let (sin, cos) = (k as f32 * 1.8).to_radians().sin_cos();
+        atoms.push(Atom::simple(6, x - cos, y - sin, 0.0));
+        atoms.push(Atom::simple(6, x + cos, y + sin, 0.0));
+        bonds.push(Bond { a: 2 * k, b: 2 * k + 1, order: 1 });
+    }
+    let mol = Molecule::new("pairs", "", atoms, bonds);
+    let settings = RenderSettings { quality: RenderQuality::Interactive, ..RenderSettings::default() };
+    let mut scratch = RenderScratch::default();
+    let mut cam = Camera::new();
+    cam.target = Vec3::ZERO;
+    cam.rot = camera::Quat::IDENTITY;
+    for (distance, fov) in [(70.0f32, 36.0f32), (250.0, 10.0), (600.0, 4.2)] {
+        cam.distance = distance;
+        cam.fov_deg = fov;
+        let out = render_molecule(&mol, &cam, &settings, 1000, 1000, &mut scratch);
+        for (k, b) in mol.bonds.iter().enumerate() {
+            let (a, c) = (mol.atoms[b.a].pos, mol.atoms[b.b].pos);
+            let (ax, ay, _) = cam.project(a, 1000.0, 1000.0).unwrap();
+            let (cx, cy, _) = cam.project(c, 1000.0, 1000.0).unwrap();
+            // From the middle to one end of the rod and beside its axis, but not on the ball.
+            let (ux, uy) = ((cx - ax) / 2.0, (cy - ay) / 2.0);
+            for along in [-0.5f32, -0.25, 0.0, 0.25, 0.5] {
+                for side in [-0.05f32, 0.0, 0.05] {
+                    let x = (ax + cx) / 2.0 + ux * along - uy * side;
+                    let y = (ay + cy) / 2.0 + uy * along + ux * side;
+                    let hit = out.pick_pixel(x as usize, y as usize);
+                    assert!(hit == Some(b.a) || hit == Some(b.b), "a hole in bond {k} from {distance} A: {hit:?}");
+                }
+            }
+        }
+        // Alone, a ball reaches as far to the left of its middle as to the right, and as far up as down.
+        let alone = Molecule::new("balls", "", mol.atoms.clone(), Vec::new());
+        let out = render_molecule(&alone, &cam, &settings, 1000, 1000, &mut scratch);
+        for (i, atom) in alone.atoms.iter().enumerate() {
+            let (x, y, _) = cam.project(atom.pos, 1000.0, 1000.0).unwrap();
+            let (x, y) = (x as i32, y as i32);
+            let reach = |dx: i32, dy: i32| {
+                (0..60).take_while(|d| out.pick_pixel((x + dx * d) as usize, (y + dy * d) as usize) == Some(i)).count()
+            };
+            let (left, right, up, down) = (reach(-1, 0), reach(1, 0), reach(0, -1), reach(0, 1));
+            let is_round = left > 4 && left.abs_diff(right) <= 1 && up.abs_diff(down) <= 1;
+            assert!(is_round, "ball {i} from {distance} A: {left} {right} {up} {down}");
+        }
+    }
+}
+
 // ---- Picking against the rendered picture ----
 
 #[test]

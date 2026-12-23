@@ -110,8 +110,6 @@ struct ProjSphere {
     cz: f32,
     r: f32,
     inv_r: f32,
-    /// Constant `C.C - r^2` for exact ray-sphere intersection.
-    cc_r2: f32,
     /// Screen bounding box (inclusive start, exclusive end).
     x0: i32,
     x1: i32,
@@ -136,8 +134,11 @@ struct ProjCyl {
     apy: f32,
     apz: f32,
     a_dot_u: f32,
-    /// `qc = A_perp.A_perp - r^2`
-    qc: f32,
+    /// `U x A`. Its product with a pixel's ray tells how far that ray passes from the axis.
+    mx: f32,
+    my: f32,
+    mz: f32,
+    r2: f32,
     length: f32,
     inv_r: f32,
     /// Projected 2D capsule line segment + screen radius for tight scanline bounds.
@@ -815,8 +816,6 @@ fn push_sphere(
     let sx = half_w + c.x * focal * inv_d;
     let sy = half_h - c.y * focal * inv_d;
     // Perspective-inflated silhouette radius bound: accounts for oblique viewing angle cleanly.
-    let d_sq = c.len_sq();
-    let r2 = r * r;
     let rad_factor = focal * r / (depth - r).max(0.1);
     let sr = (rad_factor * 1.15 + 1.0).max(1.0);
     let x0 = (sx - sr).floor() as i32;
@@ -832,7 +831,6 @@ fn push_sphere(
         cz: c.z,
         r,
         inv_r: 1.0 / r,
-        cc_r2: d_sq - r2,
         x0: x0.max(0),
         x1: x1.min(rw as i32),
         y0: y0.max(0),
@@ -871,7 +869,7 @@ fn push_cylinder(
     let u = ab.scale(1.0 / length);
     let a_dot_u = a.dot(u);
     let ap = a.sub(u.scale(a_dot_u));
-    let qc = ap.len_sq() - r * r;
+    let m = u.cross(a);
 
     let sx0 = half_w + a.x * focal / da;
     let sy0 = half_h - a.y * focal / da;
@@ -893,7 +891,8 @@ fn push_cylinder(
         ux: u.x, uy: u.y, uz: u.z,
         apx: ap.x, apy: ap.y, apz: ap.z,
         a_dot_u,
-        qc,
+        mx: m.x, my: m.y, mz: m.z,
+        r2: r * r,
         length,
         inv_r: 1.0 / r,
         sx0, sy0, sx1, sy1, sr,
@@ -945,7 +944,9 @@ fn push_triangle(
     });
 }
 
-/// Exact per-pixel ray-sphere intersection with incremental scanline stepping and early-Z rejection.
+/// Exact per-pixel ray-sphere intersection with early-Z rejection. The usual formula takes the square of the center's
+/// distance from another number nearly as large, and in 32 bits a small ball far away would drown in the rounding. So
+/// this one measures how far the ray passes from the center, and nothing is added up along a row.
 #[inline]
 fn raster_sphere(
     s: &ProjSphere,
@@ -970,7 +971,7 @@ fn raster_sphere(
     let x1 = s.x1 as usize;
     let f2 = focal * focal;
     let c_cz_f = -s.cz * focal; // since R.z = -focal, R.z * cz = -focal * cz
-    let cc_r2 = s.cc_r2;
+    let r2 = s.r * s.r;
     let inv_r = s.inv_r;
     let rx0 = x0 as f32 + 0.5 - half_w;
 
@@ -979,13 +980,19 @@ fn raster_sphere(
         let row_off = (py - strip_y0) * rw;
         let a_row = ry * ry + f2;
         let b_row = ry * s.cy + c_cz_f;
+        let off_x = ry * s.cz + focal * s.cy;
+        let off_x2 = off_x * off_x;
+        let y_row = focal * s.cx;
+        let z_row = ry * s.cx;
         let mut rx = rx0;
-        let mut b = rx * s.cx + b_row;
 
         for px in x0..x1 {
             let a = rx * rx + a_row;
-            let disc = b * b - a * cc_r2;
+            let off_y = rx * s.cz + y_row;
+            let off_z = rx * s.cy - z_row;
+            let disc = a * r2 - (off_x2 + off_y * off_y + off_z * off_z);
             if disc > 0.0 {
+                let b = rx * s.cx + b_row;
                 let idx = row_off + px;
                 let cur_z = zbuf[idx];
                 // Fast early-Z reject before sqrt: t_hit = (b - sqrt(disc)) / a, z_hit = t_hit * focal.
@@ -1006,12 +1013,12 @@ fn raster_sphere(
                 }
             }
             rx += 1.0;
-            b += s.cx;
         }
     }
 }
 
-/// Exact per-pixel ray-cylinder intersection bounded by a tight 2D capsule scanline span.
+/// Exact per-pixel ray-cylinder intersection bounded by a tight 2D capsule scanline span. As for the spheres, it goes by
+/// how far the ray passes from the axis, or thin bonds that lie flat would vanish in the rounding.
 #[inline]
 fn raster_cylinder(
     c: &ProjCyl,
@@ -1063,17 +1070,19 @@ fn raster_cylinder(
         let r2_row = ry * ry + f2;
         let ru_row = ry * c.uy - focal * c.uz;
         let qb_row = ry * c.apy - focal * c.apz;
+        let off_row = ry * c.my - focal * c.mz;
 
         let mut rx = x0 as f32 + 0.5 - half_w;
         let mut r_dot_u = rx * c.ux + ru_row;
-        let mut qb = rx * c.apx + qb_row;
 
         for px in x0..x1 {
             let r2 = rx * rx + r2_row;
             let qa = r2 - r_dot_u * r_dot_u;
             if qa > 1e-6 {
-                let disc = qb * qb - qa * c.qc;
+                let off = rx * c.mx + off_row;
+                let disc = qa * c.r2 - off * off;
                 if disc > 0.0 {
+                    let qb = rx * c.apx + qb_row;
                     let t = (qb - disc.sqrt()) / qa;
                     let z = t * focal;
                     let idx = row_off + px;
@@ -1098,7 +1107,6 @@ fn raster_cylinder(
             }
             rx += 1.0;
             r_dot_u += c.ux;
-            qb += c.apx;
         }
     }
 }
