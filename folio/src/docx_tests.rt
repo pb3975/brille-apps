@@ -465,6 +465,10 @@ fn what_a_file_says_about_itself_is_kept() {
     let mut doc = all.doc.clone();
     Rc::make_mut(&mut doc.setup).title = None;
     assert_eq!(opened(write(&doc)).doc.setup.title, None);
+    // A day that is none isn't passed on, as Word may refuse a file with it.
+    let kept = |day: &str| !opened(file(body, STYLED, &[("docProps/core.xml", &core.replace("2020-01-02T03:04:05Z", day)), ("_rels/.rels", outer)])).doc.setup.about.iter().all(|a| a.0 != "dcterms:created");
+    assert!(["2020-01-02", "2020-01-02T03:04:05", "2020-01-02T03:04:05.67Z", "2020-01-02T03:04:05-07:00"].iter().all(|d| kept(d)));
+    assert!(!["yesterday", "2020-01-02 03:04:05", "2020-01-02T", "2020-01-02T03:04:05.Z", "2020-01-02T03:04:05é", "é020-01-02", "T", "2020-01-02T03:04:05+7"].iter().any(|d| kept(d)));
 }
 
 #[test]

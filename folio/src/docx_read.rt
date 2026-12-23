@@ -802,7 +802,7 @@ fn set_about(doc: &mut Document, about: &Node) {
         if name == "title" {
             title = Some(text).filter(|t| *t != doc.title());
         } else if let Some(kept) = ABOUT.iter().find(|k| k.rsplit(':').next() == Some(name)) {
-            if known.iter().all(|k| k.0 != *kept) {
+            if known.iter().all(|k| k.0 != *kept) && (*kept != "dcterms:created" || is_time(&text)) {
                 known.push((*kept, text));
             }
         }
@@ -812,6 +812,18 @@ fn set_about(doc: &mut Document, about: &Node) {
         setup.title = title;
         setup.about = known;
     }
+}
+
+/// Whether this is a time as these files have it, as in `2020-01-02T03:04:05Z`. Word may refuse a file with another.
+fn is_time(text: &str) -> bool {
+    let fits = |text: &str, form: &str| {
+        text.len() == form.len() && text.bytes().zip(form.bytes()).all(|(c, f)| if f == b'0' { c.is_ascii_digit() } else { c == f })
+    };
+    let (day, time) = text.split_once('T').unwrap_or((text, "00:00:00"));
+    let (clock, zone) = time.split_at(time.find(|c| matches!(c, 'Z' | '+' | '-')).unwrap_or(time.len()));
+    let (clock, part) = clock.split_once('.').unwrap_or((clock, "0"));
+    let is_part = !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
+    fits(day, "0000-00-00") && fits(clock, "00:00:00") && is_part && (matches!(zone, "" | "Z") || fits(zone, "+00:00") || fits(zone, "-00:00"))
 }
 
 /// The sections of a file, in the order in which they end. It looks where `blocks` does.
