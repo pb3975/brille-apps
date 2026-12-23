@@ -372,7 +372,9 @@ impl State {
 
     // ---- The selection
 
-    pub fn select(&mut self, ids: Vec<u32>) {
+    pub fn select(&mut self, mut ids: Vec<u32>) {
+        // A key may have deleted one between the press of the button and its release.
+        ids.retain(|id| self.graph.get(*id).is_some());
         if ids != self.selected {
             // What was dragged in the inspector goes away with the node, and nobody hears of the button any more.
             self.finish("Change");
