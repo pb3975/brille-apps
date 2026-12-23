@@ -121,6 +121,17 @@ fn word(name: &str, reading: &Reading) -> Option<Token> {
     Func::named(name).map(Token::Func)
 }
 
+/// The base that a number says with its first two characters, as in 0xff. In base 16, 0b is only two digits.
+fn own_base(text: &str, base: u32) -> Option<u32> {
+    let mut characters = text.chars();
+    match (characters.next()?, characters.next()?) {
+        ('0', 'x' | 'X') => Some(16),
+        ('0', 'o' | 'O') => Some(8),
+        ('0', 'b' | 'B') if base != 16 => Some(2),
+        _ => None,
+    }
+}
+
 fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem> {
     let characters: Vec<(usize, char)> = text.char_indices().collect();
     let at = |i: usize| characters.get(i).map_or(text.len(), |c| c.0);
@@ -140,27 +151,19 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
             continue;
         }
         // A number with its base in front.
-        if c == '0' {
-            let base = match peek(i + 1) {
-                'x' | 'X' => 16,
-                'b' | 'B' if reading.base != 16 => 2,
-                'o' | 'O' => 8,
-                _ => 0,
-            };
-            if base != 0 {
-                let mut end = i + 2;
-                while peek(end).is_ascii_alphanumeric() {
-                    end += 1;
-                }
-                let digits = &text[at(i + 2)..at(end)];
-                if digits.is_empty() {
-                    return Err(Problem { is_unfinished: true, ..problem("Digits are missing here", at(end)) });
-                }
-                let value = in_base(digits, base).ok_or(problem(&format!("“{digits}” isn't a number in base {base}"), at(i)))?;
-                out.push((Token::Number(value), at(start)));
-                i = end;
-                continue;
+        if let Some(base) = own_base(&text[at(i)..], reading.base) {
+            let mut end = i + 2;
+            while peek(end).is_ascii_alphanumeric() {
+                end += 1;
             }
+            let digits = &text[at(i + 2)..at(end)];
+            if digits.is_empty() {
+                return Err(Problem { is_unfinished: true, ..problem("Digits are missing here", at(end)) });
+            }
+            let value = in_base(digits, base).ok_or(problem(&format!("“{digits}” isn't a number in base {base}"), at(i)))?;
+            out.push((Token::Number(value), at(start)));
+            i = end;
+            continue;
         }
         // In another base, letters can be digits. A word that has others in it is a name.
         if reading.base != 10 && c.is_ascii_alphanumeric() {
@@ -317,7 +320,8 @@ pub fn rebase(text: &str, reading: &Reading, base: u32) -> String {
         if i == 0 {
             out.push_str(&text[..*at]);
         }
-        let own = part.len() > 1 && matches!(&part.to_lowercase()[..2], "0x" | "0o" | "0b") && (reading.base != 16 || !part.starts_with("0b"));
+        // It has to say its base in the new one too. There 0b11 may be a number of its own.
+        let own = own_base(part, reading.base).is_some() && own_base(part, base).is_some();
         match token {
             Token::Number(value) if !own => match value.to_i128() {
                 Some(value) => {

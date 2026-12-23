@@ -336,6 +336,11 @@ mod tests {
         let text = setting.rebase(&text, 2);
         assert_eq!(text.as_str(), " 1100 + (11111111 and 0x0f) × ans");
         assert_eq!(setting.rebase("1100 +", 10).as_str(), "12 +");
+        // Signs, roots and raised digits are longer than a byte.
+        assert_eq!(setting.rebase("9−4 × √16 + 3² × 2⁻¹", 16).as_str(), "9−4 × √10 + 3² × 2⁻¹");
+        // In base 16, 0b is two digits. In the others it says that base 2 follows.
+        assert_eq!(setting.rebase("0B11 + 0b11", 10).as_str(), "2833 + 2833");
+        assert_eq!(setting.rebase("0b11 + 0B1", 16).as_str(), "3 + 1");
         assert_eq!(setting.rebase("5 $", 8).as_str(), "5 $");
     }
 

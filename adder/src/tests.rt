@@ -140,6 +140,19 @@ fn bases_and_bits() {
 }
 
 #[test]
+fn another_base_takes_every_sign() {
+    for (text, wanted) in [("90-4", "5A−4"), ("√16", "√10"), ("2⁻¹", "2⁻¹"), ("not ~5", "not ~5"), ("∛27", "∛1B")] {
+        let mut r = start();
+        control(&mut r, '3');
+        r.type_text(text);
+        r.click("base/16");
+        assert_eq!(r.state.entry.text(), wanted);
+        control(&mut r, '1');
+        assert_eq!(r.state.entry.text(), text.replace('-', "−").as_str());
+    }
+}
+
+#[test]
 fn curves_can_be_drawn_moved_and_removed() {
     let mut r = start();
     r.type_text("a=2");
