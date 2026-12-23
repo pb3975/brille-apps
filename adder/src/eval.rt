@@ -101,7 +101,11 @@ impl Setting {
             if is_kept && !(all && self.names.contains_key(name)) {
                 return None;
             }
-            let value = self.named(name).ok()?;
+            let mut value = self.named(name).ok()?;
+            // Bits only uses what is left of it in a word. The whole of it can be too long to write in base 16.
+            if let Some(word) = self.word {
+                value = Value::whole(word.cut(&value).ok()?);
+            }
             if other.base == 10 { Some((value.written(is_exact), true)) } else { expr::in_digits(&value, other.base) }
         };
         expr::rewrite(text, &Reading { base: self.base, knows: &|name| self.names.contains_key(name) }, other.base, &instead)
@@ -554,6 +558,7 @@ mod tests {
             ("−5", "r − 1", "(−5) − 1"), ("−5", "2^r", "2^(−5)"), ("1 ÷ 3", "r × 3", "(1÷3) × 3"), ("0.25", "√r", "√0.25"), ("5", "r = r + 1", "r = 5 + 1"),
             // These would be the square of the function with plain brackets.
             ("−5", "abs r²", "abs +(−5)²"), ("−5", "abs² r²", "abs² +(−5)²"), ("−5", "abs^2 r²", "abs^2 +(−5)²"), ("5", "log r s", "log +(5) s"),
+            ("−5", "log2 r²", "log2 1(−5)²"), ("−5", "log10² r²", "log10² 1(−5)²"), ("5", "log2r", "log2 5"),
         ] {
             let setting = named(&[("r", then), ("s", "4"), ("ans", "7"), ("a", "2")]);
             let (written, is_all) = setting.write_for(text, &now, false, false);
@@ -568,6 +573,9 @@ mod tests {
         let hex = Setting { base: 16, word: Some(Word { bits: 32, is_signed: true }), ..now.clone() };
         assert_eq!(now.write_for("12a + e + r", &hex, false, false), ("C(2) + 2 + r".to_string(), false));
         assert_eq!(now.write_for("1.5 + 12", &hex, false, false), ("1 + C".to_string(), false));
+        // 10^400 ÷ 3 is too long for base 16, but its lowest bits aren't.
+        let long = Setting { names: named(&[("r", "10^400/3")]).names, ..hex.clone() };
+        assert_eq!(long.write_for("r + r", &hex, false, false), ("55555555 + 55555555".to_string(), true));
     }
 
     #[test]

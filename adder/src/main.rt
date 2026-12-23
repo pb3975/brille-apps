@@ -170,7 +170,7 @@ impl State {
         self.was_empty = self.entry.is_empty();
         self.problem = None;
         self.is_partial = false;
-        // In Bits too large a float has no bits to show.
+        // A float that is too large has no bits to show in Bits.
         let last = self.tape.last().map(|line| &line.answer.value).filter(|_| self.was_empty);
         self.result = last.filter(|value| self.setting.word.map_or(true, |word| word.cut(value).is_ok())).map(|value| self.answer(value.clone()));
         let mut text = self.entry.text().trim();
@@ -213,7 +213,12 @@ impl State {
             return;
         };
         let value = &line.answer.value;
-        let what = if self.setting.word.is_some() { tidy(&self.answer(value.clone()).plain) } else { value.written(false) };
+        let what = match self.setting.word {
+            // Too large for a processor, and 0 would be wrong.
+            Some(word) if word.cut(value).is_err() => return,
+            Some(_) => tidy(&self.answer(value.clone()).plain),
+            None => value.written(false),
+        };
         self.put(&if what.starts_with('−') || what.contains('÷') { format!("({what})") } else { what });
     }
 
@@ -298,14 +303,21 @@ impl State {
     }
 
     /// Takes a line of the tape into the entry, so that it gives the same answer again.
+    pub fn take(&mut self, i: usize) {
+        if let Some(line) = self.tape.get(i) {
+            let (mode, setting, text) = self.way_back(line);
+            self.go(mode, &setting);
+            self.replace(&text);
+        }
+    }
+
+    /// Where a line gives its answer again, and how it is written there.
     ///
     /// Its text may mean something else by now. A name can have another value, and `ans` nearly always has, so then the
     /// value of before stands there. Where that isn't enough, the angles, the mode and the word of before come back.
-    pub fn take(&mut self, i: usize) {
-        let Some(line) = self.tape.get(i) else {
-            return;
-        };
+    fn way_back(&self, line: &Line) -> (Mode, Setting, String) {
         let own = &line.setting;
+        let shown = line.answer.value.show();
         let here = self.setting.clone();
         let there = Setting { names: here.names.clone(), ..own.clone() };
         let places = [
@@ -314,23 +326,19 @@ impl State {
             (line.mode, Setting { base: if own.word.is_some() { self.base } else { 10 }, ..there.clone() }),
             (line.mode, there.clone()),
         ];
-        let shown = line.answer.value.show();
-        let mut found = None;
-        'all: for (mode, setting) in places {
+        // One with the same digits is good enough if none has the same ≈ too.
+        let mut close = None;
+        for (mode, setting) in places {
             for (all, is_exact) in [(false, false), (true, false), (true, true)] {
                 let text = own.write_for(&line.typed, &setting, all, is_exact).0;
-                let is_same = setting.gives(&text, &shown);
-                if is_same == Some(true) || is_same == Some(false) && found.is_none() {
-                    found = Some((mode, setting.clone(), text));
-                }
-                if is_same == Some(true) {
-                    break 'all;
+                match setting.gives(&text, &shown) {
+                    Some(true) => return (mode, setting, text),
+                    Some(false) if close.is_none() => close = Some((mode, setting.clone(), text)),
+                    _ => {}
                 }
             }
         }
-        let (mode, setting, text) = found.unwrap_or((line.mode, there, line.typed.clone()));
-        self.go(mode, &setting);
-        self.replace(&text);
+        close.unwrap_or((line.mode, there, line.typed.clone()))
     }
 
     /// Takes an earlier line into the entry. More steps go further back, and 0 is what was being typed.

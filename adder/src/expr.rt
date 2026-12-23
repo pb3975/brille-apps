@@ -398,7 +398,7 @@ pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) 
                 is_all &= new.is_some();
                 new
             }
-            Token::Name(name) if i > 0 || !gives_name => instead(name).map(|(new, all_of_it)| (between(&all, i, &out, new), all_of_it)),
+            Token::Name(name) if i > 0 || !gives_name => instead(name).map(|(new, all_of_it)| (between(text, &all, i, &out, new), all_of_it)),
             _ => None,
         };
         match new {
@@ -414,7 +414,7 @@ pub fn rewrite(text: &str, reading: &Reading, base: u32, instead: &dyn Fn(&str) 
 }
 
 /// A number that takes the place of the name at `i`, with brackets if it needs them there to stay one.
-fn between(all: &[(Token, usize)], i: usize, before: &str, new: String) -> String {
+fn between(text: &str, all: &[(Token, usize)], i: usize, before: &str, new: String) -> String {
     let last = i.checked_sub(1).and_then(|i| all.get(i)).map(|t| &t.0);
     let next = all.get(i + 1).map_or(&Token::End, |t| &t.0);
     // A function without brackets takes what follows, perhaps with a power of its own before that. With −5 for r, sin r² can't
@@ -427,11 +427,17 @@ fn between(all: &[(Token, usize)], i: usize, before: &str, new: String) -> Strin
     let starts = matches!(next, Token::Number(_) | Token::Name(_) | Token::Func(_) | Token::Open | Token::Not);
     let goes_on = starts || matches!(next, Token::Raised(_) | Token::Bang | Token::Percent | Token::Op(Op::Power));
     let is_plain = !new.starts_with('−') && !new.contains('÷');
+    // With a space, or logr would become log2.
+    let space = if before.ends_with(|c: char| c.is_alphanumeric()) { " " } else { "" };
     if is_plain && !starts && (is_taken || matches!(last, None | Some(Token::Op(_) | Token::Not | Token::Open | Token::Comma | Token::Equals))) {
-        // With a space, or logr would become log2.
-        return if before.ends_with(|c: char| c.is_alphanumeric()) { format!(" {new}") } else { new };
+        return format!("{space}{new}");
     }
-    if is_taken && goes_on { format!("+({new})") } else { format!("({new})") }
+    if !is_taken || !goes_on {
+        return format!("({new})");
+    }
+    // log2 with a plus behind it is the logarithm of 2, so there it is once the value.
+    let has_digits = text[all[from - 1].1..all[from].1].trim_end().ends_with(|c: char| c.is_ascii_digit());
+    if has_digits { format!("{space}1({new})") } else { format!("+({new})") }
 }
 
 pub fn digits(value: u128, base: u32) -> String {
