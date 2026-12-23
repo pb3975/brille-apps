@@ -1393,6 +1393,10 @@ impl Reader<'_> {
                 "w:cr" => push(draft, "\n", format.clone()),
                 "w:noBreakHyphen" => push(draft, "-", format.clone()),
                 "w:br" if part.get("w:type") == Some("page") => {
+                    self.made += 1;
+                    if self.made > MOST_PARAS {
+                        return;
+                    }
                     // What comes after it is a paragraph of its own, which starts a page.
                     let whole = std::mem::replace(draft, Draft { text: String::new(), runs: Vec::new(), starts_page: true, is_rest: true });
                     let is_empty = whole.text.is_empty();
