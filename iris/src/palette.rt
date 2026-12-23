@@ -9,7 +9,7 @@ use super::nodes::{Form, GROUPS, Gives, Kind, SPECS, Spec};
 use super::pack;
 use super::state::{Palette, Purpose, State, search};
 use brille::tok::{motion, radius, type_};
-use brille::{Align, Cx, El, Key, KeyPress, Picture, Rect, Tx, canvas, col, el, row, text, text_input};
+use brille::{Align, Cx, El, Key, KeyPress, Picture, Point, Rect, Tx, canvas, col, el, row, text, text_input};
 use std::collections::HashMap;
 
 const WIDE: f32 = 310.0;
@@ -20,7 +20,7 @@ const GLIMPSE: f32 = 24.0;
 pub fn glimpses(assets: &Assets, scale: f32) -> HashMap<Kind, Picture> {
     let side = (GLIMPSE * scale).round().max(1.0) as usize;
     let mut all = HashMap::new();
-    for spec in SPECS.iter().filter(|s| s.is_picture() && s.kind != Kind::Output) {
+    for spec in SPECS.iter().filter(|s| s.is_picture() && s.kind != Kind::Output && s.kind != Kind::File) {
         let mut graph = Graph::new();
         let set = |graph: &mut Graph, node: u32, id: &str, value: Value| {
             if let Some(node) = graph.edit(node) {
@@ -113,6 +113,13 @@ pub fn palette(s: &State, cx: &Cx, palette: &Palette) -> El<State> {
             let area = Rect::new(0.0, 0.0, GLIMPSE, GLIMPSE);
             match &picture {
                 Some(picture) => p.image(picture, area),
+                None if kind == Kind::File => {
+                    // Hills under a moon, as nothing is known of the file yet.
+                    let at = |x: f32, y: f32| Point { x: x * GLIMPSE, y: y * GLIMPSE };
+                    p.rect(area, hue.fade(0.3).over(t.sunken));
+                    p.circle(GLIMPSE * 0.7, GLIMPSE * 0.3, GLIMPSE * 0.11, hue);
+                    p.polygon(vec![at(0.0, 1.0), at(0.0, 0.75), at(0.32, 0.42), at(0.62, 0.78), at(0.76, 0.62), at(1.0, 0.86), at(1.0, 1.0)], hue);
+                }
                 None => {
                     p.rect(area, t.sunken);
                     p.text_in(type_::MONO_SMALL, if kind == Kind::Time { "t" } else { "+" }, area, Align::Center, hue);

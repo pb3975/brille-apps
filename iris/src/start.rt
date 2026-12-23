@@ -110,14 +110,16 @@ pub fn start(s: &State, cx: &Cx) -> El<State> {
     let room = (cx.width - 64.0).min(1240.0);
     let columns = ((room + gap) / (250.0 + gap)).floor().max(2.0).min(4.0);
     let wide = ((room - gap * (columns - 1.0)) / columns).floor();
+    // Whole points for the cards, and what is left goes to the gaps, so that both sides are straight.
+    let across = (room - wide * columns) / (columns - 1.0);
     let high = (wide * SHAPE.1 / SHAPE.0).round();
     s.cards.size.set((wide, high));
     s.scale.set(cx.scale);
     let mut rows: Vec<El<State>> = Vec::new();
-    let mut line = row().gap(gap);
+    let mut line = row().gap(across);
     for (i, sample) in samples::ALL.iter().enumerate() {
         if i > 0 && i % columns as usize == 0 {
-            rows.push(std::mem::replace(&mut line, row().gap(gap)));
+            rows.push(std::mem::replace(&mut line, row().gap(across)));
         }
         line = line.child(card(s, cx, i, sample, wide, high));
     }

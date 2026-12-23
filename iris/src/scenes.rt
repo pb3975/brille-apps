@@ -4,6 +4,7 @@ use super::graph::{End, Graph, Tap, Value};
 use super::nodes::{Kind, SPECS};
 use super::state::{Dialog, Next, Purpose, State};
 use brille::{App, Point, Tx};
+use std::time::Duration;
 
 fn sample(s: &mut State, i: usize) {
     s.go_on(Next::Sample(i), &mut Tx::new());
@@ -22,7 +23,7 @@ fn set(s: &mut State, node: u32, id: &str, value: f32) {
 }
 
 /// Ten nodes, and a slider at their start that is on the move.
-fn ten(s: &mut State) {
+pub fn ten(s: &mut State) {
     let mut graph = Graph::new();
     let mut last: Option<u32> = None;
     let kinds = [Kind::Noise, Kind::Levels, Kind::Warp, Kind::Curve, Kind::Blur, Kind::Ramp, Kind::Hue, Kind::Glow, Kind::Grain];
@@ -120,6 +121,17 @@ pub fn all(app: App<State>) -> App<State> {
         })
         .scene("drag-middle", |s| {
             ten(s);
+            s.rehearsal = Some(|s| set(s, 6, "radius", 0.01 + (s.frame % 100) as f32 * 0.0004));
+        })
+        // The same with no draft in between, to see how long the whole picture takes.
+        .scene("whole-first", |s| {
+            ten(s);
+            s.limit = Duration::from_secs(1);
+            s.rehearsal = Some(|s| set(s, 2, "rough", 0.4 + (s.frame % 100) as f32 * 0.002));
+        })
+        .scene("whole-middle", |s| {
+            ten(s);
+            s.limit = Duration::from_secs(1);
             s.rehearsal = Some(|s| set(s, 6, "radius", 0.01 + (s.frame % 100) as f32 * 0.0004));
         })
         .scene("pan-sixty", |s| {

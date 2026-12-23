@@ -1,10 +1,11 @@
 //! Tests that use the whole window as a person does.
 
-use super::graph::{End, Tap};
-use super::nodes::Kind;
+use super::evaluate::whole;
+use super::graph::{End, Graph, Tap, Value};
+use super::nodes::{Kind, SPECS};
 use super::place;
 use super::scenes;
-use super::state::{Action, Dialog, Held, State};
+use super::state::{Action, Dialog, Held, Purpose, State, search};
 use super::view::view;
 use brille::{Button, Env, Key, KeyPress, Mods, Point, Runtime};
 
@@ -15,7 +16,11 @@ const TIME: u32 = 5;
 const OUTPUT: u32 = 1;
 
 fn open(set_up: fn(&mut State)) -> Runtime<State> {
-    let mut r = Runtime::new(State::new(), view, (1200.0, 760.0), Env { is_dark: true, scale: 1.0 });
+    open_at((1200.0, 760.0), set_up)
+}
+
+fn open_at(size: (f32, f32), set_up: fn(&mut State)) -> Runtime<State> {
+    let mut r = Runtime::new(State::new(), view, size, Env { is_dark: true, scale: 1.0 });
     set_up(&mut r.state);
     r.on_frame(|s: &mut State, dt: f32| s.tick(dt));
     r.touch();
@@ -446,4 +451,37 @@ fn the_middle_button_moves_the_sheet() {
     run(&mut r, 0.6);
     let now = r.state.camera.to_sheet(300.0, 200.0);
     assert!(r.state.camera.zoom > 1.2 && (now.x - on.x).abs() < 0.1 && (now.y - on.y).abs() < 0.1);
+}
+
+#[test]
+fn a_change_shows_in_the_next_frame() {
+    let mut r = open_at((1440.0, 900.0), scenes::ten);
+    r.state.limit = std::time::Duration::from_secs(20);
+    let before = r.state.engine.shown.clone().unwrap();
+    let rough = r.state.graph.get(NOISE).unwrap().spec().param("rough").unwrap();
+    r.state.set_now(NOISE, rough, Value::Number(0.31));
+    r.touch();
+    r.frame(1.0 / 60.0);
+    let shown = r.state.engine.shown.clone().unwrap();
+    assert!(shown.serial != before.serial && !shown.is_draft);
+    assert_eq!((shown.source.image.size.w, shown.source.image.size.h), (512, 512));
+    // And it is what computing all of it gives.
+    let whole = whole(&r.state.graph, &r.state.engine.assets, r.state.tap(), shown.source.image.size, 0.0, |_| true).unwrap();
+    let (a, b) = (shown.source.view(), whole.view());
+    for (x, y) in [(0, 0), (100, 37), (256, 256), (511, 400), (300, 511)] {
+        assert_eq!(a.pixel(x, y), b.pixel(x, y));
+    }
+}
+
+#[test]
+fn a_search_gives_what_the_name_says_first() {
+    let graph = Graph::new();
+    let names = |text: &str| search(&graph, Purpose::Add, text).iter().map(|s| s.name).collect::<Vec<_>>();
+    assert_eq!(names("bl")[..2], ["Blur", "Blend"]);
+    // Half of the nodes are about a picture, but only one is called so.
+    assert_eq!(names("picture"), ["Picture file"]);
+    // What no name has is looked for in what the nodes are about.
+    assert_eq!(names("bell"), ["Blur"]);
+    assert!(names("zzz").is_empty());
+    assert_eq!(names(" ").len(), SPECS.len() - 1);
 }

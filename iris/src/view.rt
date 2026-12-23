@@ -12,7 +12,7 @@ use brille::{Cursor, Cx, Drag, El, Key, KeyPress, Phase, Tx, col, el, row};
 
 /// The least that each part can be.
 const LEAST_SIDE: f32 = 280.0;
-const LEAST_SHEET: f32 = 360.0;
+const LEAST_SHEET: f32 = 480.0;
 
 pub fn view(s: &State, cx: &Cx) -> El<State> {
     let t = cx.theme;

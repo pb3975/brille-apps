@@ -201,6 +201,8 @@ pub struct State {
     pub words: TextEdit,
     /// The stop or the point that is selected in the inspector.
     pub stop: usize,
+    /// How long computing may take in one frame.
+    pub limit: Duration,
     /// Where a field without a text of its own would write.
     pub spare: TextEdit,
     /// The setting's value where a drag began.
@@ -273,6 +275,7 @@ impl State {
             field: None,
             words: TextEdit::new(""),
             stop: 0,
+            limit: LIMIT,
             spare: TextEdit::new(""),
             drag_from: 0.0,
             time: 0.0,
@@ -958,7 +961,7 @@ impl State {
             goes_on = true;
         }
         let (size, small) = (self.picture_size(), self.thumb_size());
-        let wish = Wish { graph: &self.graph, tap: self.tap(), size, small, time: self.time, limit: LIMIT };
+        let wish = Wish { graph: &self.graph, tap: self.tap(), size, small, time: self.time, limit: self.limit };
         goes_on |= self.engine.update(&wish);
         goes_on
     }
@@ -1041,5 +1044,9 @@ pub fn search(graph: &Graph, purpose: Purpose, text: &str) -> Vec<&'static Spec>
         found.push((rank, spec));
     }
     found.sort_by_key(|f| f.0);
+    // What a node is about counts only where no name fits. Half of them are about a picture.
+    if found.first().is_some_and(|f| f.0 < 4) {
+        found.retain(|f| f.0 < 4);
+    }
     found.into_iter().map(|f| f.1).collect()
 }

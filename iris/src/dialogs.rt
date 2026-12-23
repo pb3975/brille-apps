@@ -167,13 +167,15 @@ fn all_keys(cx: &Cx) -> El<State> {
 pub fn notes(s: &State, cx: &Cx) -> Option<El<State>> {
     let t = cx.theme;
     if let Some(export) = &s.export {
-        let stop = button(cx, "Stop").key("export/stop").h(28.0).on_press(|s: &mut State| {
+        let is_stopped = export.is_stopped();
+        let about = if is_stopped { "Stopping\u{2026}".to_string() } else { format!("Exporting {} \u{d7} {}", export.size.w, export.size.h) };
+        let stop = button(cx, "Stop").key("export/stop").h(28.0).disabled(is_stopped).on_press(|s: &mut State| {
             if let Some(export) = &s.export {
                 export.stop();
             }
         });
         let bar = col().w(240.0).gap(7.0)
-            .child(text(&format!("Exporting {} \u{d7} {}", export.size.w, export.size.h)).font(type_::LABEL))
+            .child(text(&about).font(type_::LABEL))
             .child(progress(cx, "export/progress", "Export", export.progress()));
         let panel = row().key("exporting").role("status").label("Exporting").items_center().gap(16.0).px(16.0).py(11.0).radius(radius::CARD)
             .fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow).enter(0.0, 16.0, motion::SNAPPY).child(bar).child(stop);

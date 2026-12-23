@@ -484,9 +484,10 @@ fn draw(s: &State, t: &Theme, p: &mut Painter) {
     let mut seen: Vec<(&Node, Rect)> = Vec::new();
     for node in &graph.nodes {
         let body = place::body(node, shape);
-        // A node begins on a whole pixel, so that its picture is only copied to its place.
+        // A node begins and ends on whole pixels, so that its picture is only copied to its place,
+        // and its border is as sharp on the right as on the left.
         let corner = camera.to_window(Point { x: body.x, y: body.y });
-        let area = Rect::new(whole(corner.x), whole(corner.y), body.w * camera.zoom, body.h * camera.zoom);
+        let area = Rect::new(whole(corner.x), whole(corner.y), whole(body.w * camera.zoom), whole(body.h * camera.zoom));
         if is_seen(area.grow(20.0)) {
             seen.push((node, area));
         }
