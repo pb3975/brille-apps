@@ -73,6 +73,15 @@ fn selected(app: &App) -> String {
     names.join(" ")
 }
 
+/// Opens a menu with the pointer, and clicks a line of it.
+fn choose(app: &mut App, name: &str, line: &str) {
+    let menus = menus(&app.state);
+    let m = menus.iter().position(|m| m.0 == name).expect("a menu");
+    let i = menus[m].1.iter().position(|e| e.0.label == line).expect("a line of the menu");
+    assert!(app.click(&format!("menu/{m}")));
+    assert!(app.click(&format!("menu/{m}/{i}")), "{line}");
+}
+
 fn cursor(app: &App) -> String {
     app.state.doc.cursor().name()
 }
@@ -684,10 +693,7 @@ fn dialogs_change_the_sheet() {
     assert_eq!(shown(&app, "C2"), "$4.50");
     // Sorting by the second column, from the most to the least.
     click(&mut app, "B3");
-    let mut tx = Tx::new();
-    app.state.run(Do::SortForm, &mut tx);
-    app.touch();
-    app.render();
+    choose(&mut app, "Data", "Sort by columns\u{2026}");
     assert!(app.click("sort/0/way/1"));
     assert!(app.click("dialog/ok"));
     let order: Vec<String> = ["A1", "A2", "A3", "A4", "A5"].iter().map(|n| source(&app, n)).collect();
@@ -705,10 +711,8 @@ fn dialogs_change_the_sheet() {
     write(&mut app, "b2:c3");
     keys(&mut app, &[Key::Enter]);
     assert_eq!(selected(&app), "B2:C3");
-    // The width.
-    app.state.run(Do::Size(false), &mut tx);
-    app.touch();
-    app.render();
+    // The width, from the menu.
+    choose(&mut app, "Cells", "Column width\u{2026}");
     write(&mut app, "140");
     keys(&mut app, &[Key::Enter]);
     assert_eq!((app.state.doc.now().cols.size(1), app.state.doc.now().cols.size(2)), (140.0, 140.0));
@@ -717,6 +721,54 @@ fn dialogs_change_the_sheet() {
     key(&mut app, Key::Char('+'), BOTH);
     assert!(app.click("cells/across"));
     assert_eq!((source(&app, "A2"), source(&app, "B2")), (String::new(), "Cocoa".to_string()));
+}
+
+#[test]
+fn a_column_grows_for_a_number() {
+    let mut app = sheet("a");
+    let width = |app: &App, col: u32| app.state.doc.now().cols.size(col);
+    let usual = width(&app, 1);
+    click(&mut app, "B2");
+    write(&mut app, "12/25/2026 10:30");
+    keys(&mut app, &[Key::Enter]);
+    let wide = width(&app, 1);
+    assert!(wide > usual);
+    // It grows again, as nobody else gave it that width.
+    write(&mut app, "$1,234,567,890,123.00");
+    keys(&mut app, &[Key::Enter]);
+    assert!(width(&app, 1) > wide);
+    key(&mut app, Key::Char('z'), CTRL);
+    assert_eq!(width(&app, 1), wide);
+    // A pattern makes room too, but a width that was asked for stays. Text goes over the next cell.
+    click(&mut app, "C2");
+    write(&mut app, "123456");
+    keys(&mut app, &[Key::Enter, Key::Up]);
+    key(&mut app, Key::Char('$'), CTRL);
+    assert!(width(&app, 2) > usual);
+    choose(&mut app, "Cells", "Column width\u{2026}");
+    write(&mut app, "50");
+    keys(&mut app, &[Key::Enter]);
+    write(&mut app, "99999999");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(width(&app, 2), 50.0);
+    click(&mut app, "D2");
+    write(&mut app, "A text that is longer than the column");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(width(&app, 3), usual);
+    click(&mut app, "F2");
+    key(&mut app, Key::Char(';'), CTRL);
+    assert!(width(&app, 5) > usual);
+}
+
+#[test]
+fn the_status_bar_says_what_an_error_means() {
+    let mut app = sheet("1\t0");
+    click(&mut app, "C1");
+    write(&mut app, "=A1/B1");
+    keys(&mut app, &[Key::Enter]);
+    assert!(app.rect("status/error").is_none());
+    keys(&mut app, &[Key::Up]);
+    assert!(app.rect("status/error").is_some());
 }
 
 #[test]

@@ -418,7 +418,7 @@ impl State {
     pub fn apply_format(&mut self) {
         if let Some(Dialog::Format { pattern, .. }) = self.dialog.take() {
             let pattern = pattern.text().to_string();
-            self.doc.set_pattern(if pattern.trim().is_empty() { "General" } else { &pattern });
+            self.set_pattern(if pattern.trim().is_empty() { "General" } else { &pattern });
         }
     }
 

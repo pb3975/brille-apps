@@ -25,6 +25,8 @@ const MOST_SERIES: usize = 32;
 pub struct Line {
     pub name: String,
     pub values: Vec<Option<f64>>,
+    /// Which color it has. It keeps that when others are hidden.
+    pub color: usize,
 }
 
 /// What a chart shows, read from the cells.
@@ -64,11 +66,26 @@ pub fn data(doc: &Doc, chart: &Chart) -> Data {
     let shows = |sheet: u32, at: At| doc.book.by_id(sheet).map_or(true, |s| s.rows.is_shown(at.row) && s.cols.is_shown(at.col));
     let mut series = Vec::new();
     let mut format = None;
+    // A point is left out if it is hidden in every series, and a series if all of it is hidden.
     let mut shown: Vec<bool> = Vec::new();
-    for (i, own) in chart.series.iter().take(MOST_SERIES).enumerate() {
-        let places = list(doc, &own.values);
-        if i == 0 {
-            shown = places.iter().map(|at| shows(own.values.0, *at)).collect();
+    let all: Vec<(usize, Vec<At>)> = chart.series.iter().take(MOST_SERIES).map(|own| list(doc, &own.values)).enumerate().collect();
+    let all: Vec<(usize, Vec<At>)> = all.into_iter().filter(|(i, places)| {
+        let sheet = chart.series[*i].values.0;
+        if shown.len() < places.len() {
+            shown.resize(places.len(), false);
+        }
+        let mut any = false;
+        for (k, at) in places.iter().enumerate() {
+            if shows(sheet, *at) {
+                shown[k] = true;
+                any = true;
+            }
+        }
+        any
+    }).collect();
+    for (i, places) in all {
+        let own = &chart.series[i];
+        if format.is_none() {
             format = places.first().map(|at| {
                 let sheet = doc.book.by_id(own.values.0);
                 doc.styles.format_of(doc.styles.get(sheet.map_or(0, |s| s.style(*at)))).clone()
@@ -79,6 +96,7 @@ pub fn data(doc: &Doc, chart: &Chart) -> Data {
         series.push(Line {
             name: if name.is_empty() { format!("Series {}", i + 1) } else { name },
             values: places.iter().enumerate().filter(|(k, _)| is_kept(*k)).map(|(_, at)| number(own.values.0, *at)).collect(),
+            color: i,
         });
     }
     let count = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
@@ -95,6 +113,10 @@ pub fn data(doc: &Doc, chart: &Chart) -> Data {
     while labels.len() < count {
         labels.push(if chart.labels.is_some() { String::new() } else { (labels.len() + 1).to_string() });
         places.push(if chart.labels.is_some() { None } else { Some(places.len() as f64 + 1.0) });
+    }
+    // Points that have only words to stand at are counted.
+    if places.iter().all(|p| p.is_none()) {
+        places = (0..places.len()).map(|i| Some(i as f64 + 1.0)).collect();
     }
     Data { labels, places, series, format: format.unwrap_or(Rc::new(Format::read("General"))) }
 }
@@ -174,7 +196,7 @@ pub fn paint(p: &mut Painter, rect: Rect, chart: &Chart, data: &Data, t: &Theme,
         p.text_in(kit.small, "Nothing to show yet", inner, Align::Center, t.muted);
         return;
     }
-    let names: Vec<(String, Color)> = data.series.iter().enumerate().map(|(i, s)| (s.name.clone(), color(i, t))).collect();
+    let names: Vec<(String, Color)> = data.series.iter().map(|s| (s.name.clone(), color(s.color, t))).collect();
     if chart.shape == Shape::Pie {
         pie(p, &kit, inner, chart, data, pointer);
         return;
@@ -346,7 +368,7 @@ fn columns(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, p
     let zero = plot.y(0f64.max(plot.from).min(plot.to));
     let (wide, first) = thickness(slot, if is_stacked { 1 } else { data.series.len() }, kit.zoom);
     for (s, line) in data.series.iter().enumerate() {
-        let color = color(s, kit.t);
+        let color = color(line.color, kit.t);
         if is_joined {
             // A gap in the values is a gap in the line.
             let mut runs: Vec<Vec<(Point, f32)>> = vec![Vec::new()];
@@ -448,7 +470,7 @@ fn bars(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, poin
             let (a, b) = (x(base), x(base + value));
             let gap = if chart.is_stacked && base != 0.0 { 1.5 } else { 0.0 };
             let own = Rect::new(a.min(b) + gap, y, (a.max(b) - a.min(b) - gap).max(0.5), wide);
-            block(p, own, 3.5 * z, if value >= 0.0 { Side::Right } else { Side::Left }, color(s, kit.t));
+            block(p, own, 3.5 * z, if value >= 0.0 { Side::Right } else { Side::Left }, color(line.color, kit.t));
         }
     }
     let every = ((kit.small.line + 1.0) / slot.max(0.01)).ceil().max(1.0) as usize;
@@ -483,7 +505,7 @@ fn scatter(p: &mut Painter, kit: &Kit, room: Rect, data: &Data, pointer: Option<
             };
             let at = Point { x: x(place), y: plot.y(value) };
             p.circle(at.x, at.y, 4.8 * kit.zoom, kit.ground);
-            p.circle(at.x, at.y, 3.6 * kit.zoom, color(s, kit.t));
+            p.circle(at.x, at.y, 3.6 * kit.zoom, color(line.color, kit.t));
             if let Some((px, py)) = pointer {
                 let far = (px - at.x).abs().max((py - at.y).abs());
                 if far < 12.0 * kit.zoom && nearest.map_or(true, |n| far < n.0) {
@@ -525,8 +547,8 @@ fn pie(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, point
     let names = parts.iter().map(|part| p.width_of(kit.small, &part.0)).fold(0.0, f32::max).min(room.w * 0.4);
     let share = p.width_of(kit.small, "100%");
     let list = if chart.has_legend { names + share + 34.0 * z } else { 0.0 };
-    let radius = ((room.w - list) / 2.0).min(room.h / 2.0).max(10.0) - 2.0 * z;
-    let center = Point { x: room.x + radius + 2.0 * z + ((room.w - list) / 2.0 - radius).max(0.0) * 0.5, y: room.y + room.h / 2.0 };
+    let radius = ((room.w - list) / 2.0).min(room.h / 2.0 - 3.0 * z).max(10.0) - 2.0 * z;
+    let center = Point { x: room.x + radius + 2.0 * z + ((room.w - list) / 2.0 - radius).max(0.0) * 0.5, y: room.y + room.h / 2.0 + 3.0 * z };
     let angle = |share: f64| (share * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2) as f32;
     let at = |angle: f32, r: f32| Point { x: center.x + angle.cos() * r, y: center.y + angle.sin() * r };
     let over = pointer.and_then(|(x, y)| {
@@ -597,7 +619,7 @@ fn note(p: &mut Painter, kit: &Kit, room: Rect, at: (f32, f32), data: &Data, i: 
     let mut rows = Vec::new();
     for (s, line) in data.series.iter().enumerate().take(10) {
         if let Some(value) = line.values.get(i).copied().flatten() {
-            rows.push((line.name.clone(), data.format.number(value, 40).text.trim().to_string(), Some(color(s, kit.t))));
+            rows.push((line.name.clone(), data.format.number(value, 40).text.trim().to_string(), Some(color(line.color, kit.t))));
         }
     }
     let title = data.labels.get(i).cloned().unwrap_or_default();
@@ -656,6 +678,16 @@ mod tests {
     }
 
     #[test]
+    fn a_scatter_chart_counts_points_that_have_words() {
+        let (doc, mut chart) = sample();
+        chart.shape = Shape::Scatter;
+        assert_eq!(data(&doc, &chart).places, [Some(1.0), Some(2.0), Some(3.0)]);
+        // Numbers are places themselves.
+        chart.labels = Some((doc.id(), Area { top: 1, left: 1, bottom: 3, right: 1 }));
+        assert_eq!(data(&doc, &chart).places, [Some(10.0), Some(20.0), None]);
+    }
+
+    #[test]
     fn axes_have_short_numbers() {
         let say = |value: f64, step: f64, pattern: &str| short(value, step, &Format::read(pattern));
         assert_eq!(say(2000.0, 500.0, "General"), "2000");
@@ -696,13 +728,18 @@ mod tests {
         let (mut doc, chart) = sample();
         let shown = data(&doc, &chart);
         assert_eq!(shown.labels, vec!["Jan", "Feb", "Mar"]);
-        assert_eq!(shown.series[0], Line { name: "In".to_string(), values: vec![Some(10.0), Some(20.0), None] });
+        assert_eq!(shown.series[0], Line { name: "In".to_string(), values: vec![Some(10.0), Some(20.0), None], color: 0 });
         assert_eq!(shown.series[1].values, vec![Some(-4.0), None, Some(6.0)]);
         doc.enter(At::new(3, 1), "=B2*3", &[]).unwrap();
         assert_eq!(data(&doc, &chart).series[0].values[2], Some(30.0));
         // A hidden row isn't in the chart.
         doc.book.sheet(0).rows.hide(2, 3, crate::axis::HIDDEN, true);
         assert_eq!(data(&doc, &chart).labels, vec!["Jan", "Mar"]);
+        // Nor is a series if its whole column is hidden, and the other one keeps its color.
+        doc.book.sheet(0).cols.hide(1, 2, crate::axis::HIDDEN, true);
+        let shown = data(&doc, &chart);
+        assert_eq!((shown.series.len(), shown.series[0].name.as_str(), shown.series[0].color), (1, "Out", 1));
+        assert_eq!((shown.series[0].values.len(), shown.labels.len()), (2, 2));
     }
 
     #[test]

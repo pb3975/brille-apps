@@ -465,9 +465,12 @@ impl State {
         }
         let also = if fills { self.doc.selection.areas.clone() } else { Vec::new() };
         let rows = self.rows_that_fit(&[Area::one(editor.at)]);
+        let cols = self.cols_that_fit(&[Area::one(editor.at)]);
         match self.doc.enter(editor.at, &text, &also) {
             Ok(()) => {
+                self.note = None;
                 self.fit_again(rows);
+                self.widen(cols, &[Area::one(editor.at)]);
                 self.shows_clip = false;
                 if self.doc.engine.circle.is_some_and(|c| c.sheet() == id && c.at() == editor.at) {
                     self.say(Tone::Warning, "This formula depends on itself, so it has no result.");
@@ -487,6 +490,14 @@ impl State {
 
     // ---- Sizes that fit
 
+    /// The width of what a cell shows.
+    fn room_for(&self, cell: &crate::sheet::Cell) -> f32 {
+        let style = self.doc.styles.get(cell.style);
+        let shown = self.doc.styles.format_of(style).value(&cell.value, 11);
+        let font = type_::font(style.bold, style.italic, style.size as f32 / 2.0);
+        self.fonts.width(font, &shown.text) + style.indent as f32 * 10.0 + if shown.pad.is_some() { 4.0 } else { 0.0 }
+    }
+
     /// How wide a column has to be for what is in it.
     pub fn width_of(&self, col: u32) -> f32 {
         let sheet = self.doc.now();
@@ -500,10 +511,7 @@ impl State {
                 return;
             }
             left -= 1;
-            let shown = self.doc.styles.format_of(style).value(&cell.value, 11);
-            let font = type_::font(style.bold, style.italic, style.size as f32 / 2.0);
-            let extra = style.indent as f32 * 10.0 + if has_filter(at) { 20.0 } else { 0.0 } + if shown.pad.is_some() { 4.0 } else { 0.0 };
-            most = most.max(self.fonts.width(font, &shown.text) + extra);
+            most = most.max(self.room_for(cell) + if has_filter(at) { 20.0 } else { 0.0 });
         });
         if most == 0.0 { sheet.cols.usual } else { (most + PAD * 2.0 + 3.0).ceil().max(16.0).min(900.0) }
     }
@@ -557,6 +565,66 @@ impl State {
                 self.doc.book.sheet(i).rows.set_size(row, row + 1, size);
             }
         }
+    }
+
+    /// The columns of these areas that nobody has given a width of their own choice.
+    fn cols_that_fit(&self, areas: &[Area]) -> Vec<u32> {
+        let sheet = self.doc.now();
+        let is_small = sheet.used().map_or(true, |u| u.bottom < 2000);
+        let mut cols = Vec::new();
+        for area in areas {
+            let area = sheet.within_used(*area).unwrap_or(*area);
+            for col in area.left..area.right.min(area.left + 60) + 1 {
+                if !sheet.cols.has_own_size(col) || (is_small && sheet.cols.full_size(col) == self.width_of(col)) {
+                    cols.push(col);
+                }
+            }
+        }
+        cols
+    }
+
+    /// Makes these columns wider if a number in the areas has no room. It belongs to the change that was made just before.
+    fn widen(&mut self, cols: Vec<u32>, areas: &[Area]) {
+        for col in cols {
+            let mut width = 0.0f32;
+            let mut left = 2000;
+            for area in areas.iter().filter(|a| a.left <= col && col <= a.right) {
+                self.doc.now().each(Area { left: col, right: col, ..*area }, |at, cell| {
+                    if left > 0 && matches!(cell.value, Value::Number(_)) && self.doc.now().merge_at(at).is_none() {
+                        left -= 1;
+                        width = width.max(self.room_for(cell));
+                    }
+                });
+            }
+            let width = (width + PAD * 2.0 + 3.0).ceil().min(900.0);
+            if width > self.doc.now().cols.full_size(col) {
+                let i = self.doc.sheet;
+                self.doc.book.sheet(i).cols.set_size(col, col + 1, Some(width));
+            }
+        }
+    }
+
+    /// Does so for what was put in the selected cells, if their columns have the usual width.
+    fn widen_chosen(&mut self) {
+        let areas = self.doc.selection.areas.clone();
+        let mut cols = self.cols_that_fit(&areas);
+        cols.retain(|c| !self.doc.now().cols.has_own_size(*c));
+        self.widen(cols, &areas);
+    }
+
+    /// How numbers look, and columns that are wide enough for it.
+    pub fn set_pattern(&mut self, pattern: &str) {
+        let areas = self.doc.selection.areas.clone();
+        let cols = self.cols_that_fit(&areas);
+        self.doc.set_pattern(pattern);
+        self.widen(cols, &areas);
+    }
+
+    fn change_places(&mut self, is_more: bool) {
+        let areas = self.doc.selection.areas.clone();
+        let cols = self.cols_that_fit(&areas);
+        self.doc.change_places(is_more);
+        self.widen(cols, &areas);
     }
 
     /// Makes columns or rows as large as what is in them.
@@ -807,6 +875,7 @@ impl State {
         }
         self.after_sheet_change(from);
         self.fit_again(rows);
+        self.widen_chosen();
         tx.focus(SHEET_KEY);
     }
 
@@ -988,6 +1057,7 @@ impl State {
     pub fn run(&mut self, what: Do, tx: &mut Tx) {
         self.menu = None;
         self.context = None;
+        self.note = None;
         // These go on with what is typed. Everything else ends it first.
         let keeps_editor = matches!(what, Do::Nothing | Do::Zoom(_) | Do::ZoomStep(_) | Do::Colors | Do::Keys | Do::Paste | Do::Function);
         if !keeps_editor {
@@ -998,7 +1068,6 @@ impl State {
             self.popup = None;
         }
         let from = self.doc.id();
-        tx.focus(SHEET_KEY);
         match what {
             Do::Nothing => {}
             Do::New => {
@@ -1122,9 +1191,13 @@ impl State {
                 let at = self.doc.cursor();
                 let result = self.doc.enter(at, &text, &[]).map_err(|p| p.what);
                 self.check(result);
+                self.widen_chosen();
             }
             Do::Names => self.open_names(),
-            Do::Sum(name) => self.add_up(name),
+            Do::Sum(name) => {
+                self.add_up(name);
+                self.widen_chosen();
+            }
             Do::Format => self.open_format(),
             Do::Bold => {
                 let is_on = !self.look().bold;
@@ -1163,8 +1236,8 @@ impl State {
                     self.doc.restyle_last(|s| s.across = Across::Center);
                 }
             }
-            Do::Pattern(pattern) => self.doc.set_pattern(pattern),
-            Do::Places(is_more) => self.doc.change_places(is_more),
+            Do::Pattern(pattern) => self.set_pattern(pattern),
+            Do::Places(is_more) => self.change_places(is_more),
             Do::Larger(is_more) => {
                 let size = self.look().size;
                 let next = if is_more { SIZES.iter().find(|s| **s > size) } else { SIZES.iter().rev().find(|s| **s < size) };
@@ -1227,6 +1300,11 @@ impl State {
                 self.popup = None;
                 self.doc.change_sheet("Color of a tab", |s| s.color = color);
             }
+        }
+        // A dialog's first field takes the focus by itself, but not if it is asked for the sheet.
+        let has_field = self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.in_name_box || self.tab_name.is_some();
+        if !has_field && !matches!(what, Do::Find | Do::Replace) {
+            tx.focus(SHEET_KEY);
         }
         self.after_sheet_change(from);
         // The sheet may have become smaller, or its frozen part larger.

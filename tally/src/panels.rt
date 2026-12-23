@@ -158,6 +158,7 @@ fn rules(s: &State, cx: &Cx, form: &RuleForm) -> El<State> {
         "Text contains" => "Part of the text",
         "Top values" | "Bottom values" => "How many",
         "Formula is true" => "Such as =$B2>100",
+        "Between" => "Value",
         _ => "A value or a formula",
     };
     let areas: Vec<String> = s.doc.selection.areas.iter().take(3).map(|a| a.name()).collect();

@@ -1,6 +1,6 @@
 //! The window around the sheet: menus, tools, the formula bar, the tabs and the status.
 
-use crate::cell::At;
+use crate::cell::{At, Value};
 use crate::dialogs;
 use crate::doc::Doc;
 use crate::editor::Editor;
@@ -38,7 +38,7 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
     }
     let in_field = ["find/query", "find/with", NAME_KEY, "rename", "chart/title", "chart/range", "rule/a", "rule/b"].iter().any(|k| cx.has_focus(k));
     let mut middle = row().grow(1.0).child(col().grow(1.0).child(sheet(s, cx)).child(tabs(s, cx)));
-    if s.panel.is_some() && cx.width >= 620.0 {
+    if s.panel.is_some() {
         middle = middle.child(el().w(1.0).fill(t.border)).child(panels::panel(s, cx));
     }
     col().full().fill(t.bg).key("window")
@@ -368,7 +368,7 @@ fn tools(s: &State, cx: &Cx) -> El<State> {
         .child(act(s, cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo))
         .child(act(s, cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo))
         .child(tool_gap(cx))
-        .child(chooser(s, cx, "tool/pattern", pattern_name(s.doc.pattern_at(s.doc.cursor())), "Number format", 112.0, Popup::Patterns));
+        .child(chooser(s, cx, "tool/pattern", pattern_name(s.doc.pattern_at(s.doc.cursor())), "Number format", if room < 620.0 { 92.0 } else { 112.0 }, Popup::Patterns));
     if room >= 700.0 {
         bar = bar.child(el().w(4.0))
             .child(act(s, cx, "tool/currency", picture(Sign::Currency), "Currency (Ctrl+Shift+4)", false, Do::Pattern("$#,##0.00")))
@@ -740,7 +740,7 @@ fn popup(s: &State, cx: &Cx) -> Option<El<State>> {
                 let face = row().grow(1.0).gap(14.0).items_center().child(text(name).font(ui::SMALL)).child(spacer())
                     .child(text(&s.sample(pattern)).font(Font::new(type_::PLAIN, 12.0, 17.0)).color(t.faint).truncate());
                 let pattern = *pattern;
-                Choice { name: name.to_string(), face, is_on: now == pattern, run: runs(move |s, _| s.doc.set_pattern(pattern)) }
+                Choice { name: name.to_string(), face, is_on: now == pattern, run: runs(move |s, _| s.set_pattern(pattern)) }
             }).collect();
             all.push(plain("More formats\u{2026}", false, does(Do::Format)));
             choices(cx, "patterns", "tool/pattern", 272.0, 29.0, all)
@@ -1003,6 +1003,10 @@ fn status(s: &State, cx: &Cx) -> El<State> {
         let name = circle.at().name();
         let sheet = if circle.sheet() == s.doc.id() { String::new() } else { s.doc.book.by_id(circle.sheet()).map_or(String::new(), |k| format!("{}!", k.name)) };
         bar = bar.child(text(&format!("Circle at {sheet}{name}")).font(ui::CAPTION).color(t.warning));
+    }
+    // What the error in the cell means, where there is no room for it on the sheet.
+    if let (Value::Error(error), true) = (s.doc.now().value(s.doc.cursor()), s.editor.is_none() && s.doc.selection.last().is_one()) {
+        bar = bar.child(text(error.about()).key("status/error").font(ui::CAPTION).color(t.danger).truncate().shrink());
     }
     bar = bar.child(spacer());
     let totals = s.totals();
