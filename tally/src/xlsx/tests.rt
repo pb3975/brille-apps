@@ -143,7 +143,7 @@ fn what_is_saved_comes_back() {
     let bytes = write(&doc, false).unwrap();
     let opened = read(&bytes).unwrap();
     assert_same(&doc, &opened);
-    assert_eq!((opened.sheet, opened.lost.len(), opened.missing.len()), (1, 0, 0));
+    assert_eq!((opened.sheet, opened.lost.len(), opened.damaged.len()), (1, 0, 0));
     // And once more, since what was read may be written in another way.
     let again = write(&opened.doc(), false).unwrap();
     assert_same(&doc, &read(&again).unwrap());
@@ -383,6 +383,49 @@ fn formulas_that_cant_be_read_are_saved_only_if_what_they_use_is() {
     ] {
         assert!(sheet.contains(cell), "{cell} {sheet}");
     }
+}
+
+/// Tally has no `LET`. What Excel found holds until something that the formula reads is another value.
+#[test]
+fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
+    let source = "_xlfn.LET(_xlpm.x,SUM(A1:A2),_xlpm.x*2)";
+    let mut doc = with_sheet(&format!(
+        "<sheetData><row><c><v>2</v></c><c><f>{source}</f><v>10</v></c><c><f>B1+1</f><v>11</v></c><c cm='1'><f t='array' ref='D1:D2'>_xlfn.LET(_xlpm.x,A:A,_xlpm.x)</f><v>2</v></c>\
+        <c><f>rate*A1</f><v>8</v></c></row><row><c><v>3</v></c><c r='D2'><v>3</v></c></row></sheetData>",
+    )).doc();
+    let all = |doc: &Doc, row: u32| {
+        let value = |name: &str| match doc.book.sheets[0].value(Area::read(name).unwrap().first().step(row as i64, 0)) {
+            Value::Number(n) => n.to_string(),
+            other => format!("{other:?}"),
+        };
+        ["B1", "C1", "D1", "D2", "E1"].map(value).join(" ")
+    };
+    let wanted = "10 11 2 3 8";
+    assert_eq!(all(&doc, 0), wanted);
+    doc.recalculate();
+    assert_eq!(all(&doc, 0), wanted);
+    doc.add_sheet();
+    doc.define("other", "Sheet1!$A$1").unwrap();
+    doc.show_sheet(0);
+    doc.rename_sheet(0, "Costs");
+    assert_eq!(all(&doc, 0), wanted);
+    doc.selection = Selection::one(At::new(8, 8));
+    doc.enter(At::new(8, 8), "=NOW()", &[]).unwrap();
+    doc.change_lines(true, 0, 2, true).unwrap();
+    assert_eq!(all(&doc, 2), wanted);
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && !part(&doc, "xl/workbook.xml").contains("fullCalc"));
+    // Then it isn't known here, but Excel may find out.
+    doc.enter(At::new(2, 0), "4", &[]).unwrap();
+    assert_eq!(all(&doc, 2), "Error(Name) Error(Name) Error(Name) Empty Error(Name)");
+    assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+    doc.enter(At::new(2, 0), "2", &[]).unwrap();
+    assert_eq!(all(&doc, 2), wanted);
+    doc.define("rate", "5").unwrap();
+    assert_eq!(all(&doc, 2), "10 11 2 3 10");
+    for _ in 0..9 {
+        doc.undo();
+    }
+    assert_eq!(all(&doc, 0), wanted);
 }
 
 #[test]

@@ -953,7 +953,8 @@ impl Reader {
                     if cell.formula.is_none() && raw(a, "vm").is_some() {
                         self.lose("pictures and linked data in cells");
                     }
-                    let is_old = cell.formula.as_ref().is_some_and(|f| !has_value || (self.computes_all && self.can_compute(f, id)));
+                    // Others keep the results that the file has.
+                    let is_old = cell.formula.as_ref().is_some_and(|f| !has_value || (self.computes_all && self.book.can_compute(f, id)));
                     if is_old {
                         self.missing.push(Place::new(id, at));
                     }
@@ -972,12 +973,6 @@ impl Reader {
         sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
         self.mark_filled(place, id, filled);
         Ok(())
-    }
-
-    /// Whether a formula has nothing in it that can't be read or isn't there. Others keep the results that the file has.
-    fn can_compute(&self, formula: &Formula, sheet: u32) -> bool {
-        let is_there = |name: &Rc<String>| self.book.name(name, sheet).is_some_and(|n| !n.formula.is_unread());
-        !formula.is_unread() && !formula.has_unknown() && formula.names().iter().all(is_there)
     }
 
     /// Cells that an array formula in another one fills.

@@ -6,7 +6,7 @@
 
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
 use crate::eval::{Arg, Cache, Machine};
-use crate::formula::{Formula, HERE, Op, Two};
+use crate::formula::{Array, Formula, HERE, Op, Two};
 use crate::functions;
 use crate::sheet::{ARRAY, Book, Cell, DIRTY, SPILLED, same_value};
 use std::collections::{HashMap, HashSet};
@@ -248,6 +248,8 @@ pub struct Engine {
     stuck: HashSet<Place>,
     /// Whether cells became empty that a formula had filled.
     has_freed: bool,
+    /// Results from a file of formulas that can't be computed here, by what they read. They hold until that changes.
+    known: HashMap<(u64, u64), (Arg, bool)>,
     /// How many formulas ran the last time.
     pub count: usize,
     /// A cell that depends on itself, if the last time found one.
@@ -277,6 +279,30 @@ impl Engine {
                     }
                 }
             });
+        }
+    }
+
+    /// Keeps the results that formulas have which can't be computed here, such as those with functions that aren't known.
+    pub fn remember(&mut self, book: &Book) {
+        let mut found = Vec::new();
+        for sheet in &book.sheets {
+            sheet.each(Area::ALL, |at, cell| {
+                let Some(formula) = cell.formula.as_ref().filter(|f| !cell.value.is_empty() && !f.is_unread() && !book.can_compute(f, sheet.id)) else {
+                    return;
+                };
+                let result = match sheet.spill(at) {
+                    Some(all) => {
+                        let data = cells(all).map(|at| sheet.value(at).clone()).collect();
+                        Arg::Array(Rc::new(Array { rows: all.rows(), cols: all.cols(), data }))
+                    }
+                    None => Arg::Value(cell.value.clone()),
+                };
+                found.push((formula.clone(), Place::new(sheet.id, at), result, cell.flags & ARRAY != 0));
+            });
+        }
+        for (formula, place, result, is_array) in found {
+            let digest = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
+            self.known.insert(digest, (result, is_array));
         }
     }
 
@@ -352,19 +378,37 @@ impl Engine {
 
     /// Computes everything.
     pub fn run_all(&mut self, book: &mut Book, now: f64) {
-        self.start();
         self.changed.clear();
-        self.crowded.clear();
         let mut all = Vec::new();
+        let mut has_circle = false;
         for sheet in &book.sheets {
             sheet.each(Area::ALL, |at, cell| {
                 if cell.formula.is_some() {
                     all.push(Place::new(sheet.id, at));
+                    has_circle |= cell.value == Value::Error(Error::Circle);
                 }
             });
         }
+        if !has_circle {
+            self.run_these(book, &all, now);
+            has_circle = self.circle.is_some();
+        }
+        if has_circle {
+            // What comes out of a circle depends on what was there before. Without any of it, it is the same each time.
+            for i in 0..book.sheets.len() {
+                if !book.sheets[i].spills.is_empty() {
+                    book.sheet(i).drop_spills();
+                }
+            }
+            self.run_these(book, &all, now);
+        }
+    }
+
+    fn run_these(&mut self, book: &mut Book, all: &[Place], now: f64) {
+        self.start();
+        self.crowded.clear();
         for place in all {
-            self.mark(book, place);
+            self.mark(book, *place);
         }
         self.compute(book, now);
         self.settle(book, now);
@@ -454,7 +498,19 @@ impl Engine {
                     }
                 };
                 let mut machine = Machine::new(book, &mut self.cache, &mut self.seed, now);
-                let mut result = machine.run(&formula, place.sheet(), place.at());
+                let mut known = None;
+                if !self.known.is_empty() && !book.can_compute(&formula, place.sheet()) {
+                    let digest = machine.digest(&formula, place.sheet(), place.at());
+                    known = self.known.get(&digest).cloned();
+                }
+                let mut result = match known {
+                    _ if machine.is_blocked() => Arg::Missing,
+                    Some((result, is_array)) => {
+                        machine.uses_arrays = is_array;
+                        result
+                    }
+                    None => machine.run(&formula, place.sheet(), place.at()),
+                };
                 // Cells that it only names have to be computed too.
                 if !machine.is_blocked() {
                     result = if machine.is_many(&result) {
@@ -751,6 +807,44 @@ mod tests {
         // A branch that isn't taken doesn't count.
         test.set("A7", "=IF(TRUE,1,A7)");
         assert_eq!(test.get("A7"), "1");
+    }
+
+    /// What comes out of a circle through filled cells depends on what was there before. But computing everything twice
+    /// has to give the same twice.
+    #[test]
+    fn circles_stay_the_same_when_everything_is_computed_again() {
+        let mut seed: u32 = 5;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % below
+        };
+        for round in 0..30_000 {
+            let mut test = Test::new(&[]);
+            let mut texts = String::new();
+            for _ in 0..1 + next(3) {
+                let name = |next: &mut dyn FnMut(u32) -> u32| At::new(next(5), next(5)).name();
+                let (a, b, c) = (name(&mut next), name(&mut next), name(&mut next));
+                let text = match next(6) {
+                    0 => next(9).to_string(),
+                    1 => format!("=ABS({b}:{c})"),
+                    2 => format!("={b}:{c}"),
+                    3 => format!("={b}:{c}+1"),
+                    4 => format!("=SEQUENCE(1+{b},2)"),
+                    _ => format!("={b}+1"),
+                };
+                let (a, text) = if round == 0 { ("D3".to_string(), "=ABS(F3:H5)".to_string()) } else { (a, text) };
+                test.set(&a, &text);
+                texts.push_str(&format!("{a} {text} "));
+            }
+            test.engine.run_all(&mut test.book, 45_000.0);
+            for _ in 0..2 {
+                let before = test.book.clone();
+                test.engine.run_all(&mut test.book, 45_000.0);
+                let mut changed = Vec::new();
+                test.book.sheets[0].differences(&before.sheets[0], |at| changed.push(at.name()));
+                assert!(changed.is_empty(), "{texts} changes {changed:?}");
+            }
+        }
     }
 
     #[test]

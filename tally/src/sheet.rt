@@ -568,6 +568,20 @@ impl Sheet {
         self.spills[..end].iter().rev().find(|s| s.has(at)).map(|s| s.first())
     }
 
+    /// Empties all cells that formulas in others fill.
+    pub fn drop_spills(&mut self) {
+        for area in std::mem::take(&mut self.spills).iter() {
+            for at in crate::recompute::cells(*area).skip(1) {
+                if self.cell(at).is_some_and(|c| c.is_spilled()) {
+                    self.change(at, |cell| {
+                        cell.value = Value::Empty;
+                        cell.flags = 0;
+                    });
+                }
+            }
+        }
+    }
+
     /// All cells that the formula in a cell fills, with its own, if there are more.
     pub fn spill(&self, first: At) -> Option<Area> {
         let i = self.spills.partition_point(|s| s.first() < first);
@@ -914,6 +928,16 @@ impl Book {
             }
         }
         stem.to_string()
+    }
+
+    /// Whether a formula has nothing in it that can't be read or isn't there.
+    pub fn can_compute(&self, formula: &Formula, sheet: u32) -> bool {
+        let is_there = |op: &Op| match op {
+            Op::Unknown(..) => false,
+            Op::Name(name) => self.name(name, sheet).is_some_and(|n| !n.formula.is_unread()),
+            _ => true,
+        };
+        !formula.is_unread() && formula.ops.iter().all(is_there)
     }
 
     /// What a name stands for, on a sheet.

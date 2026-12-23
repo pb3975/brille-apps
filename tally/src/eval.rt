@@ -10,6 +10,8 @@ use crate::functions;
 use crate::input;
 use crate::sheet::{Book, NOTHING};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// What is on the stack, and what a function gets.
@@ -490,6 +492,52 @@ impl<'a> Machine<'a> {
             Ok(arg) => arg,
             Err(error) => Arg::Value(Value::Error(error)),
         }
+    }
+
+    /// One number for a formula and all that it reads, which is another one if any of that changes. As with a result, it
+    /// means nothing if something has to be computed first.
+    pub fn digest(&mut self, formula: &Formula, sheet: u32, host: At) -> (u64, u64) {
+        (self.sheet, self.host) = (sheet, host);
+        self.waits.clear();
+        let mut own = [DefaultHasher::new(), DefaultHasher::new()];
+        1.hash(&mut own[1]);
+        let names = self.book.named(formula, sheet);
+        for formula in names.iter().map(|n| &**n).chain([formula]) {
+            let mut last = None;
+            for op in &formula.ops {
+                let place = |sheet: u32| if sheet == HERE { self.sheet } else { sheet };
+                let cells = match op {
+                    Op::Cell(sheet, spot) => spot.at(host).map(|at| (place(*sheet), Area::one(at))),
+                    Op::Area(sheet, from, to) => from.at(host).zip(to.at(host)).map(|(a, b)| (place(*sheet), Area::between(a, b))),
+                    Op::Spilled => last.and_then(|(sheet, area): (u32, Area)| Some((sheet, self.book.by_id(sheet)?.spill(area.first())?))),
+                    other => {
+                        own.iter_mut().for_each(|h| format!("{other:?}").hash(h));
+                        None
+                    }
+                };
+                last = cells;
+                let Some((sheet, area)) = cells else {
+                    continue;
+                };
+                // Where a value is in whole columns doesn't matter, so that rows can come in above it.
+                let is_whole = area.is_whole_columns() || area.is_whole_rows();
+                own.iter_mut().for_each(|h| (area.rows(), area.cols()).hash(h));
+                self.each(sheet, area, |at, value| {
+                    for h in own.iter_mut() {
+                        if !is_whole {
+                            (at.row - area.top, at.col - area.left).hash(h);
+                        }
+                        match value {
+                            Value::Number(n) => (n + 0.0).to_bits().hash(h),
+                            // Files have no others for these.
+                            Value::Error(Error::Spill | Error::Calc) => format!("{:?}", Value::Error(Error::Value)).hash(h),
+                            other => format!("{other:?}").hash(h),
+                        }
+                    }
+                });
+            }
+        }
+        (own[0].finish(), own[1].finish())
     }
 
     fn steps(&mut self, formula: &Formula, host: At, stack: &mut Vec<Arg>) -> Answer {

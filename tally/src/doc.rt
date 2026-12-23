@@ -110,6 +110,7 @@ impl Doc {
     pub fn with(book: Book, styles: Styles) -> Doc {
         let mut engine = Engine::new();
         engine.read(&book);
+        engine.remember(&book);
         Doc {
             book,
             styles,

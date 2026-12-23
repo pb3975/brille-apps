@@ -284,22 +284,9 @@ impl Doc {
 
     /// Empties cells that others fill, before everything is computed again anyway.
     fn drop_spills(&mut self, i: usize) {
-        let areas = self.book.sheets[i].spills.clone();
-        if areas.is_empty() {
-            return;
+        if !self.book.sheets[i].spills.is_empty() {
+            self.book.sheet(i).drop_spills();
         }
-        let sheet = self.book.sheet(i);
-        for area in areas.iter() {
-            for at in cells(*area).skip(1) {
-                if sheet.cell(at).is_some_and(|c| c.is_spilled()) {
-                    sheet.change(at, |cell| {
-                        cell.value = Value::Empty;
-                        cell.flags = 0;
-                    });
-                }
-            }
-        }
-        sheet.spills = Rc::new(Vec::new());
     }
 
     // ---- Rows and columns

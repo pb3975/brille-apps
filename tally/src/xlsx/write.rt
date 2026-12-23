@@ -87,6 +87,8 @@ struct Writer<'a> {
     strings_text: String,
     strings_used: usize,
     has_arrays: bool,
+    /// Whether some formulas have no result, only because they can't be computed here.
+    lacks_results: bool,
     ranges: Ranges,
 }
 
@@ -118,6 +120,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings_text: String::new(),
         strings_used: 0,
         has_arrays: false,
+        lacks_results: false,
         ranges: Ranges::of(book),
     };
     // The first two fills are the same in every file.
@@ -254,7 +257,8 @@ impl<'a> Writer<'a> {
         if !names.is_empty() {
             let _ = write!(out, "<definedNames>{names}</definedNames>");
         }
-        out.push_str("<calcPr calcId=\"191029\"/></workbook>");
+        // Excel may know what Tally doesn't, but it computes a file again only if it is told to.
+        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.lacks_results { " fullCalcOnLoad=\"1\"" } else { "" });
         out
     }
 
@@ -509,6 +513,7 @@ impl<'a> Writer<'a> {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
         }
+        self.lacks_results |= cell.value == Value::Error(Error::Name) && formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
         let kind = match &cell.value {
             Value::Text(_) if formula.is_some() => " t=\"str\"",
             Value::Text(_) => " t=\"s\"",
