@@ -134,9 +134,13 @@ fn own_base(text: &str, base: u32) -> Option<u32> {
 
 /// Whether a value can be kept under this: a word that means nothing yet, or only what was kept under it before.
 pub fn is_name(text: &str, base: u32) -> bool {
-    let is_word = text.starts_with(|c: char| c.is_alphabetic() || c == '_') && text.chars().all(is_letter);
     let nothing = Reading { base, knows: &|_| false };
-    is_word && !is_digits(text, base) && text != "ans" && word(text, &nothing).is_none()
+    is_word(text) && !is_digits(text, base) && text != "ans" && word(text, &nothing).is_none()
+}
+
+/// Whether it is written as a name is, though it may mean something.
+pub fn is_word(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_alphabetic() || c == '_') && text.chars().all(is_letter)
 }
 
 /// Whether letters are digits in this base, as in FACE.

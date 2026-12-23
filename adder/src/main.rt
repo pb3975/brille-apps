@@ -152,8 +152,10 @@ impl State {
         let (before, after) = self.entry.text().split_at(self.entry.caret());
         let (before, after) = (tidy(before), tidy(after));
         let text = format!("{before}{after}");
-        // At the end, = works the sum out, as the key of the window does. Behind a name it waits for a value.
-        if let Some(sum) = text.strip_suffix('=').filter(|sum| after.is_empty() && !expr::is_name(sum.trim(), self.setting.base)) {
+        // At the end, = works the sum out, as the key of the window does. Behind a name it waits for a value, and behind a word
+        // such as mod too. That is no sum by itself, and once the value is there it can say that the word is taken.
+        let waits = |sum: &str| expr::is_name(sum, self.setting.base) || expr::is_word(sum) && self.setting.work_out(sum).is_err();
+        if let Some(sum) = text.strip_suffix('=').filter(|sum| after.is_empty() && !waits(sum.trim())) {
             self.entry.amend(sum, sum.len());
             self.recalled = 0;
             self.refresh();
