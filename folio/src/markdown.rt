@@ -97,8 +97,8 @@ struct Reader<'a> {
     endless: Option<(char, usize, usize)>,
     next_list: u32,
     next_table: u32,
-    /// The last numbered list at the outer level, and what it counted to. The levels below have counts of their own.
-    counted: Option<(u32, u32)>,
+    /// The numbered lists at the outer level, and what each counted to. The levels below have counts of their own.
+    counted: Vec<(u32, u32)>,
     inner: [u32; DEEPEST_LIST as usize + 1],
 }
 
@@ -142,7 +142,7 @@ pub fn open(text: &str, load: Load) -> (Document, Vec<&'static str>) {
             endless: None,
             next_list: 1,
             next_table: 1,
-            counted: None,
+            counted: Vec::new(),
             inner: [0; DEEPEST_LIST as usize + 1],
         };
         reader.blocks(Source { wide: &kept, own: &kept_own });
@@ -810,36 +810,39 @@ impl<'a> Reader<'a> {
         let id = match (self.open.last(), sibling) {
             (Some(outer), _) => outer.list.id,
             (None, Some(sibling)) if sibling.sign == sign && indent < sibling.text_at => sibling.list.id,
-            _ => match self.counted {
-                // A list that counts on from an earlier one is the same.
-                Some((id, count)) if marker == Marker::Number && number > 1 && number == count + 1 => {
-                    is_first = false;
-                    id
+            _ => {
+                // A list that counts on from an earlier one is the same. No one looks far back for that.
+                let goes_on = marker == Marker::Number && number > 1;
+                let earlier = self.counted.iter().rev().take(50).find(|c| goes_on && number == c.1 + 1);
+                match earlier {
+                    Some((id, _)) => {
+                        is_first = false;
+                        *id
+                    }
+                    None => {
+                        self.next_list += 1;
+                        self.next_list - 1
+                    }
                 }
-                _ => {
-                    self.next_list += 1;
-                    self.next_list - 1
-                }
-            },
+            }
         };
         let at = depth as usize;
         for deeper in self.inner.iter_mut().skip(at + 1) {
             *deeper = 0;
         }
-        self.inner[at] = match self.counted.filter(|c| at == 0 && c.0 == id) {
-            _ if marker == Marker::Bullet => 0,
-            Some((_, count)) => count + 1,
-            None if at == 0 => 1,
-            None => self.inner[at] + 1,
-        };
-        if marker == Marker::Number {
+        if at == 0 && marker == Marker::Number {
+            let place = self.counted.iter().rposition(|c| c.0 == id).unwrap_or(self.counted.len());
+            if place == self.counted.len() {
+                self.counted.push((id, 0));
+            }
+            self.counted[place].1 += 1;
+            self.inner[at] = self.counted[place].1;
+        } else {
             // Below an item, a list counts on from the one before it.
-            if is_first && number != self.inner[at] {
-                self.lose(LISTED);
-            }
-            if at == 0 {
-                self.counted = Some((id, self.inner[at]));
-            }
+            self.inner[at] = if marker == Marker::Number { self.inner[at] + 1 } else { 0 };
+        }
+        if marker == Marker::Number && is_first && number != self.inner[at] {
+            self.lose(LISTED);
         }
         self.open.push(Open { text_at: indent + width, list: List { id, marker, depth }, sign });
     }
@@ -1115,6 +1118,7 @@ fn bare_address(text: &str) -> usize {
         depth += (c == '[') as i32 - (c == ']') as i32;
         depth < 0 || c.is_whitespace() || "<>*`|\\".contains(c)
     }).unwrap_or(text.len());
+    let end = if depth > 0 { text.find('[').unwrap_or(end) } else { end };
     let mut address = text[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
     if address.ends_with(')') && !address.contains('(') {
         address = address.trim_end_matches(')');
@@ -1963,6 +1967,18 @@ fn reads_same(text: &str, pieces: &[Piece], para: &Para) -> bool {
     })
 }
 
+/// Whether an address with no signs around it ends where the next piece starts, with these marks open until there.
+fn ends_before(address: &str, next: &Piece, open: &[Mark]) -> bool {
+    // These are the marks whose signs can't be in an address.
+    let ends = |m: &Mark| !matches!(m, Mark::Link(_) | Mark::Struck);
+    if next.marks.iter().any(|m| ends(m) && !open.contains(m)) || open.iter().any(|m| ends(m) && !next.marks.contains(m)) {
+        return true;
+    }
+    let is_link = next.marks.iter().any(|m| matches!(m, Mark::Link(_)));
+    let start: String = if is_link { "[a]".to_string() } else { next.text.chars().take(9).collect() };
+    bare_address(&format!("{address}{start}")) == address.len()
+}
+
 /// The marks that start at a piece. Those that go on for longer come first, so that none has to end within another.
 fn new_marks(pieces: &[Piece], i: usize, open: &[Mark]) -> Vec<Mark> {
     let length = |mark: &Mark| pieces[i..].iter().take_while(|p| p.marks.contains(mark)).count();
@@ -2035,8 +2051,8 @@ fn compose(pieces: &[Piece], name_of: NameOf, place: Place, care: Care) -> Strin
         if let Some(address) = own {
             raws.insert(out.len());
             // One that had no signs gets some if it would go on into the text around it.
-            let next: String = pieces.get(i + 1).map_or(String::new(), |p| p.text.chars().take(9).collect());
-            let is_free = piece.is_raw && care != Care::Most && !out.ends_with(char::is_alphanumeric) && bare_address(&format!("{body}{next}")) == body.len();
+            let is_free = piece.is_raw && care != Care::Most && !out.ends_with(char::is_alphanumeric)
+                && pieces.get(i + 1).map_or(true, |next| ends_before(body, next, &open));
             out.push_str(&if is_free { body.to_string() } else { format!("<{}>", if is_mail(body) { body } else { address.as_str() }) });
             waiting.push_str(back);
             continue;
@@ -2450,7 +2466,8 @@ mod tests {
             "one\\\ntwo **bold\\\nstill** `code`\\\n`more`\n\n# a<br>b\n",
             "<https://a.org/b_c> <me@x.org> [a](https://a.org/b_c)\n",
             // Addresses with no signs around them, and in brackets.
-            "See https://a.org/b_c. Or (https://a.org/d), **https://a.org/e** and [https://a.org/f] here\n",
+            "See https://a.org/b_c. Or (https://a.org/d), **https://a.org/e**x and [https://a.org/f] here\n",
+            "<https://a.org/b>[c](d) <https://a.org/e>f https://a.org/g[0]=1\n",
             "[https://a.org/b](https://c.org) ![At https://a.org/b](c.png)\n",
             "**[a](b.md)** - *see [c](d.md) or **[e](f.md)** for more*\n",
             "![crates.io - v1.0 *new*](a.svg) [![x]()]() [text]()\n",
@@ -2493,6 +2510,7 @@ mod tests {
             ("3. three\n4. four\n", vec![LISTED]),
             ("- a\n  2. b\n", vec![LISTED]),
             ("1. a\n2. b\n\ntext\n\n3. c\n", vec![]),
+            ("1. a\n2. b\n\ntext\n\n1. c\n\ntext\n\n3. d\n4. e\n", vec![]),
             ("> # head\n", vec![IN_QUOTES]),
             ("> ```\n> a\n> ```\n", vec![IN_QUOTES]),
             ("> | a |\n> |---|\n", vec![IN_QUOTES]),
