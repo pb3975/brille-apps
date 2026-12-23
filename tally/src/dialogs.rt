@@ -333,11 +333,13 @@ fn help(cx: &Cx) -> El<State> {
     ];
     let is_wide = cx.width >= 700.0;
     let faces: Vec<El<State>> = groups.into_iter().map(|(name, all)| {
-        col().gap(5.0).grow(1.0).w(if is_wide { 280.0 } else { 0.0 }).child(text(name).font(ui::CAPTION).color(t.accent)).children(all.iter().map(|(press, words)| {
-            row().h(24.0).gap(10.0).items_center().child(text(words).font(ui::SMALL).color(t.muted).truncate().grow(1.0)).child(keys(cx, press))
-        }))
+        let face = col().gap(5.0).child(text(name).font(ui::CAPTION).color(t.accent)).children(all.iter().map(|(press, words)| {
+            row().h(24.0).gap(10.0).items_center().child(text(words).key(&format!("keys/{words}")).font(ui::SMALL).color(t.muted).truncate().grow(1.0)).child(keys(cx, press))
+        }));
+        if is_wide { face.grow(1.0).w(280.0) } else { face }
     }).collect();
-    let mut body = col().key("keys/list").gap(16.0).max_h((cx.height - 190.0).max(120.0)).scroll();
+    // The bar for scrolling has its own room beside the keys.
+    let mut body = col().key("keys/list").gap(16.0).pr(14.0).max_h((cx.height - 190.0).max(120.0)).scroll();
     if is_wide {
         let mut faces = faces.into_iter();
         while let (Some(a), b) = (faces.next(), faces.next()) {
