@@ -26,6 +26,8 @@ pub struct Image {
     /// The ending of its file's name, as in `png`.
     pub ending: String,
     pub picture: Option<Picture>,
+    /// The address that a Markdown file has for it. If nothing is there to be read, `bytes` is empty.
+    pub from: Option<String>,
 }
 
 /// What an `OBJECT` stands for. Lengths are in points.
@@ -80,6 +82,8 @@ pub struct Format {
     pub highlight: Option<Color>,
     pub link: Option<Name>,
     pub object: Option<Object>,
+    /// Whether it is what Markdown has and Folio doesn't, such as HTML or a formula. It is shown and saved as it is written.
+    pub is_raw: bool,
 }
 
 impl Format {
@@ -237,6 +241,9 @@ pub struct Para {
     pub shape: Shape,
     pub list: Option<List>,
     pub cell: Option<Cell>,
+    /// What Markdown says of it and Folio doesn't show: the language of a block of code, at its first line, or the signs
+    /// of a heading below the third level.
+    pub source: Option<Name>,
 }
 
 impl Para {
@@ -248,6 +255,7 @@ impl Para {
             shape: Shape::default(),
             list: None,
             cell: None,
+            source: None,
         }
     }
 
@@ -269,6 +277,7 @@ impl Para {
             shape: self.shape,
             list: self.list,
             cell: self.cell.clone(),
+            source: self.source.clone(),
         }
     }
 
@@ -284,10 +293,11 @@ impl Para {
     }
 
     /// How a character that is typed here will look: as the one before it, or at the start as the one after. A link
-    /// doesn't grow at its ends.
+    /// doesn't grow at its ends, and neither does a tag.
     pub fn format_at(&self, at: usize) -> Format {
         let i = if at == 0 { 0 } else { self.run_at(at - 1) };
         let mut format = self.runs[i].format.without_object();
+        format.is_raw &= at > self.start_of(i) && at < self.runs[i].end;
         if format.link.is_some() {
             let is_inside = at > self.start_of(i) && at < self.runs[i].end;
             let goes_on = at > 0 && at < self.text.len() && self.runs[self.run_at(at)].format.link == format.link;
@@ -357,6 +367,9 @@ impl Para {
     /// The text from one byte to another, with everything else that this has.
     pub fn slice(&self, from: usize, to: usize) -> Para {
         let mut part = self.clone_rest();
+        if from > 0 && self.style == StyleId::Code {
+            part.source = None;
+        }
         part.text = self.text[from..to].to_string();
         let first = self.run_at(from);
         for run in &self.runs[first..] {
@@ -580,6 +593,8 @@ pub struct Setup {
     pub title: Option<String>,
     /// What else its file says about it, such as who wrote it, by the names that a file of Word has for these.
     pub about: Vec<(&'static str, String)>,
+    /// The lines at the start of a Markdown file that say things about it, as they are.
+    pub front: String,
 }
 
 impl Setup {
@@ -655,7 +670,7 @@ impl Setup {
         let is_list = above.list.is_some() && below.list.is_some() && above.style == below.style;
         let is_code = above.style == StyleId::Code && below.style == StyleId::Code;
         let (after, before) = (self.frame(above).after, self.frame(below).before);
-        if is_code && above.shape == below.shape {
+        if is_code && above.shape == below.shape && below.source.is_none() {
             0.0
         } else if is_list && above.shape.after.is_none() && below.shape.before.is_none() {
             (after + before).min(2.5)
@@ -732,7 +747,7 @@ pub fn look(which: usize) -> Vec<Style> {
 impl Default for Setup {
     fn default() -> Setup {
         let empty = || [String::new(), String::new(), String::new()];
-        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false, title: None, about: Vec::new() }
+        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false, title: None, about: Vec::new(), front: String::new() }
     }
 }
 

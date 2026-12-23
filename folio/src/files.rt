@@ -5,12 +5,15 @@ use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
 use super::{docx_read, docx_write, markdown};
-use brille::{Color, Picture};
+use brille::{Color, Picture, rgb};
 use brille_paint::{flate, png};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::rc::Rc;
 
+const UNSEEN: &str = "characters that no one can see";
 /// More than any document, so that a wrong file can't fill the memory.
 const MOST_BYTES: u64 = 256 << 20;
 
@@ -75,7 +78,7 @@ pub fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
 pub fn read_picture(path: &str) -> Result<Image, String> {
     let bytes = read_bytes(path)?;
     match png::decode(&bytes, Color::WHITE).map(Picture::new) {
-        Some(picture) => Ok(Image { picture: Some(picture), bytes, ending: "png".to_string() }),
+        Some(picture) => Ok(Image { picture: Some(picture), bytes, ending: "png".to_string(), from: None }),
         None => Err(format!("{} isn't a PNG that Folio can read", file_name(path))),
     }
 }
@@ -140,9 +143,23 @@ pub fn open(path: &str) -> Result<Opened, String> {
     };
     match ending(path).as_str() {
         "md" | "markdown" if !is_word => {
-            let (text, form, lost) = decode(&bytes);
-            let load = |to: &str| picture_beside(path, to);
-            Ok(Opened { doc: markdown::read(&text, &load), lost, form, print })
+            let (text, form, mut lost) = decode(&bytes);
+            // A picture that is named often is read once.
+            let known: RefCell<HashMap<String, Option<Object>>> = RefCell::new(HashMap::new());
+            let load = |to: &str| {
+                if let Some(found) = known.borrow().get(to) {
+                    return found.clone();
+                }
+                let found = picture_beside(path, to);
+                known.borrow_mut().insert(to.to_string(), found.clone());
+                found
+            };
+            let (doc, more) = markdown::open(&text, &load);
+            if text.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == OBJECT) {
+                lost.push(UNSEEN);
+            }
+            lost.extend(more);
+            Ok(Opened { doc, lost, form, print })
         }
         "docx" | "docm" | "dotx" | "dotm" => word(bytes),
         _ if is_word => word(bytes),
@@ -154,24 +171,57 @@ pub fn open(path: &str) -> Result<Opened, String> {
             let (text, form, mut lost) = decode(&bytes);
             let (doc, is_whole) = read_text(&text);
             if !is_whole {
-                lost.push("characters that no one can see");
+                lost.push(UNSEEN);
             }
             Ok(Opened { doc, lost, form, print })
         }
     }
 }
 
-/// The picture that a Markdown file names, if it is a file that isn't above the document's own folder.
-fn picture_beside(path: &str, to: &str) -> Option<Object> {
-    let to = to.replace("%20", " ").replace("%28", "(").replace("%29", ")");
-    if to.contains("://") || to.starts_with('/') || to.split('/').any(|p| p == "..") || !to.to_lowercase().ends_with(".png") {
-        return None;
+/// The endings of pictures that others can show, and Folio keeps.
+const OTHER_PICTURES: [&str; 8] = ["jpg", "jpeg", "gif", "svg", "webp", "bmp", "tif", "tiff"];
+
+/// The file that an address in a Markdown file names, if that isn't above the document's own folder.
+fn file_beside(path: &str, to: &str) -> Option<String> {
+    let is_inside = |to: &str| !to.contains("://") && !to.starts_with('/') && !to.split('/').any(|p| p == "..");
+    let find = |to: &str| Some(format!("{}{to}", folder(path))).filter(|p| is_inside(to) && fs::metadata(p).map_or(false, |m| m.is_file()));
+    find(to).or_else(|| find(&without_codes(to)?))
+}
+
+/// An address with the letters that its codes stand for, as in `%20`.
+fn without_codes(address: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut rest = address.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        let code = after.get(..2).filter(|_| *first == b'%').and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| u8::from_str_radix(c, 16).ok());
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &after[2..] } else { after };
     }
-    let image = read_picture(&format!("{}{to}", folder(path))).ok()?;
-    let (width, height) = image.picture.as_ref().map(|p| p.size())?;
+    String::from_utf8(bytes).ok()
+}
+
+/// The picture that a Markdown file names.
+fn picture_beside(path: &str, to: &str) -> Option<Object> {
+    let file = file_beside(path, to)?;
+    let ending = ending(&file);
+    let from = Some(to.to_string());
+    let image = if ending == "png" {
+        Image { from, ..read_picture(&file).ok()? }
+    } else if OTHER_PICTURES.contains(&ending.as_str()) {
+        Image { bytes: read_bytes(&file).ok()?, ending, picture: None, from }
+    } else {
+        return None;
+    };
+    let (width, height) = usual_size(&image);
+    Some(Object::Picture { image: Rc::new(image), width, height, about: name("") })
+}
+
+/// How large a picture is on paper if nothing says so: as on a screen, but no wider than the text.
+fn usual_size(image: &Image) -> (f32, f32) {
+    let (width, height) = image.picture.as_ref().map_or((160, 120), |p| p.size());
     let (width, height) = (width as f32 * 0.75, height as f32 * 0.75);
     let fits = (Setup::default().page.inner_width() / width).min(1.0);
-    Some(Object::Picture { image: Rc::new(image), width: width * fits, height: height * fits, about: name("") })
+    (width * fits, height * fits)
 }
 
 fn has_wide_mark(bytes: &[u8]) -> bool {
@@ -292,13 +342,37 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
     if (setup.page, &setup.styles, &setup.header, &setup.footer) != (usual.page, &usual.styles, &usual.header, &usual.footer) {
         return true;
     }
+    // How deep the list is that a paragraph can belong to.
+    let mut depth = 0;
     doc.paras.iter().any(|para| {
-        let shape = Shape { starts_page: para.shape.starts_page && !is_text, ..para.shape };
-        shape != Shape::default() || (is_text && (para.style != StyleId::Body || para.cell.is_some())) || para.runs.iter().any(|run| {
+        let belongs = !is_text && para.list.is_none() && markdown::depth_of(para, doc).map_or(false, |d| d <= depth);
+        depth = match para.list {
+            Some(list) => list.depth as usize + 1,
+            None if belongs || (para.text.is_empty() && para.cell.is_none()) => depth,
+            None => 0,
+        };
+        let shape = Shape {
+            starts_page: para.shape.starts_page && !is_text,
+            left: para.shape.left.filter(|_| !belongs),
+            // Each column of a table has a side there.
+            align: para.shape.align.filter(|_| is_text || para.cell.is_none()),
+            ..para.shape
+        };
+        // Spaces in front of a text mean something else there.
+        let is_moved = !is_text && para.style != StyleId::Code && para.text.starts_with([' ', '\t']);
+        is_moved || shape != Shape::default() || (is_text && (para.style != StyleId::Body || para.cell.is_some())) || para.runs.iter().any(|run| {
             let f = &run.format;
-            let is_plain = f.bold != Some(false) && f.italic != Some(false) && !f.underline && f.level == Level::Base && f.size.is_none()
-                && f.color.is_none() && f.highlight.is_none() && f.font.as_ref().map_or(true, |f| type_::family(f) == Family::Mono);
-            !is_plain || (is_text && *f != Format::default())
+            let is_plain = f.bold != Some(false) && f.italic != Some(false) && f.size.is_none() && f.color.is_none()
+                && f.highlight.map_or(true, |h| h == rgb(markdown::HIGHLIGHT)) && f.font.as_ref().map_or(true, |f| type_::family(f) == Family::Mono);
+            let is_resized = match &f.object {
+                Some(Object::Picture { image, width, height, .. }) if !image.bytes.is_empty() => {
+                    let usual = usual_size(image);
+                    (width - usual.0).abs() > 1.0 || (height - usual.1).abs() > 1.0
+                }
+                _ => false,
+            };
+            let is_coded = para.style == StyleId::Code && (Format { is_raw: false, ..f.clone() }) != Format::default();
+            !is_plain || (is_text && (Format { is_raw: false, ..f.clone() }) != Format::default()) || is_resized || is_coded
         })
     })
 }
@@ -315,13 +389,14 @@ pub fn save(path: &str, doc: &Document, form: Form) -> Result<Saved, String> {
     let (bytes, form) = match kind(path) {
         Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
-            let (text, pictures) = markdown::write(doc, &format!("{stem}-pictures"));
-            if !pictures.is_empty() {
-                let into = format!("{}{stem}-pictures", folder(path));
-                fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {stem}-pictures: {}", why(e)))?;
+            let mut pictures = Pictures { path, folder: format!("{stem}-pictures"), known: Vec::new(), new: Vec::new(), next: 1, there: None };
+            let text = markdown::write(doc, &mut |image| pictures.address(image));
+            if !pictures.new.is_empty() {
+                let into = format!("{}{}", folder(path), pictures.folder);
+                fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {}: {}", pictures.folder, why(e)))?;
             }
-            for picture in pictures {
-                write(&format!("{}{}", folder(path), picture.path), &picture.bytes.bytes)?;
+            for (file, image) in &pictures.new {
+                write(&format!("{}{file}", folder(path)), &image.bytes)?;
             }
             encode(if form.ends_last { &text } else { text.trim_end_matches('\n') }, form)
         }
@@ -330,6 +405,70 @@ pub fn save(path: &str, doc: &Document, form: Form) -> Result<Saved, String> {
     };
     write(path, &bytes)?;
     Ok(Saved { form, print: Print::of(&bytes) })
+}
+
+/// The files of the pictures in a Markdown document. One that is there already with the same picture is used, and no
+/// other is ever written over.
+struct Pictures<'a> {
+    /// The document's own.
+    path: &'a str,
+    folder: String,
+    known: Vec<(Rc<Image>, String)>,
+    new: Vec<(String, Rc<Image>)>,
+    /// The first number that may still be free.
+    next: usize,
+    /// What the folder has, with the length of each file. It is only looked at if a picture has to go there.
+    there: Option<HashMap<String, u64>>,
+}
+
+impl Pictures<'_> {
+    fn address(&mut self, image: &Rc<Image>) -> String {
+        if let Some(known) = self.known.iter().find(|k| Rc::ptr_eq(&k.0, image)) {
+            return known.1.clone();
+        }
+        let address = self.find(image);
+        self.known.push((image.clone(), address.clone()));
+        address
+    }
+
+    fn find(&mut self, image: &Rc<Image>) -> String {
+        if let Some(from) = &image.from {
+            // What can't be read here keeps its address, and so does a file that is where it was.
+            if image.bytes.is_empty() || file_beside(self.path, from).map_or(false, |file| has_same(&file, &image.bytes)) {
+                return from.clone();
+            }
+        }
+        if let Some(known) = self.known.iter().find(|k| k.0.ending == image.ending && !k.0.bytes.is_empty() && k.0.bytes == image.bytes) {
+            return known.1.clone();
+        }
+        let place = format!("{}{}", folder(self.path), self.folder);
+        let there = self.there.get_or_insert_with(|| {
+            let files = fs::read_dir(&place).into_iter().flatten().flatten();
+            files.map(|f| (f.file_name().to_string_lossy().into_owned(), f.metadata().map_or(0, |m| m.len()))).collect()
+        });
+        let ending = if image.ending.is_empty() { "png" } else { &image.ending };
+        let is_it = |(file, length): &(&String, &u64)| {
+            **length == image.bytes.len() as u64 && self::ending(file) == ending && has_same(&format!("{place}/{file}"), &image.bytes)
+        };
+        let file = match there.iter().filter(is_it).map(|(file, _)| file).min() {
+            Some(file) => file.clone(),
+            None => {
+                let next = &mut self.next;
+                let file = std::iter::repeat_with(|| {
+                    *next += 1;
+                    format!("{}.{ending}", *next - 1)
+                }).find(|f| !there.contains_key(f)).unwrap_or_default();
+                self.new.push((format!("{}/{file}", self.folder), image.clone()));
+                file
+            }
+        };
+        format!("{}/{file}", self.folder).replace('%', "%25").replace(' ', "%20").replace('(', "%28").replace(')', "%29")
+    }
+}
+
+/// Whether a file has just these bytes.
+fn has_same(path: &str, bytes: &[u8]) -> bool {
+    fs::metadata(path).map_or(false, |m| m.len() == bytes.len() as u64) && fs::read(path).map_or(false, |b| b == bytes)
 }
 
 fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -443,6 +582,7 @@ mod tests {
         assert!(loses(Kind::Text, &bold(Para::body(""))) && !loses(Kind::Markdown, &bold(Para::body(""))) && !loses(Kind::Word, &bold(Para::body(""))));
         let head = markdown::read("# Head\n\n1. *a*\n\n`b`\n", &|_| None);
         assert!(loses(Kind::Text, &head) && !loses(Kind::Markdown, &head));
+        assert!(!loses(Kind::Markdown, &markdown::read("H<sub>2</sub>O <u>a</u> <mark>b</mark> ~~c~~\n", &|_| None)));
         let mut para = Para::body("x");
         para.shape.starts_page = true;
         let page = Document::from(vec![para], Setup::default());
@@ -451,6 +591,48 @@ mod tests {
         setup.footer[1] = "{page}".to_string();
         assert!(loses(Kind::Text, &Document::from(Vec::new(), setup)));
         assert!(!loses(Kind::Text, &read_text("a\n1. b\n").0));
+    }
+
+    #[test]
+    fn a_picture_never_takes_the_place_of_another() {
+        let at = std::env::temp_dir().join(format!("folio-pictures-{}", std::process::id()));
+        fs::create_dir_all(at.join("n-pictures")).unwrap();
+        fs::create_dir_all(at.join("img")).unwrap();
+        let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
+        let bytes = |object: Object| match object {
+            Object::Picture { image, .. } => image.bytes.clone(),
+            Object::Rule => Vec::new(),
+        };
+        let one = super::super::sample::picture(30.0, 20.0);
+        // The files that somebody else put there, one with the picture that the text names.
+        fs::write(path("n-pictures/1.png"), "mine").unwrap();
+        fs::write(path("img/a b.png"), bytes(one.clone())).unwrap();
+        fs::write(path("img/c.jpg"), "no picture that Folio reads").unwrap();
+        let text = "![A](img/a%20b.png) ![B](img/c.jpg) ![C](https://a.org/c.png) ![D](gone.png)\n";
+        fs::write(path("n.md"), text).unwrap();
+        let opened = open(&path("n.md")).unwrap();
+        assert!(opened.lost.is_empty() && !loses(Kind::Markdown, &opened.doc), "{:?}", opened.lost);
+        save(&path("n.md"), &opened.doc, opened.form).unwrap();
+        assert_eq!(read_bytes(&path("n.md")).unwrap(), text.as_bytes());
+        // One that is new gets a name that is free, and keeps it. Under another name, all of them go along.
+        let image = Image { bytes: [bytes(one), b"more".to_vec()].concat(), ending: "png".to_string(), picture: None, from: None };
+        let two = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, about: name("New") };
+        let mut para = Para::body("");
+        para.insert(0, &OBJECT.to_string(), Format { object: Some(two), ..Format::default() });
+        let mut paras: Vec<Para> = opened.doc.paras.iter().map(|p| (**p).clone()).collect();
+        paras.push(para);
+        let doc = Document::from(paras, Setup::default());
+        let added = format!("{text}\n![New](n-pictures/2.png)\n");
+        for _ in 0..2 {
+            save(&path("n.md"), &doc, Form::default()).unwrap();
+            assert_eq!(String::from_utf8(read_bytes(&path("n.md")).unwrap()).unwrap(), added);
+        }
+        assert_eq!((read_bytes(&path("n-pictures/1.png")).unwrap(), fs::read_dir(path("n-pictures")).unwrap().count()), (b"mine".to_vec(), 2));
+        fs::create_dir_all(at.join("other")).unwrap();
+        save(&path("other/n.md"), &doc, Form::default()).unwrap();
+        let there = "![A](n-pictures/1.png) ![B](n-pictures/2.jpg) ![C](https://a.org/c.png) ![D](gone.png)\n\n![New](n-pictures/3.png)\n";
+        assert_eq!(String::from_utf8(read_bytes(&path("other/n.md")).unwrap()).unwrap(), there);
+        fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

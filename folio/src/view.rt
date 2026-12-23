@@ -56,7 +56,7 @@ fn said(cx: &Cx, tone: Tone, message: &str) -> El<State> {
         .min_h(42.0).max_w((cx.width - 32.0).min(640.0)).radius(radius::CARD).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow)
         .enter(0.0, 16.0, motion::SNAPPY)
         .child(el().size(8.0, 8.0).radius(radius::FULL).fill(tone.color(&t)))
-        .child(text(message).font(ui::LABEL).wrap());
+        .child(text(message).font(ui::LABEL).wrap().shrink());
     row().inset(Some(0.0), None, Some(0.0), Some(20.0)).justify(Justify::Center).child(note)
 }
 

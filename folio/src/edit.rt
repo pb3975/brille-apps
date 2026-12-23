@@ -746,8 +746,9 @@ impl Editor {
 
     fn is_code(&self) -> bool {
         let para = self.here();
-        let font = self.next_format().font.unwrap_or_else(|| self.doc.setup.style(para.style).font.clone());
-        family(&font) == Family::Mono
+        let format = self.next_format();
+        let font = format.font.unwrap_or_else(|| self.doc.setup.style(para.style).font.clone());
+        format.is_raw || family(&font) == Family::Mono
     }
 
     /// Replaces what was just typed by what was meant, as a change of its own, so that undo gives back what was typed.
@@ -859,6 +860,9 @@ impl Editor {
             }
         } else if head.text.is_empty() {
             head = para.emptied(para.format_at(0));
+        }
+        if tail.style != para.style || tail.style == StyleId::Code {
+            tail.source = None;
         }
         self.splice(here.para, 1, vec![head, tail]);
         self.caret = Pos::new(here.para + 1, 0);
@@ -1045,7 +1049,7 @@ impl Editor {
 
     /// Text goes back to what its style says. Links stay.
     pub fn clear_format(&mut self) {
-        self.format(|f, _, _| *f = Format { link: f.link.clone(), object: f.object.clone(), ..Format::default() });
+        self.format(|f, _, _| *f = Format { link: f.link.clone(), object: f.object.clone(), is_raw: f.is_raw, ..Format::default() });
     }
 
     /// The link that the caret is in, from its first letter to its last.
@@ -1141,6 +1145,7 @@ impl Editor {
         self.begin();
         self.change_paras(&which, |para, _, _| {
             para.style = style;
+            para.source = None;
             para.shape = Shape { starts_page: para.shape.starts_page, ..Shape::default() };
             if style != StyleId::Body {
                 para.list = None;
@@ -1579,6 +1584,9 @@ impl Editor {
             let clean: String = line.chars().filter(|c| *c == '\t' || (!c.is_control() && *c != OBJECT)).collect();
             let mut para = Para { cell: None, ..here.emptied(format.clone()) };
             para.shape.starts_page = false;
+            if !paras.is_empty() {
+                para.source = None;
+            }
             para.push(&clean, format.clone());
             paras.push(para);
         }

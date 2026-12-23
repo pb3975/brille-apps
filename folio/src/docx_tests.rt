@@ -60,7 +60,7 @@ fn opened(bytes: Vec<u8>) -> Opened {
 
 fn image(side: usize) -> Rc<Image> {
     let pixels = Pixmap::new(side, side, rgb(0x336699));
-    Rc::new(Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string() })
+    Rc::new(Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string(), from: None })
 }
 
 /// A length as it is in a file, in twentieths of a point.
@@ -418,6 +418,14 @@ fn what_is_lost_is_told() {
     for body in fine {
         assert_eq!(opened(file(&body, &styles, &[])).lost, Vec::<&str>::new(), "{body}");
     }
+}
+
+#[test]
+fn a_picture_that_was_not_found_becomes_a_link() {
+    let doc = super::markdown::read("a ![The view](view.jpg) b ![](https://a.org/b.png)\n", &|_| None);
+    let again = opened(write(&doc)).doc;
+    let links: Vec<&str> = again.paras[0].runs.iter().filter_map(|r| r.format.link.as_ref().map(|l| l.as_str())).collect();
+    assert_eq!((again.paras[0].text.as_str(), links), ("a The view b https://a.org/b.png", vec!["view.jpg", "https://a.org/b.png"]));
 }
 
 #[test]

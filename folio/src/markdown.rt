@@ -1,18 +1,31 @@
 //! Reads and writes Markdown: what CommonMark has, with tables and struck text, but no other HTML than a few marks.
+//!
+//! What Markdown files have and Folio doesn't, such as other HTML, formulas, footnotes and the lines at the start that
+//! say things about the file, stays text as it is written there, and is written the same way again.
 
 use super::doc::{
-    Align, Cell, DEEPEST_LIST, Document, Format, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object, Para, Setup,
-    StyleId, Table, name,
+    Align, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object, Para,
+    Setup, StyleId, Table, name,
 };
 use super::layout::Pos;
 use super::type_::{self, Family};
 use brille::rgb;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Finds the picture that a path stands for.
 pub type Load<'a> = &'a dyn Fn(&str) -> Option<Object>;
 
-const HIGHLIGHT: u32 = 0xfff2a8;
+pub const HIGHLIGHT: u32 = 0xfff2a8;
+
+/// Spaces that Markdown has around things. A space that must not break is part of the text.
+const BLANK: [char; 2] = [' ', '\t'];
+
+// What is told of a file when Folio can't write it again as it was.
+const IN_QUOTES: &str = "headings, code and tables in quotes";
+const DEEP_QUOTES: &str = "quotes within quotes";
+const LISTED: &str = "other numbers and signs of lists";
+const TITLES: &str = "titles of links and pictures";
 
 // ---- Reading
 
@@ -30,81 +43,191 @@ struct Pending {
     text: String,
     list: Option<List>,
     left: Option<f32>,
-    is_quote: bool,
+    /// Whether an item starts with a sign that would start something else on a line of its own. It stays as it is.
+    keeps_sign: bool,
+}
+
+/// Lines with the tabs in front made spaces, and the same as they are in the file.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    wide: &'a [&'a str],
+    own: &'a [&'a str],
 }
 
 struct Reader<'a> {
     load: Load<'a>,
     /// What `[name]: address` lines say.
-    addresses: Vec<(String, String)>,
+    addresses: HashMap<String, String>,
+    usual: Setup,
     paras: Vec<Para>,
+    lost: Vec<&'static str>,
     pending: Option<Pending>,
     open: Vec<Open>,
+    /// Whether the lines are those of a quote, and how far in the item is that this is in.
+    in_quote: bool,
+    quote_left: Option<f32>,
     next_list: u32,
     next_table: u32,
     /// The last numbered list at the outer level, and what it counted to.
     counted: Option<(u32, u32)>,
-    was_blank: bool,
 }
 
 pub fn read(text: &str, load: Load) -> Document {
+    open(text, load).0
+}
+
+/// Reads a document, and says what of it can't be written again.
+pub fn open(text: &str, load: Load) -> (Document, Vec<&'static str>) {
+    let (front, text) = split_front(text);
+    let own: Vec<String> = text.lines().map(clean).collect();
+    let wide: Vec<String> = own.iter().map(|l| widen(l)).collect();
+    let (mut kept, mut kept_own): (Vec<&str>, Vec<&str>) = (Vec::with_capacity(wide.len()), Vec::with_capacity(wide.len()));
+    let mut addresses: HashMap<String, String> = HashMap::new();
+    let said = said_addresses(&wide);
+    let used = labels(&wide, &said);
+    for ((line, own), said) in wide.iter().zip(&own).zip(said) {
+        match said {
+            // One that nothing names is a note to whoever reads the file, and stays there.
+            Some((label, address)) if used.contains(&label) => {
+                addresses.entry(label).or_insert(address);
+            }
+            _ => {
+                kept.push(line);
+                kept_own.push(own);
+            }
+        }
+    }
     let mut reader = Reader {
         load,
-        addresses: Vec::new(),
+        addresses,
+        usual: Setup::default(),
         paras: Vec::new(),
+        lost: Vec::new(),
         pending: None,
         open: Vec::new(),
+        in_quote: false,
+        quote_left: None,
         next_list: 1,
         next_table: 1,
         counted: None,
-        was_blank: true,
     };
-    let lines: Vec<String> = text.lines().map(widen).collect();
-    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    reader.blocks(Source { wide: &kept, own: &kept_own });
+    let lost = reader.lost;
+    let mut doc = Document::from(reader.paras, Setup { front, ..Setup::default() });
+    // A table ends with a paragraph that nobody wrote.
+    if doc.paras.is_empty() {
+        doc.paras.push(Rc::new(Para::body("")));
+    }
+    (doc, lost)
+}
+
+/// Takes the lines off that say things about the file, between two lines of `---` or `+++` at its very start.
+fn split_front(text: &str) -> (String, &str) {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or("").trim_end();
+    if first != "---" && first != "+++" {
+        return (String::new(), text);
+    }
+    let mut end = text.find('\n').map_or(text.len(), |n| n + 1);
+    let mut says_any = false;
+    for (i, line) in lines.enumerate() {
+        end += line.len();
+        let bare = line.trim_end();
+        if i > 0 && (bare == first || (bare == "..." && first == "---")) {
+            // A line across the page may be the first thing too, with a heading after it.
+            return if says_any { (text[..end].trim_end().to_string() + "\n", &text[end..]) } else { (String::new(), text) };
+        }
+        says_any |= bare.contains([':', '=']);
+        if i == 0 && !says_any && !bare.starts_with('#') {
+            break;
+        }
+    }
+    (String::new(), text)
+}
+
+/// Without control characters, and with nothing that stands for a picture here.
+fn clean(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control() || *c == '\t').map(|c| if c == OBJECT { ' ' } else { c }).collect()
+}
+
+/// With spaces for the tabs in front, and for the one after the sign of an item.
+fn widen(line: &str) -> String {
+    let mut wide = String::with_capacity(line.len());
+    let (mut is_front, mut may_end_sign) = (true, true);
+    for c in line.chars() {
+        if c == '\t' && (is_front || may_end_sign) {
+            let sign = wide.trim_start_matches([' ', '>']);
+            may_end_sign &= is_front || item_of(sign).map_or(false, |i| i.2 > sign.len());
+            if is_front || may_end_sign {
+                let to = wide.len() / 4 * 4 + 4;
+                while wide.len() < to {
+                    wide.push(' ');
+                }
+                continue;
+            }
+        }
+        is_front &= c == ' ' || c == '>';
+        wide.push(c);
+    }
+    wide
+}
+
+/// A line without so many columns at its front, where a tab goes on to the next fourth.
+fn without_front(line: &str, columns: usize) -> String {
+    let mut at = 0;
+    for (i, c) in line.char_indices() {
+        if at >= columns || (c != ' ' && c != '\t') {
+            return " ".repeat(at.saturating_sub(columns)) + &line[i..];
+        }
+        at = if c == '\t' { at / 4 * 4 + 4 } else { at + 1 };
+    }
+    " ".repeat(at.saturating_sub(columns))
+}
+
+/// The addresses that lines say as `[name]: address`. One in a quote counts for all of the text, and one in code doesn't.
+fn said_addresses(lines: &[String]) -> Vec<Option<(String, String)>> {
     let mut fence: Option<(char, usize)> = None;
-    for line in &lines {
-        let is_edge = fence_of(line.trim_start());
+    let mut in_item = false;
+    lines.iter().map(|line| {
+        let bare = line.trim_start_matches([' ', '>']);
+        let is_far_in = line.starts_with("    ");
+        if !bare.is_empty() && !is_far_in {
+            in_item = item_of(bare).is_some() || (in_item && line.starts_with(' '));
+        }
+        let started = || item_of(bare).and_then(|(_, _, width)| fence_of(bare.get(width..)?.trim_start_matches(' ')));
+        let is_edge = fence_of(bare).or_else(|| if fence.is_none() { started() } else { None });
         match (fence, is_edge) {
             (None, Some((c, count, _))) => fence = Some((c, count)),
             (Some((c, count)), Some((d, other, rest))) if c == d && other >= count && rest.is_empty() => fence = None,
             _ => {}
         }
-        match if fence.is_none() { address_of(line) } else { None } {
-            Some(found) => reader.addresses.push(found),
-            None => kept.push(line),
-        }
-    }
-    let mut i = 0;
-    while i < kept.len() {
-        i = reader.line(&kept, i);
-    }
-    reader.flush();
-    let mut doc = Document::from(reader.paras, Setup::default());
-    // A table ends with a paragraph that nobody wrote.
-    if doc.paras.is_empty() {
-        doc = Document::new();
-    }
-    doc
+        if fence.is_some() || (is_far_in && !in_item) { None } else { address_of(bare) }
+    }).collect()
 }
 
-/// With spaces for the tabs in front, and no control characters.
-fn widen(line: &str) -> String {
-    let mut wide = String::with_capacity(line.len());
-    let mut is_front = true;
-    for c in line.chars() {
-        if is_front && c == '\t' {
-            let to = wide.len() / 4 * 4 + 4;
-            while wide.len() < to {
-                wide.push(' ');
+/// Every `[name]` in the text, but for those that say an address.
+fn labels(lines: &[String], said: &[Option<(String, String)>]) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for (line, said) in lines.iter().zip(said) {
+        let mut open = None;
+        let is_address = said.is_some();
+        for (i, c) in line.char_indices() {
+            match c {
+                '[' => open = Some(i + 1),
+                ']' => {
+                    if let (Some(from), false) = (open.take(), is_address && line[i..].starts_with("]:")) {
+                        all.insert(same_label(&line[from..i]));
+                    }
+                }
+                _ => {}
             }
-            continue;
-        }
-        is_front &= c == ' ' || c == '>';
-        if !c.is_control() || c == '\t' {
-            wide.push(if c == OBJECT { ' ' } else { c });
         }
     }
-    wide
+    all
+}
+
+fn same_label(label: &str) -> String {
+    label.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The line that starts or ends code: its sign, how many there are, and what comes after.
@@ -119,19 +242,25 @@ fn fence_of(line: &str) -> Option<(char, usize, &str)> {
 fn address_of(line: &str) -> Option<(String, String)> {
     let (label, rest) = line.trim_start().strip_prefix('[')?.split_once("]:")?;
     let address = rest.split_whitespace().next()?;
-    if label.is_empty() || label.contains(']') || label.starts_with('^') {
+    if label.is_empty() || label.contains([']', '[']) || label.starts_with('^') {
         return None;
     }
-    Some((label.to_lowercase(), address.trim_matches(['<', '>']).to_string()))
+    Some((same_label(label), address.trim_matches(['<', '>']).to_string()))
 }
 
 /// Whether a line is made of nothing but three or more of the same sign.
 fn is_rule(line: &str) -> bool {
-    let mut signs = line.chars().filter(|c| *c != ' ');
+    let mut signs = line.chars().filter(|c| !BLANK.contains(c));
     let Some(first) = signs.next() else {
         return false;
     };
-    "-*_".contains(first) && line.chars().filter(|c| *c == first).count() >= 3 && line.chars().all(|c| c == first || c == ' ')
+    "-*_".contains(first) && line.chars().filter(|c| *c == first).count() >= 3 && line.chars().all(|c| c == first || BLANK.contains(&c))
+}
+
+/// How many signs a line has in front that make it a heading, or 0.
+fn heading_of(line: &str) -> usize {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    if level < 7 && (line.len() == level || line[level..].starts_with(BLANK)) { level } else { 0 }
 }
 
 /// The sign of an item, its number, and how far its text is from there.
@@ -161,7 +290,7 @@ fn item_of(line: &str) -> Option<(char, u32, usize)> {
 
 /// The cells of a line of a table.
 fn cells_of(line: &str) -> Vec<String> {
-    let line = line.trim();
+    let line = line.trim_matches(BLANK);
     let line = line.strip_prefix('|').unwrap_or(line);
     let mut cells = vec![String::new()];
     let mut is_escaped = false;
@@ -177,10 +306,10 @@ fn cells_of(line: &str) -> Vec<String> {
         }
         is_escaped = c == '\\' && !is_escaped;
     }
-    if cells.len() > 1 && cells.last().map_or(false, |c| c.trim().is_empty()) {
+    if cells.len() > 1 && cells.last().map_or(false, |c| c.trim_matches(BLANK).is_empty()) {
         cells.pop();
     }
-    cells.iter().map(|c| c.trim().to_string()).collect()
+    cells.iter().map(|c| c.trim_matches(BLANK).to_string()).collect()
 }
 
 /// What a line such as `| :-- | --: |` says about the columns of a table.
@@ -200,45 +329,220 @@ fn columns_of(line: &str) -> Option<Vec<Option<Align>>> {
             _ => None,
         });
     }
-    Some(all)
+    // One without a bar is a line or an item of a list.
+    (all.len() > 1 || line.contains('|')).then_some(all)
 }
 
-const MOST_COLUMNS: usize = 24;
+const MOST_COLUMNS: usize = 63;
 
-impl Reader<'_> {
+/// Tags that start a block of HTML, which goes on to the next empty line.
+const BLOCK_TAGS: &str = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt \
+fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav \
+noframes ol optgroup option p param picture search section summary table tbody td tfoot th thead title tr track ul video ";
+
+/// How long the tag is that a text starts with, such as `<a href="x">`, `</a>` or `<br/>`.
+fn tag_of(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let is_end = at(1) == b'/';
+    let mut i = if is_end { 2 } else { 1 };
+    if at(0) != b'<' || !at(i).is_ascii_alphabetic() {
+        return None;
+    }
+    while at(i).is_ascii_alphanumeric() || at(i) == b'-' {
+        i += 1;
+    }
+    loop {
+        let from = i;
+        while at(i).is_ascii_whitespace() {
+            i += 1;
+        }
+        if at(i) == b'>' {
+            return Some(i + 1);
+        }
+        if is_end {
+            return None;
+        }
+        if at(i) == b'/' {
+            return (at(i + 1) == b'>').then_some(i + 2);
+        }
+        // An attribute, with a space before it.
+        if i == from || !(at(i).is_ascii_alphabetic() || b"_:@".contains(&at(i))) {
+            return None;
+        }
+        while at(i).is_ascii_alphanumeric() || b"_:.-@".contains(&at(i)) {
+            i += 1;
+        }
+        let name_end = i;
+        while at(i).is_ascii_whitespace() {
+            i += 1;
+        }
+        if at(i) != b'=' {
+            i = name_end;
+            continue;
+        }
+        i += 1;
+        while at(i).is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = at(i);
+        if quote == b'"' || quote == b'\'' {
+            i += 2 + text[i + 1..].find(quote as char)?;
+        } else {
+            let start = i;
+            while i < bytes.len() && !at(i).is_ascii_whitespace() && !b"\"'=<>`".contains(&at(i)) {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+        }
+    }
+}
+
+/// Where a block ends that starts at a line and stays as it is written: HTML, a formula, or what tools that make sites
+/// add to Markdown. The text around it starts at the column `base`. Not all of it can come right after a line of text.
+fn raw_end(lines: &[&str], i: usize, base: usize, in_text: bool) -> Option<usize> {
+    let body = lines[i].trim_start_matches(' ');
+    let until = |sign: &str| (i..lines.len()).find(|j| lines[*j].contains(sign)).map_or(lines.len(), |j| j + 1);
+    let blank = || (i..lines.len()).find(|j| lines[*j].trim_matches(BLANK).is_empty()).unwrap_or(lines.len());
+    if let Some(rest) = body.strip_prefix('<') {
+        if rest.starts_with("!--") {
+            return Some(until("-->"));
+        }
+        if rest.starts_with('?') {
+            return Some(until("?>"));
+        }
+        if rest.starts_with("![CDATA[") {
+            return Some(until("]]>"));
+        }
+        if rest.starts_with('!') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return Some(until(">"));
+        }
+        let word = rest.strip_prefix('/').unwrap_or(rest);
+        let end = word.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(word.len());
+        let tag = word[..end].to_lowercase();
+        if tag.is_empty() || !(word.len() == end || word[end..].starts_with([' ', '\t', '>', '/'])) {
+            return None;
+        }
+        if ["script", "pre", "style", "textarea"].contains(&tag.as_str()) && !rest.starts_with('/') {
+            return Some(until(&format!("</{}>", &word[..end])));
+        }
+        if BLOCK_TAGS.contains(&format!(" {tag} ")) {
+            return Some(blank());
+        }
+        let is_alone = tag_of(body).map_or(false, |end| body[end..].trim_matches(BLANK).is_empty());
+        return (is_alone && !in_text).then(blank);
+    }
+    let bare = body.trim_end_matches(BLANK);
+    if bare == "$$" {
+        return (i + 1..lines.len()).find(|j| lines[*j].trim_end_matches(BLANK).ends_with("$$")).map(|j| j + 1);
+    }
+    let is_one = bare.starts_with(":::") || (bare.starts_with("{%") && bare.ends_with("%}")) || (bare.starts_with("{{") && bare.ends_with("}}"));
+    if is_one || (address_of(bare).is_some() && !in_text) {
+        return Some(i + 1);
+    }
+    if is_footnote(bare) {
+        // One that has more than a paragraph is as good as code to this.
+        let is_blank = |j: usize| lines[j].trim_matches(BLANK).is_empty();
+        let mut end = (i + 1..lines.len()).find(|j| is_blank(*j)).unwrap_or(lines.len());
+        let mut goes_on = false;
+        while let Some(next) = (end..lines.len()).find(|j| !is_blank(*j)).filter(|j| !is_out(lines[*j], base + 4)) {
+            goes_on = true;
+            end = (next..lines.len()).find(|j| is_blank(*j)).unwrap_or(lines.len());
+        }
+        return goes_on.then_some(end);
+    }
+    None
+}
+
+/// Whether a line isn't part of an item whose text starts at a column.
+fn is_out(line: &str, column: usize) -> bool {
+    let text = line.trim_start_matches(' ');
+    line.len() - text.len() < column && !text.trim_matches(BLANK).is_empty()
+}
+
+/// Whether a line starts the text of a footnote, as in `[^1]: text`.
+fn is_footnote(line: &str) -> bool {
+    line.strip_prefix("[^").and_then(|l| l.split_once("]:")).map_or(false, |(label, _)| !label.is_empty() && !label.contains([']', '[', ' ']))
+}
+
+/// Whether a line starts something else than text.
+fn starts_block(body: &str) -> bool {
+    body.starts_with('>') || item_of(body).is_some() || is_rule(body) || heading_of(body) > 0 || fence_of(body).is_some() || raw_end(&[body], 0, 0, false).is_some()
+}
+
+impl<'a> Reader<'a> {
+    fn lose(&mut self, what: &'static str) {
+        if !self.lost.contains(&what) {
+            self.lost.push(what);
+        }
+    }
+
     fn flush(&mut self) {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let mut para = Para::new(if pending.is_quote { StyleId::Quote } else { StyleId::Body }, "");
-        self.inline(&pending.text, &mut para);
+        let mut para = Para::new(if self.in_quote { StyleId::Quote } else { StyleId::Body }, "");
+        // Nothing comes after the last line that it could be apart from. A backslash there is one.
+        self.inline(pending.text.trim_end_matches(LINE_BREAK), &mut para);
+        if pending.keeps_sign && !para.text.starts_with(LINE_BREAK) && !para.text.is_empty() {
+            let first = if is_rule(&para.text) { para.text.len() } else { para.text.chars().next().map_or(0, |c| c.len_utf8()) };
+            para.format(0, first, |f| f.is_raw = true);
+        }
         para.list = pending.list;
         para.shape.left = pending.left;
         self.paras.push(para);
     }
 
-    fn inline(&self, text: &str, para: &mut Para) {
-        para.extend(inline(text, &self.addresses, self.load));
+    fn inline(&mut self, text: &str, para: &mut Para) {
+        let mut has_titles = false;
+        para.extend(inline(text, &self.addresses, self.load, &mut has_titles));
+        if has_titles {
+            self.lose(TITLES);
+        }
+    }
+
+    /// Adds a paragraph that stays as it is written.
+    fn push_raw(&mut self, text: &str, left: Option<f32>) {
+        self.flush();
+        let mut is_raw = true;
+        if self.in_quote {
+            self.lose(IN_QUOTES);
+            // It comes out of the quote. What only ended with that would then go on with what comes after.
+            let mut lines: Vec<&str> = text.split(LINE_BREAK).collect();
+            let count = lines.len();
+            lines.extend_from_slice(&["", "a"]);
+            is_raw = raw_end(&lines, 0, 0, false).map_or(false, |end| end <= count);
+        }
+        let mut para = Para::body("").with(text, Format { is_raw, ..Format::default() });
+        para.shape.left = left;
+        self.paras.push(para);
+    }
+
+    fn blocks(&mut self, lines: Source) {
+        let mut i = 0;
+        while i < lines.wide.len() {
+            i = self.block(lines, i);
+        }
+        self.flush();
+    }
+
+    /// Where what is in the item starts, with the frame of its style.
+    fn left_in(&self, within: usize, style: StyleId) -> Option<f32> {
+        let depth = self.open.get(within.checked_sub(1)?)?.list.depth;
+        Some(LIST_STEP * (depth as f32 + 1.0) + self.usual.style(style).left)
     }
 
     /// Reads the block that starts at a line, and gives where the next one does.
-    fn line(&mut self, lines: &[&str], i: usize) -> usize {
-        let mut line = lines[i];
-        let mut is_quote = false;
-        let quoted = line.trim_start();
-        if quoted.starts_with('>') && line.len() - quoted.len() < 4 {
-            is_quote = true;
-            // Quotes within quotes are read as one.
-            line = quoted.trim_start_matches(['>', ' ']);
-        }
-        let body = line.trim_start();
+    fn block(&mut self, lines: Source, i: usize) -> usize {
+        let line = lines.wide[i];
+        let body = line.trim_start_matches(' ');
         let indent = line.len() - body.len();
-        if body.is_empty() {
+        if body.trim_matches(BLANK).is_empty() {
             self.flush();
-            self.was_blank = true;
             return i + 1;
         }
-        let was_blank = std::mem::replace(&mut self.was_blank, false);
 
         // Text that is further in than an item's belongs to that item.
         let mut within = self.open.len();
@@ -248,22 +552,44 @@ impl Reader<'_> {
         let base = if within > 0 { self.open[within - 1].text_at } else { 0 };
         let is_code = indent >= base + 4 && self.pending.is_none();
 
-        if let (Some((c, count, _)), false) = (fence_of(body), is_code) {
-            self.flush();
-            return self.code(lines, i + 1, c, count, indent, is_quote);
+        if body.starts_with('>') && !is_code && !self.in_quote {
+            return self.quote(lines, i, within);
         }
-        if is_code && was_blank && within == 0 {
-            self.paras.push(Para::new(StyleId::Code, &line[4..]));
-            // The next line may be code too.
-            self.was_blank = true;
-            return i + 1;
+        if let (Some(fence), false) = (fence_of(body), is_code) {
+            self.flush();
+            self.open.truncate(within);
+            return self.code(lines, i + 1, fence, indent, within);
+        }
+        let item = item_of(body);
+        if is_code && (within == 0 || item.is_none()) {
+            self.open.truncate(within);
+            return self.indented_code(lines, i, base + 4, within);
+        }
+        let mut end = if is_code { None } else { raw_end(lines.wide, i, base, self.pending.is_some()) };
+        // It ends with the item that it is in.
+        if let Some(out) = end.and_then(|end| (i + 1..end).find(|j| is_out(lines.wide[*j], base))) {
+            end = raw_end(&lines.wide[..out], i, base, self.pending.is_some());
+        }
+        if let Some(end) = end {
+            self.flush();
+            self.open.truncate(within);
+            let mut text = lines.own[i].trim_start_matches(BLANK).to_string();
+            for line in &lines.own[i + 1..end] {
+                text.push(LINE_BREAK);
+                text.push_str(&without_front(line, base));
+            }
+            let left = self.left_in(within, StyleId::Body);
+            self.push_raw(&text, left);
+            return end;
         }
         if let Some(pending) = &self.pending {
             // A line of signs below a paragraph makes it a heading.
             let sign = body.chars().next().unwrap_or(' ');
-            let is_below = (sign == '=' || sign == '-') && body.trim_end().chars().all(|c| c == sign) && body.trim_end().len() > 1;
-            if is_below && pending.list.is_none() && !is_quote {
+            let bare = body.trim_end_matches(BLANK);
+            let is_below = (sign == '=' || sign == '-') && bare.chars().all(|c| c == sign) && bare.len() > 1;
+            if is_below && pending.list.is_none() {
                 self.flush();
+                self.tell_quoted();
                 if let Some(last) = self.paras.last_mut() {
                     last.style = StyleId::of_heading(if sign == '=' { 1 } else { 2 });
                     last.shape.left = None;
@@ -273,73 +599,145 @@ impl Reader<'_> {
         }
         if is_rule(body) {
             self.flush();
+            self.tell_quoted();
             self.open.clear();
             let format = Format { object: Some(Object::Rule), ..Format::default() };
             self.paras.push(Para::body("").with(&OBJECT.to_string(), format));
             return i + 1;
         }
-        let level = body.bytes().take_while(|b| *b == b'#').count();
-        if level > 0 && level < 7 && (body.len() == level || body.as_bytes()[level] == b' ') {
+        let level = heading_of(body);
+        if level > 0 {
             self.flush();
+            self.tell_quoted();
             self.open.clear();
-            let text = body[level..].trim();
+            let text = body[level..].trim_matches(BLANK);
             let bare = text.trim_end_matches('#');
-            let text = if bare.is_empty() || bare.ends_with(' ') { bare.trim_end() } else { text };
+            let text = if bare.is_empty() || bare.ends_with(BLANK) { bare.trim_end_matches(BLANK) } else { text };
             let mut para = Para::new(StyleId::of_heading(level), "");
             self.inline(text, &mut para);
+            para.source = (level > 3).then(|| name(&"#".repeat(level)));
             self.paras.push(para);
             return i + 1;
         }
-        if body.contains('|') && self.pending.is_none() {
-            if let Some(columns) = lines.get(i + 1).and_then(|l| columns_of(l)) {
-                if columns.len() == cells_of(body).len() && columns.len() <= MOST_COLUMNS {
+        if body.contains('|') && item.is_none() && self.pending.is_none() {
+            if let Some(columns) = lines.wide.get(i + 1).and_then(|l| columns_of(l)) {
+                if columns.len() == cells_of(body).len() {
+                    self.tell_quoted();
+                    if within > 0 {
+                        self.lose("tables in lists");
+                    }
                     self.open.clear();
                     return self.table(lines, i, columns);
                 }
             }
         }
-        if let Some((sign, number, width)) = item_of(body) {
-            // A number in the middle of a paragraph is no list, unless it is the first.
-            let may_start = self.pending.as_ref().map_or(true, |p| p.list.is_some() || number < 2);
+        if let Some((sign, number, width)) = item {
+            // A number in the middle of a paragraph is no list, unless it is the first or the list is there already.
+            let goes_on = self.open.get(within).map_or(false, |o| o.sign == sign);
+            let may_start = goes_on || self.pending.as_ref().map_or(true, |p| p.list.is_some() || number < 2);
             if may_start && (indent < base + 4 || within > 0) {
                 self.flush();
                 self.item(sign, number, indent, width, within);
                 let list = self.open.last().map(|o| o.list);
-                let text = body.get(width..).unwrap_or("").trim_start();
-                self.pending = Some(Pending { text: String::new(), list, left: None, is_quote });
+                let text = body.get(width..).unwrap_or("").trim_start_matches(BLANK);
+                if let Some(fence) = fence_of(text) {
+                    let mut para = Para::new(if self.in_quote { StyleId::Quote } else { StyleId::Body }, "");
+                    para.list = list;
+                    self.paras.push(para);
+                    return self.code(lines, i + 1, fence, indent + width, self.open.len());
+                }
+                self.pending = Some(Pending { text: String::new(), list, left: None, keeps_sign: starts_block(text) });
                 self.add(text);
                 return i + 1;
             }
         }
+        if is_footnote(body) {
+            self.flush();
+        }
         if self.pending.is_none() {
             // Another paragraph of an item, or one that ends the list.
             self.open.truncate(within);
-            let left = self.open.last().map(|o| LIST_STEP * (o.list.depth as f32 + 1.0));
-            self.pending = Some(Pending { text: String::new(), list: None, left, is_quote });
+            let left = match self.quote_left {
+                Some(left) => Some(left),
+                None if self.in_quote => self.left_in(within, StyleId::Quote),
+                None => self.left_in(within, StyleId::Body),
+            };
+            self.pending = Some(Pending { text: String::new(), list: None, left, keeps_sign: false });
         }
         self.add(body);
         i + 1
     }
 
+    fn tell_quoted(&mut self) {
+        if self.in_quote {
+            self.lose(IN_QUOTES);
+        }
+    }
+
     /// Adds a line to the open paragraph. Two spaces or a backslash at its end keep the break.
     fn add(&mut self, line: &str) {
+        let is_quote = self.in_quote;
         let Some(pending) = &mut self.pending else {
             return;
         };
-        if !pending.text.is_empty() && !pending.text.ends_with(LINE_BREAK) {
+        if is_quote && is_alert(&pending.text) {
+            // The sign that makes a quote a note is a line by itself.
+            pending.text.push(LINE_BREAK);
+        } else if !pending.text.is_empty() && !pending.text.ends_with(LINE_BREAK) {
             pending.text.push(' ');
         }
-        let shown = line.trim_end();
+        let shown = line.trim_end_matches(BLANK);
         let slashes = shown.bytes().rev().take_while(|b| *b == b'\\').count();
-        if line.len() - shown.len() >= 2 {
-            pending.text.push_str(shown);
+        pending.text.push_str(shown);
+        if line.len() - shown.len() >= 2 || slashes % 2 == 1 {
             pending.text.push(LINE_BREAK);
-        } else if slashes % 2 == 1 {
-            pending.text.push_str(&shown[..shown.len() - 1]);
-            pending.text.push(LINE_BREAK);
-        } else {
-            pending.text.push_str(shown);
         }
+    }
+
+    /// The lines of a quote, read by themselves. Quotes within it are read as one with it.
+    fn quote(&mut self, lines: Source, from: usize, within: usize) -> usize {
+        self.flush();
+        let (mut wide, mut own): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut i = from;
+        let mut in_text = false;
+        while i < lines.wide.len() {
+            let mut rest = lines.wide[i];
+            let mut depth = 0;
+            while let Some(inner) = rest.trim_start_matches(' ').strip_prefix('>') {
+                rest = inner.strip_prefix(' ').unwrap_or(inner);
+                depth += 1;
+            }
+            let body = rest.trim_matches(BLANK);
+            // Text that goes on without the sign is still in it.
+            if depth == 0 && (!in_text || body.is_empty() || starts_block(body)) {
+                break;
+            }
+            if depth > 1 {
+                self.lose(DEEP_QUOTES);
+            }
+            in_text = !body.is_empty() && heading_of(body) == 0 && !is_rule(body) && fence_of(body).is_none();
+            wide.push(if depth == 0 { body } else { rest });
+            let mut mine = lines.own[i];
+            for _ in 0..depth {
+                mine = mine.trim_start_matches(BLANK).strip_prefix('>').unwrap_or(mine);
+                mine = mine.strip_prefix(' ').unwrap_or(mine);
+            }
+            own.push(if depth == 0 { body.to_string() } else { mine.to_string() });
+            i += 1;
+        }
+        self.open.truncate(within);
+        self.quote_left = self.left_in(within, StyleId::Quote);
+        if self.quote_left.is_some() && wide.iter().any(|l| starts_block(l.trim_start_matches(' '))) {
+            self.lose("what quotes in lists hold");
+        }
+        let open = std::mem::take(&mut self.open);
+        let own: Vec<&str> = own.iter().map(|l| l.as_str()).collect();
+        self.in_quote = true;
+        self.blocks(Source { wide: &wide, own: &own });
+        self.in_quote = false;
+        self.quote_left = None;
+        self.open = open;
+        i
     }
 
     fn item(&mut self, sign: char, number: u32, indent: usize, width: usize, within: usize) {
@@ -347,18 +745,25 @@ impl Reader<'_> {
         let sibling = self.open.get(within).copied();
         self.open.truncate(within);
         let depth = within.min(DEEPEST_LIST as usize) as u8;
+        let mut is_first = sibling.map_or(true, |s| s.sign != sign);
         let id = match (self.open.last(), sibling) {
             (Some(outer), _) => outer.list.id,
             (None, Some(sibling)) if sibling.sign == sign && indent < sibling.text_at => sibling.list.id,
             _ => match self.counted {
                 // A list that counts on from an earlier one is the same.
-                Some((id, count)) if marker == Marker::Number && number > 1 && number == count + 1 => id,
+                Some((id, count)) if marker == Marker::Number && number > 1 && number == count + 1 => {
+                    is_first = false;
+                    id
+                }
                 _ => {
                     self.next_list += 1;
                     self.next_list - 1
                 }
             },
         };
+        if marker == Marker::Number && is_first && number != 1 {
+            self.lose(LISTED);
+        }
         if marker == Marker::Number && depth == 0 {
             let count = self.counted.filter(|c| c.0 == id).map_or(1, |c| c.1 + 1);
             self.counted = Some((id, count));
@@ -366,37 +771,65 @@ impl Reader<'_> {
         self.open.push(Open { text_at: indent + width, list: List { id, marker, depth }, sign });
     }
 
-    fn code(&mut self, lines: &[&str], from: usize, c: char, count: usize, indent: usize, is_quote: bool) -> usize {
-        let mut i = from;
-        let start = self.paras.len();
-        while i < lines.len() {
-            let mut line = lines[i];
-            if is_quote {
-                let Some(rest) = line.trim_start().strip_prefix('>') else {
-                    break;
-                };
-                line = rest.strip_prefix(' ').unwrap_or(rest);
-            }
-            i += 1;
-            if fence_of(line.trim_start()).map_or(false, |f| f.0 == c && f.1 >= count && f.2.is_empty()) {
-                break;
-            }
-            let spaces = line.bytes().take_while(|b| *b == b' ').count().min(indent);
-            self.paras.push(Para::new(StyleId::Code, &line[spaces..]));
+    /// Adds the lines of a block of code. The first says what it is.
+    fn push_code(&mut self, code: Vec<String>, language: &str, within: usize) {
+        let left = self.left_in(within, StyleId::Code);
+        if left.is_none() {
+            self.tell_quoted();
         }
-        if self.paras.len() == start {
-            self.paras.push(Para::new(StyleId::Code, ""));
+        let count = code.len().max(1);
+        for i in 0..count {
+            let mut para = Para::new(StyleId::Code, code.get(i).map_or("", |l| l.as_str()));
+            para.shape.left = left;
+            para.source = (i == 0).then(|| name(language));
+            self.paras.push(para);
         }
-        i
     }
 
-    fn table(&mut self, lines: &[&str], from: usize, columns: Vec<Option<Align>>) -> usize {
-        let mut rows = vec![cells_of(lines[from])];
+    fn code(&mut self, lines: Source, from: usize, fence: (char, usize, &str), indent: usize, within: usize) -> usize {
+        let (c, count, language) = fence;
+        let is_last = |line: &str| fence_of(line.trim_start_matches(' ')).map_or(false, |f| f.0 == c && f.1 >= count && f.2.is_empty());
+        let all = lines.wide.len();
+        let last = (from..all).find(|i| is_last(lines.wide[*i]));
+        // Code that nobody ended ends with the item that it is in.
+        let base = if within > 0 { self.open[within - 1].text_at } else { 0 };
+        let end = last.unwrap_or_else(|| (from..all).find(|i| is_out(lines.wide[*i], base)).unwrap_or(all));
+        let code = lines.own[from..end].iter().map(|l| without_front(l, indent)).collect();
+        self.push_code(code, language, within);
+        if last.is_some() { end + 1 } else { end }
+    }
+
+    /// Code that is only further in than the text. Empty lines in it are part of it.
+    fn indented_code(&mut self, lines: Source, from: usize, columns: usize, within: usize) -> usize {
+        let mut end = from + 1;
+        for i in from + 1..lines.wide.len() {
+            let line = lines.wide[i];
+            let body = line.trim_start_matches(' ');
+            if body.trim_matches(BLANK).is_empty() {
+                continue;
+            }
+            if line.len() - body.len() < columns {
+                break;
+            }
+            end = i + 1;
+        }
+        let code = lines.own[from..end].iter().map(|l| without_front(l, columns)).collect();
+        self.push_code(code, "", within);
+        end
+    }
+
+    fn table(&mut self, lines: Source, from: usize, columns: Vec<Option<Align>>) -> usize {
         let mut i = from + 2;
-        while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
-            rows.push(cells_of(lines[i]));
+        while i < lines.wide.len() && lines.wide[i].contains('|') && !lines.wide[i].trim_matches(BLANK).is_empty() {
             i += 1;
         }
+        if columns.len() > MOST_COLUMNS {
+            let text = lines.own[from..i].join("\n");
+            self.push_raw(text.trim_start_matches(BLANK), None);
+            return i;
+        }
+        let mut rows: Vec<Vec<String>> = vec![cells_of(lines.wide[from])];
+        rows.extend(lines.wide[from + 2..i].iter().map(|l| cells_of(l)));
         // Every table needs a head there, so one that is empty stands for none.
         let has_head = rows[0].iter().any(|c| !c.is_empty());
         if !has_head && rows.len() > 1 {
@@ -424,6 +857,11 @@ impl Reader<'_> {
         }
         i
     }
+}
+
+/// Whether a text is nothing but the sign that makes a quote a note, as in `[!TIP]`.
+fn is_alert(text: &str) -> bool {
+    text.strip_prefix("[!").and_then(|t| t.strip_suffix(']')).map_or(false, |t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Gives each column room for what is in it, and shares out the rest.
@@ -459,6 +897,18 @@ fn is_mark(c: char) -> bool {
     c.is_ascii_punctuation() || (!c.is_alphanumeric() && !c.is_whitespace() && !c.is_ascii())
 }
 
+/// The names of the letters of Latin-1 from 0xa0 on.
+const LATIN: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not - reg macr deg plusmn sup2 sup3 acute micro para \
+middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml \
+Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave \
+aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml \
+divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+const OTHER_NAMES: [(&str, char); 24] = [
+    ("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("ndash", '–'), ("mdash", '—'), ("hellip", '…'), ("lsquo", '‘'),
+    ("rsquo", '’'), ("ldquo", '“'), ("rdquo", '”'), ("bull", '•'), ("trade", '™'), ("euro", '€'), ("larr", '←'), ("uarr", '↑'),
+    ("rarr", '→'), ("darr", '↓'), ("minus", '−'), ("le", '≤'), ("ge", '≥'), ("ne", '≠'), ("infin", '∞'),
+];
+
 fn entity(name: &str) -> Option<char> {
     if let Some(number) = name.strip_prefix('#') {
         let value = match number.strip_prefix(['x', 'X']) {
@@ -467,61 +917,106 @@ fn entity(name: &str) -> Option<char> {
         };
         return char::from_u32(value).filter(|c| !c.is_control() && *c != OBJECT);
     }
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "ndash" => '–',
-        "mdash" => '—',
-        "hellip" => '…',
-        "copy" => '©',
-        "times" => '×',
-        _ => return None,
-    })
+    if let Some(known) = OTHER_NAMES.iter().find(|n| n.0 == name) {
+        return Some(known.1);
+    }
+    LATIN.split(' ').position(|n| n == name).and_then(|i| char::from_u32(0xa0 + i as u32))
 }
 
-/// Reads `(address "title")`, and gives the address and how long all of it is.
-fn target_of(text: &str) -> Option<(String, usize)> {
-    let inner = text.strip_prefix('(')?;
-    let mut depth = 0;
+/// How long the name of a letter is that a text starts with, as in `&eacute;`. No name is long.
+fn entity_of(text: &str) -> Option<usize> {
+    let end = text.bytes().take(33).position(|b| b == b';')?;
+    let name = &text.as_bytes()[1..end];
+    let digits = name.strip_prefix(b"#").unwrap_or(name);
+    (!digits.is_empty() && digits.iter().all(|b| b.is_ascii_alphanumeric())).then_some(end + 1)
+}
+
+/// An address in brackets, as in `(address "title")`.
+struct Target {
+    address: String,
+    has_title: bool,
+    /// How long all of it is.
+    length: usize,
+}
+
+fn target_of(text: &str) -> Option<Target> {
+    const MOST: usize = 4000;
+    let bytes = text.as_bytes();
+    let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    let is_space = |b: u8| b == b' ' || b == b'\t';
+    if at(0) != b'(' {
+        return None;
+    }
+    let mut i = 1;
+    while is_space(at(i)) {
+        i += 1;
+    }
+    let is_wrapped = at(i) == b'<';
+    if is_wrapped {
+        i += 1;
+    }
     let mut address = String::new();
-    let mut is_escaped = false;
-    let mut in_title = false;
-    let is_wrapped = inner.trim_start().starts_with('<');
-    let mut is_done = false;
-    for (i, c) in inner.char_indices().take(4000) {
-        if is_escaped {
-            is_escaped = false;
-            if !is_done {
-                address.push(c);
-            }
-            continue;
+    let (mut depth, mut from) = (0, i);
+    loop {
+        if i >= bytes.len() || i > MOST || at(i) == b'\n' {
+            return None;
         }
-        match c {
-            '\\' => is_escaped = true,
-            LINE_BREAK => return None,
-            '"' => in_title = !in_title,
-            _ if in_title => {}
-            '<' if is_wrapped && address.is_empty() => {}
-            '>' if is_wrapped => is_done = true,
-            '(' if !is_wrapped => {
-                depth += 1;
-                address.push(c);
+        match at(i) {
+            b'\\' if at(i + 1).is_ascii_punctuation() => {
+                address.push_str(&text[from..i]);
+                i += 1;
+                from = i;
             }
-            ')' if depth == 0 && (!is_wrapped || is_done) => return Some((address, i + 2)),
-            ')' if !is_wrapped => {
-                depth -= 1;
-                address.push(c);
-            }
-            ' ' if !is_wrapped => is_done |= !address.is_empty(),
-            _ if !is_done => address.push(c),
+            b'>' if is_wrapped => break,
+            b'<' if is_wrapped => return None,
+            _ if is_wrapped => {}
+            b'(' => depth += 1,
+            b')' if depth == 0 => break,
+            b')' => depth -= 1,
+            b if is_space(b) => break,
             _ => {}
         }
+        i += 1;
     }
-    None
+    address.push_str(&text[from..i]);
+    if is_wrapped {
+        i += 1;
+    }
+    while is_space(at(i)) {
+        i += 1;
+    }
+    let quote = match at(i) {
+        b'(' => b')',
+        other => other,
+    };
+    let has_title = b"\"')".contains(&quote) && at(i) != b')';
+    if has_title {
+        i += 1;
+        while at(i) != quote {
+            if i >= bytes.len() || i > MOST {
+                return None;
+            }
+            i += if at(i) == b'\\' { 2 } else { 1 };
+        }
+        i += 1;
+        while is_space(at(i)) {
+            i += 1;
+        }
+    }
+    (at(i) == b')' && !address.is_empty()).then_some(Target { address, has_title, length: i + 1 })
+}
+
+/// Whether an address says how it is reached, as in `https://a.org`, so that it can stand alone.
+fn has_scheme(address: &str) -> bool {
+    let (scheme, rest) = address.split_once(':').unwrap_or(("", ""));
+    (rest.starts_with("//") || scheme == "mailto") && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+}
+
+fn is_mail(address: &str) -> bool {
+    address.split_once('@').map_or(false, |(who, place)| {
+        !who.is_empty() && !place.is_empty() && address.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_+".contains(c))
+    })
 }
 
 /// Whether an address starts here that is written with no signs around it, and how long it is.
@@ -529,7 +1024,7 @@ fn bare_address(text: &str) -> usize {
     if !text.starts_with("http://") && !text.starts_with("https://") {
         return 0;
     }
-    let end = text.find(|c: char| c.is_whitespace() || "<>*`|".contains(c)).unwrap_or(text.len());
+    let end = text.find(|c: char| c.is_whitespace() || "<>*`|\\".contains(c)).unwrap_or(text.len());
     let mut address = text[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
     if address.ends_with(')') && !address.contains('(') {
         address = address.trim_end_matches(')');
@@ -537,23 +1032,117 @@ fn bare_address(text: &str) -> usize {
     if address.len() > 10 { address.len() } else { 0 }
 }
 
-fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String, Format)> {
+/// How long a formula is that a text starts with, as in `$a_1$` or `$$x^2$$`. Prices are none, and neither is what
+/// reads the same without it.
+fn formula_of(text: &str) -> Option<usize> {
+    let sign = if text.starts_with("$$") { "$$" } else { "$" };
+    let inner = &text[sign.len()..];
+    let end = inner.find(sign)?;
+    let (inside, after) = (&inner[..end], inner[end + sign.len()..].chars().next());
+    let is_close = sign == "$$" || !(inside.starts_with(char::is_whitespace) || inside.ends_with(char::is_whitespace) || after.map_or(false, |c| c.is_ascii_digit()));
+    (is_close && inside.contains(['\\', '_', '^', '{', '*'])).then_some(end + 2 * sign.len())
+}
+
+/// The tags that say how text looks, for each look.
+const TAGS: [(&str, usize); 11] = [
+    ("b", 0), ("strong", 0), ("i", 1), ("em", 1), ("s", 2), ("del", 2), ("strike", 2), ("u", 3), ("sup", 4), ("sub", 5), ("mark", 6),
+];
+
+/// What tags are open, and where those end that are still to come.
+#[derive(Default)]
+struct Tags {
+    depth: [u32; 7],
+    ends: [Option<usize>; TAGS.len()],
+}
+
+impl Tags {
+    /// Follows a tag. It gives whether that is one that says how text looks.
+    fn follow(&mut self, tag: &str, text: &str, at: usize) -> bool {
+        let inner = &tag[1..tag.len() - 1];
+        let (name, is_end) = match inner.strip_prefix('/') {
+            Some(name) => (name, true),
+            None => (inner, false),
+        };
+        let Some(which) = TAGS.iter().position(|t| t.0 == name) else {
+            return false;
+        };
+        let depth = &mut self.depth[TAGS[which].1];
+        if is_end {
+            let is_open = *depth > 0;
+            *depth = depth.saturating_sub(1);
+            return is_open;
+        }
+        // One that never ends would go on to the end, which no one meant.
+        let end = &mut self.ends[which];
+        if end.map_or(true, |e| e < at) {
+            *end = Some(text[at..].find(&format!("</{name}>")).map_or(usize::MAX, |e| at + e));
+        }
+        let has_end = *end != Some(usize::MAX);
+        *depth += has_end as u32;
+        has_end
+    }
+
+    fn look(&self) -> Format {
+        let is_on = |i: usize| self.depth[i] > 0;
+        Format {
+            bold: is_on(0).then_some(true),
+            italic: is_on(1).then_some(true),
+            strike: is_on(2),
+            underline: is_on(3),
+            level: if is_on(4) { Level::Super } else if is_on(5) { Level::Sub } else { Level::Base },
+            highlight: is_on(6).then_some(rgb(HIGHLIGHT)),
+            ..Format::default()
+        }
+    }
+}
+
+/// A picture that can't be shown. Its name stands in its place.
+fn stand_in(address: &str, label: &str) -> Object {
+    let file = address.split(['?', '#']).next().unwrap_or("");
+    let ending = file.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map_or(String::new(), |(_, e)| e.to_lowercase());
+    let image = Image { bytes: Vec::new(), ending, picture: None, from: Some(address.to_string()) };
+    let width = (label.chars().count().max(12) as f32 * 5.6 + 16.0).min(240.0);
+    Object::Picture { image: Rc::new(image), width, height: 18.0, about: name(label) }
+}
+
+/// What stays as it is in the middle of a text has no breaks, but for a line that ends with a backslash.
+fn on_one_line(text: &str) -> String {
+    let mut before = ' ';
+    text.chars().map(|c| {
+        let shown = if c == LINE_BREAK && before != '\\' { ' ' } else { c };
+        before = c;
+        shown
+    }).collect()
+}
+
+fn inline(text: &str, addresses: &HashMap<String, String>, load: Load, has_titles: &mut bool) -> Vec<(String, Format)> {
     let mut tokens: Vec<Token> = Vec::new();
     // Where each `[` is, and whether it starts a picture.
     let mut brackets: Vec<(usize, bool)> = Vec::new();
     let mut plain = Format::default();
-    let mut dead: Vec<usize> = Vec::new();
+    let mut tags = Tags::default();
+    // How many backticks there are in runs that have no partner, and what ends nowhere.
+    let mut dead: HashSet<usize> = HashSet::new();
+    let mut endless: HashSet<&str> = HashSet::new();
     let word = |text: &str, format: &Format| Token {
         text: text.to_string(), format: format.clone(), signs: 0, sign: ' ', opens: false, closes: false,
     };
     let mut at = 0;
     let mut before = ' ';
+    if let Some(end) = text.find("]\n").filter(|e| is_alert(&text[..e + 1])) {
+        tokens.push(word(&text[..end + 2], &Format { is_raw: true, ..Format::default() }));
+        at = end + 2;
+    }
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         let mut length = c.len_utf8();
         match c {
             '\\' if rest[1..].chars().next().map_or(false, |n| n.is_ascii_punctuation()) => {
                 tokens.push(word(&rest[1..2], &plain));
+                length = 2;
+            }
+            '\\' if rest[1..].starts_with(LINE_BREAK) => {
+                tokens.push(word("\n", &plain));
                 length = 2;
             }
             '`' => {
@@ -574,14 +1163,15 @@ fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String
                 }
                 match end {
                     Some(end) => {
-                        let inner = &rest[count..end];
-                        let is_padded = inner.len() > 2 && inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim().is_empty();
+                        // Code has no breaks.
+                        let inner = &rest[count..end].replace(LINE_BREAK, " ");
+                        let is_padded = inner.len() > 2 && inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim_matches(' ').is_empty();
                         let inner = if is_padded { &inner[1..inner.len() - 1] } else { inner };
                         tokens.push(word(inner, &Format { font: Some(name(type_::MONO)), ..plain.clone() }));
                         length = end + count;
                     }
                     None => {
-                        dead.push(count);
+                        dead.insert(count);
                         tokens.push(word(&rest[..count], &plain));
                     }
                 }
@@ -616,14 +1206,14 @@ fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String
                 let mut is_used = false;
                 if let Some((start, is_picture)) = brackets.pop() {
                     let label: String = tokens[start + 1..].iter().map(|t| if t.signs > 0 { t.sign.to_string().repeat(t.signs) } else { t.text.clone() }).take(400).collect();
-                    let by_name = |label: &str| {
-                        let label = label.to_lowercase();
-                        addresses.iter().find(|a| a.0 == label).map(|a| a.1.clone())
-                    };
+                    let by_name = |label: &str| addresses.get(&same_label(label)).cloned();
                     let after = &rest[1..];
-                    let mut found = target_of(after);
-                    if let (None, Some(inner)) = (&found, after.strip_prefix('[')) {
-                        if let Some(end) = inner.find(']') {
+                    let mut found = target_of(after).map(|t| {
+                        *has_titles |= t.has_title;
+                        (t.address, t.length)
+                    });
+                    if let (None, Some(inner), false) = (&found, after.strip_prefix('['), addresses.is_empty()) {
+                        if let Some(end) = inner.bytes().take(1000).position(|b| b == b']') {
                             let wanted = if end == 0 { label.as_str() } else { &inner[..end] };
                             found = by_name(wanted).map(|a| (a, end + 2));
                         }
@@ -635,26 +1225,22 @@ fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String
                         is_used = true;
                         length = 1 + used;
                         tokens[start].text.clear();
-                        let picture = if is_picture { load(&address) } else { None };
-                        match picture {
-                            Some(object) => {
-                                let object = match object {
-                                    Object::Picture { image, width, height, .. } => Object::Picture { image, width, height, about: name(&label) },
-                                    other => other,
-                                };
-                                tokens.truncate(start);
-                                tokens.push(word(&OBJECT.to_string(), &Format { object: Some(object), ..Format::default() }));
+                        if is_picture {
+                            let label: String = label.chars().filter(|c| *c != OBJECT).collect();
+                            let object = match load(&address) {
+                                Some(Object::Picture { image, width, height, .. }) => Object::Picture { image, width, height, about: name(&label) },
+                                _ => stand_in(&address, &label),
+                            };
+                            tokens.truncate(start);
+                            tokens.push(word(&OBJECT.to_string(), &Format { object: Some(object), ..Format::default() }));
+                        } else {
+                            let link: Name = name(&address);
+                            if tokens.len() == start + 1 {
+                                tokens.push(word(&address, &plain));
                             }
-                            None if !address.is_empty() => {
-                                let link: Name = name(&address);
-                                if tokens.len() == start + 1 {
-                                    tokens.push(word(&address, &plain));
-                                }
-                                for token in &mut tokens[start + 1..] {
-                                    token.format.link = Some(link.clone());
-                                }
+                            for token in &mut tokens[start + 1..] {
+                                token.format.link = Some(link.clone());
                             }
-                            None => {}
                         }
                     }
                 }
@@ -663,33 +1249,62 @@ fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String
                 }
             }
             '<' => {
-                let tag = rest.find('>').filter(|end| *end < 400).map_or("", |end| &rest[1..end]);
-                length = tag.len() + 2;
-                match tag {
-                    "br" | "br/" | "br /" => tokens.push(word("\n", &plain)),
-                    "u" => plain.underline = true,
-                    "/u" => plain.underline = false,
-                    "sup" => plain.level = Level::Super,
-                    "sub" => plain.level = Level::Sub,
-                    "/sup" | "/sub" => plain.level = Level::Base,
-                    "mark" => plain.highlight = Some(rgb(HIGHLIGHT)),
-                    "/mark" => plain.highlight = None,
-                    _ if tag.contains("://") || tag.starts_with("mailto:") => {
-                        let shown = tag.trim_start_matches("mailto:");
-                        tokens.push(word(shown, &Format { link: Some(name(tag)), ..plain.clone() }));
+                let raw = Format { is_raw: true, ..plain.clone() };
+                let mut until = |start: &'static str, end: &'static str| {
+                    if !rest.starts_with(start) || endless.contains(end) {
+                        return None;
                     }
-                    _ => {
-                        tokens.push(word("<", &plain));
-                        length = 1;
+                    let found = rest[start.len()..].find(end).map(|e| start.len() + e + end.len());
+                    if found.is_none() {
+                        endless.insert(end);
                     }
+                    found
+                };
+                let inner = rest[1..].bytes().take(2000).position(|b| b == b'>' || b == b'<' || b <= b' ');
+                let address = inner.filter(|e| rest.as_bytes()[e + 1] == b'>').map_or("", |e| &rest[1..e + 1]);
+                if let Some(end) = tag_of(rest) {
+                    let tag = &rest[..end];
+                    length = end;
+                    if ["<br>", "<br/>", "<br />"].contains(&tag) {
+                        tokens.push(word("\n", &plain));
+                    } else if tags.follow(tag, text, at) {
+                        plain = tags.look();
+                    } else {
+                        tokens.push(word(&on_one_line(tag), &raw));
+                    }
+                } else if has_scheme(address) {
+                    let shown = address.trim_start_matches("mailto:");
+                    tokens.push(word(shown, &Format { link: Some(name(address)), ..plain.clone() }));
+                    length = address.len() + 2;
+                } else if is_mail(address) {
+                    tokens.push(word(address, &Format { link: Some(name(&format!("mailto:{address}"))), ..plain.clone() }));
+                    length = address.len() + 2;
+                } else if let Some(end) = until("<!--", "-->").or_else(|| until("<?", "?>")).or_else(|| until("<![CDATA[", "]]>")) {
+                    tokens.push(word(&on_one_line(&rest[..end]), &raw));
+                    length = end;
+                } else {
+                    tokens.push(word("<", &plain));
                 }
             }
-            '&' => match rest[1..].find(';').filter(|e| *e < 12).and_then(|e| Some((entity(&rest[1..e + 1])?, e))) {
-                Some((c, end)) => {
-                    tokens.push(word(&c.to_string(), &plain));
-                    length = end + 2;
+            '&' => match entity_of(rest) {
+                Some(end) => {
+                    match entity(&rest[1..end - 1]) {
+                        Some(c) => tokens.push(word(&c.to_string(), &plain)),
+                        None => tokens.push(word(&rest[..end], &Format { is_raw: true, ..plain.clone() })),
+                    }
+                    length = end;
                 }
                 None => tokens.push(word("&", &plain)),
+            },
+            '$' => match if before.is_alphanumeric() { None } else { formula_of(rest) } {
+                Some(end) => {
+                    tokens.push(word(&on_one_line(&rest[..end]), &Format { is_raw: true, ..plain.clone() }));
+                    length = end;
+                }
+                None => {
+                    length = rest.bytes().take_while(|b| *b == b'$').count();
+                    tokens.push(word(&rest[..length], &plain));
+                }
             },
             _ => {
                 let address = if c == 'h' && !before.is_alphanumeric() { bare_address(rest) } else { 0 };
@@ -698,7 +1313,7 @@ fn inline(text: &str, addresses: &[(String, String)], load: Load) -> Vec<(String
                     length = address;
                 } else {
                     // On to the next sign that may mean something.
-                    let end = rest[length..].find(|c: char| "\\`*_~![]<&h".contains(c)).map_or(rest.len(), |e| length + e);
+                    let end = rest[length..].find(|c: char| "\\`*_~![]<&$h".contains(c)).map_or(rest.len(), |e| length + e);
                     tokens.push(word(&rest[..end], &plain));
                     length = end;
                 }
@@ -767,150 +1382,59 @@ fn pair_up(tokens: &mut Vec<Token>) {
         if now[1] > 0 {
             token.format.italic = Some(true);
         }
-        token.format.strike = now[2] > 0;
+        token.format.strike |= now[2] > 0;
     }
 }
 
 // ---- Writing
 
-/// A picture that the text names, to be saved at this path beside it.
-pub struct Extra {
-    pub path: String,
-    pub bytes: Rc<super::doc::Image>,
+/// Gives the address that the file has for a picture.
+pub type NameOf<'a> = &'a mut dyn FnMut(&Rc<Image>) -> String;
+
+/// Where text is written, as that says what means something in it.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Block,
+    Heading,
+    Cell,
 }
 
-/// Writes a document. Its pictures are named as files in `folder`.
-pub fn write(doc: &Document, folder: &str) -> (String, Vec<Extra>) {
-    let mut out = String::new();
-    let mut extras: Vec<Extra> = Vec::new();
-    let mut widths: Vec<usize> = Vec::new();
-    let mut last_list: Option<List> = None;
-    let mut flips = false;
-    let mut counts: Vec<(u32, u32)> = Vec::new();
-    let mut inner = [0u32; DEEPEST_LIST as usize + 1];
-    let paras = &doc.paras;
+struct Writer<'a> {
+    doc: &'a Document,
+    name_of: NameOf<'a>,
+    out: String,
+    /// The list that is open, whether it is in a quote, and how wide the signs of its levels are.
+    list: Option<(List, bool)>,
+    widths: Vec<usize>,
+    /// What its outer items have, and whether they have the other sign for that.
+    outer: Marker,
+    flips: bool,
+    /// What each list has counted to at its outer level, and what the levels below have.
+    counts: HashMap<u32, u32>,
+    inner: [u32; DEEPEST_LIST as usize + 1],
+    /// Whether the block before is in a quote, with what is in front of that.
+    quote: Option<String>,
+}
+
+pub fn write(doc: &Document, name_of: NameOf) -> String {
+    let mut writer = Writer {
+        doc,
+        name_of,
+        out: String::new(),
+        list: None,
+        widths: Vec::new(),
+        outer: Marker::Bullet,
+        flips: false,
+        counts: HashMap::new(),
+        inner: [0; DEEPEST_LIST as usize + 1],
+        quote: None,
+    };
     let mut i = 0;
-    while i < paras.len() {
-        let para = &paras[i];
-        if para.cell.is_some() {
-            let (from, to) = doc.table_at(i).unwrap_or((i, i + 1));
-            start_block(&mut out);
-            write_table(doc, from, to, folder, &mut extras, &mut out);
-            last_list = None;
-            i = to;
-            continue;
-        }
-        i += 1;
-        if para.style == StyleId::Code {
-            let mut end = i;
-            while end < paras.len() && paras[end].style == StyleId::Code && paras[end].cell.is_none() {
-                end += 1;
-            }
-            let longest = paras[i - 1..end].iter().map(|p| longest_run(&p.text, '`')).max().unwrap_or(0);
-            let fence = "`".repeat((longest + 1).max(3));
-            start_block(&mut out);
-            out.push_str(&fence);
-            out.push('\n');
-            for line in &paras[i - 1..end] {
-                out.push_str(&super::doc::plain_lines(&line.text));
-                out.push('\n');
-            }
-            out.push_str(&fence);
-            out.push('\n');
-            last_list = None;
-            i = end;
-            continue;
-        }
-        if let Some(list) = para.list {
-            let depth = (list.depth as usize).min(if last_list.is_some() { widths.len() } else { 0 });
-            match last_list {
-                Some(last) if last.id == list.id => {}
-                Some(_) => {
-                    // Two lists that follow each other need other signs to stay apart.
-                    flips = !flips;
-                    out.push('\n');
-                    widths.clear();
-                }
-                None => {
-                    start_block(&mut out);
-                    widths.clear();
-                }
-            }
-            let depth = depth.min(widths.len());
-            widths.truncate(depth);
-            for deeper in inner.iter_mut().skip(depth + 1) {
-                *deeper = 0;
-            }
-            let sign = match list.marker {
-                Marker::Bullet => {
-                    inner[depth.min(DEEPEST_LIST as usize)] = 0;
-                    if flips { "* ".to_string() } else { "- ".to_string() }
-                }
-                Marker::Number => {
-                    let number = if depth == 0 {
-                        match counts.iter_mut().find(|c| c.0 == list.id) {
-                            Some(count) => {
-                                count.1 += 1;
-                                count.1
-                            }
-                            None => {
-                                counts.push((list.id, 1));
-                                1
-                            }
-                        }
-                    } else {
-                        let at = depth.min(DEEPEST_LIST as usize);
-                        inner[at] += 1;
-                        inner[at]
-                    };
-                    format!("{number}{} ", if flips { ')' } else { '.' })
-                }
-            };
-            let indent: usize = widths.iter().sum();
-            out.push_str(&" ".repeat(indent));
-            out.push_str(&sign);
-            widths.push(sign.len());
-            let text = write_text(para, doc, folder, &mut extras, false);
-            out.push_str(&text.replace('\n', &format!("\\\n{}", " ".repeat(indent + sign.len()))));
-            out.push('\n');
-            last_list = Some(list);
-            continue;
-        }
-        if para.is_rule() {
-            start_block(&mut out);
-            out.push_str("---\n");
-            last_list = None;
-            continue;
-        }
-        if para.text.is_empty() {
-            continue;
-        }
-        let text = write_text(para, doc, folder, &mut extras, false);
-        if text.trim().is_empty() {
-            continue;
-        }
-        start_block(&mut out);
-        let depth = para.shape.left.map_or(0, |left| (left / LIST_STEP).round().max(0.0) as usize);
-        let belongs = last_list.is_some() && depth > 0 && depth <= widths.len();
-        let front = if belongs { " ".repeat(widths[..depth].iter().sum()) } else { String::new() };
-        if !belongs {
-            last_list = None;
-        }
-        let level = if para.style == StyleId::Title { 1 } else { para.style.heading() };
-        if level > 0 {
-            out.push_str(&"#".repeat(level));
-            out.push(' ');
-            out.push_str(&text.replace('\n', " "));
-        } else if para.style == StyleId::Quote {
-            out.push_str("> ");
-            out.push_str(&text.replace('\n', "\\\n> "));
-        } else {
-            out.push_str(&front);
-            out.push_str(&text.replace('\n', &format!("\\\n{front}")));
-        }
-        out.push('\n');
+    while i < doc.paras.len() {
+        i = writer.block(i);
     }
-    (out, extras)
+    let front = &doc.setup.front;
+    if front.is_empty() || writer.out.is_empty() { format!("{front}{}", writer.out) } else { format!("{front}\n{}", writer.out) }
 }
 
 /// Leaves a line empty before the next block.
@@ -929,54 +1453,227 @@ fn longest_run(text: &str, sign: char) -> usize {
     longest
 }
 
-fn write_table(doc: &Document, from: usize, to: usize, folder: &str, extras: &mut Vec<Extra>, out: &mut String) {
-    let Some(cell) = &doc.paras[from].cell else {
-        return;
-    };
-    let table = cell.table.clone();
-    let columns = table.widths.len();
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut aligns: Vec<Option<Align>> = vec![None; columns];
-    for para in &doc.paras[from..to] {
-        let Some(cell) = &para.cell else {
-            continue;
-        };
-        while rows.len() <= cell.row {
-            rows.push(vec![String::new(); columns]);
+impl Writer<'_> {
+    /// Leaves room before a block. In a quote, the empty line is one of the quote's.
+    fn start(&mut self, quote: Option<&str>) {
+        match quote {
+            Some(front) if self.quote.as_deref() == Some(front) => self.out.push_str(&format!("{front}>\n")),
+            _ => start_block(&mut self.out),
         }
-        let text = write_text(para, doc, folder, extras, true).replace('\n', "<br>");
-        let place = &mut rows[cell.row][cell.col];
-        if !place.is_empty() {
-            place.push_str("<br>");
-        }
-        place.push_str(&text);
-        if cell.row + 1 == rows.len() && para.shape.align.is_some() {
-            aligns[cell.col] = para.shape.align;
-        }
+        self.quote = quote.map(|q| q.to_string());
     }
-    if !table.has_head {
-        rows.insert(0, vec![String::new(); columns]);
+
+    /// Adds text whose first line has other things in front than the rest.
+    fn put(&mut self, first: &str, rest: &str, text: &str) {
+        self.out.push_str(first);
+        self.out.push_str(&text.replace('\n', &format!("\\\n{rest}")).replace(RAW_BREAK, &format!("\n{rest}")));
+        self.out.push('\n');
     }
-    let widths: Vec<usize> = (0..columns).map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0).max(3).min(40)).collect();
-    for (r, row) in rows.iter().enumerate() {
-        for (c, text) in row.iter().enumerate() {
-            let pad = widths[c].saturating_sub(text.chars().count());
-            out.push_str(&format!("| {text}{} ", " ".repeat(pad)));
+
+    /// The spaces in front of what belongs to an item of the list that is open, or nothing.
+    fn front_of(&self, para: &Para) -> Option<String> {
+        let depth = depth_of(para, self.doc)?;
+        if self.list.is_some() && depth <= self.widths.len() { Some(" ".repeat(self.widths[..depth].iter().sum())) } else { None }
+    }
+
+    /// Writes the block that starts at a paragraph, and gives where the next one does.
+    fn block(&mut self, i: usize) -> usize {
+        let doc = self.doc;
+        let paras = &doc.paras;
+        let para = &paras[i];
+        if para.cell.is_some() {
+            let (from, to) = doc.table_at(i).unwrap_or((i, i + 1));
+            self.start(None);
+            self.table(from, to);
+            self.list = None;
+            return to;
         }
-        out.push_str("|\n");
-        if r == 0 {
-            for (c, align) in aligns.iter().enumerate() {
-                let dashes = "-".repeat(widths[c] - 1);
-                out.push_str(&match align {
-                    Some(Align::Center) => format!("|:{dashes}: "),
-                    Some(Align::Right) => format!("| {dashes}: "),
-                    _ => format!("| {dashes}- "),
-                });
+        if para.style == StyleId::Code && para.list.is_none() {
+            let goes_on = |p: &Para| p.style == StyleId::Code && p.cell.is_none() && p.list.is_none() && p.source.is_none() && p.shape.left == para.shape.left;
+            let end = (i + 1..paras.len()).find(|j| !goes_on(&paras[*j])).unwrap_or(paras.len());
+            self.code(i, end);
+            return end;
+        }
+        if let Some(list) = para.list {
+            let before = i.checked_sub(1).map(|b| &*paras[b]).filter(|b| b.list.is_none() && b.runs.first().map_or(false, |r| r.format.is_raw));
+            if before.and_then(|b| self.front_of(b).and(depth_of(b, doc))).map_or(false, |depth| list.depth as usize >= depth) {
+                // What stays as it is may only end where a line is empty.
+                start_block(&mut self.out);
             }
-            out.push_str("|\n");
+            self.item(para, list);
+            return i + 1;
+        }
+        if para.is_rule() {
+            self.start(None);
+            self.out.push_str("---\n");
+            self.list = None;
+            return i + 1;
+        }
+        let is_quote = para.style == StyleId::Quote;
+        let level = if para.style == StyleId::Title { 1 } else { para.style.heading() };
+        let text = write_text(para, self.name_of, if level > 0 { Place::Heading } else { Place::Block });
+        if level == 0 && text.trim_matches(BLANK).is_empty() {
+            return i + 1;
+        }
+        let front = if level > 0 { None } else { self.front_of(para) };
+        let is_in_quoted = is_quote && self.list.map_or(false, |l| l.1) && front.is_some();
+        if front.is_none() {
+            self.list = None;
+        }
+        let front = front.unwrap_or_default();
+        if level > 0 {
+            self.start(None);
+            let signs = para.source.as_ref().filter(|s| level == 3 && s.starts_with("####")).map_or("#".repeat(level), |s| s.to_string());
+            self.put(&if text.is_empty() { signs } else { format!("{signs} ") }, "", &text);
+        } else if is_in_quoted {
+            // More of an item in a quote.
+            self.start(Some(""));
+            self.put(&format!("> {front}"), &format!("> {front}"), &text);
+        } else if is_quote {
+            self.start(Some(&front));
+            self.put(&format!("{front}> "), &format!("{front}> "), &text);
+        } else {
+            self.start(None);
+            self.put(&front, &front, &text);
+        }
+        i + 1
+    }
+
+    fn code(&mut self, from: usize, to: usize) {
+        let paras = &self.doc.paras[from..to];
+        let front = self.front_of(&paras[0]);
+        if front.is_none() {
+            self.list = None;
+        }
+        // An item that starts with code has it right after its sign, as after an empty line it would have none.
+        let is_first = front.is_some() && from > 0 && self.doc.paras[from - 1].list.is_some() && self.doc.paras[from - 1].text.is_empty();
+        // More of an item in a quote is in the quote too.
+        let edge = if front.is_some() && self.list.map_or(false, |l| l.1) { "> " } else { "" };
+        let front = format!("{edge}{}", front.unwrap_or_default());
+        let mut first = front.clone();
+        if is_first && self.out.ends_with('\n') {
+            self.out.pop();
+            first = " ".to_string();
+        } else {
+            self.start((!edge.is_empty()).then_some(""));
+        }
+        let language = paras[0].source.as_ref().map_or("", |s| s.as_str());
+        let sign = if language.contains('`') { '~' } else { '`' };
+        let longest = paras.iter().map(|p| longest_run(&p.text, sign)).max().unwrap_or(0);
+        let fence = sign.to_string().repeat((longest + 1).max(3));
+        let gap = if language.starts_with(sign) { " " } else { "" };
+        self.out.push_str(&format!("{first}{fence}{gap}{language}\n"));
+        for line in paras.iter().flat_map(|p| p.text.split(LINE_BREAK)) {
+            self.out.push_str(if line.is_empty() { edge.trim_end() } else { &front });
+            self.out.push_str(&super::doc::plain_lines(line));
+            self.out.push('\n');
+        }
+        self.out.push_str(&format!("{front}{fence}\n"));
+    }
+
+    fn item(&mut self, para: &Para, list: List) {
+        let is_quote = para.style == StyleId::Quote;
+        let edge = if is_quote { "> " } else { "" };
+        let mut depth = (list.depth as usize).min(if self.list.is_some() { self.widths.len() } else { 0 });
+        match self.list {
+            Some((last, was_quote)) if last.id == list.id && was_quote == is_quote => {}
+            before => {
+                // Two lists of one kind that follow each other need other signs to stay apart.
+                self.flips = before.is_some() && self.outer == list.marker && !self.flips;
+                self.outer = list.marker;
+                self.start(is_quote.then_some(""));
+                self.widths.clear();
+                depth = 0;
+            }
+        }
+        self.quote = is_quote.then(String::new);
+        self.widths.truncate(depth);
+        for deeper in self.inner.iter_mut().skip(depth + 1) {
+            *deeper = 0;
+        }
+        let at = depth.min(DEEPEST_LIST as usize);
+        let sign = match list.marker {
+            Marker::Bullet => {
+                self.inner[at] = 0;
+                if self.flips { "* ".to_string() } else { "- ".to_string() }
+            }
+            Marker::Number => {
+                let count = if depth == 0 { self.counts.entry(list.id).or_insert(0) } else { &mut self.inner[at] };
+                *count += 1;
+                format!("{count}{} ", if self.flips { ')' } else { '.' })
+            }
+        };
+        let indent = format!("{edge}{}", " ".repeat(self.widths.iter().sum()));
+        let mut text = write_text(para, self.name_of, Place::Block);
+        if is_rule(&text) && is_rule(&format!("{sign}{text}")) {
+            // A line in an item would be one instead of the item. Any other signs make the same line.
+            text = if self.flips { "---" } else { "***" }.to_string();
+        }
+        let first = if text.is_empty() { format!("{indent}{}", sign.trim_end()) } else { format!("{indent}{sign}") };
+        self.put(&first, &format!("{indent}{}", " ".repeat(sign.len())), &text);
+        self.widths.push(sign.len());
+        self.list = Some((list, is_quote));
+    }
+
+    fn table(&mut self, from: usize, to: usize) {
+        let doc = self.doc;
+        let Some(cell) = &doc.paras[from].cell else {
+            return;
+        };
+        let table = cell.table.clone();
+        let columns = table.widths.len();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut aligns: Vec<Option<Align>> = vec![None; columns];
+        for para in &doc.paras[from..to] {
+            let Some(cell) = &para.cell else {
+                continue;
+            };
+            while rows.len() <= cell.row {
+                rows.push(vec![String::new(); columns]);
+            }
+            let text = write_text(para, self.name_of, Place::Cell);
+            let place = &mut rows[cell.row][cell.col];
+            if !place.is_empty() {
+                place.push_str("<br>");
+            }
+            place.push_str(&text);
+            if cell.row + 1 == rows.len() && para.shape.align.is_some() {
+                aligns[cell.col] = para.shape.align;
+            }
+        }
+        if !table.has_head {
+            rows.insert(0, vec![String::new(); columns]);
+        }
+        let widths: Vec<usize> = (0..columns).map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0).max(3).min(40)).collect();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, text) in row.iter().enumerate() {
+                let pad = widths[c].saturating_sub(text.chars().count());
+                self.out.push_str(&format!("| {text}{} ", " ".repeat(pad)));
+            }
+            self.out.push_str("|\n");
+            if r == 0 {
+                for (c, align) in aligns.iter().enumerate() {
+                    let dashes = "-".repeat(widths[c] - 1);
+                    self.out.push_str(&match align {
+                        Some(Align::Center) => format!("|:{dashes}: "),
+                        Some(Align::Right) => format!("| {dashes}: "),
+                        _ => format!("| {dashes}- "),
+                    });
+                }
+                self.out.push_str("|\n");
+            }
         }
     }
 }
+
+/// How deep in a list a paragraph is that isn't an item, by how far in it is.
+pub fn depth_of(para: &Para, doc: &Document) -> Option<usize> {
+    let depth = ((para.shape.left? - doc.setup.style(para.style).left) / LIST_STEP).round();
+    (depth >= 1.0).then_some(depth as usize)
+}
+
+/// Ends a line of what stays as it is written, where a break in other text needs a backslash.
+const RAW_BREAK: char = '\r';
 
 /// The marks around text, in the order in which they are opened.
 #[derive(Clone, PartialEq)]
@@ -988,17 +1685,29 @@ enum Mark {
     Tag(&'static str),
 }
 
-fn marks_of(format: &Format, para: &Para, doc: &Document) -> Vec<Mark> {
-    let style = doc.setup.style(para.style);
-    let is_head = para.cell.as_ref().map_or(false, |c| c.row == 0 && c.table.has_head);
+/// How much is done so that text reads as what it is.
+#[derive(Clone, Copy, PartialEq)]
+enum Care {
+    Usual,
+    /// Tags instead of signs, as those can be next to any letter.
+    Tags,
+    /// And a backslash before every sign.
+    Most,
+}
+
+fn marks_of(format: &Format, para: &Para) -> Vec<Mark> {
     let mut marks = Vec::new();
     if let Some(link) = &format.link {
         marks.push(Mark::Link(link.clone()));
     }
-    if format.bold == Some(true) && !style.bold && !is_head {
+    if format.object.is_some() {
+        return marks;
+    }
+    // Also where a style is bold already, as such marks came from a file and may show in other programs.
+    if format.bold == Some(true) {
         marks.push(Mark::Strong);
     }
-    if format.italic.unwrap_or(para.style == StyleId::Subtitle) && !(style.italic && para.style != StyleId::Subtitle) {
+    if format.italic.unwrap_or(para.style == StyleId::Subtitle) {
         marks.push(Mark::Emphasis);
     }
     if format.strike {
@@ -1018,128 +1727,300 @@ fn marks_of(format: &Format, para: &Para, doc: &Document) -> Vec<Mark> {
     marks
 }
 
-fn opening(mark: &Mark) -> String {
+fn is_mono(format: &Format, para: &Para) -> bool {
+    para.style != StyleId::Code && format.font.as_ref().map_or(false, |f| type_::family(f) == Family::Mono)
+}
+
+fn opening(mark: &Mark, care: Care) -> String {
     match mark {
         Mark::Link(_) => "[".to_string(),
-        Mark::Strong => "**".to_string(),
-        Mark::Emphasis => "*".to_string(),
-        Mark::Struck => "~~".to_string(),
+        Mark::Strong => if care == Care::Usual { "**" } else { "<b>" }.to_string(),
+        Mark::Emphasis => if care == Care::Usual { "*" } else { "<i>" }.to_string(),
+        Mark::Struck => if care == Care::Usual { "~~" } else { "<s>" }.to_string(),
         Mark::Tag(tag) => format!("<{tag}>"),
     }
 }
 
-fn closing(mark: &Mark) -> String {
+fn closing(mark: &Mark, care: Care) -> String {
     match mark {
-        Mark::Link(address) => {
-            let is_plain = !address.contains([' ', '(', ')', '<', '>', '\\']);
-            if is_plain { format!("]({address})") } else { format!("](<{}>)", address.replace('\\', "\\\\").replace('>', "\\>")) }
-        }
-        Mark::Tag(tag) => format!("</{tag}>"),
-        same => opening(same),
+        Mark::Link(address) => format!("]({})", address_text(address)),
+        same if care == Care::Usual && !matches!(same, Mark::Tag(_)) => opening(same, care),
+        same => opening(same, care).replacen('<', "</", 1),
     }
 }
 
-/// The text of a paragraph with its marks. Breaks are still `\n`.
-fn write_text(para: &Para, doc: &Document, folder: &str, extras: &mut Vec<Extra>, in_table: bool) -> String {
-    let mut out = String::new();
-    let mut open: Vec<Mark> = Vec::new();
-    let mut start = 0;
-    let is_code_style = para.style == StyleId::Code;
-    // Spaces wait until it is known whether a mark ends before them, as it can't end after one.
-    let mut waiting = String::new();
-    for run in &para.runs {
-        let text = &para.text[start..run.end];
-        start = run.end;
-        if text.is_empty() {
-            continue;
-        }
-        let marks = marks_of(&run.format, para, doc);
-        if let Some(Object::Picture { image, about, .. }) = &run.format.object {
-            close_to(&mut out, &mut open, 0);
-            out.push_str(&std::mem::take(&mut waiting));
-            for _ in text.chars() {
-                let known = extras.iter().find(|e| Rc::ptr_eq(&e.bytes, image)).map(|e| e.path.clone());
-                let path = known.unwrap_or_else(|| {
-                    let path = format!("{folder}/{}.{}", extras.len() + 1, image.ending);
-                    extras.push(Extra { path: path.clone(), bytes: image.clone() });
-                    path
-                });
-                let path = path.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
-                out.push_str(&format!("![{}]({path})", escape(about, false, in_table)));
-            }
-            continue;
-        }
-        let text: String = text.chars().filter(|c| *c != OBJECT).collect();
-        let body = text.trim_start_matches(|c: char| c.is_whitespace());
-        let (front, body) = (&text[..text.len() - body.len()], body.trim_end_matches(|c: char| c.is_whitespace()));
-        if body.is_empty() {
-            waiting.push_str(&text);
-            continue;
-        }
-        let back = &text[front.len() + body.len()..];
-        let same = open.iter().zip(&marks).take_while(|(a, b)| a == b).count();
-        close_to(&mut out, &mut open, same);
-        out.push_str(&std::mem::take(&mut waiting));
-        out.push_str(front);
-        for mark in &marks[same..] {
-            out.push_str(&opening(mark));
-            open.push(mark.clone());
-        }
-        let is_mono = run.format.font.as_ref().map_or(false, |f| type_::family(f) == Family::Mono);
-        if is_mono && !is_code_style && !body.contains(LINE_BREAK) {
-            let fence = "`".repeat(longest_run(body, '`') + 1);
-            let pad = if body.starts_with('`') || body.ends_with('`') { " " } else { "" };
-            let body = if in_table { body.replace('|', "\\|") } else { body.to_string() };
-            out.push_str(&format!("{fence}{pad}{body}{pad}{fence}"));
-        } else {
-            let is_start = out.is_empty() || out.ends_with(LINE_BREAK);
-            out.push_str(&escape(body, is_start, in_table));
-        }
-        waiting.push_str(back);
+/// An address as it is written between brackets.
+fn address_text(address: &str) -> String {
+    let is_plain = !address.is_empty() && !address.contains(|c: char| c.is_whitespace() || "()<>\\".contains(c));
+    if is_plain {
+        return address.to_string();
     }
-    close_to(&mut out, &mut open, 0);
-    out.push_str(waiting.trim_end_matches(' '));
+    let mut out = "<".to_string();
+    for c in address.chars() {
+        if "\\<>".contains(c) {
+            out.push('\\');
+        }
+        out.push(if c == '\n' { ' ' } else { c });
+    }
+    out.push('>');
     out
 }
 
-fn close_to(out: &mut String, open: &mut Vec<Mark>, count: usize) {
+/// Text that has the same marks, and that is code or isn't.
+struct Piece {
+    text: String,
+    marks: Vec<Mark>,
+    is_mono: bool,
+    is_raw: bool,
+    object: Option<Object>,
+}
+
+fn pieces_of(para: &Para) -> Vec<Piece> {
+    let mut all: Vec<Piece> = Vec::new();
+    let mut start = 0;
+    for run in &para.runs {
+        let text = &para.text[start..run.end];
+        start = run.end;
+        let format = &run.format;
+        let object = format.object.clone().filter(|o| *o != Object::Rule);
+        // Signs that stand for nothing are no text.
+        let text: String = if object.is_some() { text.to_string() } else { text.chars().filter(|c| *c != OBJECT).collect() };
+        if text.is_empty() {
+            continue;
+        }
+        let new = Piece { text, marks: marks_of(format, para), is_mono: is_mono(format, para), is_raw: format.is_raw, object };
+        match all.last_mut() {
+            Some(last) if last.marks == new.marks && last.is_mono == new.is_mono && last.is_raw == new.is_raw && last.object.is_none() && new.object.is_none() => {
+                last.text.push_str(&new.text);
+            }
+            _ => all.push(new),
+        }
+    }
+    all
+}
+
+/// The text of a paragraph with its marks. Breaks are still `\n`, and `\r` where the text stays as it is written.
+fn write_text(para: &Para, name_of: NameOf, place: Place) -> String {
+    let pieces = pieces_of(para);
+    if pieces.iter().all(|p| p.text.trim().is_empty()) {
+        return String::new();
+    }
+    let mut text = String::new();
+    for care in [Care::Usual, Care::Tags, Care::Most] {
+        text = compose(&pieces, &mut *name_of, place, care);
+        let whole = text.replace(LINE_BREAK, if place == Place::Block { "\\\n" } else { "<br>" }).replace(RAW_BREAK, "\n");
+        if pieces.iter().all(|p| p.is_raw) || reads_same(&whole, &pieces, para) {
+            break;
+        }
+    }
+    match place {
+        Place::Block => text,
+        Place::Heading => text.replace(['\n', RAW_BREAK], "<br>"),
+        Place::Cell => text.replace('\n', "<br>").replace(RAW_BREAK, " ").replace('|', "\\|"),
+    }
+}
+
+/// Whether text that is written gives the same letters with the same marks when it is read.
+fn reads_same(text: &str, pieces: &[Piece], para: &Para) -> bool {
+    let found = inline(text, &HashMap::new(), &|_| None, &mut false);
+    let mut other = Para::new(para.style, "");
+    other.cell = para.cell.clone();
+    other.extend(found);
+    let again = pieces_of(&other);
+    // White space has no look, and at the ends of lines there is none.
+    let letters = |all: &[Piece]| -> Vec<(char, usize)> {
+        all.iter().enumerate().flat_map(|(i, p)| p.text.chars().map(|c| (c, i)).collect::<Vec<_>>()).collect()
+    };
+    let (mine, theirs) = (letters(pieces), letters(&again));
+    let shown = |all: &[(char, usize)]| -> Vec<(char, usize)> {
+        let mut kept = Vec::with_capacity(all.len() + 1);
+        for line in all.split(|c| c.0 == LINE_BREAK) {
+            if let Some(from) = line.iter().position(|c| !BLANK.contains(&c.0)) {
+                let to = line.iter().rposition(|c| !BLANK.contains(&c.0)).map_or(from, |t| t + 1);
+                kept.extend_from_slice(&line[from..to]);
+            }
+            kept.push((LINE_BREAK, 0));
+        }
+        kept
+    };
+    let (mine, theirs) = (shown(&mine), shown(&theirs));
+    // What is an address becomes a link by itself.
+    let marks = |p: &Piece| -> Vec<Mark> {
+        p.marks.iter().filter(|m| !matches!(m, Mark::Link(l) if l.trim_start_matches("mailto:") == p.text)).cloned().collect()
+    };
+    mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|(a, b)| {
+        let (x, y) = (&pieces[a.1], &again[b.1]);
+        a.0 == b.0 && (a.0.is_whitespace() || (x.is_mono == y.is_mono && marks(x) == marks(y)))
+    })
+}
+
+fn compose(pieces: &[Piece], name_of: NameOf, place: Place, care: Care) -> String {
+    let mut out = String::new();
+    let mut open: Vec<Mark> = Vec::new();
+    // Where text starts that stays as it is, so nothing is put in front of it.
+    let mut raws: HashSet<usize> = HashSet::new();
+    // Spaces wait until it is known whether a mark ends before them, as it can't end after one.
+    let mut waiting = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        if let Some(Object::Picture { image, about, .. }) = &piece.object {
+            let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
+            close_to(&mut out, &mut open, same, care);
+            out.push_str(&std::mem::take(&mut waiting));
+            for mark in &piece.marks[same..] {
+                out.push_str(&opening(mark, care));
+                open.push(mark.clone());
+            }
+            for _ in piece.text.chars() {
+                out.push_str(&format!("![{}]({})", escape(&about.replace('\n', " "), Care::Most), address_text(&name_of(image))));
+            }
+            continue;
+        }
+        if piece.is_raw {
+            let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
+            close_to(&mut out, &mut open, same, care);
+            out.push_str(&std::mem::take(&mut waiting));
+            for mark in &piece.marks[same..] {
+                out.push_str(&opening(mark, care));
+                open.push(mark.clone());
+            }
+            let line = out.trim_end_matches(BLANK).len();
+            if out[..line].ends_with(LINE_BREAK) && starts_block(&piece.text) {
+                // At the start of a line it would be more than a part of this text.
+                out.replace_range(line - 1..line, "<br>");
+            }
+            raws.insert(out.len());
+            out.push_str(&piece.text.replace(LINE_BREAK, "\r"));
+            continue;
+        }
+        let text = &piece.text;
+        // Spaces at the ends of code are part of it.
+        let is_apart = |c: char| if piece.is_mono { c == LINE_BREAK } else { c.is_whitespace() };
+        let body = text.trim_start_matches(is_apart);
+        let (front, body) = (&text[..text.len() - body.len()], body.trim_end_matches(is_apart));
+        if body.trim().is_empty() {
+            waiting.push_str(text);
+            continue;
+        }
+        let back = &text[front.len() + body.len()..];
+        let same = open.iter().zip(&piece.marks).take_while(|(a, b)| a == b).count();
+        close_to(&mut out, &mut open, same, care);
+        out.push_str(&std::mem::take(&mut waiting));
+        out.push_str(front);
+        // An address that is its own text needs no brackets.
+        if let ([Mark::Link(address)], false) = (&piece.marks[same..], piece.is_mono) {
+            let is_alone = pieces.get(i + 1).map_or(true, |p| !p.marks.contains(&piece.marks[same])) && address.trim_start_matches("mailto:") == body;
+            let is_known = has_scheme(address) && (!address.starts_with("mailto:") || is_mail(body));
+            if same == 0 && is_alone && is_known && !address.contains(|c: char| c.is_whitespace() || "<>".contains(c)) {
+                raws.insert(out.len());
+                out.push_str(&format!("<{}>", if is_mail(body) { body } else { address.as_str() }));
+                waiting.push_str(back);
+                continue;
+            }
+        }
+        for mark in &piece.marks[same..] {
+            // After this sign, a link would be a picture.
+            if matches!(mark, Mark::Link(_)) && out.ends_with('!') && care != Care::Most {
+                out.insert(out.len() - 1, '\\');
+            }
+            out.push_str(&opening(mark, care));
+            open.push(mark.clone());
+        }
+        if piece.is_mono {
+            // Code ends with its line.
+            for (i, line) in body.split(LINE_BREAK).enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                if !line.trim_matches(BLANK).is_empty() {
+                    let fence = "`".repeat(longest_run(line, '`') + 1);
+                    let is_padded = line.starts_with(' ') && line.ends_with(' ');
+                    let pad = if is_padded || line.starts_with('`') || line.ends_with('`') { " " } else { "" };
+                    out.push_str(&format!("{fence}{pad}{line}{pad}{fence}"));
+                }
+            }
+        } else {
+            out.push_str(&escape(body, care));
+        }
+        waiting.push_str(back);
+    }
+    close_to(&mut out, &mut open, 0, care);
+    // A break that nothing comes after needs a tag, as a backslash at the end is only that.
+    let shown = waiting.trim_end_matches(['\n', ' ', '\t']);
+    out.push_str(shown);
+    out.push_str(&"<br>".repeat(waiting[shown.len()..].matches(LINE_BREAK).count()));
+    match place {
+        Place::Cell => out.trim_start_matches(BLANK).to_string(),
+        Place::Heading => {
+            // Signs at the end of a heading aren't part of it.
+            let bare = out.trim_end_matches('#');
+            if bare.len() < out.len() && (bare.is_empty() || bare.ends_with(BLANK)) {
+                out.insert(bare.len(), '\\');
+            }
+            out.trim_start_matches(BLANK).to_string()
+        }
+        Place::Block => guard(&out, &raws),
+    }
+}
+
+/// Puts a backslash before lines that would start something else than text, and takes the spaces in front of lines off.
+fn guard(text: &str, raws: &HashSet<usize>) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut at = 0;
+    let mut has_bars = false;
+    for line in text.split_inclusive(['\n', RAW_BREAK]) {
+        let body = if text[..at].ends_with(RAW_BREAK) { line } else { line.trim_start_matches(BLANK) };
+        let start = at + line.len() - body.len();
+        at += line.len();
+        let bare = body.trim_end_matches(['\n', RAW_BREAK]);
+        let is_same = |sign: char| !bare.is_empty() && bare.trim_end_matches(BLANK).chars().all(|c| c == sign);
+        let may_start = starts_block(&widen(bare)) || is_same('=') || is_same('-') || bare == "$$" || (has_bars && columns_of(bare).is_some()) || address_of(bare).is_some()
+            || (start > 0 && is_footnote(bare));
+        if may_start && !raws.contains(&start) && !text[..start].ends_with(RAW_BREAK) {
+            // The sign after a number, or the first one.
+            let digits = bare.bytes().take_while(|b| b.is_ascii_digit()).count();
+            out.push_str(&body[..digits]);
+            out.push('\\');
+            out.push_str(&body[digits..]);
+        } else {
+            out.push_str(body);
+        }
+        has_bars = bare.contains('|');
+    }
+    out
+}
+
+fn close_to(out: &mut String, open: &mut Vec<Mark>, count: usize, care: Care) {
     while open.len() > count {
         if let Some(mark) = open.pop() {
-            out.push_str(&closing(&mark));
+            out.push_str(&closing(&mark, care));
         }
     }
 }
 
-/// Puts a backslash before what would mean something.
-fn escape(text: &str, is_start: bool, in_table: bool) -> String {
+/// Puts a backslash before what would mean something. What starts a line is seen to later, and a bar in a table too.
+fn escape(text: &str, care: Care) -> String {
     let mut out = String::with_capacity(text.len() + 8);
-    let mut at_start = is_start;
-    let mut before = ' ';
-    let bytes = text.as_bytes();
-    let mut digits = 0;
+    let mut before: Option<char> = None;
     for (i, c) in text.char_indices() {
-        let next = text[i + c.len_utf8()..].chars().next().unwrap_or(' ');
+        let next = text[i + c.len_utf8()..].chars().next();
+        let is_between = |f: fn(char) -> bool| before.map_or(false, f) && next.map_or(false, f);
         let needs = match c {
-            '\\' => !next.is_alphanumeric(),
-            '*' | '`' | '[' | ']' => true,
-            '_' => !(before.is_alphanumeric() && next.is_alphanumeric()),
-            '~' => next == '~' || before == '~',
-            '<' => next.is_alphabetic() || next == '/',
-            '&' => next == '#' || next.is_alphabetic(),
-            '|' => in_table,
-            '#' | '>' | '+' | '-' | '=' => at_start,
-            '.' | ')' => digits > 0 && next == ' ' && i == digits,
+            _ if care == Care::Most => c.is_ascii_punctuation() && c != '|',
+            '\\' => next.map_or(true, |n| n.is_ascii_punctuation() || n == LINE_BREAK),
+            '`' => true,
+            '*' => !is_between(char::is_whitespace),
+            '_' => !is_between(char::is_alphanumeric) && !is_between(char::is_whitespace),
+            '~' => next == Some('~') || before == Some('~'),
+            '<' => next.map_or(true, |n| n.is_ascii_alphabetic() || "/!?".contains(n)),
+            '&' => entity_of(&text[i..]).is_some(),
+            ']' => next.map_or(false, |n| "([".contains(n)),
             _ => false,
         };
         if needs {
             out.push('\\');
         }
         out.push(c);
-        if is_start && digits == i && bytes[i].is_ascii_digit() {
-            digits += 1;
-        }
-        at_start = c == LINE_BREAK || (at_start && c == ' ');
-        before = c;
+        before = Some(c);
     }
     out
 }
@@ -1169,6 +2050,10 @@ mod tests {
         doc
     }
 
+    fn written(doc: &Document) -> String {
+        write(doc, &mut |image| image.from.clone().unwrap_or("new.png".to_string()))
+    }
+
     /// Each paragraph as a line: its style, its list, and its runs with the marks that they have.
     fn told(doc: &Document) -> Vec<String> {
         doc.paras.iter().map(|p| {
@@ -1189,7 +2074,7 @@ mod tests {
                 let mut signs = String::new();
                 for (is_on, sign) in [
                     (f.bold == Some(true), "b"), (f.italic == Some(true), "i"), (f.strike, "s"), (f.underline, "u"), (f.font.is_some(), "m"),
-                    (f.level == Level::Super, "^"), (f.highlight.is_some(), "h"),
+                    (f.level == Level::Super, "^"), (f.highlight.is_some(), "h"), (f.is_raw, "!"),
                 ] {
                     if is_on {
                         signs.push_str(sign);
@@ -1237,13 +2122,16 @@ mod tests {
             ("[a *b*](http://c.org \"t\") <http://d.org>", "[a ]@http://c.orgi[b]@http://c.org[ ][http://d.org]@http://d.org"),
             ("see https://a.org/b_c. Yes", "[see ][https://a.org/b_c]@https://a.org/b_c[. Yes]"),
             ("[x] and [y](", "[[x] and [y](]"),
-            ("\\*no\\* &amp; &lt;b&gt; &#65; &nope;", "[*no* & <b> A &nope;]"),
-            ("x<sup>2</sup> <u>u</u> <mark>m</mark> <b>", "[x]^[2][ ]u[u][ ]h[m][ <b>]"),
+            ("\\*no\\* &amp; &lt;b&gt; &#65; &eacute; &nope;", "[*no* & <b> A é ]![&nope;]"),
+            ("x<sup>2</sup> <u>u</u> <mark>m</mark> <b>", "[x]^[2][ ]u[u][ ]h[m][ ]![<b>]"),
+            ("<b>b <em>i</em></b><s>s</s></b> <kbd title=\"a > b\">k</kbd> a<b", "b[b ]bi[i]s[s]![</b>][ ]![<kbd title=\"a > b\">][k]![</kbd>][ a<b]"),
+            ("x <!-- a > b --> <me@x.org> $5 or $6 and $a_1 * b_2$", "[x ]![<!-- a > b -->][ ][me@x.org]@mailto:me@x.org[ $5 or $6 and ]![$a_1 * b_2$]"),
+            ("[a](<b c> 'd') [e]( f (g) ) [h](i\"j)", "[a]@b c[ ][e]@f[ ][h]@i\"j"),
             ("`` a`b `` and `open", "m[a`b][ and `open]"),
-            ("![gone](x.png)", "[gone]@x.png"),
+            ("![gone](x.png) [![b](c.svg)](d)", "[\u{fffc}][ ][\u{fffc}]@d"),
             ("[the site][s] and [S]", "[the site]@http://s.org[ and ][S]@http://s.org"),
         ] {
-            let all = doc(&format!("{text}\n\n[s]: http://s.org\n"));
+            let all = doc(&format!("{text}\n\n{}", if text.contains("[s]") { "[s]: http://s.org\n" } else { "" }));
             assert_eq!(told(&all), vec![format!("Body:{wanted}")], "{text}");
         }
     }
@@ -1259,7 +2147,7 @@ mod tests {
         assert!(all.paras[1].shape.align == Some(Align::Center) && all.paras[2].shape.align == Some(Align::Right));
         let bare = doc("| | |\n|---|---|\n| 1 | 2 |\n");
         assert!(!bare.paras[0].cell.as_ref().unwrap().table.has_head && bare.paras.len() == 3);
-        let again = write(&all, "x").0;
+        let again = written(&all);
         assert_eq!(told(&doc(&again)), told(&all), "{again}");
     }
 
@@ -1306,21 +2194,209 @@ mod tests {
                 paras.push(para);
             }
             let before = Document::from(paras, Setup::default());
-            let (text, _) = write(&before, "x");
+            let text = written(&before);
             let after = doc(&text);
             assert_eq!(differs(&before, &after), None, "seed {seed}\n{text}\n{:#?}\n{:#?}", told(&before), told(&after));
         }
     }
 
+    /// The letters of each paragraph with the marks that show on them. A space shows none, and an address in text is a link by itself.
+    fn shown(doc: &Document) -> Vec<Vec<(char, String)>> {
+        doc.paras.iter().map(|p| {
+            let mut all: Vec<(char, String)> = Vec::new();
+            if is_rule(&p.text) && p.style != StyleId::Code {
+                // Which signs a line in an item is made of is no matter.
+                return vec![('-', String::new())];
+            }
+            let mut start = 0;
+            for run in &p.runs {
+                let f = &run.format;
+                let look = (f.bold == Some(true), f.italic == Some(true), f.strike, f.underline, f.font.is_some(), f.level, f.highlight.is_some(), f.link.as_ref().filter(|l| l.as_str() != &p.text[start..run.end]));
+                for c in p.text[start..run.end].chars() {
+                    // The ends of lines have no spaces.
+                    if BLANK.contains(&c) && all.last().map_or(true, |l| l.0 == '\n') {
+                        continue;
+                    }
+                    while c == '\n' && all.last().map_or(false, |l| BLANK.contains(&l.0)) {
+                        all.pop();
+                    }
+                    all.push((c, if c.is_whitespace() { String::new() } else { format!("{look:?}") }));
+                }
+                start = run.end;
+            }
+            while all.last().map_or(false, |l| l.0.is_whitespace()) {
+                all.pop();
+            }
+            all
+        }).collect()
+    }
+
+    /// Marks may start and end anywhere: inside of words, next to signs, and next to other marks.
+    #[test]
+    fn marks_can_touch_anything() {
+        let words = [
+            "a", "word", "-", ".", ":", "(", ")", "\"", "*", "**", "_", "`", "``", "~", "~~", "[", "]", "!", "<", ">", "&", "$", "\\", "#", "é", "1.", "|", "Note:", "text",
+            " ", "a b", " c", "d ", "x*y", "http://a.org", "me@x.org", "<b>", "</b>", "&lt;", "\n",
+        ];
+        for seed in 0..3000 {
+            let mut dice = Dice::new(seed + 70_000);
+            let style = [StyleId::Body, StyleId::Body, StyleId::Heading2, StyleId::Quote][dice.below(4)];
+            let mut para = Para::new(style, "");
+            para.push("a", Format::default());
+            for _ in 0..dice.below(6) + 1 {
+                let mut format = Format::default();
+                for _ in 0..dice.below(3) {
+                    match dice.below(9) {
+                        0 => format.bold = (style.heading() == 0).then_some(true),
+                        1 => format.italic = (style != StyleId::Quote).then_some(true),
+                        2 => format.strike = true,
+                        3 => format.underline = true,
+                        4 => format.font = Some(name(type_::MONO)),
+                        5 => format.level = Level::Super,
+                        6 => format.highlight = Some(rgb(HIGHLIGHT)),
+                        7 => format.link = Some(name("https://example.org/a(b)")),
+                        _ => format.link = Some(name("x.md")),
+                    }
+                }
+                para.push(words[dice.below(words.len())], format);
+            }
+            para.push("z", Format::default());
+            let before = Document::from(vec![para], Setup::default());
+            let text = written(&before);
+            let after = doc(&text);
+            assert!(shown(&before) == shown(&after), "seed {seed}\n{text}\n{:#?}\n{:#?}", told(&before), told(&after));
+        }
+        // What is usual stays as it is usually written.
+        for (runs, wanted) in [
+            (vec![("word", ""), ("-tail", "b")], "word<b>-tail</b>\n"),
+            (vec![("Note:", "b"), ("text", "")], "<b>Note:</b>text\n"),
+            (vec![("Note:", "b"), (" text", "")], "**Note:** text\n"),
+            (vec![("in", ""), ("side", "b"), ("s", "")], "in**side**s\n"),
+            (vec![("one", "m"), ("two", "mb")], "`one`**`two`**\n"),
+        ] {
+            let mut para = Para::new(StyleId::Body, "");
+            for (text, marks) in runs {
+                para.push(text, Format { bold: marks.contains('b').then_some(true), font: marks.contains('m').then(|| name(type_::MONO)), ..Format::default() });
+            }
+            assert_eq!(written(&Document::from(vec![para], Setup::default())), wanted);
+        }
+    }
+
+    /// What Markdown files have beyond text, as people write it. A save of each changes nothing.
+    #[test]
+    fn what_folio_has_no_word_for_stays_as_it_is() {
+        for text in [
+            "---\ntitle: My post\ntags: [a, b]\n---\n\n# Hello\n",
+            "+++\ntitle = \"x\"\n\n[params]\na_b = 1\n+++\n\ntext\n",
+            "---\n\n## Not that\n\n---\n",
+            "<!-- a *comment*\n\n  of two parts -->\n\ntext\n",
+            "![A photo](photo.jpg) [![Badge](https://img.org/b_a*r.svg?x=1&y)](https://ci.org) ![](<a b.png>)\n",
+            "#### Level four\n\n###### Six\n\n### Three\n",
+            "- [ ] to do\n- [x] done [z] a[0]\n",
+            "A note.[^1] Another.[^b]\n\n[^1]: The *text*.\n\n[^b]: One\n\n    more of it\n\nend\n",
+            "```rust\nfn a() {}\n\n\tb*c*\n```\n\n```make x=1\nall:\n\tcc\n```\n\n~~~a`b\n```\n~~~\n",
+            "<p align=\"center\">\n  <img src=\"a_b.png\" width=\"200\">\n</p>\n\n<details><summary>More</summary>\n\nText\n\n</details>\n",
+            "Press <kbd>Ctrl</kbd> **or <span class=\"a b\">x</span>** &check; <img src=\"x.png\"/>\n",
+            "<div>\n\n- a <wbr/>\n",
+            "> a\n>\n> - b\n>   - c\n>\n>   more of b\n>\n> 1. d\n\n- outside\n",
+            "1. a\n\n   b\n2.\n3. c\n",
+            "`# ` and ` a` and `  b  ` and `` ` ``\n",
+            "- a | b\n- | ---\n- ***\n",
+            "- a\n\n  <div>\n  b\n  </div>\n- c<br><div>\n\n  <p>\n\n  - d\n",
+            "> - ```\n>   a\n>\n>   b\n>   ```\n> - c\n>\n>   ```sh\n>   d\n>   ```\n",
+            "~~~ ~~a`\nb\n~~~\n",
+            "> [!NOTE]\n> It is so.\n",
+            "1. one\n\n   ```sh\n   run \\\n     it\n\n   ```\n2. two\n\n   text\n\n   > said\n3. ```\n   a\n   ```\n",
+            "Let $a_1 * b_2 = \\{x\\}$ and $$\\frac{1}{2} \\\\ y$$ for $5 or $6.\n\n$$\nx = \\alpha\n  * 2\n$$\n",
+            "[//]: # (a note to who reads this)\n\n:::tip\n\ntext\n\n:::\n\n{% include a_b.html %}\n\n{{< video x*y >}}\n",
+            "AT&T, a < b > c, #tag, -5 or +5, 2 * 3, snake_case, ~5, 50%, C:\\dir, [a] and (b)! \u{a0}\n",
+            "\u{a0}10\u{a0}km\u{a0}\n\n# a\u{a0}\n\n- \u{a0}b\u{a0}\n",
+            "- - a\n- # b\n- > c\n",
+            "# A **bold** and *it* title\n\n> He *said* **it**\n\n| **a**          | *b*            |\n| -------------- | -------------- |\n| H<sub>2</sub>O | <mark>2</mark> |\n",
+            "one\\\ntwo **bold\\\nstill** `code`\\\n`more`\n\n# a<br>b\n",
+            "<https://a.org/b_c> <me@x.org> [a](https://a.org/b_c)\n",
+        ] {
+            let (all, lost) = open(text, &none);
+            all.check();
+            assert_eq!(written(&all).as_str(), text, "{:#?}", told(&all));
+            assert!(lost.is_empty() || text.starts_with("- - a"), "{lost:?} of {text}");
+        }
+        // The same said in another way.
+        for (text, wanted) in [
+            ("[a *b*][s] and [S]\n\n[s]: http://s.org 'title'\n", "[a *b*](http://s.org) and [S](http://s.org)\n"),
+            ("[a] [b]\n\n> [a]: c\n\n    [b]: d\n", "[a](c) [b]\n\n```\n[b]: d\n```\n"),
+            ("caf&eacute; &rarr; x\n", "café → x\n"),
+            ("It is in C:\\dir\\\n\n`C:\\dir\\` and `a\\\nb`\n", "It is in C:\\dir\\\\\n\n`C:\\dir\\` and `a\\ b`\n"),
+            ("one  \ntwo  \n\n`a  \nb`  \n", "one\\\ntwo\n\n`a b`\n"),
+            ("text\n===\n\n* a\n* b\n\n    code\n\n      more\n", "# text\n\n- a\n- b\n\n  code\n\n  ```\n  more\n  ```\n"),
+            ("\tcode\n\n\t\tmore\n\ntext\n", "```\ncode\n\n\tmore\n```\n\ntext\n"),
+            ("-\ta\n\n\tmore\n\n1.\tb\n", "- a\n\n  more\n\n1. b\n"),
+            ("> a\nb\n> > c\n", "> a b c\n"),
+        ] {
+            assert_eq!(written(&doc(text)), wanted);
+        }
+    }
+
+    #[test]
+    fn what_a_file_would_lose_is_told() {
+        for (text, wanted) in [
+            ("3. three\n4. four\n", vec![LISTED]),
+            ("- a\n  2. b\n", vec![LISTED]),
+            ("1. a\n2. b\n\ntext\n\n3. c\n", vec![]),
+            ("> # head\n", vec![IN_QUOTES]),
+            ("> ```\n> a\n> ```\n", vec![IN_QUOTES]),
+            ("> | a |\n> |---|\n", vec![IN_QUOTES]),
+            ("> a\n>> b\n", vec![DEEP_QUOTES]),
+            ("[a](b \"c\")\n", vec![TITLES]),
+            ("- a\n\n  | a |\n  |---|\n", vec!["tables in lists"]),
+            ("- a\n\n  > - b\n", vec!["what quotes in lists hold"]),
+        ] {
+            assert_eq!(open(text, &none).1, wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn code_blocks_stay_apart_while_they_are_edited() {
+        let all = doc("```rust\na\nb\n```\n\n```\nc\n```\n");
+        let sources: Vec<Option<&str>> = all.paras.iter().map(|p| p.source.as_ref().map(|s| s.as_str())).collect();
+        assert_eq!(sources, vec![Some("rust"), None, Some("")]);
+        assert!(all.setup.gap(&all.paras[0], &all.paras[1]) == 0.0 && all.setup.gap(&all.paras[1], &all.paras[2]) > 0.0);
+        let mut editor = super::super::edit::Editor::new(all);
+        for _ in 0..2 {
+            // A new line at the start and in the middle of the first one.
+            editor.new_line();
+            editor.type_char('x');
+        }
+        editor.paste_text("1\n2\n");
+        assert_eq!(written(&editor.doc), "```rust\n\nx\nx1\n2\na\nb\n```\n\n```\nc\n```\n");
+        editor.set_style(StyleId::Heading3);
+        assert!(written(&editor.doc).contains("\n### a\n"));
+    }
+
+    /// What was read is written so that it reads as the same, whatever it is.
     #[test]
     fn anything_can_be_read() {
         let signs = ["*", "_", "[", "]", "(", ")", "`", "<", ">", "|", "-", "#", " ", "\n", "\n\n", "    ", "1.", "\\", "!", "&", ";", "é", "~~", "```", ":", "h", "http://", "\t"];
-        for seed in 0..600 {
+        let more = ["\n> ", "\n- ", "\n2. ", "\n\n    ", "\n   ", "\n\n", "\n", "$", "$$", "<!--", "-->", "<div>", "</div>", "<kbd>", "</kbd>", "<b>a</b>", "[^1]:", "|---|", "|a|", "=", "---", "+", "~~~", ":::", "{%", "a", "b c", "\u{a0}", "<br>", "&amp;", "**", "*", "- ", "1. ", "# "];
+        for seed in 0..3000 {
             let mut dice = Dice::new(seed + 9000);
-            let text: String = (0..dice.below(120)).map(|_| signs[dice.below(signs.len())]).collect();
-            let first = doc(&text);
-            // What was read can be written and read again.
-            doc(&write(&first, "x").0);
+            let text: String = (0..dice.below(120)).map(|_| if seed % 2 == 0 || dice.below(2) == 0 { more[dice.below(more.len())] } else { signs[dice.below(signs.len())] }).collect();
+            let (first, lost) = open(&text, &none);
+            first.check();
+            // What only has spaces is nothing to see.
+            if first.paras.iter().any(|p| p.style != StyleId::Code && !p.text.is_empty() && p.text.trim().is_empty()) {
+                continue;
+            }
+            let again = written(&first);
+            let second = doc(&again);
+            let styles = |d: &Document| -> Vec<(StyleId, Option<List>)> { d.paras.iter().map(|p| (p.style, p.list)).collect() };
+            assert!(shown(&first) == shown(&second) && (styles(&first) == styles(&second) || !lost.is_empty()), "seed {seed}\n{text}\n{again}\n{:#?}\n{:#?}", told(&first), told(&second));
+        }
+        // A search for the end of something doesn't go through all of a long line each time.
+        for unit in ["<", "&", "<a ", "<!--", "<?", "$", "&#", "`<b>"] {
+            let start = std::time::Instant::now();
+            doc(&unit.repeat(1_000_000 / unit.len()));
+            assert!(start.elapsed().as_secs_f32() < 3.0, "{unit}");
         }
         for unit in ["*a ", "[", "![](", "`", "``a", "> ", "- ", "|a", "<", "**a_b_", "[a](", "&", "*_"] {
             let start = std::time::Instant::now();

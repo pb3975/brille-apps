@@ -2,7 +2,7 @@
 
 use super::doc::{
     Align, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_HANG, LIST_STEP, Level, Lines, List, Marker, OBJECT, Object, Para,
-    STYLES, Setup, Style, StyleId, Table, band_parts,
+    STYLES, Setup, Style, StyleId, Table, band_parts, name,
 };
 use super::layout::{CELL_X, CELL_Y};
 use super::type_::{self, Family};
@@ -403,13 +403,23 @@ impl Writer<'_> {
         let mut start = 0;
         let mut open: Option<super::doc::Name> = None;
         for run in &para.runs {
-            let text = &para.text[start..run.end];
+            let mut text = &para.text[start..run.end];
             start = run.end;
-            if open != run.format.link {
+            let mut format = run.format.clone();
+            let unseen = match &run.format.object {
+                Some(Object::Picture { image, about, .. }) if image.bytes.is_empty() => Some((image.from.as_deref().unwrap_or(""), about)),
+                _ => None,
+            };
+            if let Some((from, about)) = unseen {
+                // A picture that wasn't found is told about, with a link to where it should be.
+                format = Format { link: format.link.or((!from.is_empty()).then(|| name(from))), ..Format::default() };
+                text = if about.is_empty() { from } else { about };
+            }
+            if open != format.link {
                 if open.is_some() {
                     self.out.push_str("</w:hyperlink>");
                 }
-                if let Some(link) = &run.format.link {
+                if let Some(link) = &format.link {
                     let target = match link.strip_prefix('#') {
                         Some(place) => format!("w:anchor=\"{}\"", clean(place).replace('"', "&quot;")),
                         None => {
@@ -423,10 +433,10 @@ impl Writer<'_> {
                     };
                     self.out.push_str(&format!("<w:hyperlink {target} w:history=\"1\">"));
                 }
-                open = run.format.link.clone();
+                open = format.link.clone();
             }
             if !text.is_empty() {
-                self.run(text, &run.format);
+                self.run(text, &format);
             }
         }
         if open.is_some() {

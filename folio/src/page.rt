@@ -311,7 +311,7 @@ fn grounds(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, next: Optio
     }
     let is_joined = item.para > 0 && item.from == 0 && {
         let above = &sheet.layout.laid[item.para - 1].para;
-        above.style == style && above.shape == laid.para.shape
+        above.style == style && above.shape == laid.para.shape && laid.para.source.is_none()
     };
     let top = if is_joined { top } else { top - CODE_Y };
     let end = match below {
