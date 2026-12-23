@@ -610,3 +610,26 @@ fn a_file_that_is_read_again_shows_what_is_in_it_now() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn what_has_no_end_is_no_photo() {
+    for path in ["/dev/zero", "/dev/stdin", "/"] {
+        assert!(super::make::Photo::read(path).is_err(), "{path}");
+    }
+}
+
+/// Two million pixels in a row. The area that one pixel of the picture covers is as high as it is wide, and nearly all
+/// of it is empty. Going through all of that would take minutes.
+#[test]
+fn a_wide_and_flat_photo_is_quick() {
+    let mut assets = Assets::new();
+    let photo = super::make::Photo { size: Size::new(2_000_000, 1), pixels: vec![[255, 0, 0, 255]; 2_000_000] };
+    assets.photos.insert("a".to_string(), Ok(Arc::new(photo)));
+    let (mut graph, ids) = chain(&[Kind::File]);
+    set(&mut graph, ids[0], "path", Value::Text("a".to_string()));
+    set(&mut graph, ids[0], "fit", Value::Choice(1));
+    let picture = whole(&graph, &assets, Tap { node: ids[0], out: 0 }, Size::new(64, 65), 0.0, |_| true).expect("a picture");
+    let view = picture.view();
+    assert!(view.pixel(9, 32)[0] > 0.999);
+    assert_eq!((view.pixel(9, 31), view.pixel(9, 33)), ([0.0; 3], [0.0; 3]));
+}
