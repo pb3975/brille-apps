@@ -65,7 +65,7 @@ impl Wanted {
 /// Stands for a formula that can't be computed here and all that it reads, so that its result can be found again.
 pub type Digest = (u64, u64);
 
-/// Two of them, as with one of so many formulas the same number could come up twice.
+/// Makes one. It is two numbers, since a single one could come up twice by chance among very many formulas.
 struct Digester(DefaultHasher, DefaultHasher);
 
 impl Digester {
@@ -86,8 +86,8 @@ impl Digester {
             Value::Number(n) if *n != n.trunc() => self.add(n.to_bits().saturating_add(128) & !255),
             Value::Number(n) => self.add((n + 0.0).to_bits()),
             Value::Text(text) => self.add(&**text),
-            // Files have no others for these.
-            Value::Error(Error::Spill | Error::Calc) => self.add_value(&Value::Error(Error::Value)),
+            // Files have only the last for all of these.
+            Value::Error(Error::Spill | Error::Calc | Error::Value) => self.add(Error::Value.name()),
             other => self.add(format!("{other:?}")),
         }
     }
