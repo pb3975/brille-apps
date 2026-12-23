@@ -1,0 +1,388 @@
+//! Where everything on the sheet is: which rows and columns show, and what is at a place.
+//!
+//! The rows and columns that are frozen stay, so there are up to four panes. Places in the sheet are in its own
+//! points, which can be far beyond what an `f32` counts exactly, and places on the canvas are in the window's.
+
+use crate::cell::{Area, At, COLUMNS, ROWS};
+use crate::sheet::Sheet;
+use brille::Rect;
+
+/// The height of the letters above the columns.
+pub const HEAD: f32 = 24.0;
+/// The width of a scroll bar.
+pub const BAR: f32 = 13.0;
+
+pub struct Frame<'a> {
+    pub sheet: &'a Sheet,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub zoom: f32,
+    /// The width of the numbers beside the rows.
+    pub head: f32,
+    /// How far the sheet is scrolled, in its own points.
+    pub x: f64,
+    pub y: f64,
+    /// The size of the frozen part, in points of the window.
+    pub fixed_w: f32,
+    pub fixed_h: f32,
+}
+
+/// Some of the rows or the columns that show: each with where it starts and how large it is.
+pub type Lines = Vec<(u32, f32, f32)>;
+
+pub struct Pane {
+    pub rows: Lines,
+    pub cols: Lines,
+    pub is_fixed: (bool, bool),
+    pub clip: Rect,
+}
+
+impl Pane {
+    pub fn area(&self) -> Option<Area> {
+        Some(Area { top: self.rows.first()?.0, bottom: self.rows.last()?.0, left: self.cols.first()?.0, right: self.cols.last()?.0 })
+    }
+}
+
+/// How much of the frozen rows and columns can be used at most, so that something is left to scroll.
+const MOST_FIXED: f32 = 0.8;
+
+impl<'a> Frame<'a> {
+    pub fn new(sheet: &'a Sheet, size: (f32, f32), scale: f32, zoom: f32, place: (f64, f64)) -> Frame<'a> {
+        let pixels = (zoom * scale) as f64;
+        // Whole pixels, so that text and lines move together.
+        let round = |v: f64| (v * pixels).round() / pixels;
+        let mut frame = Frame {
+            sheet,
+            w: size.0,
+            h: size.1,
+            scale,
+            zoom,
+            head: 40.0,
+            x: round(place.0),
+            y: round(place.1),
+            fixed_w: 0.0,
+            fixed_h: 0.0,
+        };
+        frame.fixed_h = frame.snap(sheet.rows.start(sheet.frozen.0) * zoom as f64).min((size.1 - HEAD) * MOST_FIXED).max(0.0);
+        let last = sheet.rows.at(frame.y + sheet.rows.start(sheet.frozen.0) + (size.1 / zoom) as f64) + 1;
+        let digits = last.to_string().len().max(3) as f32;
+        frame.head = (digits * 7.4 + 16.0).ceil();
+        frame.fixed_w = frame.snap(sheet.cols.start(sheet.frozen.1) * zoom as f64).min((size.0 - frame.head) * MOST_FIXED).max(0.0);
+        frame
+    }
+
+    fn snap(&self, v: f64) -> f32 {
+        ((v * self.scale as f64).round() / self.scale as f64) as f32
+    }
+
+    /// Where a column starts, as the frozen part or the other part has it.
+    pub fn edge_x(&self, col: u32, is_fixed: bool) -> f32 {
+        let place = self.sheet.cols.start(col);
+        if is_fixed {
+            return self.head + self.snap(place * self.zoom as f64);
+        }
+        let from = self.sheet.cols.start(self.sheet.frozen.1);
+        self.head + self.fixed_w + self.near((place - from) * self.zoom as f64 - self.x * self.zoom as f64)
+    }
+
+    pub fn edge_y(&self, row: u32, is_fixed: bool) -> f32 {
+        let place = self.sheet.rows.start(row);
+        if is_fixed {
+            return HEAD + self.snap(place * self.zoom as f64);
+        }
+        let from = self.sheet.rows.start(self.sheet.frozen.0);
+        HEAD + self.fixed_h + self.near((place - from) * self.zoom as f64 - self.y * self.zoom as f64)
+    }
+
+    /// Rounds to a pixel, and keeps what is far away near enough for an `f32`.
+    fn near(&self, v: f64) -> f32 {
+        self.snap(v.max(-20_000.0).min(20_000.0))
+    }
+
+    pub fn left(&self, col: u32) -> f32 {
+        self.edge_x(col, col < self.sheet.frozen.1)
+    }
+
+    pub fn right(&self, col: u32) -> f32 {
+        self.edge_x(col + 1, col < self.sheet.frozen.1)
+    }
+
+    pub fn top(&self, row: u32) -> f32 {
+        self.edge_y(row, row < self.sheet.frozen.0)
+    }
+
+    pub fn bottom(&self, row: u32) -> f32 {
+        self.edge_y(row + 1, row < self.sheet.frozen.0)
+    }
+
+    /// Where an area is, also if it goes over the edge of the frozen part.
+    pub fn rect(&self, area: Area) -> Rect {
+        let (x, y) = (self.left(area.left), self.top(area.top));
+        Rect::new(x, y, (self.right(area.right) - x).max(0.0), (self.bottom(area.bottom) - y).max(0.0))
+    }
+
+    /// Where an area is as one of the panes has it.
+    pub fn rect_in(&self, pane: &Pane, area: Area) -> Rect {
+        let (x, y) = (self.edge_x(area.left, pane.is_fixed.1), self.edge_y(area.top, pane.is_fixed.0));
+        let (right, bottom) = (self.edge_x(area.right + 1, pane.is_fixed.1), self.edge_y(area.bottom + 1, pane.is_fixed.0));
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
+    /// The part with the cells.
+    pub fn body(&self) -> Rect {
+        Rect::new(self.head, HEAD, (self.w - self.head - BAR).max(0.0), (self.h - HEAD - BAR).max(0.0))
+    }
+
+    /// The room for what isn't frozen, in points of the window.
+    pub fn room(&self) -> (f32, f32) {
+        let body = self.body();
+        ((body.w - self.fixed_w).max(1.0), (body.h - self.fixed_h).max(1.0))
+    }
+
+    fn cols(&self, is_fixed: bool) -> Lines {
+        let axis = &self.sheet.cols;
+        let (mut at, end, limit) = if is_fixed {
+            (axis.next_shown(0), self.sheet.frozen.1, self.head + self.fixed_w)
+        } else {
+            (axis.next_shown(axis.at(axis.start(self.sheet.frozen.1) + self.x).max(self.sheet.frozen.1)), COLUMNS, self.w - BAR)
+        };
+        let mut lines = Vec::new();
+        while let Some(col) = at {
+            let x = self.edge_x(col, is_fixed);
+            if col >= end || x >= limit {
+                break;
+            }
+            lines.push((col, x, self.edge_x(col + 1, is_fixed) - x));
+            at = axis.next_shown(col + 1);
+        }
+        lines
+    }
+
+    fn rows(&self, is_fixed: bool) -> Lines {
+        let axis = &self.sheet.rows;
+        let (mut at, end, limit) = if is_fixed {
+            (axis.next_shown(0), self.sheet.frozen.0, HEAD + self.fixed_h)
+        } else {
+            (axis.next_shown(axis.at(axis.start(self.sheet.frozen.0) + self.y).max(self.sheet.frozen.0)), ROWS, self.h - BAR)
+        };
+        let mut lines = Vec::new();
+        while let Some(row) = at {
+            let y = self.edge_y(row, is_fixed);
+            if row >= end || y >= limit {
+                break;
+            }
+            lines.push((row, y, self.edge_y(row + 1, is_fixed) - y));
+            at = axis.next_shown(row + 1);
+        }
+        lines
+    }
+
+    /// The parts that scroll differently. The last is the one that scrolls both ways, and it is always there.
+    pub fn panes(&self) -> Vec<Pane> {
+        let body = self.body();
+        let mut panes = Vec::new();
+        let (x, y) = (body.x + self.fixed_w, body.y + self.fixed_h);
+        let (right, bottom) = (body.right(), body.bottom());
+        for is_fixed in [(true, true), (true, false), (false, true), (false, false)] {
+            let (rows_fixed, cols_fixed) = is_fixed;
+            if (rows_fixed && self.sheet.frozen.0 == 0) || (cols_fixed && self.sheet.frozen.1 == 0) {
+                continue;
+            }
+            let (left, w) = if cols_fixed { (body.x, self.fixed_w) } else { (x, right - x) };
+            let (top, h) = if rows_fixed { (body.y, self.fixed_h) } else { (y, bottom - y) };
+            panes.push(Pane {
+                rows: self.rows(rows_fixed),
+                cols: self.cols(cols_fixed),
+                is_fixed,
+                clip: Rect::new(left, top, w.max(0.0), h.max(0.0)),
+            });
+        }
+        panes
+    }
+
+    // ---- From a place to what is there
+
+    pub fn col_at(&self, x: f32) -> u32 {
+        let axis = &self.sheet.cols;
+        let from = (x - self.head) as f64;
+        if from < self.fixed_w as f64 {
+            return axis.at(from.max(0.0) / self.zoom as f64);
+        }
+        axis.at((from - self.fixed_w as f64) / self.zoom as f64 + self.x + axis.start(self.sheet.frozen.1))
+    }
+
+    pub fn row_at(&self, y: f32) -> u32 {
+        let axis = &self.sheet.rows;
+        let from = (y - HEAD) as f64;
+        if from < self.fixed_h as f64 {
+            return axis.at(from.max(0.0) / self.zoom as f64);
+        }
+        axis.at((from - self.fixed_h as f64) / self.zoom as f64 + self.y + axis.start(self.sheet.frozen.0))
+    }
+
+    /// The cell at a place, or the nearest one that shows if the place is outside.
+    pub fn at(&self, x: f32, y: f32) -> At {
+        let body = self.body();
+        let (x, y) = (x.max(body.x).min(body.right() - 1.0), y.max(body.y).min(body.bottom() - 1.0));
+        At::new(self.row_at(y), self.col_at(x))
+    }
+
+    /// The column whose right edge can be dragged at this place among the letters, and the row at this place among the
+    /// numbers.
+    pub fn edge_near(&self, place: f32, is_rows: bool) -> Option<u32> {
+        let at = if is_rows { self.row_at(place) } else { self.col_at(place) };
+        let (start, end) = if is_rows { (self.top(at), self.bottom(at)) } else { (self.left(at), self.right(at)) };
+        let reach = ((end - start) / 3.0).min(5.0);
+        if end - place <= reach {
+            return Some(at);
+        }
+        let first = if is_rows { HEAD } else { self.head };
+        if place - start <= reach && start > first + 0.5 && at > 0 {
+            // What is hidden before this one is pulled out by its edge.
+            return Some(at - 1);
+        }
+        None
+    }
+
+    // ---- Scrolling
+
+    /// The furthest that the sheet can scroll.
+    pub fn most(&self) -> (f64, f64) {
+        let (w, h) = self.room();
+        let left = self.sheet.cols.total() - self.sheet.cols.start(self.sheet.frozen.1);
+        let down = self.sheet.rows.total() - self.sheet.rows.start(self.sheet.frozen.0);
+        ((left - (w / self.zoom) as f64).max(0.0), (down - (h / self.zoom) as f64).max(0.0))
+    }
+
+    /// The place to scroll to so that a cell shows, by the shortest way. Do it again there if that is far away, as the
+    /// numbers beside the rows may be wider.
+    pub fn reveal(&self, at: At) -> (f64, f64) {
+        let (w, h) = self.room();
+        let along = |now: f64, room: f64, start: f64, size: f64| {
+            if start < now || size > room {
+                start
+            } else if start + size > now + room {
+                start + size - room
+            } else {
+                now
+            }
+        };
+        let (mut x, mut y) = (self.x, self.y);
+        if at.col >= self.sheet.frozen.1 {
+            let start = self.sheet.cols.start(at.col) - self.sheet.cols.start(self.sheet.frozen.1);
+            x = along(x, (w / self.zoom) as f64, start, self.sheet.cols.size(at.col) as f64);
+        }
+        if at.row >= self.sheet.frozen.0 {
+            let start = self.sheet.rows.start(at.row) - self.sheet.rows.start(self.sheet.frozen.0);
+            y = along(y, (h / self.zoom) as f64, start, self.sheet.rows.size(at.row) as f64);
+        }
+        let most = self.most();
+        (x.min(most.0).max(0.0), y.min(most.1).max(0.0))
+    }
+
+    /// A scroll bar: its track, its thumb, and how many points of the sheet one of the track stands for. It stands for
+    /// what is in use, and grows once someone goes further.
+    pub fn thumb(&self, is_down: bool) -> (Rect, Rect, f64) {
+        let (w, h) = self.room();
+        let used = self.sheet.used();
+        let axis = if is_down { &self.sheet.rows } else { &self.sheet.cols };
+        let fixed = if is_down { self.sheet.frozen.0 } else { self.sheet.frozen.1 };
+        let last = used.map_or(0, |u| if is_down { u.bottom } else { u.right });
+        let filled = axis.start((last + 1).min(axis.count)) - axis.start(fixed);
+        let (now, room) = if is_down { (self.y, (h / self.zoom) as f64) } else { (self.x, (w / self.zoom) as f64) };
+        let all = (filled + room * 0.6).max(now + room * 1.2).min(axis.total() - axis.start(fixed)).max(room);
+        let track = if is_down {
+            Rect::new(self.w - BAR, HEAD + self.fixed_h, BAR, h)
+        } else {
+            Rect::new(self.head + self.fixed_w, self.h - BAR, w, BAR)
+        };
+        let length = if is_down { track.h } else { track.w };
+        let size = ((room / all) as f32 * length).max(28.0).min(length);
+        let free = (length - size).max(0.0);
+        let way = (all - room).max(0.0);
+        let at = if way > 0.0 { (now / way).min(1.0) as f32 * free } else { 0.0 };
+        let thumb = if is_down {
+            Rect::new(track.x + 3.0, track.y + at, track.w - 6.0, size)
+        } else {
+            Rect::new(track.x + at, track.y + 3.0, size, track.h - 6.0)
+        };
+        (track, thumb, if free > 0.0 { way / free as f64 } else { 0.0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet() -> Sheet {
+        let mut sheet = Sheet::new(1, "Sheet1");
+        sheet.cols.set_size(1, 2, Some(120.0));
+        sheet.rows.hide(3, 5, crate::axis::HIDDEN, true);
+        sheet
+    }
+
+    #[test]
+    fn places_and_cells_agree() {
+        let mut sheet = sheet();
+        for frozen in [(0, 0), (2, 1)] {
+            sheet.frozen = frozen;
+            for (zoom, scale, place) in [(1.0, 1.0, (0.0, 0.0)), (1.25, 2.0, (333.3, 7000.7)), (0.5, 1.0, (10.0, 2.0e7)), (1.1, 1.5, (90.0, 30.0))] {
+                let frame = Frame::new(&sheet, (900.0, 600.0), scale, zoom, place);
+                for pane in frame.panes() {
+                    for (row, y, h) in &pane.rows {
+                        for (col, x, w) in &pane.cols {
+                            let (x, y) = (x + w / 2.0, y + h / 2.0);
+                            if pane.clip.contains(x, y) {
+                                assert_eq!(frame.at(x, y), At::new(*row, *col), "{zoom} {scale} {place:?}");
+                            }
+                            let corner = x * scale;
+                            assert!((frame.left(*col) * scale).fract().abs() < 0.01 || corner > 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_rows_are_left_out_and_neighbors_touch() {
+        let sheet = sheet();
+        let frame = Frame::new(&sheet, (400.0, 300.0), 1.0, 1.0, (0.0, 0.0));
+        let panes = frame.panes();
+        assert_eq!(panes.len(), 1);
+        let rows: Vec<u32> = panes[0].rows.iter().take(4).map(|r| r.0).collect();
+        assert_eq!(rows, vec![0, 1, 2, 5]);
+        for pair in panes[0].rows.windows(2) {
+            assert_eq!(pair[0].1 + pair[0].2, pair[1].1);
+        }
+    }
+
+    #[test]
+    fn a_cell_comes_into_view() {
+        let mut sheet = sheet();
+        sheet.frozen = (2, 1);
+        let frame = Frame::new(&sheet, (900.0, 600.0), 1.0, 1.0, (0.0, 0.0));
+        assert_eq!(frame.reveal(At::new(0, 0)), (0.0, 0.0));
+        for at in [At::new(500, 40), At::new(ROWS - 1, COLUMNS - 1), At::new(30, 2)] {
+            // The numbers beside the rows may be wider there, so it takes two steps.
+            let there = Frame::new(&sheet, (900.0, 600.0), 1.0, 1.0, frame.reveal(at));
+            let there = Frame::new(&sheet, (900.0, 600.0), 1.0, 1.0, there.reveal(at));
+            let (rect, body) = (there.rect(Area::one(at)), there.body());
+            assert!(rect.x >= body.x + there.fixed_w && rect.right() <= body.right() + 0.5, "{at:?} {rect:?}");
+            assert!(rect.y >= body.y + there.fixed_h && rect.bottom() <= body.bottom() + 0.5, "{at:?} {rect:?}");
+        }
+    }
+
+    #[test]
+    fn edges_can_be_dragged() {
+        let sheet = sheet();
+        let frame = Frame::new(&sheet, (900.0, 600.0), 1.0, 1.0, (0.0, 0.0));
+        assert_eq!(frame.edge_near(frame.right(0) - 2.0, false), Some(0));
+        assert_eq!(frame.edge_near(frame.right(0) + 2.0, false), Some(0));
+        assert_eq!(frame.edge_near(frame.right(0) + 30.0, false), None);
+        assert_eq!(frame.edge_near(frame.head + 1.0, false), None);
+        // The edge above the first row that shows after hidden ones is that of the last hidden one.
+        assert_eq!(frame.edge_near(frame.top(5) + 1.0, true), Some(4));
+    }
+}

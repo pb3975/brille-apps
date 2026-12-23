@@ -1,0 +1,552 @@
+//! What is being typed into a cell: the text with its caret, and what a formula can take next.
+//!
+//! The kit's field can't show references in colors, and it needs the arrow keys for itself. In a formula those pick
+//! cells.
+
+use crate::cell::{Area, At};
+use crate::formula::{Kind, Token, Written, next_fixed, tokens};
+use brille::{Font, Fonts};
+
+/// A way for the caret to go, or how much to delete.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Step {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    /// To the ends of the line.
+    Start,
+    End,
+}
+
+/// A reference that is being picked with the arrows or the pointer, and where it is in the text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Picked {
+    pub start: usize,
+    pub end: usize,
+    pub from: At,
+    pub tip: At,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Kept {
+    text: String,
+    caret: usize,
+    anchor: usize,
+}
+
+/// A part of the text that is a reference, and the number of its color. The same reference has the same color.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Marked {
+    pub start: usize,
+    pub end: usize,
+    pub written: Written,
+    pub color: usize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Editor {
+    /// The cell that the text is for.
+    pub sheet: u32,
+    pub at: At,
+    pub text: String,
+    pub caret: usize,
+    /// The other end of what is selected.
+    pub anchor: usize,
+    /// Whether the caret is in the formula bar and not in the cell.
+    pub in_bar: bool,
+    /// Whether the arrows move the caret. Otherwise they pick a cell, or go to the next one.
+    pub moves: bool,
+    pub picked: Option<Picked>,
+    /// Which line of the list below is chosen, and whether that list was closed.
+    pub choice: usize,
+    pub hides_list: bool,
+    past: Vec<Kept>,
+    future: Vec<Kept>,
+    /// Whether the next character joins the last step of the history.
+    joins: bool,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.'
+}
+
+impl Editor {
+    pub fn new(sheet: u32, at: At, text: &str, moves: bool) -> Editor {
+        Editor {
+            sheet,
+            at,
+            text: text.to_string(),
+            caret: text.len(),
+            anchor: text.len(),
+            in_bar: false,
+            moves,
+            picked: None,
+            choice: 0,
+            hides_list: false,
+            past: Vec::new(),
+            future: Vec::new(),
+            joins: false,
+        }
+    }
+
+    pub fn is_formula(&self) -> bool {
+        self.text.starts_with('=')
+    }
+
+    pub fn range(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    pub fn selected(&self) -> &str {
+        let (from, to) = self.range();
+        &self.text[from..to]
+    }
+
+    // ---- Changes
+
+    fn keep(&mut self, joins: bool) {
+        if !(joins && self.joins) {
+            self.past.push(Kept { text: self.text.clone(), caret: self.caret, anchor: self.anchor });
+        }
+        self.future.clear();
+        self.joins = joins;
+        self.picked = None;
+        self.choice = 0;
+        self.hides_list = false;
+    }
+
+    /// Puts text in place of what is selected.
+    pub fn insert(&mut self, new: &str) {
+        let is_letter = new.chars().count() == 1 && new != " ";
+        self.keep(is_letter && self.caret == self.anchor);
+        self.replace(new);
+    }
+
+    fn replace(&mut self, new: &str) {
+        let (from, to) = self.range();
+        let new: String = new.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+        self.text.replace_range(from..to, &new);
+        self.caret = from + new.len();
+        self.anchor = self.caret;
+    }
+
+    pub fn delete(&mut self, step: Step) {
+        let is_one = self.caret == self.anchor && matches!(step, Step::Left | Step::Right);
+        let to = if self.caret == self.anchor { self.stepped(step) } else { self.anchor };
+        if to == self.caret {
+            return;
+        }
+        self.keep(is_one);
+        self.anchor = to;
+        self.replace("");
+    }
+
+    /// Puts all of the text in place of what there was, as when an example is taken.
+    pub fn set(&mut self, text: &str, caret: usize) {
+        self.keep(false);
+        self.text = text.to_string();
+        self.caret = caret.min(text.len());
+        self.anchor = self.caret;
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(kept) = self.past.pop() {
+            self.future.push(Kept { text: self.text.clone(), caret: self.caret, anchor: self.anchor });
+            self.go_back_to(kept);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(kept) = self.future.pop() {
+            self.past.push(Kept { text: self.text.clone(), caret: self.caret, anchor: self.anchor });
+            self.go_back_to(kept);
+        }
+    }
+
+    fn go_back_to(&mut self, kept: Kept) {
+        self.text = kept.text;
+        self.caret = kept.caret;
+        self.anchor = kept.anchor;
+        self.picked = None;
+        self.joins = false;
+    }
+
+    // ---- The caret
+
+    fn stepped(&self, step: Step) -> usize {
+        let (before, after) = (&self.text[..self.caret], &self.text[self.caret..]);
+        match step {
+            Step::Left => before.char_indices().next_back().map_or(0, |(i, _)| i),
+            Step::Right => after.chars().next().map_or(self.caret, |c| self.caret + c.len_utf8()),
+            Step::WordLeft => {
+                let trimmed = before.trim_end_matches(|c: char| !is_word(c));
+                if trimmed.is_empty() && !before.is_empty() { 0 } else { trimmed.trim_end_matches(is_word).len() }
+            }
+            Step::WordRight => {
+                let rest = after.trim_start_matches(is_word);
+                self.text.len() - rest.trim_start_matches(|c: char| !is_word(c)).len()
+            }
+            Step::Start => before.rfind('\n').map_or(0, |i| i + 1),
+            Step::End => after.find('\n').map_or(self.text.len(), |i| self.caret + i),
+        }
+    }
+
+    pub fn go(&mut self, step: Step, select: bool) {
+        let (from, to) = self.range();
+        // Without Shift, an arrow goes to the end of what is selected.
+        let at = match step {
+            Step::Left if from != to && !select => from,
+            Step::Right if from != to && !select => to,
+            _ => self.stepped(step),
+        };
+        self.place(at, select);
+    }
+
+    pub fn place(&mut self, at: usize, select: bool) {
+        let mut at = at.min(self.text.len());
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.caret = at;
+        if !select {
+            self.anchor = at;
+        }
+        self.picked = None;
+        self.joins = false;
+        self.choice = 0;
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.len();
+        self.picked = None;
+    }
+
+    pub fn select_word(&mut self) {
+        let start = self.text[..self.caret].trim_end_matches(is_word).len();
+        let end = self.text.len() - self.text[self.caret..].trim_start_matches(is_word).len();
+        self.anchor = start;
+        self.caret = end;
+        self.picked = None;
+    }
+
+    // ---- Formulas
+
+    /// The parts of the formula, by their places in the text.
+    fn parts(&self) -> Vec<Token> {
+        if !self.is_formula() {
+            return Vec::new();
+        }
+        let mut parts = tokens(&self.text[1..]);
+        for part in parts.iter_mut() {
+            part.start += 1;
+            part.end += 1;
+        }
+        parts
+    }
+
+    pub fn references(&self) -> Vec<Marked> {
+        let mut found: Vec<Marked> = Vec::new();
+        for part in self.parts() {
+            if part.kind != Kind::Reference {
+                continue;
+            }
+            let Some(written) = Written::read(&self.text[part.start..part.end]) else {
+                continue;
+            };
+            let same = found.iter().find(|m| m.written.area() == written.area() && m.written.sheet == written.sheet).map(|m| m.color);
+            let next = found.iter().map(|m| m.color + 1).max().unwrap_or(0);
+            found.push(Marked { start: part.start, end: part.end, written, color: same.unwrap_or(next) });
+        }
+        found
+    }
+
+    /// Whether a reference can come where the caret is, so that a click on a cell puts it there.
+    pub fn takes_reference(&self) -> bool {
+        if !self.is_formula() || self.caret == 0 {
+            return false;
+        }
+        if self.picked.is_some_and(|p| p.end == self.caret) {
+            return true;
+        }
+        let (from, to) = self.range();
+        if self.text[to..].starts_with(|c: char| is_word(c) || c == '$' || c == '(' || c == '"') {
+            return false;
+        }
+        if from == 0 {
+            return false;
+        }
+        match tokens(&self.text[1..from]).iter().rev().find(|t| t.kind != Kind::Space) {
+            None => true,
+            Some(last) => {
+                let is_percent = &self.text[last.start + 1..last.end + 1] == "%";
+                matches!(last.kind, Kind::Operator | Kind::Open | Kind::Comma | Kind::Semicolon) && !is_percent
+            }
+        }
+    }
+
+    /// Puts a reference where the caret is, or in place of the one that was picked just now.
+    pub fn pick(&mut self, name: &str, from: At, tip: At) {
+        let picked = self.picked.filter(|p| p.end == self.caret);
+        if picked.is_none() {
+            self.keep(false);
+        }
+        let (start, end) = match picked {
+            Some(picked) => (picked.start, picked.end),
+            None => self.range(),
+        };
+        self.text.replace_range(start..end, name);
+        self.caret = start + name.len();
+        self.anchor = self.caret;
+        self.picked = Some(Picked { start, end: self.caret, from, tip });
+    }
+
+    /// F4: goes through the ways to fix the reference at the caret.
+    pub fn fix_reference(&mut self) {
+        let caret = self.caret;
+        let part = self.parts().into_iter().rev().find(|p| p.kind == Kind::Reference && p.start <= caret && caret <= p.end);
+        let Some(part) = part else {
+            return;
+        };
+        if let Some(new) = next_fixed(&self.text[part.start..part.end]) {
+            let picked = self.picked;
+            self.keep(false);
+            self.text.replace_range(part.start..part.end, &new);
+            self.caret = part.start + new.len();
+            self.anchor = self.caret;
+            self.picked = picked.map(|p| Picked { start: part.start, end: self.caret, ..p });
+        }
+    }
+
+    /// The start of a name that is being typed, for the list of functions: where it starts, and the name so far.
+    pub fn typed_name(&self) -> Option<(usize, &str)> {
+        if !self.is_formula() || self.caret == 0 || self.caret != self.anchor || self.hides_list || self.picked.is_some() {
+            return None;
+        }
+        if self.text[self.caret..].starts_with(|c: char| is_word(c) || c == '(') {
+            return None;
+        }
+        let before = tokens(&self.text[1..self.caret]);
+        let last = before.last()?;
+        // `LOG10` and `SUM1` look like cells, but a function may start like that.
+        let name = &self.text[last.start + 1..last.end + 1];
+        let is_name = match last.kind {
+            Kind::Name => true,
+            Kind::Reference => name.chars().all(|c| c.is_ascii_alphanumeric()) && name.len() > 3,
+            _ => false,
+        };
+        if is_name && name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') { Some((last.start + 1, name)) } else { None }
+    }
+
+    /// Puts a name in place of the start of it that was typed. A function gets its parenthesis.
+    pub fn complete(&mut self, name: &str, is_function: bool) {
+        let Some((start, _)) = self.typed_name() else {
+            return;
+        };
+        self.keep(false);
+        self.anchor = start;
+        let has_open = self.text[self.caret..].starts_with('(');
+        self.replace(&if is_function && !has_open { format!("{name}(") } else { name.to_string() });
+    }
+
+    /// The function whose arguments the caret is among, and which of them it is in.
+    pub fn call(&self) -> Option<(String, usize)> {
+        if !self.is_formula() || self.caret == 0 {
+            return None;
+        }
+        let mut open: Vec<(Option<&str>, usize)> = Vec::new();
+        let mut name: Option<&str> = None;
+        for token in tokens(&self.text[1..self.caret]) {
+            let text = &self.text[token.start + 1..token.end + 1];
+            match token.kind {
+                Kind::Function => name = Some(text),
+                Kind::Open | Kind::OpenBrace => open.push((name.take(), 0)),
+                Kind::Close | Kind::CloseBrace => {
+                    open.pop();
+                }
+                Kind::Comma => {
+                    if let Some(last) = open.last_mut() {
+                        last.1 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        open.iter().rev().find_map(|(name, i)| name.map(|n| (n.to_ascii_uppercase(), *i)))
+    }
+
+    /// The text to enter: a formula gets the parentheses that it lacks at its end, as in Excel.
+    pub fn finished(&self) -> String {
+        if !self.is_formula() {
+            return self.text.clone();
+        }
+        let parts = self.parts();
+        let count = |kind: Kind| parts.iter().filter(|p| p.kind == kind).count();
+        let missing = count(Kind::Open).saturating_sub(count(Kind::Close));
+        let mut text = self.text.clone();
+        if parts.iter().all(|p| p.kind != Kind::Bad) {
+            text.push_str(&")".repeat(missing));
+        }
+        text
+    }
+
+    // ---- Lines
+
+    /// The start and the end of each line that the text breaks into.
+    pub fn lines(&self, fonts: &Fonts, font: Font, room: f32) -> Vec<(usize, usize)> {
+        fonts.wrap(font, &self.text, room).into_iter().map(|l| (l.start, l.end)).collect()
+    }
+
+    /// The line of a place in the text.
+    pub fn line_of(lines: &[(usize, usize)], at: usize) -> usize {
+        lines.iter().rposition(|l| l.0 <= at).unwrap_or(0)
+    }
+
+    /// Moves the caret up or down by one line. It gives whether there was one.
+    pub fn go_line(&mut self, fonts: &Fonts, font: Font, room: f32, by: i64, select: bool) -> bool {
+        let lines = self.lines(fonts, font, room);
+        let line = Editor::line_of(&lines, self.caret);
+        let to = line as i64 + by;
+        if to < 0 || to >= lines.len() as i64 {
+            return false;
+        }
+        let (start, end) = lines[line];
+        let x = fonts.x_at(font, &self.text[start..end.max(self.caret)], self.caret - start);
+        let (start, end) = lines[to as usize];
+        let at = start + fonts.index_at(font, &self.text[start..end], x);
+        self.place(at, select);
+        true
+    }
+}
+
+/// The name of an area for a formula, with one cell for one that is all of its merged cells.
+pub fn picked_name(area: Area, sheet: Option<&str>) -> String {
+    match sheet {
+        Some(sheet) => format!("{}!{}", crate::formula::quoted(sheet), area.name()),
+        None => area.name(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(text: &str) -> Editor {
+        Editor::new(1, At::default(), text, false)
+    }
+
+    #[test]
+    fn a_reference_can_come_after_a_sign() {
+        for text in ["=", "=A1+", "=SUM(", "=SUM(A1,", "=SUM(A1, ", "=-", "=A1&", "=IF(A1>"] {
+            assert!(typed(text).takes_reference(), "{text}");
+        }
+        for text in ["", "A", "=A1", "=SUM(A1)", "=\"a", "=\"a,", "=5%", "=12", "=SU"] {
+            assert!(!typed(text).takes_reference(), "{text}");
+        }
+        let mut editor = typed("=A1+B2");
+        editor.place(4, false);
+        assert!(!editor.takes_reference());
+        editor.place(0, false);
+        assert!(!editor.takes_reference());
+    }
+
+    #[test]
+    fn a_picked_reference_is_replaced_until_something_is_typed() {
+        let mut editor = typed("=SUM(");
+        editor.pick("B2", At::new(1, 1), At::new(1, 1));
+        editor.pick("B3", At::new(2, 1), At::new(2, 1));
+        assert_eq!((editor.text.as_str(), editor.caret), ("=SUM(B3", 7));
+        editor.fix_reference();
+        assert_eq!(editor.text, "=SUM($B$3");
+        editor.insert(",");
+        editor.pick("C1:C4", At::new(0, 2), At::new(3, 2));
+        assert_eq!(editor.text, "=SUM($B$3,C1:C4");
+        assert_eq!(editor.finished(), "=SUM($B$3,C1:C4)");
+        editor.undo();
+        assert_eq!(editor.text, "=SUM($B$3,");
+        editor.undo();
+        assert_eq!(editor.text, "=SUM($B$3");
+        editor.redo();
+        editor.redo();
+        assert_eq!(editor.text, "=SUM($B$3,C1:C4");
+    }
+
+    #[test]
+    fn the_same_reference_has_the_same_color() {
+        let marks = typed("=A1+B2*A1+Data!A1+$B$2").references();
+        assert_eq!(marks.iter().map(|m| m.color).collect::<Vec<usize>>(), vec![0, 1, 0, 2, 1]);
+        assert_eq!((marks[1].start, marks[1].end), (4, 6));
+    }
+
+    #[test]
+    fn names_and_arguments() {
+        assert_eq!(typed("=SU").typed_name(), Some((1, "SU")));
+        assert_eq!(typed("=A1+aver").typed_name(), Some((4, "aver")));
+        assert_eq!(typed("=LOG1").typed_name(), Some((1, "LOG1")));
+        assert_eq!(typed("=A1").typed_name(), None);
+        assert_eq!(typed("SU").typed_name(), None);
+        let mut editor = typed("=1+su");
+        editor.complete("SUM", true);
+        assert_eq!(editor.text, "=1+SUM(");
+        assert_eq!(editor.call(), Some(("SUM".to_string(), 0)));
+        assert_eq!(typed("=IF(A1>2,SUM(1,2),").call(), Some(("IF".to_string(), 2)));
+        assert_eq!(typed("=IF(A1,(1+2").call(), Some(("IF".to_string(), 1)));
+        assert_eq!(typed("=SUM(1)").call(), None);
+        assert_eq!(typed("=IF(\"a(,\",").call(), Some(("IF".to_string(), 1)));
+    }
+
+    #[test]
+    fn letters_undo_as_one() {
+        let mut editor = typed("");
+        for c in ["1", "2", "3"] {
+            editor.insert(c);
+        }
+        editor.delete(Step::Left);
+        assert_eq!(editor.text, "12");
+        editor.undo();
+        assert_eq!(editor.text, "");
+        editor.redo();
+        assert_eq!(editor.text, "12");
+    }
+
+    #[test]
+    fn the_caret_goes_by_words_and_lines() {
+        let mut editor = typed("=SUM(A1)\nnext");
+        editor.go(Step::WordLeft, false);
+        assert_eq!(editor.caret, 9);
+        editor.go(Step::WordLeft, false);
+        assert_eq!(editor.caret, 5);
+        editor.go(Step::End, true);
+        assert_eq!(editor.selected(), "A1)");
+        editor.go(Step::Start, false);
+        assert_eq!(editor.caret, 0);
+        let fonts = Fonts::new();
+        let font = Font::new(0, 13.0, 18.0);
+        assert!(editor.go_line(&fonts, font, 500.0, 1, false) && editor.caret == 9);
+        assert!(!editor.go_line(&fonts, font, 500.0, 1, false));
+        assert_eq!(editor.lines(&fonts, font, 500.0), vec![(0, 8), (9, 13)]);
+    }
+
+    #[test]
+    fn any_text_and_caret_do_no_harm() {
+        let texts = ["=", "=(", "='", "=\"é", "=é+(", "={1,2", "=A1:", "=Sheet1!", "é", "=,,)", "=#REF!", "='a'!A1"];
+        for text in texts {
+            for at in 0..text.len() + 1 {
+                for step in [Step::Left, Step::Right, Step::WordLeft, Step::WordRight, Step::Start, Step::End] {
+                    let mut editor = typed(text);
+                    editor.place(at, false);
+                    let _ = (editor.takes_reference(), editor.call(), editor.typed_name().is_some(), editor.finished());
+                    editor.fix_reference();
+                    editor.go(step, true);
+                    editor.complete("SUM", true);
+                    editor.pick("A1", At::default(), At::default());
+                    editor.delete(step);
+                    editor.select_word();
+                    editor.insert("x");
+                    editor.references();
+                }
+            }
+        }
+    }
+}

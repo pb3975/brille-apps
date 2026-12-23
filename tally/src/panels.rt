@@ -1,0 +1,297 @@
+//! What is open beside the sheet: a chart's settings and the conditional formats. And the list of a filter's values.
+
+use crate::chart::{Chart, SHAPES, Shape};
+use crate::format::Format;
+use crate::forms::{self, BARS, ChartForm, FilterForm, LOOKS, Panel, RULES, RuleForm, SCALES};
+use crate::icons::{Sign, sign};
+use crate::looks;
+use crate::rules::{Rule, Test};
+use crate::state::{Do, SHEET_KEY, State};
+use brille::tok::{radius, type_ as ui};
+use brille::{Act, Cx, El, Pointer, TextEdit, Tx, col, el, rgb, row, spacer, text};
+use brille_kit::{Icon, button, checkbox, icon, icon_button, input, labeled, primary, quiet, select};
+
+const WIDTH: f32 = 268.0;
+/// How many values the list of a filter shows at most. The search finds the others.
+const VALUES: usize = 300;
+
+pub fn panel(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let (title, body) = match &s.panel {
+        Some(Panel::Chart(form)) => ("Chart", chart(s, cx, form)),
+        Some(Panel::Rules(form)) => ("Conditional formats", rules(s, cx, form)),
+        None => return el(),
+    };
+    col().key("panel").w(WIDTH).fill(t.surface)
+        .child(row().h(38.0).pl(14.0).pr(6.0).items_center().child(text(title).font(ui::STRONG)).child(spacer())
+            .child(icon_button(cx, Icon::Close, "Close").key("panel/close").size(28.0, 28.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.panel = None;
+                tx.focus(SHEET_KEY);
+            })))
+        .child(col().key("panel/body").grow(1.0).px(14.0).pb(16.0).gap(14.0).scroll().child(body))
+}
+
+// ---- Charts
+
+fn chart_title(s: &mut State) -> &mut TextEdit {
+    match &mut s.panel {
+        Some(Panel::Chart(form)) => &mut form.title,
+        _ => &mut s.name_box,
+    }
+}
+
+fn chart_range(s: &mut State) -> &mut TextEdit {
+    match &mut s.panel {
+        Some(Panel::Chart(form)) => &mut form.range,
+        _ => &mut s.name_box,
+    }
+}
+
+fn chart(s: &State, cx: &Cx, form: &ChartForm) -> El<State> {
+    let t = cx.theme;
+    let i = form.i;
+    let Some(chart) = s.doc.now().charts.get(i) else {
+        return text("Select a chart to change it.").font(ui::SMALL).color(t.muted).wrap();
+    };
+    let change = move |s: &mut State, f: &dyn Fn(&mut Chart)| s.change_chart("Chart", i, |chart| f(chart));
+    let shapes = SHAPES.chunks(3).map(|some| {
+        row().gap(6.0).children(some.iter().map(|(shape, name)| {
+            let is_on = chart.shape == *shape;
+            let own = *shape;
+            col().key(&format!("chart/{}", name.to_lowercase())).role("radio").label(name).checked(is_on).grow(1.0).w(74.0).h(56.0).center().gap(4.0)
+                .radius(radius::CONTROL).fill(if is_on { t.accent_soft } else { t.sunken }).hover_fill(if is_on { t.accent_soft } else { t.control })
+                .border(1.0, if is_on { t.accent } else { t.border }).color(if is_on { t.accent } else { t.muted })
+                .on_press(move |s: &mut State| change(s, &|c| c.shape = own))
+                .child(sign(Sign::Chart(*shape), 20.0))
+                .child(text(name).font(ui::CAPTION).color(if is_on { t.text } else { t.muted }))
+        }))
+    });
+    let can_stack = matches!(chart.shape, Shape::Column | Shape::Bar | Shape::Area) && chart.series.len() > 1;
+    col().gap(14.0)
+        .child(col().gap(6.0).role("radiogroup").children(shapes))
+        .child(labeled(cx, "Title", input(cx, "chart/title", &form.title, chart_title).on_change(State::apply_chart_title), None, None))
+        .child(labeled(cx, "Cells", input(cx, "chart/range", &form.range, chart_range).on_submit(|s: &mut State, _: &mut Tx| s.apply_chart_range()),
+            Some("Press Enter to take other cells."), form.error.as_deref()))
+        .maybe(can_stack.then(|| checkbox(cx, "chart/stacked", "Stack the series", chart.is_stacked, move |s: &mut State, is_on| change(s, &|c| c.is_stacked = is_on))))
+        .child(checkbox(cx, "chart/legend", "Show the names", chart.has_legend, move |s: &mut State, is_on| change(s, &|c| c.has_legend = is_on)))
+        .child(button(cx, "Delete chart").key("chart/delete").on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::ChartDelete, tx)))
+}
+
+// ---- Conditional formats
+
+fn rule_a(s: &mut State) -> &mut TextEdit {
+    match &mut s.panel {
+        Some(Panel::Rules(form)) => &mut form.a,
+        _ => &mut s.name_box,
+    }
+}
+
+fn rule_b(s: &mut State) -> &mut TextEdit {
+    match &mut s.panel {
+        Some(Panel::Rules(form)) => &mut form.b,
+        _ => &mut s.name_box,
+    }
+}
+
+fn change_form<F: Fn(&mut RuleForm)>(s: &mut State, f: F) {
+    if let Some(Panel::Rules(form)) = &mut s.panel {
+        f(form);
+        form.error = None;
+    }
+}
+
+/// A small picture of what a rule does to its cells.
+fn swatch(cx: &Cx, rule: &Rule) -> El<State> {
+    let t = cx.theme;
+    let face = row().size(38.0, 20.0).radius(radius::SMALL).border(1.0, t.border_strong).clip();
+    match &rule.test {
+        Test::Scale(stops) => {
+            let colors: Vec<u32> = stops.iter().map(|k| k.1).collect();
+            face.children(looks::ramp(&colors, 9).into_iter().map(|c| el().grow(1.0).h(20.0).fill(looks::fill(c, &t))))
+        }
+        Test::Bar { color, .. } => face.items_center().fill(t.surface).child(el().w(24.0).h(12.0).fill(looks::fill(*color, &t))),
+        _ => {
+            let fill = rule.look.fill.map_or(t.surface, |c| looks::fill(c, &t));
+            face.center().fill(fill).child(text("Ab").font(ui::CAPTION).color(looks::ink(rule.look.color, fill, &t)))
+        }
+    }
+}
+
+fn rules(s: &State, cx: &Cx, form: &RuleForm) -> El<State> {
+    let t = cx.theme;
+    let mut body = col().gap(12.0);
+    let rules = &s.doc.now().rules;
+    if !rules.is_empty() {
+        let small = |key: &str, picture: Icon, help: &str| {
+            row().key(key).role("button").label(help).help(help).size(22.0, 22.0).center().radius(radius::SMALL).color(t.muted)
+                .fill(t.control.fade(0.0)).hover_fill(t.control_hover).child(icon(picture, 13.0))
+        };
+        body = body.child(col().gap(6.0).children(rules.iter().enumerate().map(|(i, rule)| {
+            let areas: Vec<String> = rule.areas.iter().take(3).map(|a| a.name()).collect();
+            row().key(&format!("rules/{i}")).pl(9.0).pr(4.0).py(6.0).gap(9.0).items_center().radius(radius::CONTROL).fill(t.sunken).border(1.0, t.border)
+                .child(swatch(cx, rule))
+                .child(col().grow(1.0).child(text(&forms::about(rule, &s.doc)).font(ui::LABEL).truncate())
+                    .child(text(&areas.join(", ")).font(ui::CAPTION).color(t.muted).truncate()))
+                .maybe((i > 0).then(|| small(&format!("rules/{i}/up"), Icon::Up, "Goes before the others").on_press(move |s: &mut State| {
+                    s.change_rules(|rules| rules.swap(i, i - 1));
+                })))
+                .child(small(&format!("rules/{i}/delete"), Icon::Trash, "Delete").on_press(move |s: &mut State| {
+                    s.change_rules(|rules| {
+                        rules.remove(i);
+                    });
+                }))
+        })));
+    }
+    if !form.adds {
+        return body.child(button(cx, "Add a rule").key("rules/add").on_press(|s: &mut State| change_form(s, |f| f.adds = true)));
+    }
+
+    let (name, asked) = RULES[form.kind];
+    let names: Vec<&str> = RULES.iter().map(|r| r.0).collect();
+    let kinds = select(cx, "rule/kind", &names, Some(form.kind), form.open, |s: &mut State, open| change_form(s, |f| f.open = open), |s: &mut State, kind| {
+        change_form(s, |f| {
+            f.kind = kind;
+            f.color = 0;
+        });
+    });
+    let hint = match name {
+        "Text contains" => "Part of the text",
+        "Top values" | "Bottom values" => "How many",
+        "Formula is true" => "Such as =$B2>100",
+        _ => "A value or a formula",
+    };
+    let areas: Vec<String> = s.doc.selection.areas.iter().take(3).map(|a| a.name()).collect();
+    let mut fields = row().gap(8.0).items_center();
+    if asked > 0 {
+        fields = fields.child(input(cx, "rule/a", &form.a, rule_a).placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
+    }
+    if asked > 1 {
+        fields = fields.child(text("and").font(ui::SMALL).color(t.muted))
+            .child(input(cx, "rule/b", &form.b, rule_b).placeholder(hint).grow(1.0).w(80.0).on_submit(|s: &mut State, _: &mut Tx| s.add_rule()));
+    }
+    let count = if form.kind == 0 { SCALES.len() } else if form.kind == 1 { BARS.len() } else { LOOKS.len() };
+    let faces = (0..count).map(|i| {
+        let is_on = form.color == i;
+        let name = if form.kind == 0 { SCALES[i].0 } else if form.kind == 1 { BARS[i].0 } else { LOOKS[i].0 };
+        let face = row().key(&format!("rule/color/{i}")).role("radio").label(name).help(name).checked(is_on).size(36.0, 24.0).radius(radius::SMALL).clip()
+            .border(if is_on { 2.0 } else { 1.0 }, if is_on { t.accent } else { t.border_strong })
+            .on_press(move |s: &mut State| change_form(s, |f| f.color = i));
+        match form.kind {
+            0 => face.children(looks::ramp(SCALES[i].1, 9).into_iter().map(|c| el().grow(1.0).h(24.0).fill(looks::fill(c, &t)))),
+            1 => face.items_center().fill(t.sunken).child(el().w(24.0).h(14.0).fill(looks::fill(BARS[i].1, &t))),
+            _ => {
+                let fill = looks::fill(LOOKS[i].1, &t);
+                face.center().fill(fill).child(text("Ab").font(ui::CAPTION).color(looks::ink(Some(LOOKS[i].2), fill, &t)))
+            }
+        }
+    });
+    let mut form_body = col().gap(12.0)
+        .child(labeled(cx, "Cells that are", kinds, None, None))
+        .maybe((asked > 0).then(|| fields))
+        .child(row().gap(5.0).role("radiogroup").children(faces))
+        .maybe(form.error.as_ref().map(|e| text(e).font(ui::SMALL).color(t.danger).wrap()))
+        .child(text(&format!("For {}, the selected cells.", areas.join(", "))).font(ui::CAPTION).color(t.muted).wrap());
+    let mut actions = row().gap(8.0).child(primary(cx, "Add").key("rule/add").on_press(|s: &mut State| s.add_rule()));
+    if !rules.is_empty() {
+        actions = actions.child(quiet(cx, "Cancel").key("rule/cancel").on_press(|s: &mut State| change_form(s, |f| f.adds = false)));
+        form_body = form_body.pt(12.0).child(el().absolute(0.0, 0.0).h(1.0).w(WIDTH - 28.0).fill(t.border));
+    }
+    body.child(form_body.child(actions))
+}
+
+// ---- The list of a filter
+
+fn filter_query(s: &mut State) -> &mut TextEdit {
+    match &mut s.filter {
+        Some(form) => &mut form.query,
+        None => &mut s.name_box,
+    }
+}
+
+fn keep(s: &mut State, change: &dyn Fn(usize, &mut (String, u32, bool))) {
+    if let Some(form) = &mut s.filter {
+        for (i, value) in form.values.iter_mut().enumerate() {
+            change(i, value);
+        }
+    }
+}
+
+fn is_found(value: &str, wanted: &str) -> bool {
+    wanted.is_empty() || value.to_lowercase().contains(wanted)
+}
+
+/// The box of a check box, without words.
+fn tick(cx: &Cx, is_on: bool) -> El<State> {
+    let t = cx.theme;
+    row().size(16.0, 16.0).center().radius(4.0).fill(if is_on { t.accent } else { t.sunken }).border(1.5, if is_on { t.accent } else { t.border_strong })
+        .color(t.on_accent).maybe(is_on.then(|| icon(Icon::Check, 12.0)))
+}
+
+pub fn filter(s: &State, face: El<State>, cx: &Cx) -> Option<El<State>> {
+    let t = cx.theme;
+    let form: &FilterForm = s.filter.as_ref()?;
+    let wanted = form.query.text().to_lowercase();
+    let found: Vec<usize> = (0..form.values.len()).filter(|i| is_found(&form.values[*i].0, &wanted)).collect();
+    let all_on = found.iter().all(|i| form.values[*i].2);
+    let any_on = found.iter().any(|i| form.values[*i].2);
+    let sorter = |key: &str, which: Sign, words: &str, goes_down: bool| {
+        row().key(key).role("menuitem").label(words).h(28.0).px(8.0).gap(9.0).items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.sort_filter(goes_down);
+                tx.focus(SHEET_KEY);
+            })
+            .child(row().color(t.muted).child(sign(which, 15.0))).child(text(words).font(ui::SMALL))
+    };
+    let line = |key: &str, words: &str, count: Option<u32>, is_on: bool| {
+        row().key(key).role("checkbox").label(words).checked(is_on).h(26.0).px(7.0).gap(9.0).items_center().radius(radius::SMALL)
+            .fill(t.control.fade(0.0)).hover_fill(t.control)
+            .child(tick(cx, is_on))
+            .child(text(if words.is_empty() { "(Empty)" } else { words }).font(ui::SMALL).color(if words.is_empty() { t.muted } else { t.text }).truncate().grow(1.0))
+            .maybe(count.map(|n| text(&Format::read("#,##0").number(n as f64, 20).text).font(ui::CAPTION).color(t.faint)))
+    };
+    let mut list = col().key("filter/list").role("group").h((cx.height - 330.0).max(110.0).min(236.0)).p(3.0).radius(radius::CONTROL).fill(t.sunken)
+        .border(1.0, t.border).scroll();
+    if found.is_empty() {
+        list = list.child(text("No such values").font(ui::SMALL).color(t.faint).p(8.0));
+    } else {
+        let words = if wanted.is_empty() { "All" } else { "All that were found" };
+        list = list.child(line("filter/all", words, None, all_on).on_press(move |s: &mut State| {
+            let wanted = filter_query(s).text().to_lowercase();
+            keep(s, &|_, v| if is_found(&v.0, &wanted) { v.2 = !all_on });
+        }));
+    }
+    for i in found.iter().take(VALUES).copied() {
+        let (value, count, is_on) = &form.values[i];
+        // A second click means only this one.
+        list = list.child(line(&format!("filter/{i}"), value, Some(*count), *is_on).on_pointer(move |s: &mut State, p: Pointer, _: &mut Tx| {
+            if p.act == Act::Down {
+                let only = p.clicks == 2;
+                keep(s, &|k, v| if only { v.2 = k == i } else if k == i { v.2 = !v.2 });
+            }
+        }).on_press(|_: &mut State| {}));
+    }
+    if found.len() > VALUES {
+        list = list.child(text(&format!("and {} more. Search to find them.", found.len() - VALUES)).font(ui::CAPTION).color(t.faint).p(8.0));
+    }
+    let glass = row().inset(Some(9.0), Some(0.0), None, Some(0.0)).items_center().color(t.muted).child(icon(Icon::Search, 14.0));
+    let search = row().child(input(cx, "filter/query", &form.query, filter_query).placeholder("Search").pl(29.0).h(30.0).py(4.0).font(ui::SMALL).grow(1.0)
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            s.apply_filter();
+            tx.focus(SHEET_KEY);
+        })).child(glass);
+    let actions = row().gap(8.0).pt(2.0).justify(brille::Justify::End)
+        .child(button(cx, "Show all").key("filter/clear").h(30.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            keep(s, &|_, v| v.2 = true);
+            filter_query(s).set("");
+            s.apply_filter();
+            tx.focus(SHEET_KEY);
+        }))
+        .child(primary(cx, "Filter").key("filter/apply").h(30.0).disabled(!any_on).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.apply_filter();
+            tx.focus(SHEET_KEY);
+        }));
+
+    Some(face.w(248.0).p(8.0).gap(6.0)
+        .child(col().child(sorter("filter/up", Sign::Down, "Sort from A to Z", false)).child(sorter("filter/down", Sign::Up, "Sort from Z to A", true)))
+        .child(search).child(list).child(actions))
+}

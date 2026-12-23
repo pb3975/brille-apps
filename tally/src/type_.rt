@@ -1,0 +1,43 @@
+//! The fonts of the sheet: Inter in four faces whose digits all have the same width.
+
+use crate::faces;
+use brille::{Font, Fonts};
+use std::rc::Rc;
+
+/// The library has four faces of its own, and these come after them.
+const FIRST: u8 = 4;
+
+pub const PLAIN: u8 = FIRST;
+pub const BOLD: u8 = FIRST + 1;
+pub const ITALIC: u8 = FIRST + 2;
+
+pub fn load() -> Rc<Fonts> {
+    let mut fonts = Fonts::new();
+    for data in [faces::REGULAR, faces::BOLD, faces::ITALIC, faces::BOLD_ITALIC] {
+        fonts.add(data.to_vec());
+    }
+    Rc::new(fonts)
+}
+
+/// The same ones again and again, for tests that need them often.
+#[cfg(test)]
+pub fn load_once() -> Rc<Fonts> {
+    thread_local! {
+        static LOADED: Rc<Fonts> = load();
+    }
+    LOADED.with(|f| f.clone())
+}
+
+pub fn face(bold: bool, italic: bool) -> u8 {
+    FIRST + bold as u8 + if italic { 2 } else { 0 }
+}
+
+/// How high a line is for text of this size.
+pub const LINE: f32 = 1.36;
+
+pub fn font(bold: bool, italic: bool, size: f32) -> Font {
+    Font::new(face(bold, italic), size, size * LINE)
+}
+
+/// The text of the formula bar, and of what floats above the sheet.
+pub const BAR: Font = Font::new(PLAIN, 13.0, 20.0);

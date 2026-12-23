@@ -1,0 +1,327 @@
+//! What asks before it does something: sizes, number formats, sorting, functions, names, files.
+
+use crate::cell::At;
+use crate::forms::{Dialog, KINDS, SortForm};
+use crate::state::{After, Do, SHEET_KEY, State};
+use crate::type_;
+use brille::tok::{motion, radius, type_ as ui};
+use brille::{Cx, El, Font, Key, KeyPress, Pointer, TextEdit, Tx, col, el, row, spacer, text};
+use brille_kit::{FilePicker, Icon, button, checkbox, file_picker, icon, input, keys, labeled, primary, segmented};
+use office::ui::ask_to_save;
+
+pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
+    if s.asks.is_some() {
+        return Some(ask_to_save(cx, &s.name(), |s: &mut State, tx: &mut Tx| {
+            let after = s.asks.take().unwrap_or(After::Nothing);
+            s.save(after, tx);
+        }, |s: &mut State, tx: &mut Tx| {
+            let after = s.asks.take().unwrap_or(After::Nothing);
+            s.go_on(after, tx);
+        }, |s: &mut State| s.asks = None));
+    }
+    if let Some((picker, _)) = &s.picker {
+        return Some(file_picker(cx, "files", picker, find_picker, |s: &mut State, path: &str, tx: &mut Tx| s.picked(path, tx), |s: &mut State| s.picker = None));
+    }
+    Some(match s.dialog.as_ref()? {
+        Dialog::Cells { comes } => cells(cx, *comes),
+        Dialog::Size { is_rows, value } => size(cx, *is_rows, value),
+        Dialog::Format { kind, pattern } => format(s, cx, *kind, pattern),
+        Dialog::Sort(form) => sort(s, cx, form),
+        Dialog::Functions { query, chosen } => functions(s, cx, query, *chosen),
+        Dialog::Names { name, means } => names(s, cx, name, means),
+        Dialog::Keys => help(cx),
+    })
+}
+
+fn find_picker(s: &mut State) -> Option<&mut FilePicker> {
+    s.picker.as_mut().map(|p| &mut p.0)
+}
+
+fn close(s: &mut State) {
+    s.dialog = None;
+}
+
+/// Like the kit's dialog, as wide as it has to be.
+fn dialog(cx: &Cx, key: &str, title: &str, width: f32, body: El<State>, actions: Vec<El<State>>) -> El<State> {
+    let t = cx.theme;
+    let panel = col().key(key).role("dialog").label(title).w((cx.width - 32.0).min(width)).p(20.0).gap(12.0)
+        .radius(radius::DIALOG).fill(t.raised).border(1.0, t.border).shadow(16.0, 48.0, t.shadow)
+        .enter(0.0, 12.0, motion::SNAPPY).modal().on_dismiss(close)
+        .child(text(title).font(ui::TITLE).wrap()).child(body)
+        .child(row().pt(6.0).gap(8.0).justify(brille::Justify::End).children(actions));
+    row().key(&format!("{key}/scrim")).cover().center().fill(t.scrim).enter(0.0, 0.0, motion::QUICK).child(panel)
+}
+
+fn cancel(cx: &Cx) -> El<State> {
+    button(cx, "Cancel").key("dialog/cancel").on_press_tx(|s: &mut State, tx: &mut Tx| {
+        close(s);
+        tx.focus(SHEET_KEY);
+    })
+}
+
+/// The button that does what the dialog is for.
+fn accept(cx: &Cx, words: &str, run: fn(&mut State)) -> El<State> {
+    primary(cx, words).key("dialog/ok").on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        run(s);
+        if s.dialog.is_none() {
+            tx.focus(SHEET_KEY);
+        }
+    })
+}
+
+fn cells(cx: &Cx, comes: bool) -> El<State> {
+    let t = cx.theme;
+    let choice = |key: &str, words: &str, what: Do, is_first: bool| {
+        let line = row().key(key).role("button").label(words).h(34.0).px(12.0).items_center().radius(radius::CONTROL).fill(t.sunken).hover_fill(t.control)
+            .border(1.0, t.border).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                close(s);
+                s.run(what, tx);
+                tx.focus(SHEET_KEY);
+            }).child(text(words));
+        if is_first { line.autofocus() } else { line }
+    };
+    let words = if comes { ["Move cells to the right", "Move cells down", "Whole rows", "Whole columns"] } else {
+        ["Move cells to the left", "Move cells up", "Whole rows", "Whole columns"]
+    };
+    let body = col().gap(7.0)
+        .child(choice("cells/across", words[0], Do::Cells(comes, false), true))
+        .child(choice("cells/down", words[1], Do::Cells(comes, true), false))
+        .child(choice("cells/rows", words[2], Do::Lines(true, comes), false))
+        .child(choice("cells/columns", words[3], Do::Lines(false, comes), false));
+    dialog(cx, "cells", if comes { "Insert" } else { "Delete" }, 300.0, body, vec![cancel(cx)])
+}
+
+fn size_value(s: &mut State) -> &mut TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Size { value, .. }) => value,
+        _ => &mut s.name_box,
+    }
+}
+
+fn size(cx: &Cx, is_rows: bool, value: &TextEdit) -> El<State> {
+    let body = input(cx, "size/value", value, size_value).autofocus().on_submit(|s: &mut State, tx: &mut Tx| {
+        s.apply_size();
+        tx.focus(SHEET_KEY);
+    });
+    let body = labeled(cx, if is_rows { "Height" } else { "Width" }, body, Some("In points, as they are at 100%."), None);
+    dialog(cx, "size", if is_rows { "Row height" } else { "Column width" }, 300.0, body, vec![cancel(cx), accept(cx, "Change", State::apply_size)])
+}
+
+fn pattern(s: &mut State) -> &mut TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Format { pattern, .. }) => pattern,
+        _ => &mut s.name_box,
+    }
+}
+
+fn set_format(s: &mut State, new_kind: usize, i: usize) {
+    if let Some(Dialog::Format { kind, pattern }) = &mut s.dialog {
+        *kind = new_kind;
+        pattern.set(KINDS[new_kind].1[i]);
+    }
+}
+
+/// A line of a list in a dialog.
+fn choice(cx: &Cx, key: &str, words: &str, is_on: bool) -> El<State> {
+    let t = cx.theme;
+    row().key(key).role("option").label(words).checked(is_on).h(28.0).px(9.0).gap(8.0).items_center().radius(radius::SMALL)
+        .fill(if is_on { t.accent_soft } else { t.control.fade(0.0) }).hover_fill(if is_on { t.accent_soft } else { t.control })
+}
+
+fn format(s: &State, cx: &Cx, kind: usize, typed: &TextEdit) -> El<State> {
+    let t = cx.theme;
+    let kinds = col().key("format/kinds").role("listbox").w(118.0).gap(1.0).children(KINDS.iter().enumerate().map(|(i, (name, _))| {
+        choice(cx, &format!("format/kind/{i}"), name, i == kind).on_press(move |s: &mut State| set_format(s, i, 0)).child(text(name).font(ui::SMALL))
+    }));
+    let number = Font::new(type_::PLAIN, 13.0, 18.0);
+    let patterns = col().key("format/patterns").role("listbox").h((cx.height - 330.0).max(100.0).min(232.0)).p(4.0).gap(1.0).radius(radius::CONTROL).fill(t.sunken)
+        .border(1.0, t.border).scroll()
+        .children(KINDS[kind].1.iter().enumerate().map(|(i, pattern)| {
+            let is_on = typed.text() == *pattern;
+            choice(cx, &format!("format/pattern/{i}"), pattern, is_on).on_press(move |s: &mut State| set_format(s, kind, i))
+                .child(text(&s.sample(pattern)).font(number).truncate()).child(spacer())
+                .child(text(pattern).font(ui::MONO_SMALL).color(t.faint).truncate().max_w(150.0))
+        }));
+    let own = input(cx, "format/own", typed, pattern).font(ui::MONO).on_submit(|s: &mut State, tx: &mut Tx| {
+        s.apply_format();
+        tx.focus(SHEET_KEY);
+    });
+    let sample = row().h(44.0).px(14.0).items_center().radius(radius::CONTROL).fill(t.sunken).border(1.0, t.border)
+        .child(text("Sample").font(ui::CAPTION).color(t.muted)).child(spacer())
+        .child(text(&s.sample(typed.text())).key("format/sample").font(Font::new(type_::PLAIN, 17.0, 23.0)).truncate());
+    let body = col().gap(12.0).child(sample).child(row().gap(12.0).items_start().child(kinds).child(col().grow(1.0).gap(10.0).child(patterns)
+        .child(labeled(cx, "Pattern", own, None, None))));
+    dialog(cx, "format", "Number format", 500.0, body, vec![cancel(cx), accept(cx, "Use it", State::apply_format)])
+}
+
+fn change_sort<F: Fn(&mut SortForm)>(s: &mut State, f: F) {
+    if let Some(Dialog::Sort(form)) = &mut s.dialog {
+        f(form);
+    }
+}
+
+fn sort(s: &State, cx: &Cx, form: &SortForm) -> El<State> {
+    let t = cx.theme;
+    let columns = s.sort_columns(form);
+    let names: Vec<&str> = columns.iter().map(|n| n.as_str()).collect();
+    let count = form.keys.len();
+    let lines = form.keys.iter().enumerate().map(|(i, (col_, goes_down))| {
+        let list = brille_kit::select(cx, &format!("sort/{i}"), &names, Some(*col_ as usize), form.open == Some(i), move |s: &mut State, open| {
+            change_sort(s, |f| f.open = if open { Some(i) } else { None });
+        }, move |s: &mut State, to| change_sort(s, |f| f.keys[i].0 = to as u32));
+        row().gap(8.0).items_center()
+            .child(text(if i == 0 { "By" } else { "then" }).font(ui::SMALL).color(t.muted).w(32.0))
+            .child(col().grow(1.0).w(120.0).child(list))
+            .child(segmented(cx, &format!("sort/{i}/way"), &["A\u{2013}Z", "Z\u{2013}A"], *goes_down as usize, move |s: &mut State, to| {
+                change_sort(s, |f| f.keys[i].1 = to == 1);
+            }))
+            .child(brille_kit::icon_button(cx, Icon::Close, "Leave this out").key(&format!("sort/{i}/delete")).size(28.0, 28.0).disabled(count == 1)
+                .on_press(move |s: &mut State| change_sort(s, |f| {
+                    f.keys.remove(i);
+                    f.open = None;
+                })))
+    });
+    let body = col().gap(10.0)
+        .child(text(&format!("The rows of {} move as a whole.", form.area.name())).font(ui::SMALL).color(t.muted))
+        .children(lines)
+        .child(row().items_center().child(brille_kit::quiet(cx, "Add a column").key("sort/add").disabled(count >= 8 || count >= columns.len()).on_press(|s: &mut State| {
+            change_sort(s, |f| {
+                // The first that isn't there yet.
+                let next = (0..f.area.cols()).find(|c| !f.keys.iter().any(|k| k.0 == *c)).unwrap_or(0);
+                f.keys.push((next, false));
+            });
+        })).child(spacer()).child(checkbox(cx, "sort/header", "The first row has names", form.has_header, |s: &mut State, is_on| {
+            change_sort(s, |f| f.has_header = is_on);
+        })));
+    dialog(cx, "sort", "Sort", 460.0, body, vec![cancel(cx), accept(cx, "Sort", State::apply_sort)])
+}
+
+fn function_query(s: &mut State) -> &mut TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Functions { query, .. }) => query,
+        _ => &mut s.name_box,
+    }
+}
+
+fn functions(s: &State, cx: &Cx, query: &TextEdit, chosen: usize) -> El<State> {
+    let t = cx.theme;
+    let found = s.found_functions();
+    let last = found.len().saturating_sub(1);
+    let chosen = chosen.min(last);
+    let field = input(cx, "functions/query", query, function_query).placeholder("Search for a name or for what it does").autofocus()
+        .on_change(|s: &mut State| if let Some(Dialog::Functions { chosen, .. }) = &mut s.dialog { *chosen = 0 })
+        .on_submit(move |s: &mut State, tx: &mut Tx| s.take_function(chosen, tx))
+        .on_key(move |s: &mut State, press: KeyPress, tx: &mut Tx| {
+            let to = match press.key {
+                Key::Down => (chosen + 1).min(last),
+                Key::Up => chosen.saturating_sub(1),
+                Key::PageDown => (chosen + 8).min(last),
+                Key::PageUp => chosen.saturating_sub(8),
+                _ => return false,
+            };
+            if let Some(Dialog::Functions { chosen, .. }) = &mut s.dialog {
+                *chosen = to;
+            }
+            tx.reveal(&format!("function/{to}"));
+            true
+        });
+    let list = col().key("functions/list").role("listbox").h((cx.height - 340.0).max(90.0).min(250.0)).p(4.0).radius(radius::CONTROL).fill(t.sunken).border(1.0, t.border)
+        .scroll()
+        .maybe(found.is_empty().then(|| text("No such function").font(ui::SMALL).color(t.faint).p(8.0)))
+        .children(found.iter().enumerate().map(|(i, function)| {
+            choice(cx, &format!("function/{i}"), function.name, i == chosen)
+                .on_pointer(move |s: &mut State, p: Pointer, tx: &mut Tx| if p.act == brille::Act::Down {
+                    if let Some(Dialog::Functions { chosen, .. }) = &mut s.dialog {
+                        *chosen = i;
+                    }
+                    if p.clicks == 2 {
+                        s.take_function(i, tx);
+                    }
+                })
+                .child(text(function.name).font(ui::LABEL).w(118.0).truncate())
+                .child(text(function.about).font(ui::CAPTION).color(t.muted).truncate().grow(1.0))
+        }));
+    let about = found.get(chosen).map(|function| {
+        col().gap(3.0).child(text(&format!("{}({})", function.name, function.args)).font(ui::STRONG).wrap())
+            .child(text(function.about).font(ui::SMALL).color(t.muted).wrap())
+    });
+    let body = col().gap(10.0).child(field).child(list).child(col().h(58.0).maybe(about));
+    let ok = primary(cx, "Insert").key("dialog/ok").disabled(found.is_empty()).on_press_tx(move |s: &mut State, tx: &mut Tx| s.take_function(chosen, tx));
+    dialog(cx, "functions", "Insert a function", 520.0, body, vec![cancel(cx), ok])
+}
+
+fn name_name(s: &mut State) -> &mut TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Names { name, .. }) => name,
+        _ => &mut s.name_box,
+    }
+}
+
+fn name_means(s: &mut State) -> &mut TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Names { means, .. }) => means,
+        _ => &mut s.name_box,
+    }
+}
+
+fn names(s: &State, cx: &Cx, name: &TextEdit, means: &TextEdit) -> El<State> {
+    let t = cx.theme;
+    let known = &s.doc.book.names;
+    let mut body = col().gap(12.0);
+    if !known.is_empty() {
+        body = body.child(col().key("names/known").max_h(170.0).p(4.0).radius(radius::CONTROL).fill(t.sunken).border(1.0, t.border).scroll()
+            .children(known.iter().enumerate().map(|(i, own)| {
+                row().key(&format!("names/{i}")).h(30.0).pl(8.0).gap(10.0).items_center()
+                    .child(text(&own.name).font(ui::LABEL).truncate().w(120.0))
+                    .child(text(&own.formula.write(At::default(), &s.doc.book, false)).font(ui::CAPTION).color(t.muted).truncate().grow(1.0))
+                    .child(row().key(&format!("names/{i}/delete")).role("button").label("Delete").help("Delete").size(24.0, 24.0).center().radius(radius::SMALL)
+                        .color(t.muted).hover_fill(t.control).fill(t.control.fade(0.0)).on_press(move |s: &mut State| s.doc.remove_name(i))
+                        .child(icon(Icon::Trash, 14.0)))
+            })));
+    }
+    let submit = |s: &mut State, _: &mut Tx| s.add_name();
+    let body = body.child(row().gap(10.0).items_start()
+        .child(col().w(150.0).child(labeled(cx, "Name", input(cx, "names/name", name, name_name).placeholder("Rate").autofocus().on_submit(submit), None, None)))
+        .child(col().grow(1.0).child(labeled(cx, "Stands for", input(cx, "names/means", means, name_means).on_submit(submit), None, None))))
+        .child(text("Use a name in formulas in place of its cells, as in =Price*Rate.").font(ui::CAPTION).color(t.muted).wrap());
+    let done = button(cx, "Done").key("dialog/cancel").on_press_tx(|s: &mut State, tx: &mut Tx| {
+        close(s);
+        tx.focus(SHEET_KEY);
+    });
+    let add = primary(cx, "Add").key("dialog/ok").disabled(name.text().trim().is_empty()).on_press(State::add_name);
+    dialog(cx, "names/dialog", "Names", 480.0, body, vec![done, add])
+}
+
+fn help(cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let groups: [(&str, &[(&[&str], &str)]); 4] = [
+        ("Moving", &[(&["Ctrl", "Arrow"], "To the edge of the data"), (&["Shift", "Arrow"], "Select more"), (&["Ctrl", "Home"], "To the first cell"),
+            (&["Ctrl", "End"], "To the last cell"), (&["Alt", "Page Down"], "A window to the right"), (&["Ctrl", "Page Down"], "The next sheet"), (&["Ctrl", "G"], "Go to a cell")]),
+        ("Typing", &[(&["F2"], "Edit the cell"), (&["Alt", "Enter"], "A new line in the cell"), (&["Ctrl", "Enter"], "Fill all selected cells"),
+            (&["F4"], "Fix a reference with $"), (&["Alt", "="], "Sum"), (&["Shift", "F3"], "Insert a function"), (&["Ctrl", ";"], "Today")]),
+        ("Selecting", &[(&["Ctrl", "Space"], "The column"), (&["Shift", "Space"], "The row"), (&["Ctrl", "A"], "The table, then everything"),
+            (&["Ctrl", "D"], "Fill down"), (&["Ctrl", "R"], "Fill right"), (&["Ctrl", "+"], "Insert cells"), (&["Ctrl", "\u{2212}"], "Delete cells")]),
+        ("Looks", &[(&["Ctrl", "1"], "Number format"), (&["Ctrl", "Shift", "1"], "Number"), (&["Ctrl", "Shift", "4"], "Currency"), (&["Ctrl", "Shift", "5"], "Percent"),
+            (&["Ctrl", "Shift", "7"], "Border around"), (&["Ctrl", "Shift", "L"], "Filter"), (&["F11"], "Chart")]),
+    ];
+    let is_wide = cx.width >= 700.0;
+    let faces: Vec<El<State>> = groups.into_iter().map(|(name, all)| {
+        col().gap(5.0).grow(1.0).w(if is_wide { 280.0 } else { 0.0 }).child(text(name).font(ui::CAPTION).color(t.accent)).children(all.iter().map(|(press, words)| {
+            row().h(24.0).gap(10.0).items_center().child(text(words).font(ui::SMALL).color(t.muted).truncate().grow(1.0)).child(keys(cx, press))
+        }))
+    }).collect();
+    let mut body = col().key("keys/list").gap(16.0).max_h((cx.height - 190.0).max(120.0)).scroll();
+    if is_wide {
+        let mut faces = faces.into_iter();
+        while let (Some(a), b) = (faces.next(), faces.next()) {
+            body = body.child(row().gap(28.0).items_start().child(a).child(b.unwrap_or(el())));
+        }
+    } else {
+        body = body.children(faces);
+    }
+    let done = primary(cx, "Done").key("dialog/ok").autofocus().on_press_tx(|s: &mut State, tx: &mut Tx| {
+        close(s);
+        tx.focus(SHEET_KEY);
+    });
+    dialog(cx, "keys", "Keys", if is_wide { 660.0 } else { 400.0 }, body, vec![done])
+}

@@ -1,0 +1,727 @@
+//! Draws a chart from the cells that it shows.
+
+use crate::cell::{Area, At, Value};
+use crate::chart::{Cells, Chart, Shape};
+use crate::doc::Doc;
+use crate::format::Format;
+use crate::type_;
+use brille::tok::Theme;
+use brille::{Align, Color, Font, Painter, Point, Rect, rgb};
+use std::rc::Rc;
+
+/// The colors of the series, in this order. Neighbors can be told apart with any kind of color blindness.
+const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
+const DARK: [u32; 8] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263];
+
+pub fn color(i: usize, t: &Theme) -> Color {
+    rgb(if t.is_dark { DARK } else { LIGHT }[i % 8])
+}
+
+/// More points than this can't be told apart, and would only take time.
+const MOST_POINTS: u32 = 4000;
+const MOST_SERIES: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub name: String,
+    pub values: Vec<Option<f64>>,
+}
+
+/// What a chart shows, read from the cells.
+#[derive(Clone, Debug)]
+pub struct Data {
+    pub labels: Vec<String>,
+    /// The places of a scatter chart's points.
+    pub places: Vec<Option<f64>>,
+    pub series: Vec<Line>,
+    pub format: Rc<Format>,
+}
+
+/// The cells of an area in their order, along its longer side.
+fn list(doc: &Doc, cells: &Cells) -> Vec<At> {
+    let area = cells.1;
+    // Whole columns end where the data ends.
+    let area = doc.book.by_id(cells.0).and_then(|s| s.within_used(area)).unwrap_or(Area::one(area.first()));
+    let area = Area { left: cells.1.left.min(area.left), top: cells.1.top.min(area.top), ..area };
+    let is_down = area.rows() >= area.cols();
+    let count = if is_down { area.rows() } else { area.cols() }.min(MOST_POINTS);
+    (0..count).map(|i| if is_down { At::new(area.top + i, area.left) } else { At::new(area.top, area.left + i) }).collect()
+}
+
+fn text_at(doc: &Doc, sheet: u32, at: At) -> String {
+    let Some(cell) = doc.book.by_id(sheet).and_then(|s| s.cell(at)) else {
+        return String::new();
+    };
+    doc.styles.format_of(doc.styles.get(cell.style)).value(&cell.value, 24).text.trim().to_string()
+}
+
+pub fn data(doc: &Doc, chart: &Chart) -> Data {
+    let number = |sheet: u32, at: At| match doc.book.by_id(sheet).map(|s| s.value(at)) {
+        Some(Value::Number(n)) => Some(*n),
+        _ => None,
+    };
+    // Rows that a filter hides aren't shown in a chart either.
+    let shows = |sheet: u32, at: At| doc.book.by_id(sheet).map_or(true, |s| s.rows.is_shown(at.row) && s.cols.is_shown(at.col));
+    let mut series = Vec::new();
+    let mut format = None;
+    let mut shown: Vec<bool> = Vec::new();
+    for (i, own) in chart.series.iter().take(MOST_SERIES).enumerate() {
+        let places = list(doc, &own.values);
+        if i == 0 {
+            shown = places.iter().map(|at| shows(own.values.0, *at)).collect();
+            format = places.first().map(|at| {
+                let sheet = doc.book.by_id(own.values.0);
+                doc.styles.format_of(doc.styles.get(sheet.map_or(0, |s| s.style(*at)))).clone()
+            });
+        }
+        let name = own.name.map_or(String::new(), |n| text_at(doc, n.0, n.1.first()));
+        let is_kept = |k: usize| shown.get(k).copied().unwrap_or(true);
+        series.push(Line {
+            name: if name.is_empty() { format!("Series {}", i + 1) } else { name },
+            values: places.iter().enumerate().filter(|(k, _)| is_kept(*k)).map(|(_, at)| number(own.values.0, *at)).collect(),
+        });
+    }
+    let count = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+    let mut labels: Vec<String> = Vec::new();
+    let mut places: Vec<Option<f64>> = Vec::new();
+    if let Some(cells) = &chart.labels {
+        for (k, at) in list(doc, cells).into_iter().enumerate() {
+            if shown.get(k).copied().unwrap_or(false) {
+                labels.push(text_at(doc, cells.0, at));
+                places.push(number(cells.0, at));
+            }
+        }
+    }
+    while labels.len() < count {
+        labels.push(if chart.labels.is_some() { String::new() } else { (labels.len() + 1).to_string() });
+        places.push(if chart.labels.is_some() { None } else { Some(places.len() as f64 + 1.0) });
+    }
+    Data { labels, places, series, format: format.unwrap_or(Rc::new(Format::read("General"))) }
+}
+
+/// Round numbers for an axis: from, to and the step between two lines.
+fn axis(low: f64, high: f64, lines: f64) -> (f64, f64, f64) {
+    let (low, high) = if high > low { (low, high) } else { (low.min(0.0), low.max(0.0).max(low + 1.0)) };
+    let rough = (high - low) / lines.max(1.0);
+    let size = 10f64.powf(rough.log10().floor());
+    let part = rough / size;
+    let step = size * if part <= 1.0 { 1.0 } else if part <= 2.0 { 2.0 } else if part <= 2.5 { 2.5 } else if part <= 5.0 { 5.0 } else { 10.0 };
+    let from = (low / step + 1.0e-9).floor() * step;
+    let to = (high / step - 1.0e-9).ceil() * step;
+    (from, to.max(from + step), step)
+}
+
+/// A number for an axis, short if it is large.
+fn short(value: f64, step: f64, format: &Format) -> String {
+    let whole = format.number(value, 24).text;
+    let whole = whole.trim();
+    if format.is_date() {
+        return whole.to_string();
+    }
+    let size = value.abs();
+    // As many digits as the steps need.
+    let places = |by: f64| {
+        let step = step / by;
+        (0..6).find(|n| {
+            let whole = step * 10f64.powi(*n);
+            (whole - whole.round()).abs() < 1.0e-6 * whole.abs().max(1.0)
+        }).unwrap_or(6) as usize
+    };
+    if format.is_percent() {
+        return format!("{:.*}%", places(0.01), value * 100.0);
+    }
+    // What comes before the digits, such as the sign of a currency.
+    let sign: String = whole.chars().take_while(|c| !c.is_ascii_digit()).filter(|c| !matches!(c, '-' | '(' | '.')).collect();
+    let sign = sign.trim();
+    let minus = if value < 0.0 && size > 1.0e-12 { "-" } else { "" };
+    let (by, letter) = if step >= 1.0e9 || size >= 1.0e10 { (1.0e9, "B") } else if step >= 1.0e6 || size >= 1.0e7 { (1.0e6, "M") }
+        else if step >= 1000.0 && size >= 1000.0 || size >= 10_000.0 { (1000.0, "K") } else { (1.0, "") };
+    if size == 0.0 {
+        return format!("{sign}0");
+    }
+    format!("{minus}{sign}{:.*}{letter}", places(by), size / by)
+}
+
+struct Kit<'a> {
+    t: &'a Theme,
+    zoom: f32,
+    small: Font,
+    ground: Color,
+}
+
+/// What the pointer is on: the number of the point.
+type Over = Option<usize>;
+
+/// Draws the whole chart. `pointer` is where the pointer is, from the chart's corner.
+pub fn paint(p: &mut Painter, rect: Rect, chart: &Chart, data: &Data, t: &Theme, zoom: f32, pointer: Option<(f32, f32)>) {
+    let kit = Kit { t, zoom, small: type_::font(false, false, 11.0 * zoom), ground: t.surface };
+    let radius = 6.0 * zoom;
+    p.round(rect, radius, t.surface);
+    p.border(rect, radius, 1.0, t.border_strong);
+    let pad = 14.0 * zoom;
+    let mut inner = Rect::new(rect.x + pad, rect.y + pad * 0.8, rect.w - pad * 2.0, rect.h - pad * 1.7);
+    if inner.w < 40.0 || inner.h < 30.0 {
+        return;
+    }
+    if !chart.title.is_empty() {
+        let font = type_::font(true, false, 14.0 * zoom);
+        let head = Rect::new(inner.x, inner.y, inner.w, font.line);
+        p.text_in(font, &chart.title, head, Align::Start, t.text);
+        inner.y += font.line + 6.0 * zoom;
+        inner.h -= font.line + 6.0 * zoom;
+    }
+    if data.series.iter().all(|s| s.values.iter().all(|v| v.is_none())) {
+        p.text_in(kit.small, "Nothing to show yet", inner, Align::Center, t.muted);
+        return;
+    }
+    let names: Vec<(String, Color)> = data.series.iter().enumerate().map(|(i, s)| (s.name.clone(), color(i, t))).collect();
+    if chart.shape == Shape::Pie {
+        pie(p, &kit, inner, chart, data, pointer);
+        return;
+    }
+    if chart.has_legend && names.len() > 1 {
+        let height = legend(p, &kit, inner, &names);
+        inner.y += height;
+        inner.h -= height;
+    }
+    match chart.shape {
+        Shape::Scatter => scatter(p, &kit, inner, data, pointer),
+        Shape::Bar => bars(p, &kit, inner, chart, data, pointer),
+        _ => columns(p, &kit, inner, chart, data, pointer),
+    }
+}
+
+/// The names of the series with their colors, in as many rows as they need. It gives the height.
+fn legend(p: &mut Painter, kit: &Kit, room: Rect, names: &[(String, Color)]) -> f32 {
+    let (z, line) = (kit.zoom, kit.small.line + 3.0 * kit.zoom);
+    let (mut x, mut y) = (room.x, room.y);
+    for (name, color) in names {
+        let width = p.width_of(kit.small, name).min(room.w * 0.6);
+        let whole = 14.0 * z + width;
+        if x > room.x && x + whole > room.right() {
+            x = room.x;
+            y += line;
+        }
+        if y + line > room.y + room.h * 0.4 {
+            break;
+        }
+        p.round(Rect::new(x, y + kit.small.line / 2.0 - 4.5 * z, 9.0 * z, 9.0 * z), 2.5 * z, *color);
+        p.text_in(kit.small, name, Rect::new(x + 14.0 * z, y, width + 0.5, kit.small.line), Align::Start, kit.t.muted);
+        x += whole + 14.0 * z;
+    }
+    y - room.y + line + 6.0 * z
+}
+
+/// The least and the most that has to show. Columns start from 0.
+fn reach(data: &Data, is_stacked: bool, from_zero: bool) -> (f64, f64) {
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    let count = data.series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+    for i in 0..count {
+        let (mut up, mut down) = (0.0, 0.0);
+        for value in data.series.iter().filter_map(|s| s.values.get(i).copied().flatten()) {
+            if is_stacked {
+                if value >= 0.0 { up += value } else { down += value }
+            } else {
+                low = low.min(value);
+                high = high.max(value);
+            }
+        }
+        if is_stacked {
+            low = low.min(down);
+            high = high.max(up);
+        }
+    }
+    if from_zero {
+        low = low.min(0.0);
+        high = high.max(0.0);
+    } else if low > 0.0 && low < (high - low) * 2.0 {
+        low = 0.0;
+    }
+    (low, high)
+}
+
+/// The part for the marks, with lines for the values behind it.
+struct Plot {
+    rect: Rect,
+    from: f64,
+    to: f64,
+}
+
+impl Plot {
+    fn y(&self, value: f64) -> f32 {
+        self.rect.bottom() - ((value - self.from) / (self.to - self.from)) as f32 * self.rect.h
+    }
+}
+
+fn grid(p: &mut Painter, kit: &Kit, room: Rect, reach: (f64, f64), format: &Format) -> Plot {
+    let below = kit.small.line + 5.0 * kit.zoom;
+    let height = room.h - below;
+    let (from, to, step) = axis(reach.0, reach.1, (height / (34.0 * kit.zoom)).max(1.0).min(7.0) as f64);
+    let count = ((to - from) / step).round() as usize;
+    let labels: Vec<String> = (0..count + 1).map(|i| short(from + step * i as f64, step, format)).collect();
+    let width = labels.iter().map(|l| p.width_of(kit.small, l)).fold(0.0, f32::max);
+    let half = kit.small.line / 2.0;
+    let rect = Rect::new(room.x + width + 8.0 * kit.zoom, room.y + half * 0.7, room.w - width - 8.0 * kit.zoom, height - half * 0.7);
+    let plot = Plot { rect, from, to };
+    for (i, label) in labels.iter().enumerate() {
+        let value = from + step * i as f64;
+        let y = plot.y(value);
+        let is_zero = value.abs() < step * 1.0e-6;
+        p.rect(Rect::new(rect.x, y, rect.w, 0.5), if is_zero { kit.t.border_strong } else { kit.t.border });
+        p.text_in(kit.small, label, Rect::new(room.x, y - half, width + 0.5, kit.small.line), Align::End, kit.t.muted);
+    }
+    plot
+}
+
+/// The names below the columns. If there are too many, only every so many shows.
+fn names_below(p: &mut Painter, kit: &Kit, plot: &Plot, labels: &[String], place: &dyn Fn(usize) -> f32, slot: f32) {
+    if labels.is_empty() {
+        return;
+    }
+    let widest = labels.iter().take(400).map(|l| p.width_of(kit.small, l)).fold(0.0, f32::max);
+    let gap = 10.0 * kit.zoom;
+    // Long names are cut before any is left out.
+    let every = (((widest + gap).min(74.0 * kit.zoom)) / slot.max(0.01)).ceil().max(1.0) as usize;
+    let room = (slot * every as f32 - gap * 0.6).max(8.0);
+    for i in (0..labels.len()).step_by(every) {
+        let x = place(i);
+        let own = Rect::new(x - room / 2.0, plot.rect.bottom() + 5.0 * kit.zoom, room, kit.small.line);
+        p.text_in(kit.small, &labels[i], own, Align::Center, kit.t.muted);
+    }
+}
+
+/// A column or a bar: round at the end that says the value, and square where it starts.
+fn block(p: &mut Painter, rect: Rect, radius: f32, end: Side, color: Color) {
+    let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0);
+    if radius < 1.0 {
+        p.rect(rect, color);
+        return;
+    }
+    p.round(rect, radius, color);
+    let (w, h) = (rect.w, rect.h);
+    p.rect(match end {
+        Side::Top => Rect::new(rect.x, rect.y + h - radius, w, radius),
+        Side::Bottom => Rect::new(rect.x, rect.y, w, radius),
+        Side::Right => Rect::new(rect.x, rect.y, radius, h),
+        Side::Left => Rect::new(rect.x + w - radius, rect.y, radius, h),
+    }, color);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// How thick each of the bars of a group is, and how far the first is from the group's start.
+fn thickness(slot: f32, count: usize, zoom: f32) -> (f32, f32) {
+    let gap = if slot / count as f32 > 6.0 { 2.0 } else { 0.0 };
+    let wide = ((slot * 0.72 - gap * (count - 1) as f32) / count as f32).max(0.5).min(34.0 * zoom);
+    let all = wide * count as f32 + gap * (count - 1) as f32;
+    (wide, (slot - all) / 2.0)
+}
+
+fn columns(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, pointer: Option<(f32, f32)>) {
+    let is_line = chart.shape == Shape::Line;
+    let is_area = chart.shape == Shape::Area;
+    let is_stacked = chart.is_stacked && !is_line;
+    let plot = grid(p, kit, room, reach(data, is_stacked, !is_line), &data.format);
+    let count = data.labels.len().max(1);
+    let slot = plot.rect.w / count as f32;
+    let is_joined = is_line || is_area;
+    // Lines go from edge to edge if there are many points, so that the plot isn't empty at its sides.
+    let middle = |i: usize| plot.rect.x + slot * (i as f32 + 0.5);
+    let over: Over = pointer.filter(|(x, y)| plot.rect.contains(*x, *y)).map(|(x, _)| (((x - plot.rect.x) / slot) as usize).min(count - 1));
+    if let Some(i) = over {
+        if is_joined {
+            p.rect(Rect::new(middle(i) - 0.5, plot.rect.y, 1.0, plot.rect.h), kit.t.border_strong);
+        } else {
+            p.rect(Rect::new(plot.rect.x + slot * i as f32, plot.rect.y, slot, plot.rect.h), kit.t.text.fade(0.05));
+        }
+    }
+    let mut ups = vec![0.0f64; count];
+    let mut downs = vec![0.0f64; count];
+    let zero = plot.y(0f64.max(plot.from).min(plot.to));
+    let (wide, first) = thickness(slot, if is_stacked { 1 } else { data.series.len() }, kit.zoom);
+    for (s, line) in data.series.iter().enumerate() {
+        let color = color(s, kit.t);
+        if is_joined {
+            // A gap in the values is a gap in the line.
+            let mut runs: Vec<Vec<(Point, f32)>> = vec![Vec::new()];
+            for i in 0..count {
+                match line.values.get(i).copied().flatten() {
+                    Some(value) => {
+                        let base = if is_stacked { ups[i] } else { 0.0 };
+                        if is_stacked {
+                            ups[i] += value;
+                        }
+                        let bottom = if is_stacked { plot.y(base) } else { zero };
+                        runs.last_mut().unwrap().push((Point { x: middle(i), y: plot.y(base + value) }, bottom));
+                    }
+                    None => runs.push(Vec::new()),
+                }
+            }
+            for run in runs.iter().filter(|r| !r.is_empty()) {
+                let top: Vec<Point> = run.iter().map(|r| r.0).collect();
+                if is_area {
+                    let mut shape = top.clone();
+                    shape.extend(run.iter().rev().map(|(point, bottom)| Point { x: point.x, y: *bottom }));
+                    p.polygon(shape, color.fade(if is_stacked { 0.42 } else { 0.16 }));
+                }
+                p.stroke(top.clone(), 2.0 * kit.zoom, color);
+                for (k, point) in top.iter().enumerate() {
+                    let is_over = over.is_some_and(|i| (middle(i) - point.x).abs() < 0.1);
+                    if is_over || run.len() == 1 || (is_line && count <= 16) || (is_line && k + 1 == run.len()) {
+                        p.circle(point.x, point.y, (if is_over { 6.0 } else { 5.0 }) * kit.zoom, kit.ground);
+                        p.circle(point.x, point.y, (if is_over { 4.5 } else { 3.5 }) * kit.zoom, color);
+                    }
+                }
+            }
+            continue;
+        }
+        for i in 0..count {
+            let Some(value) = line.values.get(i).copied().flatten() else {
+                continue;
+            };
+            let (x, base) = if is_stacked {
+                let sum = if value >= 0.0 { &mut ups[i] } else { &mut downs[i] };
+                let base = *sum;
+                *sum += value;
+                (plot.rect.x + slot * i as f32 + first, base)
+            } else {
+                (plot.rect.x + slot * i as f32 + first + (wide + if slot / data.series.len() as f32 > 6.0 { 2.0 } else { 0.0 }) * s as f32, 0.0)
+            };
+            let (a, b) = (plot.y(base), plot.y(base + value));
+            let (top, bottom) = (a.min(b), a.max(b));
+            // Parts of a stack are apart by the ground between them.
+            let gap = if is_stacked && base != 0.0 && bottom - top > 3.0 { 1.5 } else { 0.0 };
+            let rect = if value >= 0.0 { Rect::new(x, top, wide, bottom - top - gap) } else { Rect::new(x, top + gap, wide, bottom - top - gap) };
+            let radius = if is_stacked { 1.5 } else { 3.5 } * kit.zoom;
+            block(p, rect, radius, if value >= 0.0 { Side::Top } else { Side::Bottom }, color);
+        }
+    }
+    names_below(p, kit, &plot, &data.labels, &middle, slot);
+    if let (Some(i), Some(at)) = (over, pointer) {
+        note(p, kit, room, at, data, i);
+    }
+}
+
+fn bars(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, pointer: Option<(f32, f32)>) {
+    let z = kit.zoom;
+    let (low, high) = reach(data, chart.is_stacked, true);
+    let count = data.labels.len().max(1);
+    let below = kit.small.line + 5.0 * z;
+    let width = data.labels.iter().take(400).map(|l| p.width_of(kit.small, l)).fold(0.0, f32::max).min(room.w * 0.34);
+    let rect = Rect::new(room.x + width + 8.0 * z, room.y, room.w - width - 20.0 * z, room.h - below);
+    let (from, to, step) = axis(low, high, (rect.w / (64.0 * z)).max(1.0).min(8.0) as f64);
+    let x = |value: f64| rect.x + ((value - from) / (to - from)) as f32 * rect.w;
+    for i in 0..((to - from) / step).round() as usize + 1 {
+        let value = from + step * i as f64;
+        let is_zero = value.abs() < step * 1.0e-6;
+        p.rect(Rect::new(x(value), rect.y, 0.5, rect.h), if is_zero { kit.t.border_strong } else { kit.t.border });
+        let own = Rect::new(x(value) - 40.0 * z, rect.bottom() + 5.0 * z, 80.0 * z, kit.small.line);
+        p.text_in(kit.small, &short(value, step, &data.format), own, Align::Center, kit.t.muted);
+    }
+    let slot = rect.h / count as f32;
+    let over: Over = pointer.filter(|(x, y)| room.contains(*x, *y)).map(|(_, y)| (((y - rect.y).max(0.0) / slot) as usize).min(count - 1));
+    if let Some(i) = over {
+        p.rect(Rect::new(rect.x, rect.y + slot * i as f32, rect.w, slot), kit.t.text.fade(0.05));
+    }
+    let (wide, first) = thickness(slot, if chart.is_stacked { 1 } else { data.series.len() }, z);
+    let mut sums = vec![(0.0f64, 0.0f64); count];
+    for (s, line) in data.series.iter().enumerate() {
+        for (i, value) in line.values.iter().enumerate() {
+            let Some(value) = *value else {
+                continue;
+            };
+            let top = rect.y + slot * i as f32 + first;
+            let (y, base) = if chart.is_stacked {
+                let sum = if value >= 0.0 { &mut sums[i].0 } else { &mut sums[i].1 };
+                let base = *sum;
+                *sum += value;
+                (top, base)
+            } else {
+                (top + (wide + if slot / data.series.len() as f32 > 6.0 { 2.0 } else { 0.0 }) * s as f32, 0.0)
+            };
+            let (a, b) = (x(base), x(base + value));
+            let gap = if chart.is_stacked && base != 0.0 { 1.5 } else { 0.0 };
+            let own = Rect::new(a.min(b) + gap, y, (a.max(b) - a.min(b) - gap).max(0.5), wide);
+            block(p, own, 3.5 * z, if value >= 0.0 { Side::Right } else { Side::Left }, color(s, kit.t));
+        }
+    }
+    let every = ((kit.small.line + 1.0) / slot.max(0.01)).ceil().max(1.0) as usize;
+    for i in (0..data.labels.len()).step_by(every) {
+        let own = Rect::new(room.x, rect.y + slot * (i as f32 + 0.5) - kit.small.line / 2.0, width + 0.5, kit.small.line);
+        p.text_in(kit.small, &data.labels[i], own, Align::End, kit.t.muted);
+    }
+    if let (Some(i), Some(at)) = (over, pointer) {
+        note(p, kit, room, at, data, i);
+    }
+}
+
+fn scatter(p: &mut Painter, kit: &Kit, room: Rect, data: &Data, pointer: Option<(f32, f32)>) {
+    let plot = grid(p, kit, room, reach(data, false, false), &data.format);
+    let known = data.places.iter().flatten();
+    let (low, high) = known.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+    let (low, high) = if low > high { (0.0, 1.0) } else { (low, high) };
+    let low = if low > 0.0 && low < (high - low) { 0.0 } else { low };
+    let (from, to, step) = axis(low, high, (plot.rect.w / (70.0 * kit.zoom)).max(1.0).min(8.0) as f64);
+    let x = |value: f64| plot.rect.x + ((value - from) / (to - from)) as f32 * plot.rect.w;
+    let general = Format::read("General");
+    for i in 0..((to - from) / step).round() as usize + 1 {
+        let value = from + step * i as f64;
+        let own = Rect::new(x(value) - 40.0 * kit.zoom, plot.rect.bottom() + 5.0 * kit.zoom, 80.0 * kit.zoom, kit.small.line);
+        p.text_in(kit.small, &short(value, step, &general), own, Align::Center, kit.t.muted);
+    }
+    let mut nearest: Option<(f32, usize)> = None;
+    for (s, line) in data.series.iter().enumerate() {
+        for (i, value) in line.values.iter().enumerate() {
+            let (Some(place), Some(value)) = (data.places.get(i).copied().flatten(), *value) else {
+                continue;
+            };
+            let at = Point { x: x(place), y: plot.y(value) };
+            p.circle(at.x, at.y, 4.8 * kit.zoom, kit.ground);
+            p.circle(at.x, at.y, 3.6 * kit.zoom, color(s, kit.t));
+            if let Some((px, py)) = pointer {
+                let far = (px - at.x).abs().max((py - at.y).abs());
+                if far < 12.0 * kit.zoom && nearest.map_or(true, |n| far < n.0) {
+                    nearest = Some((far, i));
+                }
+            }
+        }
+    }
+    if let (Some((_, i)), Some(at)) = (nearest, pointer) {
+        note(p, kit, room, at, data, i);
+    }
+}
+
+fn pie(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, pointer: Option<(f32, f32)>) {
+    let z = kit.zoom;
+    let Some(line) = data.series.first() else {
+        return;
+    };
+    // More parts than there are colors would look alike, so the rest is one part.
+    let mut parts: Vec<(String, f64)> = Vec::new();
+    for (i, value) in line.values.iter().enumerate() {
+        let value = value.unwrap_or(0.0).max(0.0);
+        if value <= 0.0 {
+            continue;
+        }
+        if parts.len() < 8 {
+            parts.push((data.labels.get(i).cloned().unwrap_or_default(), value));
+        } else {
+            parts[7].0 = "Other".to_string();
+            parts[7].1 += value;
+        }
+    }
+    let sum: f64 = parts.iter().map(|part| part.1).sum();
+    if sum <= 0.0 {
+        return;
+    }
+    let shown: Vec<String> = parts.iter().map(|part| format!("{:.0}%", part.1 / sum * 100.0)).collect();
+    let line_height = kit.small.line + 6.0 * z;
+    let names = parts.iter().map(|part| p.width_of(kit.small, &part.0)).fold(0.0, f32::max).min(room.w * 0.4);
+    let share = p.width_of(kit.small, "100%");
+    let list = if chart.has_legend { names + share + 34.0 * z } else { 0.0 };
+    let radius = ((room.w - list) / 2.0).min(room.h / 2.0).max(10.0) - 2.0 * z;
+    let center = Point { x: room.x + radius + 2.0 * z + ((room.w - list) / 2.0 - radius).max(0.0) * 0.5, y: room.y + room.h / 2.0 };
+    let angle = |share: f64| (share * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2) as f32;
+    let at = |angle: f32, r: f32| Point { x: center.x + angle.cos() * r, y: center.y + angle.sin() * r };
+    let over = pointer.and_then(|(x, y)| {
+        let (dx, dy) = (x - center.x, y - center.y);
+        if dx * dx + dy * dy > radius * radius {
+            return None;
+        }
+        let turn = (((dy.atan2(dx) as f64 + std::f64::consts::FRAC_PI_2) / std::f64::consts::TAU) + 1.0) % 1.0;
+        let mut from = 0.0;
+        parts.iter().position(|part| {
+            from += part.1 / sum;
+            turn < from
+        })
+    });
+    let mut from = 0.0;
+    for (i, part) in parts.iter().enumerate() {
+        let to = from + part.1 / sum;
+        let reach = if over == Some(i) { radius + 2.0 * z } else { radius };
+        let steps = ((to - from) * 160.0).ceil().max(2.0) as usize;
+        let mut points = vec![center];
+        points.extend((0..steps + 1).map(|k| at(angle(from + (to - from) * k as f64 / steps as f64), reach)));
+        p.polygon(points, color(i, kit.t));
+        from = to;
+    }
+    // The ground shows between the parts.
+    let mut from = 0.0;
+    for part in &parts {
+        if parts.len() > 1 {
+            p.stroke(vec![center, at(angle(from), radius + 3.0 * z)], 1.8 * z, kit.ground);
+        }
+        from += part.1 / sum;
+    }
+    let mut from = 0.0;
+    for (i, part) in parts.iter().enumerate() {
+        let share = part.1 / sum;
+        // A share is written where there is room for it.
+        if share > 0.07 && radius > 40.0 * z {
+            let place = at(angle(from + share / 2.0), radius * 0.68);
+            let ground = color(i, kit.t);
+            let own = Rect::new(place.x - 30.0 * z, place.y - kit.small.line / 2.0, 60.0 * z, kit.small.line);
+            let font = type_::font(true, false, 11.0 * z);
+            p.text_in(font, &shown[i], own, Align::Center, crate::looks::ink(None, ground, kit.t));
+        }
+        from += share;
+    }
+    if chart.has_legend {
+        let x = center.x + radius + 20.0 * z;
+        let mut y = room.y + (room.h - line_height * parts.len() as f32).max(0.0) / 2.0;
+        for (i, part) in parts.iter().enumerate() {
+            if y + line_height > room.bottom() + 2.0 {
+                break;
+            }
+            p.round(Rect::new(x, y + kit.small.line / 2.0 - 4.5 * z, 9.0 * z, 9.0 * z), 2.5 * z, color(i, kit.t));
+            let ink = if over == Some(i) { kit.t.text } else { kit.t.muted };
+            p.text_in(kit.small, &part.0, Rect::new(x + 14.0 * z, y, names + 0.5, kit.small.line), Align::Start, ink);
+            y += line_height;
+        }
+    }
+    if let (Some(i), Some(at)) = (over, pointer) {
+        let value = data.format.number(parts[i].1, 40).text;
+        let rows = [(String::new(), format!("{} ({})", value.trim(), shown[i]), None)];
+        box_of(p, kit, room, at, &parts[i].0, &rows);
+    }
+}
+
+/// A small box beside the pointer with the values of one point.
+fn note(p: &mut Painter, kit: &Kit, room: Rect, at: (f32, f32), data: &Data, i: usize) {
+    let mut rows = Vec::new();
+    for (s, line) in data.series.iter().enumerate().take(10) {
+        if let Some(value) = line.values.get(i).copied().flatten() {
+            rows.push((line.name.clone(), data.format.number(value, 40).text.trim().to_string(), Some(color(s, kit.t))));
+        }
+    }
+    let title = data.labels.get(i).cloned().unwrap_or_default();
+    box_of(p, kit, room, at, &title, &rows);
+}
+
+fn box_of(p: &mut Painter, kit: &Kit, room: Rect, at: (f32, f32), title: &str, rows: &[(String, String, Option<Color>)]) {
+    let (z, t) = (kit.zoom, kit.t);
+    let strong = type_::font(true, false, 11.5 * z);
+    let (mut names, mut values) = (0f32, 0f32);
+    for (name, value, _) in rows {
+        names = names.max(p.width_of(kit.small, name));
+        values = values.max(p.width_of(strong, value));
+    }
+    let names = names.min(160.0 * z);
+    let lead = if rows.iter().any(|r| r.2.is_some()) { 14.0 * z } else { 0.0 };
+    let gap = if names > 0.0 { 14.0 * z } else { 0.0 };
+    let pad = 9.0 * z;
+    let head = if title.is_empty() { 0.0 } else { kit.small.line + 3.0 * z };
+    let line = kit.small.line + 2.0 * z;
+    let w = (lead + names + gap + values).max(p.width_of(kit.small, title).min(220.0 * z)) + pad * 2.0;
+    let h = head + line * rows.len() as f32 + pad * 1.6;
+    let x = if at.0 + 14.0 + w > room.right() { at.0 - 14.0 - w } else { at.0 + 14.0 };
+    let y = (at.1 - h / 2.0).max(room.y).min((room.bottom() - h).max(room.y));
+    let own = Rect::new(x, y, w, h);
+    p.glow(own.offset(0.0, 3.0), 6.0 * z, 14.0 * z, t.shadow);
+    p.round(own, 6.0 * z, t.raised);
+    p.border(own, 6.0 * z, 1.0, t.border);
+    let mut top = y + pad * 0.8;
+    if head > 0.0 {
+        p.text_in(kit.small, title, Rect::new(x + pad, top, w - pad * 2.0 + 0.5, kit.small.line), Align::Start, t.muted);
+        top += head;
+    }
+    for (name, value, color) in rows {
+        if let Some(color) = color {
+            p.round(Rect::new(x + pad, top + kit.small.line / 2.0 - 4.0 * z, 8.0 * z, 8.0 * z), 2.0 * z, *color);
+        }
+        p.text_in(kit.small, name, Rect::new(x + pad + lead, top, names + 0.5, kit.small.line), Align::Start, t.text);
+        p.text_in(strong, value, Rect::new(x + pad, top, w - pad * 2.0, kit.small.line), Align::End, t.text);
+        top += line;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chart::Series;
+
+    #[test]
+    fn axes_have_round_numbers() {
+        assert_eq!(axis(0.0, 97.0, 5.0), (0.0, 100.0, 20.0));
+        assert_eq!(axis(-12.0, 31.0, 5.0), (-20.0, 40.0, 10.0));
+        assert_eq!(axis(0.0, 0.0, 5.0), (0.0, 1.0, 0.2));
+        let (from, to, step) = axis(0.013, 0.021, 4.0);
+        assert!(from <= 0.013 && to >= 0.021 && step > 0.0);
+    }
+
+    #[test]
+    fn axes_have_short_numbers() {
+        let say = |value: f64, step: f64, pattern: &str| short(value, step, &Format::read(pattern));
+        assert_eq!(say(2000.0, 500.0, "General"), "2000");
+        assert_eq!(say(20000.0, 5000.0, "$#,##0.00"), "$20K");
+        assert_eq!(say(-12500.0, 2500.0, "$#,##0"), "-$12.5K");
+        assert_eq!(say(3.0e6, 1.0e6, "#,##0"), "3M");
+        assert_eq!(say(0.25, 0.05, "0%"), "25%");
+        assert_eq!(say(0.5, 0.25, "0.00"), "0.50");
+        assert_eq!(say(0.0, 5000.0, "$#,##0"), "$0");
+    }
+
+    fn sample() -> (Doc, Chart) {
+        let mut doc = Doc::new();
+        doc.paste_text("Month\tIn\tOut\nJan\t10\t-4\nFeb\t20\tx\nMar\t\t6").unwrap();
+        let id = doc.id();
+        let area = |top, left, bottom, right| (id, Area { top, left, bottom, right });
+        let chart = Chart {
+            shape: Shape::Column,
+            title: "Test".to_string(),
+            labels: Some(area(1, 0, 3, 0)),
+            series: vec![
+                Series { name: Some(area(0, 1, 0, 1)), values: area(1, 1, 3, 1) },
+                Series { name: Some(area(0, 2, 0, 2)), values: area(1, 2, 3, 2) },
+            ],
+            is_stacked: false,
+            has_legend: true,
+            at: At::default(),
+            dx: 0.0,
+            dy: 0.0,
+            w: 400.0,
+            h: 260.0,
+        };
+        (doc, chart)
+    }
+
+    #[test]
+    fn a_chart_follows_its_cells() {
+        let (mut doc, chart) = sample();
+        let shown = data(&doc, &chart);
+        assert_eq!(shown.labels, vec!["Jan", "Feb", "Mar"]);
+        assert_eq!(shown.series[0], Line { name: "In".to_string(), values: vec![Some(10.0), Some(20.0), None] });
+        assert_eq!(shown.series[1].values, vec![Some(-4.0), None, Some(6.0)]);
+        doc.enter(At::new(3, 1), "=B2*3", &[]).unwrap();
+        assert_eq!(data(&doc, &chart).series[0].values[2], Some(30.0));
+        // A hidden row isn't in the chart.
+        doc.book.sheet(0).rows.hide(2, 3, crate::axis::HIDDEN, true);
+        assert_eq!(data(&doc, &chart).labels, vec!["Jan", "Mar"]);
+    }
+
+    #[test]
+    fn every_shape_is_drawn_at_every_size() {
+        let (doc, mut chart) = sample();
+        let fonts = type_::load_once();
+        let t = brille::tok::theme(true);
+        for (shape, _) in crate::chart::SHAPES {
+            for (w, h) in [(400.0, 260.0), (90.0, 70.0), (10.0, 10.0), (900.0, 60.0)] {
+                for is_stacked in [false, true] {
+                    chart.shape = shape;
+                    chart.is_stacked = is_stacked;
+                    let shown = data(&doc, &chart);
+                    let picture = brille::canvas::picture(&fonts, w, h, 1.0, t.bg, |p| {
+                        paint(p, Rect::new(0.0, 0.0, w, h), &chart, &shown, &t, 1.0, Some((w / 2.0, h / 2.0)));
+                    });
+                    assert!(!picture.bounds().is_empty(), "{shape:?}");
+                }
+            }
+        }
+    }
+}

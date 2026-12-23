@@ -1,0 +1,1304 @@
+//! The state of the window: the workbook, where it is scrolled to, what is open over it, and all that menus, tools and
+//! keys can do.
+
+use crate::cell::{Area, At, COLUMNS, ROWS, Value};
+use crate::doc::{Doc, Selection};
+use crate::editor::Editor;
+use crate::files;
+use crate::forms::{Dialog, FilterForm, Panel, Popup};
+use crate::frame::Frame;
+use crate::looks::Looks;
+use crate::mouse::{Drag, Hit};
+use crate::moves::{Clip, Paste};
+use crate::plot;
+use crate::sheet::Sheet;
+use crate::style::{Across, Down, Edge, Line, SIZE, Style};
+use crate::tables::Query;
+use crate::type_;
+use brille::{Fonts, TextEdit, Tx};
+use brille_kit::{FilePicker, Tone};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Lines for the borders of the selection.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Edges {
+    All,
+    Outer,
+    Inner,
+    Bottom,
+    Top,
+    Left,
+    Right,
+    Total,
+    None,
+}
+
+/// Everything that a menu, a tool or a key does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Do {
+    Nothing,
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    /// Only a part of what was copied, and whether rows become columns.
+    PasteAs(Paste, bool),
+    Fill(bool),
+    Clear,
+    ClearLooks,
+    SelectAll,
+    GoTo,
+    Find,
+    Replace,
+    Freeze,
+    FreezeRow,
+    FreezeColumn,
+    Grid,
+    Formulas,
+    Zoom(f32),
+    ZoomStep(bool),
+    Colors,
+    /// Whether it is rows, and whether they come.
+    Lines(bool, bool),
+    /// Whether it is cells that come, and whether the others go down or up.
+    Cells(bool, bool),
+    /// Asks which of them.
+    AskCells(bool),
+    Chart,
+    ChartForm,
+    ChartDelete,
+    Function,
+    Today,
+    Time,
+    Names,
+    Sum(&'static str),
+    Format,
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Across(Across),
+    Down(Down),
+    Indent(bool),
+    Wrap,
+    Merge,
+    Pattern(&'static str),
+    Places(bool),
+    Larger(bool),
+    Edges(Edges),
+    Size(bool),
+    Fit(bool),
+    Hide(bool, bool),
+    Rules,
+    Sort(bool),
+    SortForm,
+    Filter,
+    FilterClear,
+    FilterAgain,
+    Recalculate,
+    Keys,
+    AddSheet,
+    RenameSheet,
+    DuplicateSheet,
+    DeleteSheet,
+    HideSheet,
+    ShowSheet(usize),
+    MoveSheet(i64),
+    SheetColor(Option<u32>),
+}
+
+/// What waits until the unsaved work is saved or thrown away.
+#[derive(Clone, PartialEq, Debug)]
+pub enum After {
+    Nothing,
+    New,
+    Open,
+    OpenPath(String),
+    Quit,
+}
+
+pub struct Find {
+    pub query: TextEdit,
+    pub with: TextEdit,
+    pub how: Query,
+    pub found: Vec<At>,
+    /// The version of the workbook that was searched.
+    pub version: u64,
+    pub sheet: u32,
+}
+
+/// Numbers about the selection, for the status bar.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Totals {
+    pub filled: u64,
+    pub numbers: u64,
+    pub sum: f64,
+    pub least: f64,
+    pub most: f64,
+}
+
+#[derive(Default)]
+pub struct Caches {
+    pub looks: Looks,
+    pub plots: HashMap<(u32, usize), (u64, Rc<plot::Data>)>,
+    totals: Option<(u64, u32, Vec<Area>, Totals)>,
+}
+
+pub struct State {
+    pub doc: Doc,
+    pub path: Option<String>,
+    pub fonts: Rc<Fonts>,
+    pub zoom: f32,
+    /// How far the sheet is scrolled, and where it is going.
+    pub scroll: (f64, f64),
+    pub to: (f64, f64),
+    places: HashMap<u32, (f64, f64)>,
+    /// The canvas's size and its pixels for a point, as the last view had them.
+    pub canvas: Cell<(f32, f32, f32)>,
+    pub editor: Option<Editor>,
+    pub drag: Option<Drag>,
+    pub pointer: Option<(f32, f32)>,
+    pub hover: Hit,
+    pub clip: Option<Rc<Clip>>,
+    /// Whether what was copied is still marked on the sheet.
+    pub shows_clip: bool,
+    paste_as: (Paste, bool),
+    /// The chart that is selected.
+    pub chart: Option<usize>,
+    pub menu: Option<usize>,
+    pub popup: Option<Popup>,
+    pub context: Option<(f32, f32)>,
+    /// What the menu at the pointer is about.
+    pub context_on: Hit,
+    pub dialog: Option<Dialog>,
+    /// What is open beside the sheet.
+    pub panel: Option<Panel>,
+    pub filter: Option<FilterForm>,
+    pub picker: Option<(FilePicker, bool)>,
+    pub asks: Option<After>,
+    after: After,
+    pub find: Option<Find>,
+    pub note: Option<(Tone, String)>,
+    note_left: f32,
+    pub name_box: TextEdit,
+    pub in_name_box: bool,
+    pub tab_name: Option<TextEdit>,
+    pub caches: RefCell<Caches>,
+    pub is_dark: Cell<bool>,
+    pub caret_shows: bool,
+    pub shows_formulas: bool,
+    /// The colors that the tools give without asking.
+    pub ink: u32,
+    pub paint: u32,
+    /// The first column of a row that is filled with Tab, which Enter goes back to.
+    pub tab_from: Option<u32>,
+    /// Runs before each frame of a scene that is measured.
+    pub drive: Option<fn(&mut State)>,
+    /// How many frames it ran.
+    pub ticks: u64,
+}
+
+pub const ZOOMS: [f32; 9] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+pub const NAME_KEY: &str = "name";
+pub const SHEET_KEY: &str = "sheet";
+/// The room between a cell's edge and its text.
+pub const PAD: f32 = 5.0;
+
+impl State {
+    pub fn new(fonts: &Rc<Fonts>, doc: Doc) -> State {
+        State {
+            doc,
+            path: None,
+            fonts: fonts.clone(),
+            zoom: 1.0,
+            scroll: (0.0, 0.0),
+            to: (0.0, 0.0),
+            places: HashMap::new(),
+            canvas: Cell::new((800.0, 500.0, 1.0)),
+            editor: None,
+            drag: None,
+            pointer: None,
+            hover: Hit::Nothing,
+            clip: None,
+            shows_clip: false,
+            paste_as: (Paste::All, false),
+            chart: None,
+            menu: None,
+            popup: None,
+            context: None,
+            context_on: Hit::Nothing,
+            dialog: None,
+            panel: None,
+            filter: None,
+            picker: None,
+            asks: None,
+            after: After::Nothing,
+            find: None,
+            note: None,
+            note_left: 0.0,
+            name_box: TextEdit::new(""),
+            in_name_box: false,
+            tab_name: None,
+            caches: RefCell::new(Caches::default()),
+            is_dark: Cell::new(false),
+            caret_shows: true,
+            shows_formulas: false,
+            ink: 0xc83c36,
+            paint: 0xfff2cc,
+            tab_from: None,
+            drive: None,
+            ticks: 0,
+        }
+    }
+
+    /// Shows another workbook.
+    pub fn put(&mut self, doc: Doc, path: Option<String>) {
+        let fresh = State::new(&self.fonts, doc);
+        let old = std::mem::replace(self, fresh);
+        self.path = path;
+        self.canvas = old.canvas;
+        self.is_dark = old.is_dark;
+        self.clip = old.clip;
+        (self.ink, self.paint) = (old.ink, old.paint);
+        // A file says which cell was selected, and that one has to show.
+        self.reveal_now();
+    }
+
+    pub fn name(&self) -> String {
+        match &self.path {
+            Some(path) => files::file_name(path).to_string(),
+            None => "Untitled".to_string(),
+        }
+    }
+
+    pub fn say(&mut self, tone: Tone, text: &str) {
+        self.note = Some((tone, text.to_string()));
+        self.note_left = 5.0;
+    }
+
+    /// Says what went wrong, if anything did.
+    pub fn check<T>(&mut self, result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(problem) => {
+                self.say(Tone::Danger, &problem);
+                None
+            }
+        }
+    }
+
+    // ---- Time
+
+    pub fn tick(&mut self) {
+        self.caret_shows = !self.caret_shows;
+        if self.note.is_some() {
+            self.note_left -= 0.5;
+            if self.note_left <= 0.0 {
+                self.note = None;
+            }
+        }
+    }
+
+    /// Scrolls on, smoothly. It gives whether anything still moves.
+    pub fn step(&mut self, dt: f32) -> bool {
+        if let Some(drive) = self.drive {
+            self.ticks += 1;
+            drive(self);
+            return true;
+        }
+        let mut moves = self.scroll_while_dragging(dt);
+        let part = 1.0 - (-dt as f64 * 26.0).exp();
+        for (now, to) in [(&mut self.scroll.0, self.to.0), (&mut self.scroll.1, self.to.1)] {
+            if (*now - to).abs() < 0.3 {
+                *now = to;
+            } else {
+                *now += (to - *now) * part;
+                moves = true;
+            }
+        }
+        moves
+    }
+
+    // ---- Places
+
+    pub fn frame(&self) -> Frame<'_> {
+        self.frame_at(self.scroll)
+    }
+
+    fn frame_at(&self, place: (f64, f64)) -> Frame<'_> {
+        let (w, h, scale) = self.canvas.get();
+        Frame::new(self.doc.now(), (w, h), scale, self.zoom, place)
+    }
+
+    pub fn scroll_to(&mut self, x: f64, y: f64) {
+        let most = self.frame().most();
+        self.to = (x.min(most.0).max(0.0), y.min(most.1).max(0.0));
+    }
+
+    /// The same at once, for the scroll bars and for what is measured.
+    pub fn jump_to(&mut self, x: f64, y: f64) {
+        self.scroll_to(x, y);
+        self.scroll = self.to;
+    }
+
+    /// Scrolls so that a cell shows.
+    pub fn reveal(&mut self, at: At) {
+        let (x, y) = self.frame_at(self.to).reveal(at);
+        let (x, y) = self.frame_at((x, y)).reveal(at);
+        self.scroll_to(x, y);
+        // Far away there is nothing to see on the way.
+        let (w, h, _) = self.canvas.get();
+        if (self.scroll.1 - self.to.1).abs() > h as f64 * 1.5 || (self.scroll.0 - self.to.0).abs() > w as f64 * 1.5 {
+            self.scroll = self.to;
+        }
+    }
+
+    pub fn reveal_now(&mut self) {
+        let tip = self.doc.selection.cursor;
+        self.reveal(tip);
+        self.scroll = self.to;
+    }
+
+    /// Selects one cell and shows it.
+    pub fn go(&mut self, at: At) {
+        self.chart = None;
+        self.doc.select(at);
+        let cursor = self.doc.cursor();
+        self.reveal(cursor);
+    }
+
+    /// Lets the last part of the selection reach to a cell.
+    pub fn extend(&mut self, tip: At) {
+        self.chart = None;
+        let cursor = self.doc.selection.cursor;
+        let whole = self.doc.now().whole(Area::between(cursor, tip));
+        self.doc.selection.tip = tip;
+        if let Some(last) = self.doc.selection.areas.last_mut() {
+            *last = whole;
+        }
+        self.reveal(tip);
+    }
+
+    pub fn show_sheet(&mut self, i: usize) {
+        let from = self.doc.id();
+        self.places.insert(from, self.to);
+        self.doc.show_sheet(i);
+        self.after_sheet_change(from);
+    }
+
+    /// Keeps the place of the sheet that showed before, and goes to that of the one that shows now.
+    pub fn after_sheet_change(&mut self, from: u32) {
+        let id = self.doc.id();
+        if id == from {
+            return;
+        }
+        self.places.insert(from, self.to);
+        self.chart = None;
+        self.drag = None;
+        self.to = self.places.get(&id).copied().unwrap_or((0.0, 0.0));
+        self.scroll = self.to;
+        if self.editor.is_none() {
+            self.tab_from = None;
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.max(0.25).min(4.0);
+        self.jump_to(self.scroll.0, self.scroll.1);
+    }
+
+    // ---- Typing
+
+    /// Starts to type in the cell with the cursor.
+    pub fn edit(&mut self, text: Option<&str>, in_bar: bool) {
+        let at = self.doc.cursor();
+        let id = self.doc.id();
+        let source = self.doc.source_of(id, at);
+        let mut editor = Editor::new(id, at, text.unwrap_or(&source), text.is_none());
+        editor.in_bar = in_bar;
+        self.editor = Some(editor);
+        self.caret_shows = true;
+        self.chart = None;
+        self.popup = None;
+        self.reveal(at);
+    }
+
+    pub fn cancel_edit(&mut self) {
+        if let Some(editor) = self.editor.take() {
+            self.back_to(editor.sheet);
+        }
+        self.drag = None;
+    }
+
+    /// Goes back to the sheet that is typed in, if references were picked on another.
+    fn back_to(&mut self, sheet: u32) {
+        if let Some(i) = self.doc.book.position(sheet) {
+            if i != self.doc.sheet {
+                self.show_sheet(i);
+            }
+        }
+    }
+
+    /// Puts what was typed in its cell, or in every selected one. It gives false if that is no formula, and then the
+    /// typing goes on.
+    pub fn commit(&mut self, fills: bool) -> bool {
+        let Some(editor) = self.editor.take() else {
+            return true;
+        };
+        let text = editor.finished();
+        self.back_to(editor.sheet);
+        let id = self.doc.id();
+        if !fills && self.doc.source_of(id, editor.at) == text {
+            return true;
+        }
+        if self.doc.now().source(editor.at).is_some_and(|source| source != editor.at) {
+            self.say(Tone::Warning, "This value comes from a formula in another cell, so it can't be changed here.");
+            return true;
+        }
+        let also = if fills { self.doc.selection.areas.clone() } else { Vec::new() };
+        let rows = self.rows_that_fit(&[Area::one(editor.at)]);
+        match self.doc.enter(editor.at, &text, &also) {
+            Ok(()) => {
+                self.fit_again(rows);
+                self.shows_clip = false;
+                if self.doc.engine.circle.is_some_and(|c| c.sheet() == id && c.at() == editor.at) {
+                    self.say(Tone::Warning, "This formula depends on itself, so it has no result.");
+                }
+                true
+            }
+            Err(problem) => {
+                self.say(Tone::Danger, &problem.what);
+                let mut editor = editor;
+                editor.place(problem.at + 1, false);
+                editor.moves = true;
+                self.editor = Some(editor);
+                false
+            }
+        }
+    }
+
+    // ---- Sizes that fit
+
+    /// How wide a column has to be for what is in it.
+    pub fn width_of(&self, col: u32) -> f32 {
+        let sheet = self.doc.now();
+        let mut most = 0.0f32;
+        let mut left = 20_000;
+        let area = Area { left: col, right: col, ..Area::ALL };
+        let has_filter = |at: At| sheet.filter.as_ref().is_some_and(|f| f.area.top == at.row && f.area.has(at));
+        sheet.each(area, |at, cell| {
+            let style = self.doc.styles.get(cell.style);
+            if left == 0 || cell.value.is_empty() || style.wrap || sheet.merge_at(at).is_some() || !sheet.rows.is_shown(at.row) {
+                return;
+            }
+            left -= 1;
+            let shown = self.doc.styles.format_of(style).value(&cell.value, 11);
+            let font = type_::font(style.bold, style.italic, style.size as f32 / 2.0);
+            let extra = style.indent as f32 * 10.0 + if has_filter(at) { 20.0 } else { 0.0 } + if shown.pad.is_some() { 4.0 } else { 0.0 };
+            most = most.max(self.fonts.width(font, &shown.text) + extra);
+        });
+        if most == 0.0 { sheet.cols.usual } else { (most + PAD * 2.0 + 3.0).ceil().max(16.0).min(900.0) }
+    }
+
+    /// How high a row has to be for what is in it.
+    pub fn height_of(&self, row: u32) -> f32 {
+        let sheet = self.doc.now();
+        let mut most = sheet.rows.usual;
+        sheet.each(Area { top: row, bottom: row, ..Area::ALL }, |at, cell| {
+            let style = self.doc.styles.get(cell.style);
+            if (style.size <= SIZE && !style.wrap) || sheet.merge_at(at).is_some() {
+                return;
+            }
+            let font = type_::font(style.bold, style.italic, style.size as f32 / 2.0);
+            let mut lines = 1;
+            if style.wrap && !cell.value.is_empty() {
+                let text = self.doc.styles.format_of(style).value(&cell.value, 11).text;
+                lines = self.fonts.wrap(font, &text, sheet.cols.full_size(at.col) - PAD * 2.0).len();
+            }
+            most = most.max((lines as f32 * font.line + 5.0).ceil());
+        });
+        most.min(600.0)
+    }
+
+    /// The rows of these areas that are as high as they have to be, so that they can stay so.
+    pub fn rows_that_fit(&self, areas: &[Area]) -> Vec<u32> {
+        let sheet = self.doc.now();
+        let mut rows = Vec::new();
+        for area in areas {
+            let area = sheet.within_used(*area).unwrap_or(*area);
+            if area.rows() > 500 {
+                continue;
+            }
+            for row in area.top..area.bottom + 1 {
+                if !sheet.rows.has_own_size(row) || (sheet.rows.full_size(row) - self.height_of(row)).abs() < 0.6 {
+                    rows.push(row);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Gives rows the height that they need now. It belongs to the change that was made just before.
+    pub fn fit_again(&mut self, rows: Vec<u32>) {
+        for row in rows {
+            let height = self.height_of(row);
+            let sheet = self.doc.now();
+            let size = if height == sheet.rows.usual { None } else { Some(height) };
+            if sheet.rows.full_size(row) != height {
+                let i = self.doc.sheet;
+                self.doc.book.sheet(i).rows.set_size(row, row + 1, size);
+            }
+        }
+    }
+
+    /// Makes columns or rows as large as what is in them.
+    pub fn fit(&mut self, is_rows: bool, from: u32, to: u32) {
+        let used = self.doc.now().used().unwrap_or(Area::one(At::default()));
+        let last = to.min(if is_rows { used.bottom } else { used.right } + 1).max(from + 1);
+        self.doc.begin(if is_rows { "Row height" } else { "Column width" });
+        for i in from..last.min(from + 5000) {
+            let size = if is_rows { self.height_of(i) } else { self.width_of(i) };
+            let sheet = self.doc.sheet;
+            let sheet = self.doc.book.sheet(sheet);
+            let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+            let usual = axis.usual;
+            axis.set_size(i, i + 1, if size == usual { None } else { Some(size) });
+        }
+        self.doc.finish();
+    }
+
+    // ---- Looks
+
+    pub fn look(&self) -> &Style {
+        self.doc.style_at(self.doc.cursor())
+    }
+
+    /// Changes the look of the selection, and the height of its rows if they need more.
+    pub fn restyle<F: Fn(&mut Style)>(&mut self, what: &'static str, change: F) {
+        let areas = self.doc.selection.areas.clone();
+        let rows = self.rows_that_fit(&areas);
+        self.doc.restyle(what, change);
+        self.fit_again(rows);
+    }
+
+    pub fn set_ink(&mut self, color: Option<u32>) {
+        if let Some(color) = color {
+            self.ink = color;
+        }
+        self.popup = None;
+        self.restyle("Color of text", |s| s.color = color);
+    }
+
+    pub fn set_paint(&mut self, color: Option<u32>) {
+        if let Some(color) = color {
+            self.paint = color;
+        }
+        self.popup = None;
+        self.restyle("Fill", |s| s.fill = color);
+    }
+
+    fn set_edges(&mut self, edges: Edges) {
+        let thin = Edge { line: Line::Thin, color: None };
+        let one = |i: usize| {
+            let mut sides = [false; 4];
+            sides[i] = true;
+            sides
+        };
+        self.popup = None;
+        match edges {
+            Edges::All => self.doc.set_edges(Some(thin), [true; 4], true),
+            Edges::Outer => self.doc.set_edges(Some(thin), [true; 4], false),
+            Edges::Inner => self.doc.set_edges(Some(thin), [false; 4], true),
+            Edges::Left => self.doc.set_edges(Some(thin), one(0), false),
+            Edges::Top => self.doc.set_edges(Some(thin), one(1), false),
+            Edges::Right => self.doc.set_edges(Some(thin), one(2), false),
+            Edges::Bottom => self.doc.set_edges(Some(thin), one(3), false),
+            Edges::Total => {
+                let steps = self.doc.steps();
+                self.doc.set_edges(Some(thin), one(1), false);
+                self.doc.set_edges(Some(Edge { line: Line::Double, color: None }), one(3), false);
+                self.doc.join(steps);
+            }
+            Edges::None => self.doc.set_edges(None, [true; 4], true),
+        }
+    }
+
+    // ---- What is shown about the workbook
+
+    pub fn totals(&self) -> Totals {
+        let mut caches = self.caches.borrow_mut();
+        let areas = &self.doc.selection.areas;
+        if let Some((version, sheet, known, totals)) = &caches.totals {
+            if *version == self.doc.version && *sheet == self.doc.id() && known == areas {
+                return *totals;
+            }
+        }
+        let mut totals = Totals { least: f64::INFINITY, most: f64::NEG_INFINITY, ..Totals::default() };
+        if areas.len() > 1 || !self.doc.selection.last().is_one() {
+            for area in areas {
+                self.doc.now().each(*area, |_, cell| {
+                    totals.filled += !cell.value.is_empty() as u64;
+                    if let Value::Number(n) = &cell.value {
+                        totals.numbers += 1;
+                        totals.sum += n;
+                        totals.least = totals.least.min(*n);
+                        totals.most = totals.most.max(*n);
+                    }
+                });
+            }
+        }
+        caches.totals = Some((self.doc.version, self.doc.id(), areas.clone(), totals));
+        totals
+    }
+
+    pub fn plot(&self, i: usize) -> Option<Rc<plot::Data>> {
+        let chart = self.doc.now().charts.get(i)?;
+        let mut caches = self.caches.borrow_mut();
+        let key = (self.doc.id(), i);
+        if let Some((version, data)) = caches.plots.get(&key) {
+            if *version == self.doc.version {
+                return Some(data.clone());
+            }
+        }
+        let data = Rc::new(plot::data(&self.doc, chart));
+        caches.plots.insert(key, (self.doc.version, data.clone()));
+        Some(data)
+    }
+
+    // ---- Files
+
+    /// Does what loses the workbook, after asking about work that isn't saved.
+    pub fn leave(&mut self, after: After, tx: &mut Tx) -> bool {
+        if self.editor.is_some() && !self.commit(false) {
+            return false;
+        }
+        if self.doc.is_unsaved() {
+            self.asks = Some(after);
+            return false;
+        }
+        self.go_on(after, tx);
+        true
+    }
+
+    pub fn go_on(&mut self, after: After, tx: &mut Tx) {
+        self.asks = None;
+        match after {
+            After::Nothing => {}
+            After::New => {
+                self.put(Doc::new(), None);
+                tx.title("Tally");
+            }
+            After::Open => {
+                let near = self.path.clone().unwrap_or(String::new());
+                self.picker = Some((FilePicker::open(&near, files::ENDINGS), false));
+            }
+            After::OpenPath(path) => {
+                self.open_path(&path);
+                tx.title(&format!("{} - Tally", self.name()));
+            }
+            After::Quit => tx.quit(),
+        }
+    }
+
+    pub fn open_path(&mut self, path: &str) {
+        match files::open(path) {
+            Ok((doc, lost)) => {
+                self.put(doc, Some(path.to_string()));
+                if !lost.is_empty() {
+                    self.say(Tone::Warning, &format!("Tally can't keep some of this file: {}.", lost.join(", ")));
+                }
+            }
+            Err(problem) => self.say(Tone::Danger, &problem),
+        }
+    }
+
+    pub fn save(&mut self, then: After, tx: &mut Tx) {
+        if self.editor.is_some() && !self.commit(false) {
+            return;
+        }
+        self.asks = None;
+        match self.path.clone() {
+            Some(path) => self.save_to(&path, then, tx),
+            None => self.save_as(then),
+        }
+    }
+
+    fn save_as(&mut self, then: After) {
+        if self.editor.is_some() && !self.commit(false) {
+            return;
+        }
+        let path = self.path.clone().unwrap_or("Untitled.xlsx".to_string());
+        self.after = then;
+        self.picker = Some((FilePicker::save(&path, files::ENDINGS), true));
+    }
+
+    fn save_to(&mut self, path: &str, then: After, tx: &mut Tx) {
+        match files::save(&self.doc, path) {
+            Ok(()) => {
+                self.path = Some(path.to_string());
+                self.doc.set_saved();
+                tx.title(&format!("{} - Tally", self.name()));
+                if files::is_text(path) && self.doc.book.sheets.len() > 1 {
+                    self.say(Tone::Warning, "A text file has room for one sheet, so only this one was saved.");
+                } else {
+                    self.say(Tone::Success, &format!("Saved {}", self.name()));
+                }
+                self.go_on(then, tx);
+            }
+            Err(problem) => self.say(Tone::Danger, &problem),
+        }
+    }
+
+    /// The file dialog was answered.
+    pub fn picked(&mut self, path: &str, tx: &mut Tx) {
+        let Some((_, saves)) = self.picker.take() else {
+            return;
+        };
+        if saves {
+            let then = std::mem::replace(&mut self.after, After::Nothing);
+            let path = if files::has_ending(path) { path.to_string() } else { format!("{path}.xlsx") };
+            self.save_to(&path, then, tx);
+        } else {
+            self.go_on(After::OpenPath(path.to_string()), tx);
+        }
+        tx.focus(SHEET_KEY);
+    }
+
+    // ---- The clipboard
+
+    fn copy(&mut self, is_cut: bool, tx: &mut Tx) {
+        let clip = self.doc.copy(is_cut);
+        if let Some(clip) = self.check(clip) {
+            tx.copy(&clip.text);
+            self.clip = Some(Rc::new(clip));
+            self.shows_clip = true;
+        }
+    }
+
+    /// Text came from the clipboard. If it is what was copied here, the cells themselves are pasted.
+    pub fn paste(&mut self, text: &str, tx: &mut Tx) {
+        let (what, turned) = std::mem::replace(&mut self.paste_as, (Paste::All, false));
+        if let Some(editor) = &mut self.editor {
+            editor.insert(text.trim_end_matches(['\n', '\r']));
+            self.caret_shows = true;
+            return;
+        }
+        let text = text.replace("\r\n", "\n");
+        let clip = self.clip.clone().filter(|c| c.text == text || c.text == text.trim_end_matches('\n'));
+        let from = self.doc.id();
+        let areas = self.doc.selection.areas.clone();
+        let rows = self.rows_that_fit(&areas);
+        let result = match &clip {
+            Some(clip) => self.doc.paste(clip, what, turned),
+            None => self.doc.paste_text(&text),
+        };
+        if self.check(result).is_some() && clip.is_some_and(|c| c.is_cut) {
+            // What was cut is gone from where it was.
+            self.clip = None;
+            self.shows_clip = false;
+        }
+        self.after_sheet_change(from);
+        self.fit_again(rows);
+        tx.focus(SHEET_KEY);
+    }
+
+    // ---- Finding
+
+    pub fn open_find(&mut self, tx: &mut Tx) {
+        if self.find.is_none() {
+            let query = Query { text: String::new(), has_case: false, is_whole: false, in_formulas: false };
+            self.find = Some(Find {
+                query: TextEdit::new(""),
+                with: TextEdit::new(""),
+                how: query,
+                found: Vec::new(),
+                version: 0,
+                sheet: 0,
+            });
+        }
+        if let Some(find) = &mut self.find {
+            find.query.select_all();
+        }
+        tx.focus("find/query");
+    }
+
+    pub fn close_find(&mut self, tx: &mut Tx) {
+        self.find = None;
+        tx.focus(SHEET_KEY);
+    }
+
+    /// Searches again if the workbook or the question is another one.
+    pub fn search(&mut self) {
+        let (version, sheet) = (self.doc.version, self.doc.id());
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let is_known = find.version == version && find.sheet == sheet && find.how.text == find.query.text();
+        if is_known {
+            return;
+        }
+        find.how.text = find.query.text().to_string();
+        find.version = version;
+        find.sheet = sheet;
+        let how = find.how.clone();
+        let found = if how.text.is_empty() { Vec::new() } else { self.doc.find_all(&how) };
+        if let Some(find) = &mut self.find {
+            find.found = found;
+        }
+    }
+
+    pub fn find_changed(&mut self) {
+        if let Some(find) = &mut self.find {
+            find.version = 0;
+        }
+        self.search();
+        let from = self.doc.cursor();
+        self.go_to_found(from, false);
+    }
+
+    /// Goes to the next place that was found, or the last one before.
+    pub fn find_next(&mut self, goes_back: bool) {
+        self.search();
+        let at = self.doc.cursor();
+        let from = if goes_back { at.step(0, -1) } else { at.step(0, 1) };
+        let from = if goes_back && at.col == 0 { At::new(at.row.saturating_sub(1), COLUMNS - 1) } else { from };
+        self.go_to_found(from, goes_back);
+    }
+
+    fn go_to_found(&mut self, from: At, goes_back: bool) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let place = |at: &At| (at.row, at.col);
+        let mut found = find.found.clone();
+        found.sort_by(|a, b| place(a).cmp(&place(b)));
+        let next = if goes_back {
+            found.iter().rev().find(|at| place(at) <= place(&from)).or(found.last())
+        } else {
+            found.iter().find(|at| place(at) >= place(&from)).or(found.first())
+        };
+        if let Some(at) = next.copied() {
+            self.go(at);
+        }
+    }
+
+    pub fn replace_found(&mut self, all: bool) {
+        self.search();
+        let Some(find) = &self.find else {
+            return;
+        };
+        let (how, new) = (find.how.clone(), find.with.text().to_string());
+        let cursor = self.doc.cursor();
+        let places: Vec<At> = if all { find.found.clone() } else { find.found.iter().copied().filter(|at| *at == cursor).collect() };
+        if places.is_empty() {
+            self.find_next(false);
+            return;
+        }
+        let count = self.doc.replace(&places, &how, &new);
+        if all {
+            self.say(Tone::Success, &format!("Replaced {count} {}", if count == 1 { "cell" } else { "cells" }));
+            self.search();
+        } else {
+            self.find_next(false);
+        }
+    }
+
+    // ---- Everything else
+
+    /// The areas in lines of the sheet that the selection touches, for changing whole rows or columns.
+    fn chosen_lines(&self, is_rows: bool) -> (u32, u32) {
+        let area = self.doc.selection.last();
+        if is_rows { (area.top, area.rows()) } else { (area.left, area.cols()) }
+    }
+
+    /// Puts a function that adds up below or beside the numbers, as the sign for a sum does.
+    fn add_up(&mut self, name: &str) {
+        let area = self.doc.selection.last();
+        let sheet = self.doc.now();
+        let is_number = |at: At| matches!(sheet.value(at), Value::Number(_));
+        if !area.is_one() && sheet.within_used(area).is_some() {
+            // Below each selected column, or in its last row if that is empty.
+            let is_free = (area.left..area.right + 1).all(|c| sheet.value(At::new(area.bottom, c)).is_empty()) && area.rows() > 1;
+            let (row, last) = if is_free { (area.bottom, area.bottom - 1) } else { ((area.bottom + 1).min(ROWS - 1), area.bottom) };
+            if area.rows() == 1 {
+                let text = format!("={name}({})", area.name());
+                let to = At::new(area.top, (area.right + 1).min(COLUMNS - 1));
+                let result = self.doc.enter(to, &text, &[]).map_err(|p| p.what);
+                self.check(result);
+                self.go(to);
+                return;
+            }
+            let own = Area { top: area.top, bottom: last, left: area.left, right: area.left };
+            let first = At::new(row, area.left);
+            let also = Area { top: row, bottom: row, left: area.left, right: area.right };
+            let result = self.doc.enter(first, &format!("={name}({})", own.name()), &[also]).map_err(|p| p.what);
+            self.check(result);
+            self.doc.selection = Selection::area(also);
+            self.reveal(also.first());
+            return;
+        }
+        // The numbers right above, or else to the left.
+        let at = self.doc.cursor();
+        let mut top = at.row;
+        while top > 0 && is_number(At::new(top - 1, at.col)) {
+            top -= 1;
+        }
+        let mut left = at.col;
+        while left > 0 && is_number(At::new(at.row, left - 1)) {
+            left -= 1;
+        }
+        let range = if top < at.row {
+            Some(Area { top, bottom: at.row - 1, left: at.col, right: at.col })
+        } else if left < at.col {
+            Some(Area { top: at.row, bottom: at.row, left, right: at.col - 1 })
+        } else {
+            None
+        };
+        self.edit(Some(&format!("={name}(")), false);
+        if let (Some(editor), Some(range)) = (&mut self.editor, range) {
+            editor.pick(&range.name(), range.first(), range.last());
+        }
+    }
+
+    /// Whether a command can be used now, for the menus and the tools.
+    pub fn can(&self, what: Do) -> bool {
+        match what {
+            Do::Undo => self.doc.can_undo().is_some(),
+            Do::Redo => self.doc.can_redo().is_some(),
+            Do::PasteAs(..) => self.clip.as_ref().is_some_and(|c| !c.is_cut),
+            Do::FilterClear | Do::FilterAgain => self.doc.now().filter.as_ref().is_some_and(|f| !f.picks.is_empty()),
+            Do::DeleteSheet | Do::HideSheet => self.doc.shown_sheets() > 1,
+            Do::MoveSheet(by) => {
+                let to = self.doc.sheet as i64 + by;
+                to >= 0 && to < self.doc.book.sheets.len() as i64
+            }
+            Do::ChartForm | Do::ChartDelete => self.chart.is_some(),
+            _ => true,
+        }
+    }
+
+    pub fn run(&mut self, what: Do, tx: &mut Tx) {
+        self.menu = None;
+        self.context = None;
+        // These go on with what is typed. Everything else ends it first.
+        let keeps_editor = matches!(what, Do::Nothing | Do::Zoom(_) | Do::ZoomStep(_) | Do::Colors | Do::Keys | Do::Paste | Do::Function);
+        if !keeps_editor {
+            if self.editor.is_some() && !self.commit(false) {
+                tx.focus(SHEET_KEY);
+                return;
+            }
+            self.popup = None;
+        }
+        let from = self.doc.id();
+        tx.focus(SHEET_KEY);
+        match what {
+            Do::Nothing => {}
+            Do::New => {
+                self.leave(After::New, tx);
+            }
+            Do::Open => {
+                self.leave(After::Open, tx);
+            }
+            Do::Save => self.save(After::Nothing, tx),
+            Do::SaveAs => self.save_as(After::Nothing),
+            Do::Quit => {
+                self.leave(After::Quit, tx);
+            }
+            Do::Undo | Do::Redo => {
+                let is_done = if what == Do::Undo { self.doc.undo() } else { self.doc.redo() };
+                if is_done {
+                    self.after_sheet_change(from);
+                    self.chart = None;
+                    self.shows_clip = false;
+                    let cursor = self.doc.cursor();
+                    self.reveal(cursor);
+                }
+            }
+            Do::Cut => self.copy(true, tx),
+            Do::Copy => self.copy(false, tx),
+            Do::Paste => tx.paste(),
+            Do::PasteAs(part, turned) => {
+                self.paste_as = (part, turned);
+                tx.paste();
+            }
+            Do::Fill(is_down) => self.doc.fill_from_first(is_down),
+            Do::Clear => match self.chart {
+                Some(_) => self.delete_chart(),
+                None => {
+                    let areas = self.doc.selection.areas.clone();
+                    let rows = self.rows_that_fit(&areas);
+                    self.doc.clear();
+                    self.fit_again(rows);
+                }
+            },
+            Do::ClearLooks => {
+                let areas = self.doc.selection.areas.clone();
+                let rows = self.rows_that_fit(&areas);
+                self.doc.clear_looks();
+                self.fit_again(rows);
+            }
+            Do::SelectAll => {
+                // The table around the cell first, and then everything.
+                let now = self.doc.selection.last();
+                let table = self.doc.table_at(self.doc.cursor());
+                let cursor = self.doc.cursor();
+                let area = if table.is_one() || now.covers(table) { Area::ALL } else { table };
+                self.doc.selection = Selection { areas: vec![area], cursor: if area == Area::ALL { cursor } else { area.first() }, tip: area.last() };
+            }
+            Do::GoTo => {
+                self.name_box = TextEdit::new(&self.doc.cursor().name());
+                self.name_box.select_all();
+                self.in_name_box = true;
+                tx.focus(NAME_KEY);
+            }
+            Do::Find | Do::Replace => {
+                self.open_find(tx);
+                if what == Do::Replace && self.find.as_ref().is_some_and(|f| !f.query.is_empty()) {
+                    tx.focus("find/with");
+                }
+            }
+            Do::Freeze => {
+                let cursor = self.doc.cursor();
+                let frozen = if self.doc.now().frozen != (0, 0) { (0, 0) } else { (cursor.row, cursor.col) };
+                if frozen == (0, 0) && self.doc.now().frozen == (0, 0) {
+                    self.say(Tone::Neutral, "Select the cell below and to the right of what should stay.");
+                } else {
+                    self.freeze(frozen);
+                }
+            }
+            Do::FreezeRow => self.freeze(if self.doc.now().frozen == (1, 0) { (0, 0) } else { (1, 0) }),
+            Do::FreezeColumn => self.freeze(if self.doc.now().frozen == (0, 1) { (0, 0) } else { (0, 1) }),
+            Do::Grid => self.doc.change_sheet("Gridlines", |s| s.shows_grid = !s.shows_grid),
+            Do::Formulas => self.shows_formulas = !self.shows_formulas,
+            Do::Zoom(zoom) => self.set_zoom(zoom),
+            Do::ZoomStep(is_in) => {
+                let next = if is_in {
+                    ZOOMS.iter().find(|z| **z > self.zoom + 0.01).copied().unwrap_or(self.zoom)
+                } else {
+                    ZOOMS.iter().rev().find(|z| **z < self.zoom - 0.01).copied().unwrap_or(self.zoom)
+                };
+                self.set_zoom(next);
+            }
+            Do::Colors => {
+                let is_dark = !self.is_dark.get();
+                self.is_dark.set(is_dark);
+                tx.set_dark(is_dark);
+            }
+            Do::Lines(is_rows, comes) => {
+                let (at, count) = self.chosen_lines(is_rows);
+                let result = self.doc.change_lines(is_rows, at, count, comes);
+                self.check(result);
+            }
+            Do::Cells(true, is_down) => {
+                let result = self.doc.insert_cells(is_down);
+                self.check(result);
+            }
+            Do::Cells(false, is_down) => self.doc.delete_cells(is_down),
+            Do::AskCells(comes) => {
+                let area = self.doc.selection.last();
+                if area.is_whole_columns() || area.is_whole_rows() {
+                    self.run(Do::Lines(area.is_whole_rows(), comes), tx);
+                } else {
+                    self.dialog = Some(Dialog::Cells { comes });
+                }
+            }
+            Do::Chart => self.add_chart(),
+            Do::ChartForm => self.open_chart_form(),
+            Do::ChartDelete => self.delete_chart(),
+            Do::Function => self.open_functions(tx),
+            Do::Today | Do::Time => {
+                let now = (self.doc.clock)();
+                let value = if what == Do::Today { now.floor() } else { ((now - now.floor()) * 1440.0).floor() / 1440.0 };
+                let pattern = if what == Do::Today { "yyyy-mm-dd" } else { "h:mm" };
+                let text = crate::format::Format::read(pattern).number(value, 40).text;
+                let at = self.doc.cursor();
+                let result = self.doc.enter(at, &text, &[]).map_err(|p| p.what);
+                self.check(result);
+            }
+            Do::Names => self.open_names(),
+            Do::Sum(name) => self.add_up(name),
+            Do::Format => self.open_format(),
+            Do::Bold => {
+                let is_on = !self.look().bold;
+                self.restyle("Bold", |s| s.bold = is_on);
+            }
+            Do::Italic => {
+                let is_on = !self.look().italic;
+                self.restyle("Italic", |s| s.italic = is_on);
+            }
+            Do::Underline => {
+                let is_on = !self.look().underline;
+                self.restyle("Underline", |s| s.underline = is_on);
+            }
+            Do::Strike => {
+                let is_on = !self.look().strike;
+                self.restyle("Strikethrough", |s| s.strike = is_on);
+            }
+            Do::Across(across) => {
+                let across = if self.look().across == across { Across::Usual } else { across };
+                self.restyle("Alignment", |s| s.across = across);
+            }
+            Do::Down(down) => self.restyle("Alignment", |s| s.down = down),
+            Do::Indent(is_more) => self.restyle("Indent", |s| {
+                s.indent = if is_more { (s.indent + 1).min(15) } else { s.indent.saturating_sub(1) };
+                if s.across == Across::Usual || s.across == Across::Center {
+                    s.across = Across::Left;
+                }
+            }),
+            Do::Wrap => {
+                let is_on = !self.look().wrap;
+                self.restyle("Wrapping", |s| s.wrap = is_on);
+            }
+            Do::Merge => {
+                self.doc.toggle_merge();
+                if self.doc.is_merged() {
+                    self.doc.restyle_last(|s| s.across = Across::Center);
+                }
+            }
+            Do::Pattern(pattern) => self.doc.set_pattern(pattern),
+            Do::Places(is_more) => self.doc.change_places(is_more),
+            Do::Larger(is_more) => {
+                let size = self.look().size;
+                let next = if is_more { SIZES.iter().find(|s| **s > size) } else { SIZES.iter().rev().find(|s| **s < size) };
+                if let Some(size) = next.copied() {
+                    self.restyle("Size of text", |s| s.size = size);
+                }
+            }
+            Do::Edges(edges) => self.set_edges(edges),
+            Do::Size(is_rows) => self.open_size(is_rows),
+            Do::Fit(is_rows) => {
+                let (from, count) = self.chosen_lines(is_rows);
+                self.fit(is_rows, from, from + count);
+            }
+            Do::Hide(is_rows, hides) => self.doc.hide(is_rows, hides),
+            Do::Rules => self.open_rules(),
+            Do::Sort(is_down) => {
+                let area = self.doc.table();
+                let col = self.doc.cursor().col.max(area.left).min(area.right) - area.left;
+                let area = if self.doc.has_header(area) && area.rows() > 1 { Area { top: area.top + 1, ..area } } else { area };
+                let result = self.doc.sort(area, &[(col, is_down)]);
+                self.check(result);
+            }
+            Do::SortForm => self.open_sort(),
+            Do::Filter => {
+                let result = self.doc.toggle_filter();
+                self.check(result);
+            }
+            Do::FilterClear => {
+                let picks: Vec<u32> = self.doc.now().filter.as_ref().map_or(Vec::new(), |f| f.picks.iter().map(|p| p.0).collect());
+                let steps = self.doc.steps();
+                for col in picks {
+                    self.doc.set_pick(col, None);
+                }
+                self.doc.join(steps);
+            }
+            Do::FilterAgain => self.doc.filter_again(),
+            Do::Recalculate => self.doc.recalculate(),
+            Do::Keys => self.dialog = Some(Dialog::Keys),
+            Do::AddSheet => self.doc.add_sheet(),
+            Do::RenameSheet => {
+                let mut name = TextEdit::new(&self.doc.now().name);
+                name.select_all();
+                self.tab_name = Some(name);
+                tx.focus("rename");
+            }
+            Do::DuplicateSheet => self.doc.duplicate_sheet(self.doc.sheet),
+            Do::DeleteSheet => self.doc.remove_sheet(self.doc.sheet),
+            Do::HideSheet => self.doc.hide_sheet(self.doc.sheet, true),
+            Do::ShowSheet(i) => {
+                self.doc.hide_sheet(i, false);
+                self.doc.show_sheet(i);
+            }
+            Do::MoveSheet(by) => {
+                let to = self.doc.sheet as i64 + by;
+                if to >= 0 && to < self.doc.book.sheets.len() as i64 {
+                    self.doc.move_sheet(self.doc.sheet, to as usize);
+                }
+            }
+            Do::SheetColor(color) => {
+                self.popup = None;
+                self.doc.change_sheet("Color of a tab", |s| s.color = color);
+            }
+        }
+        self.after_sheet_change(from);
+        // The sheet may have become smaller, or its frozen part larger.
+        let to = self.to;
+        self.scroll_to(to.0, to.1);
+    }
+
+    fn freeze(&mut self, frozen: (u32, u32)) {
+        self.doc.freeze(frozen.0, frozen.1);
+        self.jump_to(0.0, 0.0);
+        let cursor = self.doc.cursor();
+        self.reveal(cursor);
+    }
+
+    pub fn finish_rename(&mut self, tx: &mut Tx) {
+        if let Some(name) = self.tab_name.take() {
+            let i = self.doc.sheet;
+            let text = name.text().trim().to_string();
+            if text != self.doc.now().name {
+                match self.doc.bad_name(self.doc.id(), &text) {
+                    Some(problem) => {
+                        self.say(Tone::Danger, problem);
+                        self.tab_name = Some(name);
+                        return;
+                    }
+                    None => self.doc.rename_sheet(i, &text),
+                }
+            }
+        }
+        tx.focus(SHEET_KEY);
+    }
+
+    pub fn finish_name_box(&mut self, tx: &mut Tx) {
+        let text = self.name_box.text().to_string();
+        let from = self.doc.id();
+        let result = self.doc.go_or_name(&text);
+        if self.check(result).is_some() {
+            self.in_name_box = false;
+            self.after_sheet_change(from);
+            let at = self.doc.cursor();
+            self.reveal(at);
+            tx.focus(SHEET_KEY);
+        }
+    }
+
+    /// Puts a change to one of the charts in the history.
+    pub fn change_chart<F: FnOnce(&mut crate::chart::Chart)>(&mut self, what: &'static str, i: usize, change: F) {
+        self.doc.change_sheet(what, |s| {
+            let mut charts = s.charts.to_vec();
+            if let Some(chart) = charts.get_mut(i) {
+                change(chart);
+            }
+            s.charts = Rc::new(charts);
+        });
+    }
+
+    fn delete_chart(&mut self) {
+        if let Some(i) = self.chart.take() {
+            self.doc.change_sheet("Deleting a chart", |s| {
+                let mut charts = s.charts.to_vec();
+                if i < charts.len() {
+                    charts.remove(i);
+                }
+                s.charts = Rc::new(charts);
+            });
+        }
+    }
+
+    pub fn sheet(&self) -> &Sheet {
+        self.doc.now()
+    }
+}
+
+/// The sizes of text that the list offers, in half points.
+pub const SIZES: [u16; 14] = [16, 18, 20, 22, 24, 26, 28, 32, 36, 40, 48, 56, 72, 96];

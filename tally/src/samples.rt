@@ -1,0 +1,587 @@
+//! Workbooks for pictures and for measuring.
+
+use crate::cell::{Area, At, Value};
+use crate::chart::{Chart, Series, Shape};
+use crate::dates;
+use crate::doc::{Doc, Selection};
+use crate::filter::{Filter, Pick};
+use crate::formula::Formula;
+use crate::forms::{BARS, LOOKS, SCALES};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::sheet::{Book, Cell, ROW, Sheet};
+use crate::state::{Do, State};
+use crate::style::{Across, BOTTOM, Down, Edge, Line, Style, Styles, TOP};
+use brille::Tx;
+use std::rc::Rc;
+
+pub const SCENES: [(&str, fn(&mut State)); 14] = [
+    ("budget", budget),
+    ("filter", filter),
+    ("formula", formula),
+    ("rules", rules),
+    ("large", large),
+    ("chart", chart),
+    ("find", find),
+    ("empty", |_: &mut State| {}),
+    ("format", |s: &mut State| {
+        budget(s);
+        s.run(Do::Format, &mut Tx::new());
+    }),
+    ("scroll", |s: &mut State| {
+        large(s);
+        s.drive = Some(scroll);
+    }),
+    ("scroll-right", |s: &mut State| {
+        wide(s);
+        s.drive = Some(scroll_right);
+    }),
+    ("chain", |s: &mut State| {
+        dependents(s);
+        s.drive = Some(change_first);
+    }),
+    ("idle", |s: &mut State| {
+        dependents(s);
+        s.drive = Some(|_: &mut State| {});
+    }),
+    ("one", |s: &mut State| {
+        dependents(s);
+        s.drive = Some(change_other);
+    }),
+];
+
+const HEAD: u32 = 0x1f5c4d;
+const PALE: u32 = 0xe7f1ed;
+const LINE: u32 = 0x9fb8af;
+const MONEY: &str = "#,##0;[Red]-#,##0";
+
+/// Fills in the sheet that shows, from the text of its cells.
+struct Page<'a> {
+    doc: &'a mut Doc,
+}
+
+fn area(name: &str) -> Area {
+    Area::read(name).unwrap_or(Area::one(At::default()))
+}
+
+impl Page<'_> {
+    fn put(&mut self, at: &str, text: &str) {
+        self.put_at(area(at).first(), text);
+    }
+
+    fn put_at(&mut self, at: At, text: &str) {
+        let _ = self.doc.enter(at, text, &[]);
+    }
+
+    /// The same formula in all of these cells, with its references moved along.
+    fn fill(&mut self, cells: &str, text: &str) {
+        let all = area(cells);
+        let _ = self.doc.enter(all.first(), text, &[all]);
+    }
+
+    fn row(&mut self, at: &str, texts: &[&str]) {
+        let first = area(at).first();
+        for (i, text) in texts.iter().enumerate() {
+            self.put_at(first.step(0, i as i64), text);
+        }
+    }
+
+    fn look<F: Fn(&mut Style)>(&mut self, cells: &str, change: F) {
+        self.doc.restyle_area(area(cells), &change);
+    }
+
+    fn pattern(&mut self, cells: &str, pattern: &str) {
+        let format = self.doc.styles.format(pattern);
+        self.look(cells, |s| s.format = format);
+    }
+
+    fn widths(&mut self, widths: &[f32]) {
+        for (i, width) in widths.iter().enumerate() {
+            self.doc.set_sizes(false, i as u32, i as u32 + 1, Some(*width));
+        }
+    }
+
+    fn sheet<F: FnOnce(&mut Sheet)>(&mut self, change: F) {
+        self.doc.change_sheet("", change);
+    }
+
+    fn head(&mut self, cells: &str) {
+        self.look(cells, |s| {
+            s.bold = true;
+            s.fill = Some(HEAD);
+            s.color = Some(0xffffff);
+            s.down = Down::Middle;
+        });
+    }
+
+    fn total(&mut self, cells: &str) {
+        self.look(cells, |s| {
+            s.bold = true;
+            s.edges[TOP] = Edge { line: Line::Thin, color: Some(LINE) };
+        });
+    }
+
+    fn title(&mut self, title: &str, about: &str) {
+        self.put("A1", title);
+        self.put("A2", about);
+        self.look("A1", |s| {
+            s.bold = true;
+            s.size = 40;
+        });
+        self.look("A2", |s| s.color = Some(0x6b7772));
+        self.doc.set_sizes(true, 0, 1, Some(34.0));
+    }
+}
+
+/// Numbers that look random, and are the same each time.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as f64 / (1u64 << 31) as f64
+    }
+
+    fn pick(&mut self, count: usize) -> usize {
+        ((self.next() * count as f64) as usize).min(count - 1)
+    }
+}
+
+fn plan(page: &mut Page) {
+    page.doc.rename_sheet(0, "Budget");
+    page.title("Harbor Street Coffee", "Plan for the first half of 2027, in dollars");
+    page.row("A4", &["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Half year", "Share"]);
+    page.head("A4:I4");
+    page.look("B4:I4", |s| s.across = Across::Right);
+    page.put("A5", "Income");
+    let income = [
+        ["Drinks", "18400", "17900", "20600", "22100", "24800", "27300"], ["Pastries", "6200", "6050", "6900", "7300", "7900", "8400"],
+        ["Beans to take home", "3100", "2950", "3300", "3450", "3600", "3500"], ["Tasting courses", "0", "850", "850", "1700", "1700", "850"],
+    ];
+    for (i, line) in income.iter().enumerate() {
+        page.row(&format!("A{}", 6 + i), line);
+    }
+    page.put("A10", "All income");
+    page.fill("B10:G10", "=SUM(B6:B9)");
+    page.put("A12", "Costs");
+    let costs = [
+        ["Wages", "11800", "11800", "12400", "13100", "13900", "14600"], ["Milk and beans", "6900", "6700", "7600", "8100", "8900", "9700"],
+        ["Rent", "4200", "4200", "4200", "4200", "4350", "4350"], ["Energy and water", "1650", "1580", "1390", "1120", "980", "940"],
+        ["Repairs", "300", "5400", "300", "450", "300", "300"], ["Advertising", "600", "600", "900", "900", "1200", "1200"],
+    ];
+    for (i, line) in costs.iter().enumerate() {
+        page.row(&format!("A{}", 13 + i), line);
+    }
+    page.put("A19", "All costs");
+    page.fill("B19:G19", "=SUM(B13:B18)");
+    page.put("A21", "Result");
+    page.fill("B21:G21", "=B10-B19");
+    page.put("A22", "In the bank");
+    page.put("B22", "=12000+B21");
+    page.fill("C22:G22", "=B22+C21");
+    for rows in ["H6:H10", "H13:H19", "H21"] {
+        page.fill(rows, &format!("=SUM(B{0}:G{0})", area(rows).top + 1));
+    }
+    page.fill("I6:I10", "=H6/$H$10");
+    page.fill("I13:I19", "=H13/$H$19");
+    page.put("I21", "=H21/H10");
+    page.pattern("B6:H22", MONEY);
+    page.pattern("I6:I21", "0.0%");
+    page.look("I6:I21", |s| s.color = Some(0x6b7772));
+    for cells in ["A5:I5", "A12:I12"] {
+        page.look(cells, |s| {
+            s.bold = true;
+            s.fill = Some(PALE);
+            s.color = Some(HEAD);
+        });
+    }
+    page.look("A6:A9", |s| s.indent = 1);
+    page.look("A13:A18", |s| s.indent = 1);
+    page.total("A10:I10");
+    page.total("A19:I19");
+    page.look("A21:I21", |s| {
+        s.bold = true;
+        s.edges[TOP] = Edge { line: Line::Thin, color: Some(HEAD) };
+        s.edges[BOTTOM] = Edge { line: Line::Double, color: Some(HEAD) };
+    });
+    page.widths(&[158.0, 68.0, 68.0, 68.0, 68.0, 68.0, 68.0, 82.0, 62.0]);
+    page.doc.set_sizes(true, 3, 4, Some(26.0));
+    let id = page.doc.id();
+    let cells = |name: &str| (id, area(name));
+    let series = |name: &str, values: &str| Series { name: Some(cells(name)), values: cells(values) };
+    let both = Chart {
+        shape: Shape::Column,
+        title: "Income and costs".to_string(),
+        labels: Some(cells("B4:G4")),
+        series: vec![series("A10", "B10:G10"), series("A19", "B19:G19")],
+        is_stacked: false,
+        has_legend: true,
+        at: At::new(3, 9),
+        dx: 26.0,
+        dy: 0.0,
+        w: 452.0,
+        h: 252.0,
+    };
+    let bank = Chart {
+        shape: Shape::Line,
+        title: "In the bank".to_string(),
+        series: vec![series("A22", "B22:G22")],
+        has_legend: false,
+        at: At::new(15, 9),
+        dy: 6.0,
+        h: 200.0,
+        ..both.clone()
+    };
+    page.sheet(|s| {
+        s.charts = Rc::new(vec![both, bank]);
+        s.shows_grid = false;
+        s.color = Some(0x3fa65a);
+    });
+}
+
+const GOODS: [(&str, f64); 9] = [
+    ("Espresso blend 1 kg", 26.0), ("House blend 1 kg", 22.5), ("Decaf 500 g", 14.0), ("Filter roast 250 g", 9.5), ("Cold brew, 6 bottles", 19.0),
+    ("Oat drink, 12 cartons", 27.6), ("Paper filters, 100", 4.2), ("Hand grinder", 58.0), ("Pour-over kettle", 74.0),
+];
+const SHOPS: [&str; 12] = [
+    "Mill Lane Deli", "The Corner Table", "Northside Books", "Blue Door Bakery", "Station Kiosk", "Fern & Fig", "Old Ferry Inn", "Quarry Climbing",
+    "Tide Pool Hostel", "Lantern Cinema", "Orchard School", "Weaver's Yard",
+];
+const PLACES: [&str; 4] = ["North", "East", "South", "West"];
+
+fn orders(page: &mut Page) {
+    page.doc.add_sheet();
+    page.doc.rename_sheet(1, "Orders");
+    page.row("A1", &["Date", "Order", "Customer", "Region", "Product", "Pieces", "Price", "Total", "Paid"]);
+    page.head("A1:I1");
+    let mut dice = Dice(7);
+    let mut day = dates::serial(2027, 1, 4).unwrap_or(0.0);
+    let formats = [page.doc.styles.format("yyyy-mm-dd"), page.doc.styles.format("#,##0.00")];
+    let looks = [
+        page.doc.styles.changed(0, |s| s.format = formats[0]),
+        page.doc.styles.changed(0, |s| s.format = formats[1]),
+        page.doc.styles.changed(0, |s| s.across = Across::Center),
+    ];
+    let host = At::new(1, 7);
+    let total = Formula::read("F2*G2", host, &page.doc.book).ok().map(Rc::new);
+    let id = page.doc.id();
+    page.doc.begin("");
+    for i in 0..420u32 {
+        day += (dice.next() * 1.4).floor();
+        let shop = dice.pick(SHOPS.len());
+        let (product, price) = GOODS[dice.pick(GOODS.len())];
+        let pieces = (1.0 + dice.next() * dice.next() * 40.0).floor();
+        let cells = [
+            (Value::Number(day), None, looks[0]), (Value::Number(20417.0 + i as f64), None, 0), (Value::text(SHOPS[shop]), None, 0),
+            (Value::text(PLACES[shop % 4]), None, 0), (Value::text(product), None, 0), (Value::Number(pieces), None, 0),
+            (Value::Number(price), None, looks[1]), (Value::Empty, total.clone(), looks[1]), (Value::Bool(dice.next() < 0.82), None, looks[2]),
+        ];
+        for (col, (value, formula, style)) in cells.into_iter().enumerate() {
+            page.doc.put(id, At::new(1 + i, col as u32), value, formula);
+            page.doc.set_style(id, At::new(1 + i, col as u32), style);
+        }
+    }
+    page.doc.finish();
+    page.look("F1:H1", |s| s.across = Across::Right);
+    page.look("I1", |s| s.across = Across::Center);
+    page.widths(&[92.0, 74.0, 150.0, 84.0, 176.0, 78.0, 78.0, 92.0, 72.0]);
+    page.doc.set_sizes(true, 0, 1, Some(26.0));
+    page.sheet(|s| {
+        s.frozen = (1, 0);
+        s.color = Some(0x3b82e0);
+    });
+}
+
+fn stock(page: &mut Page) {
+    page.doc.add_sheet();
+    page.doc.rename_sheet(2, "Stock");
+    page.title("Stock and sales", "Pieces sold on each day of the week, and how long the stock lasts");
+    page.row("A4", &["Product", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "A week", "In stock", "Days left", "What to do", "Change"]);
+    page.head("A4:M4");
+    page.look("B4:K4", |s| s.across = Across::Right);
+    page.look("L4", |s| s.across = Across::Center);
+    page.look("M4", |s| s.across = Across::Right);
+    let mut dice = Dice(21);
+    let extra = ["Chai mix 1 kg", "Hot chocolate 1 kg", "Reusable cup", "Barista apron", "Almond biscotti, 24", "Oat cookies, 24", "Syrup, vanilla", "Syrup, hazelnut", "Gift card"];
+    let names: Vec<&str> = GOODS.iter().map(|g| g.0).chain(extra).collect();
+    let week = [0.7, 0.75, 0.85, 0.95, 1.35, 1.7, 1.2];
+    for (i, name) in names.iter().enumerate() {
+        let row = 5 + i;
+        let usual = 6.0 + dice.next() * 40.0;
+        page.put(&format!("A{row}"), name);
+        for (d, share) in week.iter().enumerate() {
+            page.put_at(At::new(row as u32 - 1, 1 + d as u32), &format!("{:.0}", usual * share * (0.75 + dice.next() * 0.5)));
+        }
+        page.put(&format!("J{row}"), &format!("{:.0}", usual * (2.0 + dice.next() * dice.next() * 40.0)));
+        page.put(&format!("M{row}"), &format!("{:.3}", (dice.next() - 0.42) * 0.5));
+    }
+    let last = 4 + names.len();
+    page.fill(&format!("I5:I{last}"), "=SUM(B5:H5)");
+    page.fill(&format!("K5:K{last}"), "=J5/I5*7");
+    page.fill(&format!("L5:L{last}"), "=IFS(K5<4,\"Order now\",K5<9,\"Order soon\",TRUE,\"Fine\")");
+    page.pattern(&format!("K5:K{last}"), "0.0");
+    page.pattern(&format!("M5:M{last}"), "+0%;-0%;0%");
+    page.look(&format!("L5:L{last}"), |s| s.across = Across::Center);
+    page.look(&format!("I5:I{last}"), |s| s.bold = true);
+    let rule = |cells: &str, test: Test, look: Look| Rule { areas: vec![area(cells)], test, look, stops: false };
+    let colored = |i: usize| Look { fill: Some(LOOKS[i].1), color: Some(LOOKS[i].2), ..Look::default() };
+    let greens = SCALES[2].1;
+    let zero = Formula::read("0", At::default(), &page.doc.book).ok().map(Rc::new);
+    let mut all = vec![
+        rule(&format!("B5:H{last}"), Test::Scale(vec![(Stop::Least, greens[0]), (Stop::Most, greens[1])]), Look::default()),
+        rule(&format!("J5:J{last}"), Test::Bar { color: BARS[0].1, low: Stop::Least, high: Stop::Most }, Look::default()),
+        rule(&format!("L5:L{last}"), Test::Text(Words::Has, "now".to_string()), colored(2)),
+        rule(&format!("L5:L{last}"), Test::Text(Words::Has, "soon".to_string()), colored(1)),
+        rule(&format!("L5:L{last}"), Test::Text(Words::Has, "fine".to_string()), colored(0)),
+    ];
+    if let Some(zero) = zero {
+        all.push(rule(&format!("M5:M{last}"), Test::Value(Compare::Less, zero, None), Look { color: Some(0xb3261e), ..Look::default() }));
+    }
+    page.widths(&[158.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 70.0, 116.0, 78.0, 100.0, 74.0]);
+    page.doc.set_sizes(true, 3, 4, Some(26.0));
+    page.sheet(|s| {
+        s.rules = Rc::new(all);
+        s.shows_grid = false;
+        s.frozen = (4, 1);
+        s.color = Some(0xf08a3c);
+    });
+}
+
+fn loan(page: &mut Page) {
+    page.doc.add_sheet();
+    page.doc.rename_sheet(3, "Loan");
+    page.title("A loan for the roaster", "What it costs, and what is left each year");
+    page.row("A4", &["Price", "48000"]);
+    page.row("A5", &["Paid at once", "8000"]);
+    page.row("A6", &["Interest a year", "5.4%"]);
+    page.row("A7", &["Years", "7"]);
+    page.row("A8", &["Each month", "=-PMT(B6/12,B7*12,B4-B5)"]);
+    page.pattern("B4:B5", "$#,##0");
+    page.pattern("B6", "0.0%");
+    page.pattern("B8", "$#,##0.00");
+    page.total("A8:B8");
+    page.row("A10", &["Year", "Left before", "Interest", "Paid back", "Left after"]);
+    page.head("A10:E10");
+    page.look("B10:E10", |s| s.across = Across::Right);
+    for i in 0..7 {
+        let row = 11 + i;
+        page.put(&format!("A{row}"), &format!("{}", i + 1));
+        page.put(&format!("B{row}"), if i == 0 { "=B4-B5".to_string() } else { format!("=E{}", row - 1) }.as_str());
+        page.put(&format!("C{row}"), &format!("=-CUMIPMT($B$6/12,$B$7*12,$B$4-$B$5,A{row}*12-11,A{row}*12,0)"));
+        page.put(&format!("D{row}"), &format!("=12*$B$8-C{row}"));
+        page.put(&format!("E{row}"), &format!("=B{row}-D{row}"));
+    }
+    page.look("A11:A17", |s| s.across = Across::Left);
+    page.pattern("B11:E17", "#,##0.00");
+    page.put("A18", "All of it");
+    page.fill("C18:D18", "=SUM(C11:C17)");
+    page.pattern("C18:D18", "#,##0.00");
+    page.total("A18:E18");
+    page.widths(&[130.0, 104.0, 104.0, 104.0, 104.0]);
+    page.doc.set_sizes(true, 9, 10, Some(26.0));
+    page.sheet(|s| s.color = Some(0x8460dd));
+}
+
+/// The workbook of a small roaster, which most scenes show.
+pub fn cafe() -> Doc {
+    let mut doc = Doc::new();
+    doc.clock = || dates::serial(2027, 3, 12).unwrap_or(0.0) + 0.4;
+    let mut page = Page { doc: &mut doc };
+    plan(&mut page);
+    orders(&mut page);
+    stock(&mut page);
+    loan(&mut page);
+    let _ = page.doc.define("Rate", "Loan!$B$6");
+    // It starts without a history, like a file that was just opened.
+    let book = std::mem::replace(&mut doc.book, Book::new());
+    let styles = std::mem::replace(&mut doc.styles, Styles::new());
+    let clock = doc.clock;
+    let mut doc = Doc::with(book, styles);
+    doc.clock = clock;
+    doc
+}
+
+fn show(s: &mut State, sheet: usize, at: &str) {
+    s.put(cafe(), Some("Harbor Street.xlsx".to_string()));
+    s.show_sheet(sheet);
+    s.doc.selection = Selection::area(area(at));
+}
+
+fn budget(s: &mut State) {
+    show(s, 0, "B10:G10");
+}
+
+fn filter(s: &mut State) {
+    show(s, 1, "E1");
+    s.doc.change_sheet("Filter", |k| k.filter = Some(Rc::new(Filter::new(area("A1:I421")))));
+    s.doc.set_pick(3, Some(Pick::Values { keep: vec!["East".to_string(), "North".to_string()], blanks: false }));
+    let few = [GOODS[0].0, GOODS[1].0, GOODS[2].0, GOODS[3].0, GOODS[4].0].iter().map(|n| n.to_string()).collect();
+    s.doc.set_pick(4, Some(Pick::Values { keep: few, blanks: false }));
+    s.doc.finish_all();
+    s.open_filter(4, &mut Tx::new());
+}
+
+fn formula(s: &mut State) {
+    show(s, 3, "C12");
+    s.edit(Some("=IF(B12>$B$4/2,ROUND(B12*$B$6,2),SUM(C11:D11)/"), false);
+    if let Some(editor) = &mut s.editor {
+        let caret = editor.text.find(",ROUND").unwrap_or(0) + 3;
+        editor.place(caret, false);
+        let end = editor.text.len();
+        editor.place(end, false);
+    }
+}
+
+fn rules(s: &mut State) {
+    show(s, 2, "B5:H22");
+    s.run(Do::Rules, &mut Tx::new());
+}
+
+fn chart(s: &mut State) {
+    show(s, 0, "A4");
+    s.chart = Some(0);
+    s.open_chart_form();
+}
+
+fn find(s: &mut State) {
+    show(s, 1, "A1");
+    let mut tx = Tx::new();
+    s.open_find(&mut tx);
+    if let Some(find) = &mut s.find {
+        find.query.set("espresso");
+        find.with.set("Espresso roast");
+    }
+    s.find_changed();
+}
+
+/// Readings of weather stations: 100,000 rows of ten columns, which are a million cells.
+fn readings(rows: u32) -> Doc {
+    let mut book = Book::new();
+    let mut styles = Styles::new();
+    let own = |styles: &mut Styles, pattern: &str| {
+        let format = styles.format(pattern);
+        styles.changed(0, |s| s.format = format)
+    };
+    let time = own(&mut styles, "yyyy-mm-dd h:mm");
+    let one = own(&mut styles, "0.0");
+    let whole = own(&mut styles, "#,##0");
+    let head = styles.changed(0, |s| {
+        s.bold = true;
+        s.fill = Some(HEAD);
+        s.color = Some(0xffffff);
+    });
+    let names = ["Time", "Station", "Air \u{b0}C", "Ground \u{b0}C", "Humidity %", "Pressure hPa", "Wind m/s", "Gusts m/s", "Rain mm", "Light lx"];
+    let stations: Vec<Rc<String>> = ["Harbor", "Lighthouse", "Upper Mill", "Quarry", "Airfield"].iter().map(|n| Rc::new(n.to_string())).collect();
+    let sheet = book.sheet(0);
+    sheet.name = "Readings".to_string();
+    for (col, name) in names.iter().enumerate() {
+        sheet.put(At::new(0, col as u32), Cell { value: Value::text(name), ..Cell::new(head) });
+    }
+    let start = dates::serial(2026, 1, 1).unwrap_or(0.0);
+    let mut dice = Dice(3);
+    let mut wind = 4.0f64;
+    let round = |n: f64| (n * 10.0).round() / 10.0;
+    for row in 1..rows + 1 {
+        let minutes = ((row - 1) / 5) as f64 * 10.0;
+        let day = minutes / 1440.0;
+        let warmth = 11.0 - 9.0 * (day / 365.0 * 6.283).cos() - 4.0 * ((day - 0.1).fract() * 6.283).cos();
+        wind = (wind + (dice.next() - 0.5) * 1.2).max(0.2).min(19.0);
+        let is_rainy = dice.next() < 0.12;
+        let light = (((day.fract() - 0.25) * 6.283).sin() * 62000.0 * (0.4 + dice.next() * 0.6)).max(0.0);
+        let numbers = [
+            (warmth + dice.next() * 2.0, one), (warmth * 0.8 + 2.0 + dice.next(), one), (58.0 + dice.next() * 38.0, one), (1002.0 + dice.next() * 22.0, one),
+            (wind, one), (wind * (1.3 + dice.next() * 0.6), one), (if is_rainy { dice.next() * 3.0 } else { 0.0 }, one), (light.round(), whole),
+        ];
+        sheet.put(At::new(row, 0), Cell { value: Value::Number(start + minutes / 1440.0), ..Cell::new(time) });
+        sheet.put(At::new(row, 1), Cell { value: Value::Text(stations[row as usize % 5].clone()), ..Cell::new(0) });
+        for (i, (number, style)) in numbers.into_iter().enumerate() {
+            sheet.put(At::new(row, 2 + i as u32), Cell { value: Value::Number(round(number)), ..Cell::new(style) });
+        }
+    }
+    sheet.cols.set_size(0, 1, Some(126.0));
+    sheet.cols.set_size(1, 2, Some(96.0));
+    sheet.cols.set_size(2, 10, Some(94.0));
+    sheet.frozen = (1, 0);
+    Doc::with(book, styles)
+}
+
+fn large(s: &mut State) {
+    s.put(readings(100_000), Some("Readings.xlsx".to_string()));
+    s.doc.selection = Selection::area(area("C51840:H51851"));
+    s.reveal_now();
+    s.jump_to(0.0, 51824.0 * ROW as f64);
+}
+
+fn scroll(s: &mut State) {
+    // 37 points a frame, which is fast for a wheel, down through all rows and from the top again.
+    let y = (s.ticks as f64 * 37.0) % (100_000.0 * ROW as f64);
+    s.jump_to(0.0, y);
+}
+
+/// A million cells in 1,000 rows of 1,000 columns.
+fn wide(s: &mut State) {
+    let mut book = Book::new();
+    let sheet = book.sheet(0);
+    let mut dice = Dice(11);
+    for row in 0..1000 {
+        for col in 0..1000 {
+            sheet.put(At::new(row, col), Cell { value: Value::Number((dice.next() * 100_000.0).round() / 100.0), ..Cell::new(0) });
+        }
+    }
+    s.put(Doc::with(book, Styles::new()), None);
+}
+
+fn scroll_right(s: &mut State) {
+    let step = s.ticks as f64;
+    s.jump_to((step * 41.0) % 60_000.0, (step * 7.0) % 15_000.0);
+}
+
+/// 100,000 formulas that all depend on the first cell: half of them right away, and half through those.
+fn dependents(s: &mut State) {
+    let mut book = Book::new();
+    let rows = 50_000;
+    let first = Formula::read("$A$1*D2+1", At::new(1, 1), &book).ok().map(Rc::new);
+    let second = Formula::read("ROUND(B2/3,2)", At::new(1, 2), &book).ok().map(Rc::new);
+    let sheet = book.sheet(0);
+    sheet.put(At::new(0, 0), Cell { value: Value::Number(1.0), ..Cell::new(0) });
+    for row in 1..rows + 1 {
+        let n = (row * 7919 % 1000) as f64;
+        sheet.put(At::new(row, 3), Cell { value: Value::Number(n), ..Cell::new(0) });
+        sheet.put(At::new(row, 1), Cell { formula: first.clone(), ..Cell::new(0) });
+        sheet.put(At::new(row, 2), Cell { formula: second.clone(), ..Cell::new(0) });
+    }
+    let mut doc = Doc::with(book, Styles::new());
+    doc.recalculate();
+    s.put(doc, None);
+}
+
+fn change_first(s: &mut State) {
+    let _ = s.doc.enter(At::default(), &format!("{}", s.ticks % 1000), &[]);
+}
+
+/// A cell that only two formulas depend on.
+fn change_other(s: &mut State) {
+    let _ = s.doc.enter(At::new(4, 3), &format!("{}", s.ticks % 1000), &[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_samples_have_no_errors() {
+        let doc = cafe();
+        assert_eq!(doc.book.sheets.len(), 4);
+        for sheet in &doc.book.sheets {
+            let mut count = 0;
+            sheet.each(Area::ALL, |at, cell| {
+                assert!(!matches!(cell.value, Value::Error(_)), "{} {}", sheet.name, at.name());
+                assert!(!cell.is_dirty());
+                count += 1;
+            });
+            assert!(count > 40);
+        }
+        // What the loan costs, as Excel says.
+        let left = doc.book.sheets[3].value(area("E17").first());
+        assert!(matches!(left, Value::Number(n) if n.abs() < 1.0e-6), "{left:?}");
+    }
+}

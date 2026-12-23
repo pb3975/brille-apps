@@ -418,6 +418,22 @@ impl Written {
         Area::between(self.from.0, self.to.map_or(self.from.0, |to| to.0))
     }
 
+    /// Another area, written with the same sheet and dollar signs.
+    pub fn with_area(&self, area: Area) -> String {
+        let to = self.to.unwrap_or(self.from);
+        let (first, last) = (area.first(), area.last());
+        let spot = |at: At, from: (At, bool, bool)| Spot::new(at, at, from.1, from.2);
+        let name = if area.is_one() {
+            spot(first, self.from).name(first)
+        } else {
+            write_area(spot(first, self.from), first, spot(last, to), last)
+        };
+        match &self.sheet {
+            Some(sheet) => format!("{}!{name}", quoted(sheet)),
+            None => name,
+        }
+    }
+
     /// Reads a token that is a `Reference`.
     pub fn read(text: &str) -> Option<Written> {
         let (sheet, rest) = split_sheet(text);

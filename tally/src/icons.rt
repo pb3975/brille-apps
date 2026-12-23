@@ -1,0 +1,196 @@
+//! Pictures for the tools, drawn as lines on a square of 16 like the kit's.
+
+use crate::chart::Shape;
+use crate::state::Edges;
+use brille::{Color, El, Point, drawing};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sign {
+    Left,
+    Center,
+    Right,
+    Top,
+    Middle,
+    Bottom,
+    Wrap,
+    Merge,
+    Underline,
+    Strike,
+    Ink,
+    Paint,
+    Sum,
+    Function,
+    Filter,
+    MorePlaces,
+    FewerPlaces,
+    Percent,
+    Currency,
+    Rules,
+    Freeze,
+    Down,
+    Up,
+    Borders(Edges),
+    Chart(Shape),
+}
+
+fn line(points: &[(f32, f32)]) -> Vec<Point> {
+    points.iter().map(|(x, y)| Point { x: *x, y: *y }).collect()
+}
+
+/// Lines of text, as in the signs for alignment: how far each is from the left, and how long.
+fn rows(lengths: [(f32, f32); 4]) -> Vec<Vec<Point>> {
+    lengths.iter().enumerate().map(|(i, (x, w))| line(&[(*x, 3.2 + i as f32 * 3.2), (x + w, 3.2 + i as f32 * 3.2)])).collect()
+}
+
+fn square() -> Vec<Point> {
+    line(&[(2.2, 2.2), (13.8, 2.2), (13.8, 13.8), (2.2, 13.8), (2.2, 2.2), (13.8, 2.2)])
+}
+
+fn circle(x: f32, y: f32, r: f32) -> Vec<Point> {
+    (0..17).map(|i| {
+        let angle = i as f32 / 16.0 * std::f32::consts::TAU;
+        Point { x: x + angle.cos() * r, y: y + angle.sin() * r }
+    }).collect()
+}
+
+fn zero(x: f32) -> Vec<Point> {
+    line(&[(x, 5.6), (x + 0.9, 3.4), (x + 2.1, 3.0), (x + 3.3, 3.4), (x + 4.2, 5.6), (x + 3.3, 7.8), (x + 2.1, 8.2), (x + 0.9, 7.8), (x, 5.6)])
+}
+
+fn lines(sign: Sign) -> Vec<Vec<Point>> {
+    match sign {
+        Sign::Left => rows([(2.0, 12.0), (2.0, 7.5), (2.0, 12.0), (2.0, 7.5)]),
+        Sign::Center => rows([(2.0, 12.0), (4.2, 7.6), (2.0, 12.0), (4.2, 7.6)]),
+        Sign::Right => rows([(2.0, 12.0), (6.5, 7.5), (2.0, 12.0), (6.5, 7.5)]),
+        Sign::Top => vec![line(&[(2.0, 2.4), (14.0, 2.4)]), line(&[(8.0, 13.6), (8.0, 5.6)]), line(&[(5.0, 8.4), (8.0, 5.4), (11.0, 8.4)])],
+        Sign::Middle => vec![
+            line(&[(2.0, 8.0), (14.0, 8.0)]),
+            line(&[(8.0, 1.6), (8.0, 5.4)]), line(&[(5.9, 3.6), (8.0, 5.7), (10.1, 3.6)]),
+            line(&[(8.0, 14.4), (8.0, 10.6)]), line(&[(5.9, 12.4), (8.0, 10.3), (10.1, 12.4)]),
+        ],
+        Sign::Bottom => vec![line(&[(2.0, 13.6), (14.0, 13.6)]), line(&[(8.0, 2.4), (8.0, 10.4)]), line(&[(5.0, 7.6), (8.0, 10.6), (11.0, 7.6)])],
+        Sign::Wrap => vec![
+            line(&[(2.0, 3.4), (14.0, 3.4)]),
+            line(&[(2.0, 8.0), (11.4, 8.0), (13.2, 8.6), (13.9, 10.2), (13.2, 11.8), (11.4, 12.4), (8.2, 12.4)]),
+            line(&[(10.0, 10.4), (7.9, 12.4), (10.0, 14.4)]),
+            line(&[(2.0, 12.4), (5.4, 12.4)]),
+        ],
+        Sign::Merge => vec![
+            square(),
+            line(&[(8.0, 2.2), (8.0, 4.6)]), line(&[(8.0, 11.4), (8.0, 13.8)]),
+            line(&[(4.0, 8.0), (12.0, 8.0)]),
+            line(&[(5.6, 6.2), (3.9, 8.0), (5.6, 9.8)]), line(&[(10.4, 6.2), (12.1, 8.0), (10.4, 9.8)]),
+        ],
+        Sign::Underline => vec![
+            line(&[(4.4, 2.4), (4.4, 7.6), (4.9, 9.5), (6.2, 10.6), (8.0, 11.0), (9.8, 10.6), (11.1, 9.5), (11.6, 7.6), (11.6, 2.4)]),
+            line(&[(3.6, 13.8), (12.4, 13.8)]),
+        ],
+        Sign::Strike => vec![
+            line(&[(11.3, 4.9), (10.5, 3.4), (9.2, 2.7), (7.6, 2.6), (6.0, 3.0), (5.0, 4.0), (4.8, 5.3), (5.4, 6.5), (7.0, 7.4)]),
+            line(&[(9.6, 8.6), (11.0, 9.5), (11.5, 10.8), (11.0, 12.2), (9.8, 13.1), (8.0, 13.4), (6.2, 13.1), (5.0, 12.2), (4.5, 10.9)]),
+            line(&[(2.4, 8.0), (13.6, 8.0)]),
+        ],
+        Sign::Ink => vec![line(&[(4.0, 10.6), (8.0, 1.8), (12.0, 10.6)]), line(&[(5.5, 7.4), (10.5, 7.4)])],
+        Sign::Paint => vec![
+            line(&[(6.8, 2.4), (11.6, 7.2), (7.0, 10.8), (5.8, 10.8), (3.0, 8.0), (3.0, 6.8), (6.8, 2.4), (11.6, 7.2)]),
+            line(&[(3.2, 7.2), (11.2, 7.2)]),
+            line(&[(13.4, 8.0), (13.0, 9.6), (13.4, 10.2), (13.9, 9.6), (13.4, 8.0)]),
+        ],
+        Sign::Sum => vec![line(&[(12.2, 4.6), (12.2, 2.6), (3.8, 2.6), (8.6, 8.0), (3.8, 13.4), (12.2, 13.4), (12.2, 11.4)])],
+        Sign::Function => vec![
+            line(&[(7.6, 2.6), (6.4, 2.4), (5.5, 3.0), (5.0, 4.4), (3.6, 11.8), (3.1, 13.0), (2.2, 13.6), (1.4, 13.4)]),
+            line(&[(2.6, 6.2), (6.8, 6.2)]),
+            line(&[(8.6, 7.6), (9.7, 7.6), (12.9, 13.0), (14.2, 13.0)]),
+            line(&[(14.0, 7.6), (8.4, 13.0)]),
+        ],
+        Sign::Filter => vec![line(&[(2.0, 3.0), (14.0, 3.0), (9.6, 8.4), (9.6, 12.2), (6.4, 13.8), (6.4, 8.4), (2.0, 3.0), (14.0, 3.0)])],
+        Sign::MorePlaces => vec![
+            zero(5.0), zero(10.4), line(&[(2.4, 8.0), (2.5, 8.0)]),
+            line(&[(3.0, 12.4), (13.0, 12.4)]), line(&[(5.2, 10.4), (3.0, 12.4), (5.2, 14.4)]),
+        ],
+        Sign::FewerPlaces => vec![
+            zero(5.0), line(&[(2.4, 8.0), (2.5, 8.0)]),
+            line(&[(3.0, 12.4), (13.0, 12.4)]), line(&[(10.8, 10.4), (13.0, 12.4), (10.8, 14.4)]),
+        ],
+        Sign::Percent => vec![circle(4.6, 4.8, 2.3), circle(11.4, 11.2, 2.3), line(&[(12.4, 2.8), (3.6, 13.2)])],
+        Sign::Currency => vec![
+            line(&[(11.5, 5.1), (10.7, 3.9), (9.5, 3.3), (7.9, 3.2), (6.1, 3.5), (5.0, 4.4), (4.8, 5.6), (5.4, 6.7), (6.9, 7.4), (9.2, 8.0),
+                (10.8, 8.8), (11.4, 10.1), (11.0, 11.5), (9.8, 12.5), (8.0, 12.8), (6.2, 12.5), (5.0, 11.7), (4.4, 10.5)]),
+            line(&[(8.0, 1.6), (8.0, 14.4)]),
+        ],
+        Sign::Rules => vec![square(), line(&[(2.2, 6.0), (13.8, 6.0)]), line(&[(2.2, 9.9), (13.8, 9.9)]), line(&[(4.4, 8.0), (10.0, 8.0)]), line(&[(4.4, 4.1), (7.4, 4.1)]), line(&[(4.4, 11.8), (11.8, 11.8)])],
+        Sign::Freeze => vec![square(), line(&[(2.2, 6.0), (13.8, 6.0)]), line(&[(6.0, 2.2), (6.0, 13.8)]), line(&[(3.2, 4.4), (4.4, 3.2)]), line(&[(9.6, 4.6), (10.8, 3.4)]), line(&[(3.4, 10.8), (4.6, 9.6)])],
+        Sign::Down | Sign::Up => {
+            let is_down = sign == Sign::Down;
+            let arrow = if is_down { line(&[(9.8, 10.8), (12.0, 13.0), (14.2, 10.8)]) } else { line(&[(9.8, 5.2), (12.0, 3.0), (14.2, 5.2)]) };
+            let sizes = if is_down { [8.0, 6.0, 4.0, 2.4] } else { [2.4, 4.0, 6.0, 8.0] };
+            let mut all: Vec<Vec<Point>> = sizes.iter().enumerate().map(|(i, w)| line(&[(1.8, 3.2 + i as f32 * 3.2), (1.8 + w * 0.8, 3.2 + i as f32 * 3.2)])).collect();
+            all.push(line(&[(12.0, 3.2), (12.0, 12.8)]));
+            all.push(arrow);
+            all
+        }
+        Sign::Borders(edges) => borders(edges),
+        Sign::Chart(shape) => match shape {
+            Shape::Column => vec![
+                line(&[(2.0, 13.8), (14.0, 13.8)]), line(&[(4.2, 11.4), (4.2, 7.6)]), line(&[(8.0, 11.4), (8.0, 2.8)]), line(&[(11.8, 11.4), (11.8, 5.4)]),
+            ],
+            Shape::Bar => vec![
+                line(&[(2.2, 2.0), (2.2, 14.0)]), line(&[(4.6, 4.2), (8.4, 4.2)]), line(&[(4.6, 8.0), (13.2, 8.0)]), line(&[(4.6, 11.8), (10.6, 11.8)]),
+            ],
+            Shape::Line => vec![line(&[(2.0, 2.0), (2.0, 14.0), (14.0, 14.0)]), line(&[(4.2, 10.6), (7.0, 6.6), (9.6, 8.8), (13.6, 3.6)])],
+            Shape::Area => vec![line(&[(2.0, 13.8), (14.0, 13.8)]), line(&[(2.6, 13.6), (2.6, 9.4), (6.4, 5.2), (9.4, 7.8), (13.4, 3.4), (13.4, 13.6)]), line(&[(4.6, 11.2), (11.4, 11.2)])],
+            Shape::Pie => vec![circle(8.0, 8.0, 5.8), line(&[(8.0, 2.2), (8.0, 8.0), (13.0, 10.8)])],
+            Shape::Scatter => vec![
+                line(&[(2.0, 2.0), (2.0, 14.0), (14.0, 14.0)]), circle(5.6, 9.8, 0.8), circle(8.6, 6.4, 0.8), circle(11.4, 8.6, 0.8), circle(12.6, 3.6, 0.8),
+            ],
+        },
+    }
+}
+
+fn borders(edges: Edges) -> Vec<Vec<Point>> {
+    let (a, b, m) = (2.2, 13.8, 8.0);
+    let sides = [line(&[(a, a), (a, b)]), line(&[(a, a), (b, a)]), line(&[(b, a), (b, b)]), line(&[(a, b), (b, b)])];
+    let inner = [line(&[(m, a), (m, b)]), line(&[(a, m), (b, m)])];
+    match edges {
+        Edges::All => vec![square(), inner[0].clone(), inner[1].clone()],
+        Edges::Outer => vec![square()],
+        Edges::Inner => inner.to_vec(),
+        Edges::Left => vec![sides[0].clone()],
+        Edges::Top => vec![sides[1].clone()],
+        Edges::Right => vec![sides[2].clone()],
+        Edges::Bottom => vec![sides[3].clone()],
+        Edges::Total => vec![sides[1].clone(), line(&[(a, 11.4), (b, 11.4)]), sides[3].clone()],
+        Edges::None => Vec::new(),
+    }
+}
+
+/// The dots that stand for the borders that aren't drawn.
+fn dots() -> Vec<Vec<Point>> {
+    let mut all = Vec::new();
+    for i in 0..5 {
+        let k = 2.2 + i as f32 * 2.9;
+        for at in [2.2, 8.0, 13.8] {
+            all.push(line(&[(k, at), (k + 0.05, at)]));
+            all.push(line(&[(at, k), (at, k + 0.05)]));
+        }
+    }
+    all
+}
+
+pub fn sign<S>(sign: Sign, size: f32) -> El<S> {
+    let mut picture = drawing(16.0, 16.0).size(size, size);
+    if let Sign::Borders(_) = sign {
+        for points in dots() {
+            picture = picture.stroke(points, 0.9, None);
+        }
+    }
+    for points in lines(sign) {
+        picture = picture.stroke(points, 1.4, None);
+    }
+    picture
+}
+
+/// A sign with a bar of a color below it.
+pub fn colored<S>(which: Sign, size: f32, color: Color) -> El<S> {
+    sign(which, size).area(line(&[(2.0, 12.6), (14.0, 12.6), (14.0, 15.4), (2.0, 15.4)]), Some(color))
+}

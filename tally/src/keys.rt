@@ -1,0 +1,463 @@
+//! What each key does: on the sheet, and while something is typed.
+
+use crate::cell::{Area, At, COLUMNS, ROWS};
+use crate::doc::Selection;
+use crate::editor::Step;
+use crate::functions;
+use crate::state::{Do, Edges, State};
+use brille::{Key, KeyPress, Mods, Tx};
+
+/// A line of the list below a formula that is typed.
+pub struct Offer {
+    pub name: String,
+    pub about: String,
+    pub is_function: bool,
+}
+
+/// How many of them show at once.
+pub const OFFERS: usize = 9;
+
+impl State {
+    /// Every key that nothing else uses. `in_field` says that one of the window's fields has the focus.
+    pub fn window_key(&mut self, press: KeyPress, in_field: bool, tx: &mut Tx) -> bool {
+        if self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() {
+            return false;
+        }
+        if self.context.is_some() || self.menu.is_some() || self.popup.is_some() {
+            // A letter closes a list and is typed, but the keys that lists use stay theirs.
+            if press.key == Key::Escape || press.key == Key::Tab || in_field || !matches!(press.key, Key::Char(_)) {
+                return false;
+            }
+            self.context = None;
+            self.menu = None;
+            self.popup = None;
+        }
+        if let Some(what) = window_command(press) {
+            self.run(what, tx);
+            return true;
+        }
+        if press.key == Key::F(3) && self.find.is_some() {
+            self.find_next(press.mods.shift);
+            return true;
+        }
+        if in_field {
+            return false;
+        }
+        self.caret_shows = true;
+        if self.editor.is_some() { self.editor_key(press, tx) } else { self.sheet_key(press, tx) }
+    }
+
+    // ---- On the sheet
+
+    fn sheet_key(&mut self, press: KeyPress, tx: &mut Tx) -> bool {
+        let Mods { shift, ctrl, alt } = press.mods;
+        if let Some(what) = command(press) {
+            self.run(what, tx);
+            return true;
+        }
+        let stays = matches!(press.key, Key::Tab | Key::Enter | Key::LeftShift | Key::RightShift);
+        if !stays {
+            self.tab_from = None;
+        }
+        match press.key {
+            Key::Left | Key::Right | Key::Up | Key::Down if alt => {
+                if press.key == Key::Down {
+                    return self.open_filter_here(tx);
+                }
+                return false;
+            }
+            Key::Left => self.arrow(0, -1, shift, ctrl),
+            Key::Right => self.arrow(0, 1, shift, ctrl),
+            Key::Up => self.arrow(-1, 0, shift, ctrl),
+            Key::Down => self.arrow(1, 0, shift, ctrl),
+            Key::PageUp | Key::PageDown if ctrl => self.next_sheet(if press.key == Key::PageUp { -1 } else { 1 }),
+            Key::PageUp => self.page(-1, alt, shift),
+            Key::PageDown => self.page(1, alt, shift),
+            Key::Home => {
+                let frozen = self.doc.now().frozen;
+                let tip = self.doc.selection.tip;
+                let from = if shift { tip } else { self.doc.cursor() };
+                // With frozen panes, the first cell is the first that scrolls.
+                let to = if ctrl { At::new(frozen.0, frozen.1) } else { At::new(from.row, if from.col > frozen.1 { frozen.1 } else { 0 }) };
+                let sheet = self.doc.now();
+                let to = At::new(sheet.rows.next_shown(to.row).unwrap_or(0), sheet.cols.next_shown(to.col).unwrap_or(0));
+                if shift { self.extend(to) } else { self.go(to) }
+            }
+            Key::End => {
+                let used = self.doc.now().used().unwrap_or(Area::one(At::default()));
+                let from = if shift { self.doc.selection.tip } else { self.doc.cursor() };
+                let to = if ctrl { used.last() } else { At::new(from.row, used.right) };
+                if shift { self.extend(to) } else { self.go(to) }
+            }
+            Key::Enter => {
+                if self.chart.is_some() {
+                    self.chart = None;
+                }
+                self.advance(if shift { -1 } else { 1 }, 0);
+            }
+            Key::Tab => self.advance(0, if shift { -1 } else { 1 }),
+            Key::Backspace => {
+                if self.chart.is_some() { self.run(Do::ChartDelete, tx) } else { self.edit(Some(""), false) }
+            }
+            Key::Escape => {
+                if self.chart.is_none() && !self.shows_clip && self.find.is_none() && self.panel.is_none() {
+                    return false;
+                }
+                if self.chart.is_some() {
+                    self.chart = None;
+                } else if self.shows_clip {
+                    self.shows_clip = false;
+                } else if self.find.is_some() {
+                    self.close_find(tx);
+                } else {
+                    self.panel = None;
+                }
+            }
+            Key::F(2) => self.edit(None, false),
+            Key::Char(' ') if ctrl || shift => {
+                let area = self.doc.selection.last();
+                let area = if ctrl && shift { Area::ALL } else if ctrl {
+                    Area { top: 0, bottom: ROWS - 1, ..area }
+                } else {
+                    Area { left: 0, right: COLUMNS - 1, ..area }
+                };
+                let cursor = self.doc.cursor();
+                self.doc.selection = Selection { areas: vec![area], cursor, tip: area.last() };
+            }
+            Key::Char(c) if !ctrl && !alt => self.edit(Some(&c.to_string()), false),
+            _ => return false,
+        }
+        true
+    }
+
+    fn next_sheet(&mut self, by: i64) {
+        let from = self.doc.id();
+        self.doc.step_sheet(by);
+        self.after_sheet_change(from);
+    }
+
+    /// One cell further, past merged cells and what is hidden.
+    fn stepped(&self, from: At, rows: i64, cols: i64) -> At {
+        let sheet = self.doc.now();
+        let area = sheet.merge_at(from).unwrap_or(Area::one(from));
+        let row = if rows > 0 { area.bottom } else if rows < 0 { area.top } else { from.row };
+        let col = if cols > 0 { area.right } else if cols < 0 { area.left } else { from.col };
+        At::new(sheet.rows.step(row, rows), sheet.cols.step(col, cols))
+    }
+
+    fn arrow(&mut self, rows: i64, cols: i64, shift: bool, ctrl: bool) {
+        let (cursor, tip) = (self.doc.cursor(), self.doc.selection.tip);
+        if !shift {
+            let to = if ctrl { self.doc.now().edge(cursor, rows, cols) } else { self.stepped(cursor, rows, cols) };
+            self.go(to);
+            return;
+        }
+        if ctrl {
+            // The cells beside the cursor say how far it goes.
+            let from = if rows != 0 { At::new(tip.row, cursor.col) } else { At::new(cursor.row, tip.col) };
+            let to = self.doc.now().edge(from, rows, cols);
+            self.extend(if rows != 0 { At::new(to.row, tip.col) } else { At::new(tip.row, to.col) });
+            return;
+        }
+        // Merged cells may keep the area the same for a few steps.
+        let before = self.doc.selection.last();
+        let mut tip = tip;
+        for _ in 0..200 {
+            let sheet = self.doc.now();
+            let next = At::new(sheet.rows.step(tip.row, rows), sheet.cols.step(tip.col, cols));
+            if next == tip {
+                break;
+            }
+            tip = next;
+            if sheet.whole(Area::between(cursor, tip)) != before {
+                break;
+            }
+        }
+        self.extend(tip);
+    }
+
+    fn page(&mut self, by: i64, sideways: bool, shift: bool) {
+        let f = self.frame();
+        let (w, h) = f.room();
+        let (zoom, sheet) = (self.zoom as f64, self.doc.now());
+        let from = if shift { self.doc.selection.tip } else { self.doc.cursor() };
+        // A row that is only half in view comes again.
+        let (to, place) = if sideways {
+            let way = (w as f64 / zoom - sheet.cols.usual as f64).max(sheet.cols.usual as f64) * by as f64;
+            let col = sheet.cols.at((sheet.cols.start(from.col) + way + 0.5).max(0.0));
+            (At::new(from.row, col), (self.to.0 + way, self.to.1))
+        } else {
+            let way = (h as f64 / zoom - sheet.rows.usual as f64).max(sheet.rows.usual as f64) * by as f64;
+            let way = (way / sheet.rows.usual as f64).round() * sheet.rows.usual as f64;
+            let row = sheet.rows.at((sheet.rows.start(from.row) + way + 0.5).max(0.0));
+            (At::new(row, from.col), (self.to.0, self.to.1 + way))
+        };
+        self.scroll_to(place.0, place.1);
+        if shift { self.extend(to) } else { self.go(to) }
+    }
+
+    /// Goes on after Enter or Tab: within the selection if that is more than a cell.
+    pub fn advance(&mut self, rows: i64, cols: i64) {
+        let selection = self.doc.selection.clone();
+        let area = selection.last();
+        let is_many = selection.areas.len() > 1 || (!area.is_one() && self.doc.now().merge_at(area.first()) != Some(area));
+        if !is_many {
+            let from = self.doc.cursor();
+            if cols != 0 && self.tab_from.is_none() {
+                self.tab_from = Some(from.col);
+            }
+            let mut to = self.stepped(from, rows, cols);
+            if rows != 0 {
+                if let Some(col) = self.tab_from.take() {
+                    to.col = col;
+                }
+            }
+            self.go(to);
+            return;
+        }
+        let i = selection.areas.iter().position(|a| a.has(selection.cursor)).unwrap_or(0);
+        let area = selection.areas[i];
+        let at = selection.cursor;
+        let next = |i: usize, by: i64| (i as i64 + by).rem_euclid(selection.areas.len() as i64) as usize;
+        let sheet = self.doc.now();
+        let (row, col) = (sheet.rows.step(at.row, rows), sheet.cols.step(at.col, cols));
+        let fits_row = row != at.row && row >= area.top && row <= area.bottom;
+        let fits_col = col != at.col && col >= area.left && col <= area.right;
+        let to = if rows > 0 {
+            if fits_row { At::new(row, at.col) } else if at.col < area.right { At::new(area.top, at.col + 1) } else { selection.areas[next(i, 1)].first() }
+        } else if rows < 0 {
+            if fits_row { At::new(row, at.col) } else if at.col > area.left { At::new(area.bottom, at.col - 1) } else { selection.areas[next(i, -1)].last() }
+        } else if cols > 0 {
+            if fits_col { At::new(at.row, col) } else if at.row < area.bottom { At::new(at.row + 1, area.left) } else { selection.areas[next(i, 1)].first() }
+        } else if fits_col {
+            At::new(at.row, col)
+        } else if at.row > area.top {
+            At::new(at.row - 1, area.right)
+        } else {
+            selection.areas[next(i, -1)].last()
+        };
+        self.doc.selection.cursor = to;
+        self.reveal(to);
+    }
+
+    // ---- While something is typed
+
+    /// What the name that is being typed could be.
+    pub fn offers(&self) -> Vec<Offer> {
+        let Some((_, name)) = self.editor.as_ref().and_then(|e| e.typed_name()) else {
+            return Vec::new();
+        };
+        let lower = name.to_lowercase();
+        let names = self.doc.book.names.iter().filter(|n| n.name.to_lowercase().starts_with(&lower));
+        let mut offers: Vec<Offer> = names.map(|n| Offer { name: n.name.clone(), about: "A name in this workbook.".to_string(), is_function: false }).collect();
+        offers.extend(functions::starting(name).into_iter().map(|f| Offer { name: f.name.to_string(), about: f.about.to_string(), is_function: true }));
+        offers
+    }
+
+    pub fn take_offer(&mut self, i: usize) {
+        let offers = self.offers();
+        if let (Some(offer), Some(editor)) = (offers.get(i), &mut self.editor) {
+            editor.complete(&offer.name, offer.is_function);
+        }
+    }
+
+    fn editor_key(&mut self, press: KeyPress, tx: &mut Tx) -> bool {
+        let Mods { shift, ctrl, alt } = press.mods;
+        let offers = self.offers().len();
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        let has_offers = offers > 0;
+        match press.key {
+            Key::Escape => self.cancel_edit(),
+            Key::Enter if alt => editor.insert("\n"),
+            Key::Enter if ctrl => {
+                self.commit(true);
+            }
+            Key::Tab if has_offers => {
+                let i = editor.choice;
+                self.take_offer(i);
+            }
+            Key::Enter if has_offers && editor.choice > 0 => {
+                let i = editor.choice;
+                self.take_offer(i);
+            }
+            Key::Enter => {
+                if self.commit(false) {
+                    self.advance(if shift { -1 } else { 1 }, 0);
+                }
+            }
+            Key::Tab => {
+                if self.commit(false) {
+                    self.advance(0, if shift { -1 } else { 1 });
+                }
+            }
+            Key::Up if has_offers => editor.choice = (editor.choice + offers - 1) % offers,
+            Key::Down if has_offers => editor.choice = (editor.choice + 1) % offers,
+            Key::Left | Key::Right | Key::Up | Key::Down if !editor.moves => {
+                let (rows, cols) = match press.key {
+                    Key::Left => (0, -1),
+                    Key::Right => (0, 1),
+                    Key::Up => (-1, 0),
+                    _ => (1, 0),
+                };
+                self.arrow_while_typing(rows, cols, shift, ctrl);
+            }
+            Key::Left => editor.go(if ctrl { Step::WordLeft } else { Step::Left }, shift),
+            Key::Right => editor.go(if ctrl { Step::WordRight } else { Step::Right }, shift),
+            Key::Up | Key::Down => self.caret_line(if press.key == Key::Up { -1 } else { 1 }, shift),
+            Key::Home if ctrl => editor.place(0, shift),
+            Key::End if ctrl => editor.place(usize::MAX, shift),
+            Key::Home => editor.go(Step::Start, shift),
+            Key::End => editor.go(Step::End, shift),
+            Key::Backspace => editor.delete(if ctrl { Step::WordLeft } else { Step::Left }),
+            Key::Delete => editor.delete(if ctrl { Step::WordRight } else { Step::Right }),
+            Key::PageUp | Key::PageDown => {
+                // A formula can pick cells of other sheets.
+                if ctrl && editor.takes_reference() {
+                    self.next_sheet(if press.key == Key::PageUp { -1 } else { 1 });
+                }
+            }
+            Key::F(2) => {
+                editor.moves = !editor.moves;
+                editor.picked = None;
+            }
+            Key::F(4) => editor.fix_reference(),
+            Key::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'a' => editor.select_all(),
+                'c' | 'x' => {
+                    if !editor.selected().is_empty() {
+                        tx.copy(editor.selected());
+                        if c.to_ascii_lowercase() == 'x' {
+                            editor.insert("");
+                        }
+                    }
+                }
+                'z' if shift => editor.redo(),
+                'z' => editor.undo(),
+                'y' => editor.redo(),
+                _ => return false,
+            },
+            Key::Char(c) if !alt => editor.insert(&c.to_string()),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The arrows pick a cell where a formula can take one, and otherwise they end the typing.
+    fn arrow_while_typing(&mut self, rows: i64, cols: i64, shift: bool, ctrl: bool) {
+        let id = self.doc.id();
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        if !editor.takes_reference() {
+            if self.commit(false) {
+                self.arrow(rows, cols, false, ctrl);
+            }
+            return;
+        }
+        let start = if editor.sheet == id { editor.at } else { self.doc.cursor() };
+        let (from, tip) = editor.picked.map_or((start, start), |p| (p.from, p.tip));
+        let to = if ctrl { self.doc.now().edge(tip, rows, cols) } else { self.stepped(tip, rows, cols) };
+        self.pick(if shift { from } else { to }, to);
+        self.reveal(to);
+    }
+
+    fn caret_line(&mut self, by: i64, select: bool) {
+        let (fonts, in_bar) = (self.fonts.clone(), self.editor.as_ref().is_some_and(|e| e.in_bar));
+        let field = if in_bar { None } else { crate::paint::cell_editor(self, &self.frame()) };
+        let (font, room) = field.map_or((crate::type_::BAR, self.canvas.get().0 - 190.0), |f| (f.font, f.room));
+        if let Some(editor) = &mut self.editor {
+            editor.go_line(&fonts, font, room, by, select);
+        }
+    }
+}
+
+/// What works everywhere in the window, also in its fields.
+fn window_command(press: KeyPress) -> Option<Do> {
+    let Mods { shift, ctrl, alt } = press.mods;
+    if press.key == Key::F(1) {
+        return Some(Do::Keys);
+    }
+    let Key::Char(c) = press.key else {
+        return None;
+    };
+    if !ctrl || alt {
+        return None;
+    }
+    Some(match c.to_ascii_lowercase() {
+        'n' => Do::New,
+        'o' => Do::Open,
+        's' if shift => Do::SaveAs,
+        's' => Do::Save,
+        'q' => Do::Quit,
+        'f' => Do::Find,
+        'h' => Do::Replace,
+        _ => return None,
+    })
+}
+
+/// What a key does on the sheet, if that is the same as something in a menu.
+fn command(press: KeyPress) -> Option<Do> {
+    let Mods { shift, ctrl, alt } = press.mods;
+    match press.key {
+        Key::Delete => return Some(Do::Clear),
+        Key::F(3) if shift => return Some(Do::Function),
+        Key::F(5) => return Some(Do::GoTo),
+        Key::F(9) => return Some(Do::Recalculate),
+        Key::F(11) if shift => return Some(Do::AddSheet),
+        Key::F(11) => return Some(Do::Chart),
+        Key::Insert if ctrl => return Some(Do::Copy),
+        Key::Insert if shift => return Some(Do::Paste),
+        _ => {}
+    }
+    let Key::Char(c) = press.key else {
+        return None;
+    };
+    if alt && !ctrl {
+        return if c == '=' { Some(Do::Sum("SUM")) } else { None };
+    }
+    if !ctrl {
+        return None;
+    }
+    use crate::moves::Paste;
+    // With Shift, a keyboard gives the sign above a digit or the digit itself.
+    Some(match (c.to_ascii_lowercase(), shift) {
+        ('z', false) => Do::Undo,
+        ('y', _) | ('z', true) => Do::Redo,
+        ('x', false) => Do::Cut,
+        ('c', false) => Do::Copy,
+        ('v', true) => Do::PasteAs(Paste::Values, false),
+        ('a', false) => Do::SelectAll,
+        ('g', false) => Do::GoTo,
+        ('d', false) => Do::Fill(true),
+        ('r', false) => Do::Fill(false),
+        ('b', false) | ('2', false) => Do::Bold,
+        ('i', false) | ('3', false) => Do::Italic,
+        ('u', false) | ('4', false) => Do::Underline,
+        ('5', false) => Do::Strike,
+        ('1', false) => Do::Format,
+        ('9', false) => Do::Hide(true, true),
+        ('0', false) => Do::Hide(false, true),
+        ('(', _) | ('9', true) => Do::Hide(true, false),
+        (')', _) | ('0', true) => Do::Hide(false, false),
+        ('!', _) | ('1', true) => Do::Pattern("#,##0.00"),
+        ('@', _) | ('2', true) => Do::Pattern("h:mm"),
+        ('#', _) | ('3', true) => Do::Pattern("yyyy-mm-dd"),
+        ('$', _) | ('4', true) => Do::Pattern("$#,##0.00"),
+        ('%', _) | ('5', true) => Do::Pattern("0%"),
+        ('^', _) | ('6', true) => Do::Pattern("0.00E+00"),
+        ('~', _) => Do::Pattern("General"),
+        ('`', true) => Do::Pattern("General"),
+        ('`', false) => Do::Formulas,
+        ('&', _) | ('7', true) => Do::Edges(Edges::Outer),
+        ('_', _) => Do::Edges(Edges::None),
+        (';', false) => Do::Today,
+        (':', _) | (';', true) => Do::Time,
+        ('-', _) => Do::AskCells(false),
+        ('+', _) | ('=', true) => Do::AskCells(true),
+        ('l', true) => Do::Filter,
+        ('t', false) => Do::Filter,
+        _ => return None,
+    })
+}

@@ -153,6 +153,26 @@ impl Doc {
         self.version += 1;
     }
 
+    /// Computes everything again.
+    pub fn recalculate(&mut self) {
+        self.engine.run_all(&mut self.book, (self.clock)());
+        self.version += 1;
+    }
+
+    /// How many steps there are to undo, for `join`.
+    pub fn steps(&self) -> usize {
+        self.past.len()
+    }
+
+    /// Makes one step of all changes since there were this many.
+    pub fn join(&mut self, steps: usize) {
+        if self.past.len() > steps + 1 {
+            let is_deep = self.past[steps..].iter().any(|s| s.is_deep);
+            self.past.truncate(steps + 1);
+            self.past[steps].is_deep = is_deep;
+        }
+    }
+
     /// Takes back a change that turned out not to work, as if it had never started.
     pub fn abandon(&mut self) {
         if let Some(step) = self.past.pop() {
@@ -538,6 +558,14 @@ impl Doc {
             }
         }
         self.styles = styles;
+    }
+
+    /// The same as part of the change that was made just before.
+    pub fn restyle_last<F: Fn(&mut Style)>(&mut self, change: F) {
+        for area in self.selection.areas.clone() {
+            self.restyle_area(area, &change);
+        }
+        self.version += 1;
     }
 
     pub fn set_pattern(&mut self, pattern: &str) {

@@ -1,0 +1,882 @@
+//! Draws the sheet: its cells with their looks, the letters and numbers beside them, what is selected, and the charts.
+
+use crate::cell::{Area, At, COLUMNS, Error, Value, column_name};
+use crate::editor::Editor;
+use crate::frame::{BAR, Frame, HEAD, Pane};
+use crate::looks::{self, Applied, ink};
+use crate::mouse::{Drag, Hit, filter_button};
+use crate::plot;
+use crate::sheet::Cell;
+use crate::state::{PAD, State};
+use crate::style::{Across, BOTTOM, Down, Edge, LEFT, Line, RIGHT, Style, TOP};
+use crate::type_;
+use brille::tok::{Theme, type_ as ui};
+use brille::{Align, Color, Font, Fonts, Painter, Point, Rect, rgb};
+
+/// The colors of references in a formula. They are dark enough, or light enough, to be read as text.
+const REFERENCES: [(u32, u32); 7] = [
+    (0x1d5fd0, 0x7db4ff), (0xc2410c, 0xff9d66), (0x7a3ee0, 0xbfa3ff), (0x0f7f57, 0x5adba0), (0xb8266f, 0xff8fbf), (0x0b7285, 0x5fd3e6),
+    (0x8a6100, 0xe9c65a),
+];
+
+pub fn reference_color(i: usize, t: &Theme) -> Color {
+    let (light, dark) = REFERENCES[i % REFERENCES.len()];
+    rgb(if t.is_dark { dark } else { light })
+}
+
+/// Where the text that is typed in a cell is.
+pub struct Field {
+    pub rect: Rect,
+    pub font: Font,
+    /// How wide a line can be.
+    pub room: f32,
+    pub lines: Vec<(usize, usize)>,
+    x: f32,
+    y: f32,
+}
+
+impl Field {
+    pub fn index_at(&self, fonts: &Fonts, text: &str, x: f32, y: f32) -> usize {
+        let line = ((y - self.y) / self.font.line).floor().max(0.0) as usize;
+        let (start, end) = self.lines[line.min(self.lines.len() - 1)];
+        start + fonts.index_at(self.font, &text[start..end], x - self.x)
+    }
+
+    /// The place of the caret, for the list below it.
+    pub fn place(&self) -> (f32, f32) {
+        (self.rect.x, self.rect.bottom())
+    }
+}
+
+pub fn cell_editor(s: &State, f: &Frame) -> Option<Field> {
+    let editor = s.editor.as_ref()?;
+    if editor.sheet != s.doc.id() {
+        return None;
+    }
+    let area = f.sheet.merge_at(editor.at).unwrap_or(Area::one(editor.at));
+    let cell = f.rect(area);
+    let body = f.body();
+    if cell.bottom() < body.y || cell.right() < body.x || cell.y > body.bottom() || cell.x > body.right() {
+        return None;
+    }
+    let style = s.doc.styles.get(f.sheet.style(editor.at));
+    let font = type_::font(style.bold, style.italic, style.size as f32 / 2.0 * f.zoom);
+    let pad = PAD * f.zoom;
+    let most = (body.right() - cell.x - pad * 2.0 - 2.0).max(cell.w - pad * 2.0).max(40.0);
+    let room = if style.wrap { cell.w - pad * 2.0 } else { most };
+    let lines = editor.lines(&s.fonts, font, room);
+    let wide = lines.iter().map(|l| s.fonts.width(font, &editor.text[l.0..l.1])).fold(0.0, f32::max);
+    let w = (wide + pad * 2.0 + 3.0).max(cell.w);
+    let h = (lines.len() as f32 * font.line + 5.0 * f.zoom).max(cell.h);
+    let y = if lines.len() > 1 { cell.y + 2.0 * f.zoom } else { down(style, cell, font.line, f.zoom) };
+    Some(Field { rect: Rect::new(cell.x, cell.y, w, h), font, room, lines, x: cell.x + pad, y })
+}
+
+/// The top of text of this height in a cell.
+fn down(style: &Style, cell: Rect, height: f32, zoom: f32) -> f32 {
+    match style.down {
+        Down::Top => cell.y + 2.0 * zoom,
+        Down::Middle => cell.y + (cell.h - height) / 2.0,
+        // A cell that is hardly higher than its text has it in the middle.
+        Down::Bottom => (cell.bottom() - height - 2.0 * zoom).min(cell.y + (cell.h - height).max(0.0)).max(cell.y + (cell.h - height) / 2.0),
+    }
+}
+
+/// The text that is typed, with its references in their colors, what is selected, and the caret.
+pub fn typed(p: &mut Painter, editor: &Editor, lines: &[(usize, usize)], font: Font, at: (f32, f32), t: &Theme, shows_caret: bool) {
+    let marks = editor.references();
+    let (from, to) = editor.range();
+    let text = &editor.text;
+    for (i, (start, end)) in lines.iter().enumerate() {
+        let y = at.1 + i as f32 * font.line;
+        let line = &text[*start..*end];
+        let x_at = |p: &Painter, k: usize| at.0 + p.fonts().x_at(font, line, k.max(*start).min(*end) - start);
+        if from < to && from <= *end && to > *start {
+            let (a, b) = (x_at(p, from), x_at(p, to));
+            p.rect(Rect::new(a, y, (b - a).max(3.0), font.line), t.selection);
+        }
+        let mut k = *start;
+        for mark in &marks {
+            if mark.end <= k || mark.start >= *end {
+                continue;
+            }
+            let begin = mark.start.max(k);
+            if begin > k {
+                let x = x_at(p, k);
+                p.text(font, &text[k..begin], x, y, t.text);
+            }
+            let stop = mark.end.min(*end);
+            let x = x_at(p, begin);
+            p.text(font, &text[begin..stop], x, y, reference_color(mark.color, t));
+            k = stop;
+        }
+        if k < *end {
+            let x = x_at(p, k);
+            p.text(font, &text[k..*end], x, y, t.text);
+        }
+    }
+    if shows_caret {
+        let line = Editor::line_of(lines, editor.caret);
+        let (start, end) = lines[line];
+        let x = at.0 + p.fonts().x_at(font, &text[start..end.max(start)], editor.caret.min(end) - start);
+        p.rect(Rect::new(x, at.1 + line as f32 * font.line + font.line * 0.08, 1.5, font.line * 0.84), t.text);
+    }
+}
+
+// ---- Cells
+
+struct Slot<'a> {
+    cell: Option<&'a Cell>,
+    style: &'a Style,
+    applied: Option<Applied>,
+    /// The merged cells that this one is in.
+    merge: Option<Area>,
+}
+
+impl Slot<'_> {
+    fn is_blank(&self) -> bool {
+        self.cell.map_or(true, |c| c.is_blank())
+    }
+
+    fn fill(&self) -> Option<u32> {
+        self.applied.and_then(|a| a.look.fill).or(self.style.fill)
+    }
+}
+
+/// Everything that drawing cells needs to know.
+struct Brush<'a> {
+    s: &'a State,
+    f: &'a Frame<'a>,
+    t: &'a Theme,
+    /// One pixel, in points.
+    pixel: f32,
+    ground: Color,
+    line: Color,
+    /// How wide a digit of size 1 is.
+    digit: f32,
+}
+
+pub fn sheet(p: &mut Painter, s: &State, t: &Theme) {
+    let f = s.frame();
+    let ground = t.surface;
+    p.rect(Rect::new(0.0, 0.0, p.width, p.height), ground);
+    let digit = p.width_of(type_::font(false, false, 100.0), "0") / 100.0;
+    let brush = Brush { s, f: &f, t, pixel: 1.0 / p.scale(), ground, line: t.border, digit };
+    let panes = f.panes();
+    for pane in &panes {
+        p.clip(pane.clip, |p| cells(p, &brush, pane));
+    }
+    for pane in &panes {
+        p.clip(pane.clip, |p| {
+            marks(p, &brush, pane);
+            charts(p, &brush, pane);
+        });
+    }
+    let body = f.body();
+    // Lines where the frozen part ends.
+    if f.sheet.frozen.0 > 0 {
+        p.rect(Rect::new(0.0, body.y + f.fixed_h - brush.pixel, body.right(), brush.pixel), t.border_strong.mix(t.muted, 0.4));
+    }
+    if f.sheet.frozen.1 > 0 {
+        p.rect(Rect::new(body.x + f.fixed_w - brush.pixel, 0.0, brush.pixel, body.bottom()), t.border_strong.mix(t.muted, 0.4));
+    }
+    if let Some(field) = cell_editor(s, &f) {
+        p.clip(body, |p| editor(p, &brush, &field));
+    }
+    heads(p, &brush, &panes);
+    bars(p, &brush);
+    size_note(p, &brush);
+}
+
+fn cells(p: &mut Painter, b: &Brush, pane: &Pane) {
+    let Some(area) = pane.area() else {
+        return;
+    };
+    let sheet = b.f.sheet;
+    let (rows, cols) = (&pane.rows, &pane.cols);
+    let merges: Vec<Area> = sheet.merges.iter().copied().filter(|m| m.meets(area)).collect();
+    let has_rules = !sheet.rules.is_empty();
+    let mut caches = b.s.caches.borrow_mut();
+    let mut slots: Vec<Slot> = Vec::with_capacity(rows.len() * cols.len());
+    for (row, _, _) in rows {
+        for (col, _, _) in cols {
+            let at = At::new(*row, *col);
+            let cell = sheet.cell(at);
+            let style = b.s.doc.styles.get(cell.map_or_else(|| sheet.usual_style(at), |c| c.style));
+            let applied = if has_rules { caches.looks.at(&b.s.doc, at) } else { None };
+            let merge = if merges.is_empty() { None } else { merges.iter().find(|m| m.has(at)).copied() };
+            slots.push(Slot { cell, style, applied, merge });
+        }
+    }
+
+    // The quiet lines first, as fills go over them.
+    let (Some(last_row), Some(last_col)) = (rows.last(), cols.last()) else {
+        return;
+    };
+    let (right, bottom) = (last_col.1 + last_col.2, last_row.1 + last_row.2);
+    if sheet.shows_grid {
+        let (x, y) = (pane.clip.x, pane.clip.y);
+        for (_, top, h) in rows {
+            p.rect(Rect::new(x, top + h - b.pixel, right - x, b.pixel), b.line);
+        }
+        for (_, left, w) in cols {
+            p.rect(Rect::new(left + w - b.pixel, y, b.pixel, bottom - y), b.line);
+        }
+    }
+
+    // Fills cover the lines on all their sides. Neighbors with the same color are one box.
+    for (r, (_, y, h)) in rows.iter().enumerate() {
+        let mut c = 0;
+        while c < cols.len() {
+            let slot = &slots[r * cols.len() + c];
+            let fill = if slot.merge.is_some() { None } else { slot.fill() };
+            let Some(fill) = fill else {
+                c += 1;
+                continue;
+            };
+            let first = c;
+            while c < cols.len() && slots[r * cols.len() + c].merge.is_none() && slots[r * cols.len() + c].fill() == Some(fill) {
+                c += 1;
+            }
+            let (x, end) = (cols[first].1, cols[c - 1].1 + cols[c - 1].2);
+            p.rect(Rect::new(x - b.pixel, y - b.pixel, end - x + b.pixel, h + b.pixel), looks::fill(fill, b.t));
+        }
+    }
+    for merge in &merges {
+        let rect = b.f.rect_in(pane, *merge);
+        let style = b.s.doc.styles.get(sheet.style(merge.first()));
+        let applied = if has_rules { caches.looks.at(&b.s.doc, merge.first()) } else { None };
+        let fill = applied.and_then(|a| a.look.fill).or(style.fill);
+        match fill {
+            Some(fill) => p.rect(Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel), looks::fill(fill, b.t)),
+            None => p.rect(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), b.ground),
+        }
+    }
+
+    // Then text and bars.
+    for (r, (row, y, h)) in rows.iter().enumerate() {
+        let line = &slots[r * cols.len()..(r + 1) * cols.len()];
+        for (c, (col, x, w)) in cols.iter().enumerate() {
+            let slot = &line[c];
+            if slot.merge.is_some() {
+                continue;
+            }
+            let rect = Rect::new(*x, *y, *w, *h);
+            if let Some(bar) = slot.applied.and_then(|a| a.bar) {
+                let room = rect.w - 3.0;
+                let own = Rect::new(rect.x + 1.0 + bar.from * room, rect.y + 2.0, (bar.to - bar.from) * room, rect.h - 5.0);
+                let color = looks::fill(bar.color, b.t);
+                p.round(own, 2.0, color.fade(if b.t.is_dark { 0.55 } else { 0.5 }));
+            }
+            let Some(cell) = slot.cell.filter(|c| !c.value.is_empty()) else {
+                continue;
+            };
+            let at = At::new(*row, *col);
+            write(p, b, at, cell, slot.style, slot.applied, rect, &|is_right| {
+                // Text goes on over empty cells beside it.
+                let mut reach = 0.0;
+                let mut k = c;
+                loop {
+                    if is_right { k += 1 } else if k == 0 { break } else { k -= 1 }
+                    if k >= cols.len() || !line[k].is_blank() || line[k].merge.is_some() {
+                        break;
+                    }
+                    reach += cols[k].2;
+                }
+                // What is outside the pane can't be seen, so more can't be needed.
+                if (is_right && k >= cols.len()) || (!is_right && k == 0 && line[0].is_blank()) { 100_000.0 } else { reach }
+            });
+        }
+        // Text from a cell further left can reach into view.
+        if line.first().is_some_and(|s| s.is_blank() && s.merge.is_none()) && !pane.is_fixed.1 {
+            let from = if sheet.frozen.1 > 0 { sheet.frozen.1 } else { 0 };
+            let first = cols[0].0;
+            let near = (from.max(first.saturating_sub(60))..first).rev().find(|c| sheet.cell(At::new(*row, *c)).is_some_and(|k| !k.is_blank()));
+            if let Some(col) = near {
+                let at = At::new(*row, col);
+                if let Some(cell) = sheet.cell(at).filter(|c| matches!(c.value, Value::Text(_)) && sheet.merge_at(at).is_none()) {
+                    let (x, end) = (b.f.edge_x(col, false), b.f.edge_x(col + 1, false));
+                    let free = line.iter().take_while(|s| s.is_blank() && s.merge.is_none()).count();
+                    let reach = cols[free - 1].1 + cols[free - 1].2 - end;
+                    write(p, b, at, cell, b.s.doc.styles.get(cell.style), None, Rect::new(x, *y, end - x, *h), &|is_right| if is_right { reach } else { 0.0 });
+                }
+            }
+        }
+    }
+    for merge in &merges {
+        let at = merge.first();
+        if let Some(cell) = sheet.cell(at).filter(|c| !c.value.is_empty()) {
+            let applied = if has_rules { caches.looks.at(&b.s.doc, at) } else { None };
+            write(p, b, at, cell, b.s.doc.styles.get(cell.style), applied, b.f.rect_in(pane, *merge), &|_| 0.0);
+        }
+    }
+
+    // Borders come last, as they go over the fills of their neighbors.
+    for (r, (row, y, h)) in rows.iter().enumerate() {
+        for (c, (col, x, w)) in cols.iter().enumerate() {
+            let slot = &slots[r * cols.len() + c];
+            if slot.style.edges.iter().all(|e| e.line == Line::None) {
+                continue;
+            }
+            for (side, edge) in slot.style.edges.iter().enumerate() {
+                // Between merged cells there is no line.
+                let is_inside = slot.merge.is_some_and(|m| match side {
+                    LEFT => *col > m.left,
+                    TOP => *row > m.top,
+                    RIGHT => *col < m.right,
+                    _ => *row < m.bottom,
+                });
+                if edge.line != Line::None && !is_inside {
+                    border(p, b, Rect::new(*x, *y, *w, *h), side, edge);
+                }
+            }
+        }
+    }
+
+    // The buttons of a filter.
+    if let Some(filter) = &sheet.filter {
+        if let Some((_, y, h)) = rows.iter().find(|r| r.0 == filter.area.top) {
+            for (col, x, w) in cols.iter().filter(|c| c.0 >= filter.area.left && c.0 <= filter.area.right) {
+                let own = col - filter.area.left;
+                let button = filter_button(Rect::new(*x, *y, *w, *h), b.f.zoom);
+                let is_over = b.s.hover == Hit::Filter(own);
+                let is_used = filter.pick(own).is_some();
+                funnel(p, b, button, is_over, is_used);
+            }
+        }
+    }
+}
+
+fn funnel(p: &mut Painter, b: &Brush, rect: Rect, is_over: bool, is_used: bool) {
+    let t = b.t;
+    let (fill, color) = if is_used { (t.accent, t.on_accent) } else { (if is_over { t.control_hover } else { t.surface }, t.muted) };
+    p.round(rect, 4.0, fill);
+    if !is_used {
+        p.border(rect, 4.0, 1.0, t.border_strong);
+    }
+    let (cx, cy, k) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, rect.w / 17.0);
+    if is_used {
+        let at = |x: f32, y: f32| Point { x: cx + x * k, y: cy + y * k };
+        p.stroke(vec![at(-4.5, -3.0), at(4.5, -3.0)], 1.5 * k, color);
+        p.stroke(vec![at(-2.7, 0.3), at(2.7, 0.3)], 1.5 * k, color);
+        p.stroke(vec![at(-1.0, 3.6), at(1.0, 3.6)], 1.5 * k, color);
+    } else {
+        p.stroke(vec![Point { x: cx - 3.2 * k, y: cy - 1.4 * k }, Point { x: cx, y: cy + 1.9 * k }, Point { x: cx + 3.2 * k, y: cy - 1.4 * k }], 1.5 * k, color);
+    }
+}
+
+/// Writes what is in a cell. `reach` says how far text can go over the cells beside it.
+#[allow(clippy::too_many_arguments)]
+fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied: Option<Applied>, rect: Rect, reach: &dyn Fn(bool) -> f32) {
+    if b.s.editor.as_ref().is_some_and(|e| e.at == at && e.sheet == b.s.doc.id()) {
+        return;
+    }
+    let zoom = b.f.zoom;
+    let look = applied.map(|a| a.look).unwrap_or_default();
+    let (bold, italic) = (look.bold.unwrap_or(style.bold), look.italic.unwrap_or(style.italic));
+    let size = style.size as f32 / 2.0 * zoom;
+    let font = type_::font(bold, italic, size);
+    let pad = PAD * zoom;
+    let indent = style.indent as f32 * 10.0 * zoom;
+    let has_button = b.f.sheet.filter.as_ref().is_some_and(|f| f.area.top == at.row && f.area.has(at));
+    let button = if has_button { 19.0 * zoom.min(1.2) } else { 0.0 };
+    let room = rect.w - pad * 2.0 - indent - button;
+    if rect.w < 3.0 || rect.h < 3.0 {
+        return;
+    }
+    let format = b.s.doc.styles.format_of(style);
+    let mut shown = if b.s.shows_formulas && cell.formula.is_some() && !cell.is_spilled() {
+        crate::format::Shown { text: b.s.doc.source_of(b.s.doc.id(), at), ..Default::default() }
+    } else {
+        format.value(&cell.value, ((room + 1.0) / (b.digit * size)).max(0.0) as usize)
+    };
+    let is_source = b.s.shows_formulas && cell.formula.is_some();
+    let is_number = matches!(cell.value, Value::Number(_)) && !is_source;
+    let mut width = p.width_of(font, &shown.text);
+    let extra = shown.pad.map_or(0.0, |c| p.width_of(font, &c.to_string()));
+    if is_number && (shown.is_too_long || (width + extra > room + 1.5 && !style.wrap)) {
+        let sharp = p.width_of(font, "#").max(1.0);
+        shown = crate::format::Shown { text: "#".repeat((room / sharp).max(1.0) as usize), ..Default::default() };
+        width = p.width_of(font, &shown.text);
+    }
+    let ground = look.fill.or(style.fill).map_or(b.ground, |c| looks::fill(c, b.t));
+    let own = shown.color.or(look.color).or(style.color);
+    let color = match (&cell.value, own) {
+        (Value::Error(error), None) => if *error == Error::NA { b.t.muted } else { b.t.danger },
+        _ => ink(own, ground, b.t),
+    };
+    let across = match style.across {
+        Across::Usual if is_number => Across::Right,
+        Across::Usual if matches!(cell.value, Value::Bool(_) | Value::Error(_)) && !is_source => Across::Center,
+        Across::Usual => Across::Left,
+        other => other,
+    };
+    let (left, right) = (rect.x + pad + if across == Across::Left { indent } else { 0.0 }, rect.right() - pad - button - if across == Across::Right { indent } else { 0.0 });
+    let underline = look.underline.unwrap_or(style.underline);
+    let strike = look.strike.unwrap_or(style.strike);
+    let lines_below = |p: &mut Painter, x: f32, y: f32, width: f32| {
+        let thick = (size / 14.0).max(b.pixel);
+        let base = y + p.fonts().baseline(font);
+        if underline {
+            p.rect(Rect::new(x, base + size * 0.14, width, thick), color);
+        }
+        if strike {
+            p.rect(Rect::new(x, base - size * 0.27, width, thick), color);
+        }
+    };
+
+    if style.wrap && !is_number || shown.text.contains('\n') {
+        let lines = p.fonts().wrap(font, &shown.text, if style.wrap { (right - left).max(8.0) } else { 100_000.0 });
+        let height = lines.len() as f32 * font.line;
+        // Text that is higher than its cell shows from its start.
+        let top = if height > rect.h { rect.y + 2.0 * zoom } else { down(style, rect, height, zoom) };
+        p.clip(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), |p| {
+            for (i, line) in lines.iter().enumerate() {
+                let y = top + i as f32 * font.line;
+                if y > rect.bottom() {
+                    break;
+                }
+                let x = match across {
+                    Across::Center => left + (right - left - line.width) / 2.0,
+                    Across::Right => right - line.width,
+                    _ => left,
+                };
+                p.text(font, &shown.text[line.start..line.end], x, y, color);
+                lines_below(p, x, y, line.width);
+            }
+        });
+        return;
+    }
+
+    let y = down(style, rect, font.line, zoom);
+    // A pattern can keep its sign at one side of the cell and its digits at the other.
+    if let Some((split, filler)) = shown.fill {
+        let (before, after) = shown.text.split_at(split.min(shown.text.len()));
+        let (before, after) = (before.to_string(), after.to_string());
+        p.text(font, &before, rect.x + pad, y, color);
+        let end = right - extra - p.width_of(font, &after);
+        if filler != ' ' {
+            let one = p.width_of(font, &filler.to_string()).max(1.0);
+            let start = rect.x + pad + p.width_of(font, &before);
+            let count = ((end - start) / one).max(0.0).min(500.0) as usize;
+            p.text(font, &filler.to_string().repeat(count), start, y, color);
+        }
+        p.text(font, &after, end, y, color);
+        lines_below(p, rect.x + pad, y, right - rect.x - pad);
+        return;
+    }
+    let x = match across {
+        Across::Center => rect.x + (rect.w - button - width) / 2.0,
+        Across::Right => right - width - extra,
+        _ => left,
+    };
+    let is_inside = x >= rect.x && x + width <= rect.right() - button;
+    if is_inside {
+        p.text(font, &shown.text, x, y, color);
+        lines_below(p, x, y, width);
+        return;
+    }
+    // It is too long, so it goes on over its neighbors as far as they are empty.
+    let goes = !is_number && matches!(cell.value, Value::Text(_)) || is_source;
+    let over_right = if goes && x + width > rect.right() { reach(true) } else { 0.0 };
+    let over_left = if goes && x < rect.x { reach(false) } else { 0.0 };
+    let clip = Rect::new(rect.x - over_left, rect.y, rect.w + over_left + over_right - if over_right > 0.0 { 0.0 } else { b.pixel + button }, rect.h);
+    if goes && (over_right > 0.0 || over_left > 0.0) && b.f.sheet.shows_grid {
+        // The lines between the cells that the text goes over aren't drawn.
+        hide_lines(p, b, at, x.max(clip.x), (x + width).min(clip.right()), rect);
+    }
+    p.clip(clip, |p| {
+        p.text(font, &shown.text, x, y, color);
+        lines_below(p, x, y, width);
+    });
+}
+
+fn hide_lines(p: &mut Painter, b: &Brush, at: At, from: f32, to: f32, rect: Rect) {
+    let sheet = b.f.sheet;
+    let is_plain = |col: u32| b.s.doc.styles.get(sheet.style(At::new(at.row, col))).fill.is_none();
+    let own = is_plain(at.col);
+    let height = rect.h - b.pixel;
+    let mut cover = |x: f32| p.rect(Rect::new(x - b.pixel, rect.y, b.pixel, height), b.ground);
+    // To the right, and then to the left.
+    let (mut col, mut x) = (at.col, rect.right());
+    let mut before = own;
+    while x < to && x < b.f.w && col + 1 < COLUMNS {
+        let Some(next) = sheet.cols.next_shown(col + 1) else {
+            break;
+        };
+        let is_free = is_plain(next);
+        if before && is_free {
+            cover(x);
+        }
+        before = is_free;
+        col = next;
+        x += sheet.cols.size(col) * b.f.zoom;
+    }
+    let (mut col, mut x) = (at.col, rect.x);
+    let mut before = own;
+    while x > from && x > 0.0 && col > 0 {
+        let Some(next) = sheet.cols.last_shown(col - 1) else {
+            break;
+        };
+        let is_free = is_plain(next);
+        if before && is_free {
+            cover(x);
+        }
+        before = is_free;
+        col = next;
+        x -= sheet.cols.size(col) * b.f.zoom;
+    }
+}
+
+fn border(p: &mut Painter, b: &Brush, cell: Rect, side: usize, edge: &Edge) {
+    let t = b.t;
+    let color = match edge.color {
+        Some(color) => ink(Some(color), b.ground, t),
+        None => t.text.mix(b.ground, 0.12),
+    };
+    let one = b.pixel.max(1.0 / b.f.scale);
+    let unit = if b.f.scale >= 1.5 { 0.5f32.max(one) * 2.0 } else { 1.0 };
+    let thick = match edge.line {
+        Line::Medium => 2.0 * unit,
+        Line::Thick => 3.0 * unit,
+        Line::Double => 3.0 * one,
+        _ => if b.f.scale >= 2.0 { one * 2.0 } else { one },
+    };
+    // Lines are on the pixel that the quiet ones have, which is the last of a cell.
+    let half = ((thick / one - 1.0) / 2.0).floor() * one;
+    let (is_across, at) = match side {
+        LEFT => (false, cell.x - one - half),
+        TOP => (true, cell.y - one - half),
+        RIGHT => (false, cell.right() - one - half),
+        BOTTOM => (true, cell.bottom() - one - half),
+        _ => return,
+    };
+    let (start, end) = if is_across { (cell.x - one, cell.right()) } else { (cell.y - one, cell.bottom()) };
+    let mut draw = |from: f32, to: f32, at: f32, thick: f32| {
+        p.rect(if is_across { Rect::new(from, at, to - from, thick) } else { Rect::new(at, from, thick, to - from) }, color);
+    };
+    match edge.line {
+        Line::Double => {
+            draw(start, end, at, one);
+            draw(start, end, at + 2.0 * one, one);
+        }
+        Line::Dashed | Line::Dotted => {
+            let (dash, gap) = if edge.line == Line::Dashed { (4.0f32, 3.0f32) } else { (1.0, 2.0) };
+            let mut x = start;
+            while x < end {
+                draw(x, (x + dash).min(end), at, thick);
+                x += dash + gap;
+            }
+        }
+        _ => draw(start, end, at, thick),
+    }
+}
+
+// ---- What is selected
+
+/// The part of a large box that a pane shows, a bit larger so that its far sides don't.
+fn near(rect: Rect, clip: Rect) -> Rect {
+    let (x, y) = (rect.x.max(clip.x - 20.0), rect.y.max(clip.y - 20.0));
+    Rect::new(x, y, rect.right().min(clip.right() + 20.0) - x, rect.bottom().min(clip.bottom() + 20.0) - y)
+}
+
+/// A line around cells, on the quiet lines and a pixel to both sides of them.
+fn frame_around(p: &mut Painter, b: &Brush, rect: Rect, clip: Rect, width: f32, color: Color) {
+    let own = Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel);
+    p.border(near(own.grow((width - b.pixel) / 2.0), clip), 0.0, width, color);
+}
+
+fn dashes(p: &mut Painter, rect: Rect, clip: Rect, width: f32, color: Color) {
+    let own = near(rect, clip);
+    if own.w <= 0.0 || own.h <= 0.0 {
+        return;
+    }
+    let (dash, gap) = (5.0f32, 3.0f32);
+    let mut x = own.x;
+    while x < own.right() {
+        let w = dash.min(own.right() - x);
+        p.rect(Rect::new(x, own.y, w, width), color);
+        p.rect(Rect::new(x, own.bottom() - width, w, width), color);
+        x += dash + gap;
+    }
+    let mut y = own.y;
+    while y < own.bottom() {
+        let h = dash.min(own.bottom() - y);
+        p.rect(Rect::new(own.x, y, width, h), color);
+        p.rect(Rect::new(own.right() - width, y, width, h), color);
+        y += dash + gap;
+    }
+}
+
+fn marks(p: &mut Painter, b: &Brush, pane: &Pane) {
+    let (s, f, t) = (b.s, b.f, b.t);
+    let Some(shown) = pane.area() else {
+        return;
+    };
+    let id = s.doc.id();
+    let place = |area: Area| if area.meets(shown) || area.count() > 1 { Some(f.rect_in(pane, area)) } else { None };
+
+    if let Some(find) = &s.find {
+        for at in find.found.iter().filter(|at| shown.has(**at)).take(3000) {
+            let rect = f.rect_in(pane, Area::one(*at));
+            p.rect(Rect::new(rect.x, rect.y, rect.w - b.pixel, rect.h - b.pixel), t.warning.fade(0.28));
+        }
+    }
+
+    if let Some(editor) = &s.editor {
+        for mark in editor.references() {
+            if s.sheet_of(editor, mark.written.sheet.as_deref()) != Some(id) {
+                continue;
+            }
+            let area = f.sheet.merge_at(mark.written.area().first()).filter(|_| mark.written.to.is_none()).unwrap_or(mark.written.area());
+            let Some(rect) = place(area) else {
+                continue;
+            };
+            let color = reference_color(mark.color, t);
+            p.rect(near(rect, pane.clip), color.fade(0.09));
+            if editor.picked.is_some_and(|k| k.start == mark.start) {
+                dashes(p, Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel), pane.clip, 2.0, color);
+            } else {
+                frame_around(p, b, rect, pane.clip, 2.0, color);
+            }
+            for (x, y) in [(rect.x, rect.y), (rect.right(), rect.y), (rect.right(), rect.bottom()), (rect.x, rect.bottom())] {
+                p.rect(Rect::new(x - 3.0, y - 3.0, 5.0, 5.0), color);
+            }
+        }
+        return;
+    }
+
+    if let Some(clip) = s.clip.as_ref().filter(|c| s.shows_clip && c.sheet == id) {
+        if let Some(rect) = place(clip.area) {
+            dashes(p, Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel), pane.clip, 2.0, t.accent);
+        }
+    }
+
+    let selection = &s.doc.selection;
+    let cursor = f.sheet.merge_at(selection.cursor).unwrap_or(Area::one(selection.cursor));
+    // The cells that a formula fills, when the cursor is on one of them.
+    if let Some(spill) = f.sheet.spills.iter().find(|k| k.has(selection.cursor)) {
+        if let Some(rect) = place(*spill) {
+            frame_around(p, b, rect, pane.clip, 1.0, t.accent.fade(0.7));
+        }
+    }
+    let is_many = selection.areas.len() > 1;
+    let quiet = s.chart.is_some();
+    for area in &selection.areas {
+        let Some(rect) = place(*area) else {
+            continue;
+        };
+        if *area != cursor || is_many {
+            wash(p, near(rect, pane.clip), f.rect_in(pane, cursor), t.accent.fade(if t.is_dark { 0.16 } else { 0.10 }));
+        }
+        if !quiet {
+            frame_around(p, b, rect, pane.clip, if is_many { 1.0 } else { 2.0 }, t.accent);
+        }
+    }
+    if is_many || quiet {
+        if let Some(rect) = place(cursor) {
+            frame_around(p, b, rect, pane.clip, if quiet { 1.0 } else { 2.0 }, if quiet { t.accent.fade(0.5) } else { t.accent });
+        }
+    } else if !selection.last().is_one() && selection.last() != cursor {
+        if let Some(rect) = place(cursor) {
+            frame_around(p, b, rect, pane.clip, 1.0, t.accent.fade(0.55));
+        }
+    }
+    match &s.drag {
+        Some(Drag::Fill { from, to }) if from != to => {
+            if let Some(rect) = place(*to) {
+                dashes(p, Rect::new(rect.x - b.pixel, rect.y - b.pixel, rect.w + b.pixel, rect.h + b.pixel), pane.clip, 2.0, t.accent);
+            }
+        }
+        Some(Drag::Move { from, to, .. }) if from.first() != *to => {
+            let last = At::new(to.row + from.rows() - 1, to.col + from.cols() - 1);
+            if let Some(rect) = place(Area::between(*to, last)) {
+                p.rect(near(rect, pane.clip), t.accent.fade(0.08));
+                frame_around(p, b, rect, pane.clip, 2.0, t.accent);
+            }
+        }
+        _ => {}
+    }
+    if !is_many && !quiet {
+        let area = selection.last();
+        if !area.is_whole_columns() && !area.is_whole_rows() {
+            if let Some(rect) = place(area) {
+                let (x, y) = (rect.right() - b.pixel, rect.bottom() - b.pixel);
+                p.rect(Rect::new(x - 3.0, y - 3.0, 7.0, 7.0), b.ground);
+                p.rect(Rect::new(x - 2.0, y - 2.0, 5.0, 5.0), t.accent);
+            }
+        }
+    }
+}
+
+/// A light color over a box, but not over the cell with the cursor in it.
+fn wash(p: &mut Painter, rect: Rect, hole: Rect, color: Color) {
+    let (left, top) = (hole.x.max(rect.x).min(rect.right()), hole.y.max(rect.y).min(rect.bottom()));
+    let (right, bottom) = (hole.right().max(rect.x).min(rect.right()), hole.bottom().max(rect.y).min(rect.bottom()));
+    if right <= left || bottom <= top {
+        p.rect(rect, color);
+        return;
+    }
+    p.rect(Rect::new(rect.x, rect.y, rect.w, top - rect.y), color);
+    p.rect(Rect::new(rect.x, bottom, rect.w, rect.bottom() - bottom), color);
+    p.rect(Rect::new(rect.x, top, left - rect.x, bottom - top), color);
+    p.rect(Rect::new(right, top, rect.right() - right, bottom - top), color);
+}
+
+fn editor(p: &mut Painter, b: &Brush, field: &Field) {
+    let Some(editor) = &b.s.editor else {
+        return;
+    };
+    let t = b.t;
+    let rect = Rect::new(field.rect.x - b.pixel, field.rect.y - b.pixel, field.rect.w + b.pixel, field.rect.h + b.pixel);
+    p.glow(rect.offset(0.0, 2.0), 2.0, 12.0, t.shadow);
+    p.rect(rect, if t.is_dark { t.raised } else { t.surface });
+    p.border(rect.grow(1.0), 1.0, 2.0, t.accent);
+    typed(p, editor, &field.lines, field.font, (field.x, field.y), t, b.s.caret_shows && !editor.in_bar);
+}
+
+// ---- Charts
+
+fn charts(p: &mut Painter, b: &Brush, pane: &Pane) {
+    let (s, f, t) = (b.s, b.f, b.t);
+    for (i, chart) in f.sheet.charts.iter().enumerate() {
+        let x = f.edge_x(chart.at.col, pane.is_fixed.1) + chart.dx * f.zoom;
+        let y = f.edge_y(chart.at.row, pane.is_fixed.0) + chart.dy * f.zoom;
+        let rect = Rect::new(x, y, chart.w * f.zoom, chart.h * f.zoom);
+        if x >= pane.clip.right() || y >= pane.clip.bottom() || rect.right() <= pane.clip.x || rect.bottom() <= pane.clip.y {
+            continue;
+        }
+        let Some(data) = s.plot(i) else {
+            continue;
+        };
+        let pointer = s.pointer.filter(|_| s.hover == Hit::Chart(i) && s.drag.is_none());
+        plot::paint(p, rect, chart, &data, t, f.zoom, pointer);
+        if s.chart == Some(i) {
+            p.border(rect.grow(1.0), 7.0 * f.zoom, 2.0, t.accent);
+            for (x, y) in [(rect.x, rect.y), (rect.right(), rect.y), (rect.right(), rect.bottom()), (rect.x, rect.bottom())] {
+                p.circle(x, y, 5.5, t.accent);
+                p.circle(x, y, 3.5, t.surface);
+            }
+        }
+    }
+}
+
+// ---- Beside the cells
+
+fn heads(p: &mut Painter, b: &Brush, panes: &[Pane]) {
+    let (s, f, t) = (b.s, b.f, b.t);
+    let ground = if t.is_dark { t.sunken } else { t.bg };
+    p.rect(Rect::new(0.0, 0.0, f.w, HEAD), ground);
+    p.rect(Rect::new(0.0, HEAD, f.head, f.h - HEAD), ground);
+    let selection = &s.doc.selection;
+    let edited = s.editor.as_ref().map(|e| Area::one(e.at));
+    // 0 is nothing, 1 is that some of its cells are selected, and 2 is that all are.
+    let state = |i: u32, is_rows: bool| -> u8 {
+        if let Some(edited) = edited {
+            return ((is_rows && edited.top == i) || (!is_rows && edited.left == i)) as u8;
+        }
+        let mut most = 0;
+        for area in &selection.areas {
+            let (from, to, is_whole) = if is_rows { (area.top, area.bottom, area.is_whole_rows()) } else { (area.left, area.right, area.is_whole_columns()) };
+            if from <= i && i <= to {
+                most = most.max(1 + is_whole as u8);
+            }
+        }
+        most
+    };
+    let font = ui::CAPTION;
+    let small = Font::new(type_::PLAIN, 11.5, 16.0);
+    let tint = |state: u8| match state {
+        0 => (None, t.muted),
+        1 => (Some(t.accent.fade(if t.is_dark { 0.20 } else { 0.14 })), t.accent),
+        _ => (Some(t.accent), t.on_accent),
+    };
+    let is_filtered = f.sheet.filter.as_ref().is_some_and(|k| !k.picks.is_empty());
+    for pane in panes {
+        if pane.is_fixed.0 || f.sheet.frozen.0 == 0 {
+            p.clip(Rect::new(pane.clip.x, 0.0, pane.clip.w, HEAD), |p| {
+                for (col, x, w) in &pane.cols {
+                    let (fill, color) = tint(state(*col, false));
+                    if let Some(fill) = fill {
+                        p.rect(Rect::new(*x - b.pixel, 0.0, *w, HEAD), fill);
+                    }
+                    p.rect(Rect::new(x + w - b.pixel, 0.0, b.pixel, HEAD), t.border_strong.fade(0.8));
+                    if *w > 9.0 {
+                        p.text_in(font, &column_name(*col), Rect::new(*x, 0.0, *w, HEAD - 1.0), Align::Center, color);
+                    }
+                    if f.sheet.cols.last_shown(col.saturating_sub(1)).map_or(*col > 0, |k| k + 1 < *col) {
+                        gap(p, t, Rect::new(*x - 1.5, 4.0, 3.0, HEAD - 8.0));
+                    }
+                }
+            });
+        }
+        if pane.is_fixed.1 || f.sheet.frozen.1 == 0 {
+            p.clip(Rect::new(0.0, pane.clip.y, f.head, pane.clip.h), |p| {
+                for (row, y, h) in &pane.rows {
+                    let own = state(*row, true);
+                    let (fill, color) = tint(own);
+                    if let Some(fill) = fill {
+                        p.rect(Rect::new(0.0, *y - b.pixel, f.head, *h), fill);
+                    }
+                    p.rect(Rect::new(0.0, y + h - b.pixel, f.head, b.pixel), t.border_strong.fade(0.8));
+                    if *h > 9.0 {
+                        let color = if own == 0 && is_filtered && f.sheet.filter.as_ref().is_some_and(|k| k.area.top < *row && *row <= k.area.bottom) { t.accent } else { color };
+                        p.text_in(small, &(row + 1).to_string(), Rect::new(0.0, *y, f.head - 1.0, *h - 1.0), Align::Center, color);
+                    }
+                    if f.sheet.rows.last_shown(row.saturating_sub(1)).map_or(*row > 0, |k| k + 1 < *row) {
+                        gap(p, t, Rect::new(6.0, *y - 1.5, f.head - 12.0, 3.0));
+                    }
+                }
+            });
+        }
+    }
+    p.rect(Rect::new(0.0, HEAD - b.pixel, f.w, b.pixel), t.border_strong);
+    p.rect(Rect::new(f.head - b.pixel, 0.0, b.pixel, f.h), t.border_strong);
+    // The corner, which selects everything.
+    let is_over = s.hover == Hit::Corner;
+    p.rect(Rect::new(0.0, 0.0, f.head - b.pixel, HEAD - b.pixel), ground);
+    let (x, y) = (f.head - 5.0, HEAD - 5.0);
+    let color = if is_over { t.muted } else { t.border_strong };
+    p.polygon(vec![Point { x, y }, Point { x: x - 9.0, y }, Point { x, y: y - 9.0 }], color);
+}
+
+/// A sign that something is hidden between two rows or columns.
+fn gap(p: &mut Painter, t: &Theme, rect: Rect) {
+    p.round(rect, 1.5, t.accent);
+}
+
+fn bars(p: &mut Painter, b: &Brush) {
+    let (s, f, t) = (b.s, b.f, b.t);
+    let ground = if t.is_dark { t.sunken } else { t.bg };
+    p.rect(Rect::new(f.w - BAR, 0.0, BAR, f.h), ground);
+    p.rect(Rect::new(0.0, f.h - BAR, f.w, BAR), ground);
+    for is_down in [false, true] {
+        let (_, thumb, _) = f.thumb(is_down);
+        let is_held = matches!((&s.drag, is_down), (Some(Drag::ScrollX(_)), false) | (Some(Drag::ScrollY(_)), true));
+        let is_over = s.hover == if is_down { Hit::ScrollY } else { Hit::ScrollX };
+        let color = t.text.fade(if is_held { 0.5 } else if is_over { 0.36 } else { 0.2 });
+        p.round(thumb, 3.5, color);
+    }
+    p.rect(Rect::new(f.w - BAR, HEAD, b.pixel, f.h - HEAD - BAR), t.border);
+    p.rect(Rect::new(f.head, f.h - BAR, f.w - f.head - BAR, b.pixel), t.border);
+}
+
+/// How large a column or a row is while it is dragged.
+fn size_note(p: &mut Painter, b: &Brush) {
+    let (Some(Drag::Size { is_rows, at, has_moved: true, .. }), Some((x, y))) = (&b.s.drag, b.s.pointer) else {
+        return;
+    };
+    let t = b.t;
+    let sheet = b.f.sheet;
+    let (name, size) = if *is_rows { ("Height", sheet.rows.size(*at)) } else { ("Width", sheet.cols.size(*at)) };
+    let text = format!("{name} {}", size.round());
+    let w = p.width_of(ui::CAPTION, &text) + 16.0;
+    let rect = if *is_rows { Rect::new(b.f.head + 8.0, y - 12.0, w, 24.0) } else { Rect::new(x + 10.0, HEAD + 6.0, w, 24.0) };
+    p.glow(rect.offset(0.0, 2.0), 6.0, 10.0, t.shadow);
+    p.round(rect, 6.0, t.raised);
+    p.border(rect, 6.0, 1.0, t.border);
+    p.text_in(ui::CAPTION, &text, rect, Align::Center, t.text);
+    let line = if *is_rows { Rect::new(0.0, b.f.bottom(*at) - 1.0, b.f.w, 1.0) } else { Rect::new(b.f.right(*at) - 1.0, 0.0, 1.0, b.f.h) };
+    p.rect(line, t.accent);
+}
+

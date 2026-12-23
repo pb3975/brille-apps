@@ -1,0 +1,752 @@
+//! What the pointer does on the sheet.
+
+use crate::cell::{Area, At, COLUMNS, ROWS};
+use crate::doc::Selection;
+use crate::editor::{Editor, picked_name};
+use crate::frame::{BAR, Frame, HEAD};
+use crate::paint;
+use crate::state::{SHEET_KEY, State};
+use brille::{Act, Button, Cursor, Pointer, Rect, Tx, Wheel};
+
+/// What is at a place on the canvas.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    Nothing,
+    Corner,
+    Col(u32),
+    Row(u32),
+    /// The right edge of a column, and the lower one of a row.
+    ColEdge(u32),
+    RowEdge(u32),
+    Cell(At),
+    /// The small square at the selection's corner.
+    Handle,
+    /// The line around the selection.
+    Border,
+    /// The button of a filter, by its column of the table.
+    Filter(u32),
+    Chart(usize),
+    /// 0 is the top left corner, and it goes on clockwise.
+    ChartCorner(usize, u8),
+    ScrollX,
+    ScrollY,
+    /// The text that is typed in a cell.
+    Editor,
+    /// The line around a reference of the formula that is typed, by its place among them, and its corner.
+    Reference(usize),
+    ReferenceCorner(usize),
+}
+
+/// What is done while the button is down.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Drag {
+    Select,
+    Cols(u32),
+    Rows(u32),
+    Pick(At),
+    PickCols(u32),
+    PickRows(u32),
+    Size { is_rows: bool, at: u32, size: f32, has_moved: bool },
+    Fill { from: Area, to: Area },
+    Move { from: Area, grab: At, to: At },
+    /// With its place and size when it was taken, in points of the sheet.
+    Chart { i: usize, x: f64, y: f64, has_moved: bool },
+    ChartSize { i: usize, corner: u8, x: f64, y: f64, w: f64, h: f64, has_moved: bool },
+    ScrollX(f64),
+    ScrollY(f64),
+    Text,
+    Reference { i: usize, area: Area, grab: At },
+    ReferenceSize { i: usize, first: At },
+}
+
+/// The least size of a chart.
+const LEAST: (f64, f64) = (160.0, 110.0);
+
+/// A button of a filter in its cell.
+pub fn filter_button(cell: Rect, zoom: f32) -> Rect {
+    let size = (17.0 * zoom.min(1.2)).min(cell.h - 2.0).max(6.0);
+    Rect::new(cell.right() - size - 3.0, cell.bottom() - size - ((cell.h - size) / 2.0).min(3.0), size, size)
+}
+
+fn is_on_line(rect: Rect, x: f32, y: f32, reach: f32) -> bool {
+    rect.grow(reach).contains(x, y) && !rect.grow(-reach).contains(x, y)
+}
+
+impl State {
+    pub fn chart_rect(&self, f: &Frame, i: usize) -> Option<Rect> {
+        let chart = self.doc.now().charts.get(i)?;
+        let (x, y) = (f.left(chart.at.col) + chart.dx * f.zoom, f.top(chart.at.row) + chart.dy * f.zoom);
+        Some(Rect::new(x, y, chart.w * f.zoom, chart.h * f.zoom))
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Hit {
+        let f = self.frame();
+        if x < 0.0 || y < 0.0 || x >= f.w || y >= f.h {
+            return Hit::Nothing;
+        }
+        if x >= f.w - BAR {
+            return if y >= HEAD && y < f.h - BAR { Hit::ScrollY } else { Hit::Nothing };
+        }
+        if y >= f.h - BAR {
+            return if x >= f.head { Hit::ScrollX } else { Hit::Nothing };
+        }
+        if y < HEAD {
+            if x < f.head {
+                return Hit::Corner;
+            }
+            return match f.edge_near(x, false) {
+                Some(col) if self.editor.is_none() => Hit::ColEdge(col),
+                _ => Hit::Col(f.col_at(x)),
+            };
+        }
+        if x < f.head {
+            return match f.edge_near(y, true) {
+                Some(row) if self.editor.is_none() => Hit::RowEdge(row),
+                _ => Hit::Row(f.row_at(y)),
+            };
+        }
+        let at = f.at(x, y);
+        if let Some(editor) = &self.editor {
+            if let Some(field) = paint::cell_editor(self, &f) {
+                if field.rect.contains(x, y) {
+                    return Hit::Editor;
+                }
+            }
+            for (i, mark) in editor.references().iter().enumerate() {
+                if self.sheet_of(editor, mark.written.sheet.as_deref()) != Some(self.doc.id()) {
+                    continue;
+                }
+                let rect = f.rect(mark.written.area());
+                if (x - rect.right()).abs() <= 5.0 && (y - rect.bottom()).abs() <= 5.0 {
+                    return Hit::ReferenceCorner(i);
+                }
+                if is_on_line(rect, x, y, 2.5) {
+                    return Hit::Reference(i);
+                }
+            }
+            return Hit::Cell(at);
+        }
+        for i in (0..self.doc.now().charts.len()).rev() {
+            let Some(rect) = self.chart_rect(&f, i) else {
+                continue;
+            };
+            if self.chart == Some(i) {
+                let corners = [(rect.x, rect.y), (rect.right(), rect.y), (rect.right(), rect.bottom()), (rect.x, rect.bottom())];
+                if let Some(corner) = corners.iter().position(|c| (x - c.0).abs() <= 7.0 && (y - c.1).abs() <= 7.0) {
+                    return Hit::ChartCorner(i, corner as u8);
+                }
+            }
+            if rect.contains(x, y) {
+                return Hit::Chart(i);
+            }
+        }
+        if let [area] = self.doc.selection.areas[..] {
+            if self.chart.is_none() {
+                let rect = f.rect(area);
+                if (x - rect.right()).abs() <= 5.0 && (y - rect.bottom()).abs() <= 5.0 {
+                    return Hit::Handle;
+                }
+            }
+        }
+        if let Some(filter) = &self.doc.now().filter {
+            if filter.area.top == at.row && filter.area.has(at) && filter_button(f.rect(Area::one(at)), f.zoom).contains(x, y) {
+                return Hit::Filter(at.col - filter.area.left);
+            }
+        }
+        if let [area] = self.doc.selection.areas[..] {
+            if self.chart.is_none() && is_on_line(f.rect(area), x, y, 2.5) {
+                return Hit::Border;
+            }
+        }
+        Hit::Cell(at)
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        match (&self.drag, self.hover) {
+            (Some(Drag::Size { is_rows: false, .. }), _) | (None, Hit::ColEdge(_)) => Cursor::ResizeX,
+            (Some(Drag::Size { is_rows: true, .. }), _) | (None, Hit::RowEdge(_)) => Cursor::ResizeY,
+            (Some(Drag::Fill { .. }), _) | (None, Hit::Handle) => Cursor::Cross,
+            (Some(Drag::Move { .. } | Drag::Chart { .. } | Drag::Reference { .. }), _) => Cursor::Move,
+            (None, Hit::Border | Hit::Reference(_) | Hit::ChartCorner(..)) => Cursor::Move,
+            (_, Hit::Editor) => Cursor::Text,
+            (None, Hit::Filter(_)) => Cursor::Hand,
+            _ => Cursor::Arrow,
+        }
+    }
+
+    /// The sheet that a reference in the typed formula is on.
+    pub fn sheet_of(&self, editor: &Editor, name: Option<&str>) -> Option<u32> {
+        match name {
+            None => Some(editor.sheet),
+            Some(name) => self.doc.book.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.id),
+        }
+    }
+
+    pub fn on_pointer(&mut self, p: Pointer, tx: &mut Tx) {
+        match p.act {
+            Act::Hover => {
+                self.pointer = Some((p.x, p.y));
+                self.hover = self.hit(p.x, p.y);
+            }
+            Act::Leave => {
+                self.pointer = None;
+                self.hover = Hit::Nothing;
+            }
+            Act::Down => {
+                self.pointer = Some((p.x, p.y));
+                self.press(p, tx);
+            }
+            Act::Move => {
+                self.pointer = Some((p.x, p.y));
+                self.drag_to(p.x, p.y, p.dx, p.dy);
+            }
+            Act::Up => {
+                self.drop(p);
+                self.hover = self.hit(p.x, p.y);
+            }
+        }
+    }
+
+    pub fn on_wheel(&mut self, wheel: Wheel) -> bool {
+        if wheel.mods.ctrl {
+            // What is below the pointer stays there.
+            let f = self.frame();
+            let (x, y) = (wheel.x - f.head - f.fixed_w, wheel.y - HEAD - f.fixed_h);
+            let before = self.zoom;
+            self.zoom = (before * (1.0 - wheel.dy / 500.0)).max(0.25).min(4.0);
+            let by = 1.0 / before as f64 - 1.0 / self.zoom as f64;
+            self.jump_to(self.scroll.0 + x as f64 * by, self.scroll.1 + y as f64 * by);
+            return true;
+        }
+        let zoom = self.zoom as f64;
+        let (dx, dy) = if wheel.mods.shift && wheel.dx == 0.0 { (wheel.dy, 0.0) } else { (wheel.dx, wheel.dy) };
+        self.scroll_to(self.to.0 + dx as f64 / zoom, self.to.1 + dy as f64 / zoom);
+        true
+    }
+
+    // ---- The button goes down
+
+    fn press(&mut self, p: Pointer, tx: &mut Tx) {
+        tx.focus(SHEET_KEY);
+        let hit = self.hit(p.x, p.y);
+        self.hover = hit;
+        self.popup = None;
+        self.caret_shows = true;
+        if p.button == Button::Right {
+            self.press_right(hit);
+            return;
+        }
+        if p.button == Button::Middle {
+            return;
+        }
+        // While a formula is typed, cells are picked for it.
+        if self.editor.is_some() {
+            if self.press_while_typing(hit, p) {
+                return;
+            }
+            if !self.commit(false) {
+                return;
+            }
+        }
+        self.tab_from = None;
+        let is_chart = matches!(hit, Hit::Chart(_) | Hit::ChartCorner(..));
+        if !is_chart && !matches!(hit, Hit::ScrollX | Hit::ScrollY | Hit::Nothing) {
+            self.chart = None;
+        }
+        match hit {
+            Hit::Nothing | Hit::Editor | Hit::Reference(_) | Hit::ReferenceCorner(_) => {}
+            Hit::Corner => self.doc.selection = Selection { cursor: self.doc.cursor(), ..Selection::area(Area::ALL) },
+            Hit::Col(col) => {
+                let from = if p.mods.shift { self.doc.cursor().col } else { col };
+                self.select_lines(false, from, col, p.mods.ctrl);
+                self.drag = Some(Drag::Cols(from));
+            }
+            Hit::Row(row) => {
+                let from = if p.mods.shift { self.doc.cursor().row } else { row };
+                self.select_lines(true, from, row, p.mods.ctrl);
+                self.drag = Some(Drag::Rows(from));
+            }
+            Hit::ColEdge(at) | Hit::RowEdge(at) => {
+                let is_rows = matches!(hit, Hit::RowEdge(_));
+                if p.clicks == 2 {
+                    let (from, to) = self.lines_with(is_rows, at);
+                    self.fit(is_rows, from, to);
+                    self.drag = None;
+                    return;
+                }
+                let sheet = self.doc.now();
+                let size = if is_rows { sheet.rows.size(at) } else { sheet.cols.size(at) };
+                self.drag = Some(Drag::Size { is_rows, at, size, has_moved: false });
+            }
+            Hit::Cell(at) => {
+                if p.clicks == 2 {
+                    self.edit(None, false);
+                    return;
+                }
+                if p.mods.shift {
+                    self.extend(at);
+                } else if p.mods.ctrl {
+                    let area = self.doc.now().merge_at(at).unwrap_or(Area::one(at));
+                    self.doc.selection.areas.push(area);
+                    self.doc.selection.cursor = area.first();
+                    self.doc.selection.tip = area.last();
+                } else {
+                    self.doc.select(at);
+                }
+                self.drag = Some(Drag::Select);
+            }
+            Hit::Handle => {
+                if p.clicks == 2 {
+                    self.doc.fill_along();
+                    self.drag = None;
+                    return;
+                }
+                let area = self.doc.selection.last();
+                self.drag = Some(Drag::Fill { from: area, to: area });
+            }
+            Hit::Border => {
+                let area = self.doc.selection.last();
+                let at = self.frame().at(p.x, p.y);
+                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
+                self.drag = Some(Drag::Move { from: area, grab, to: area.first() });
+            }
+            Hit::Filter(col) => self.open_filter(col, tx),
+            Hit::Chart(i) => {
+                self.chart = Some(i);
+                if p.clicks == 2 {
+                    self.open_chart_form();
+                    return;
+                }
+                if let Some((x, y, _, _)) = self.chart_place(i) {
+                    self.drag = Some(Drag::Chart { i, x, y, has_moved: false });
+                }
+            }
+            Hit::ChartCorner(i, corner) => {
+                if let Some((x, y, w, h)) = self.chart_place(i) {
+                    self.drag = Some(Drag::ChartSize { i, corner, x, y, w, h, has_moved: false });
+                }
+            }
+            Hit::ScrollX | Hit::ScrollY => self.press_bar(hit == Hit::ScrollY, p),
+        }
+    }
+
+    fn press_right(&mut self, hit: Hit) {
+        if self.editor.is_some() && !self.commit(false) {
+            return;
+        }
+        self.context_on = hit;
+        match hit {
+            Hit::Cell(at) => {
+                self.chart = None;
+                if !self.doc.selection.has(at) {
+                    self.doc.select(at);
+                }
+            }
+            Hit::Col(col) | Hit::ColEdge(col) => {
+                self.chart = None;
+                if !self.doc.selection.areas.iter().any(|a| a.is_whole_columns() && a.left <= col && col <= a.right) {
+                    self.select_lines(false, col, col, false);
+                }
+                self.context_on = Hit::Col(col);
+            }
+            Hit::Row(row) | Hit::RowEdge(row) => {
+                self.chart = None;
+                if !self.doc.selection.areas.iter().any(|a| a.is_whole_rows() && a.top <= row && row <= a.bottom) {
+                    self.select_lines(true, row, row, false);
+                }
+                self.context_on = Hit::Row(row);
+            }
+            Hit::Chart(i) | Hit::ChartCorner(i, _) => {
+                self.chart = Some(i);
+                self.context_on = Hit::Chart(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives whether the click was for what is typed.
+    fn press_while_typing(&mut self, hit: Hit, p: Pointer) -> bool {
+        if hit == Hit::Editor {
+            if let Some(at) = self.text_at(p.x, p.y) {
+                if let Some(editor) = &mut self.editor {
+                    editor.in_bar = false;
+                    editor.place(at, p.mods.shift);
+                    if p.clicks == 2 {
+                        editor.select_word();
+                    }
+                    if p.clicks > 2 {
+                        editor.select_all();
+                    }
+                }
+                self.drag = Some(Drag::Text);
+            }
+            return true;
+        }
+        if matches!(hit, Hit::ScrollX | Hit::ScrollY) {
+            self.press_bar(hit == Hit::ScrollY, p);
+            return true;
+        }
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        if let Hit::Reference(i) | Hit::ReferenceCorner(i) = hit {
+            if let Some(mark) = editor.references().get(i) {
+                let area = mark.written.area();
+                let at = self.frame().at(p.x, p.y);
+                let grab = At::new(at.row.max(area.top).min(area.bottom), at.col.max(area.left).min(area.right));
+                self.drag = Some(if matches!(hit, Hit::Reference(_)) {
+                    Drag::Reference { i, area, grab }
+                } else {
+                    Drag::ReferenceSize { i, first: area.first() }
+                });
+            }
+            return true;
+        }
+        if !editor.takes_reference() {
+            return false;
+        }
+        // With Control, one more reference is picked after the last.
+        if p.mods.ctrl && editor.picked.is_some() {
+            editor.insert(",");
+        }
+        match hit {
+            Hit::Cell(at) => {
+                let from = editor.picked.filter(|_| p.mods.shift).map_or(at, |picked| picked.from);
+                self.pick(from, at);
+                self.drag = Some(Drag::Pick(from));
+                true
+            }
+            Hit::Col(col) => {
+                self.pick_lines(false, col, col);
+                self.drag = Some(Drag::PickCols(col));
+                true
+            }
+            Hit::Row(row) => {
+                self.pick_lines(true, row, row);
+                self.drag = Some(Drag::PickRows(row));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn press_bar(&mut self, is_down: bool, p: Pointer) {
+        let f = self.frame();
+        let (_, thumb, _) = f.thumb(is_down);
+        let (at, start, size) = if is_down { (p.y, thumb.y, thumb.h) } else { (p.x, thumb.x, thumb.w) };
+        if at >= start && at <= start + size {
+            self.to = self.scroll;
+            self.drag = Some(if is_down { Drag::ScrollY(self.scroll.1) } else { Drag::ScrollX(self.scroll.0) });
+            return;
+        }
+        // Beside the thumb it goes on by a page.
+        let (w, h) = f.room();
+        let by = if at < start { -0.9 } else { 0.9 } / self.zoom as f64;
+        if is_down {
+            self.scroll_to(self.to.0, self.to.1 + h as f64 * by);
+        } else {
+            self.scroll_to(self.to.0 + w as f64 * by, self.to.1);
+        }
+    }
+
+    // ---- It moves
+
+    fn drag_to(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
+        let at = self.frame().at(x, y);
+        let zoom = self.zoom as f64;
+        match drag {
+            Drag::Select => {
+                if at != self.doc.selection.tip {
+                    // The edge scrolls by itself, so it isn't revealed.
+                    let to = self.to;
+                    self.extend(at);
+                    self.to = to;
+                }
+            }
+            Drag::Cols(from) => {
+                let col = self.frame().col_at(x.max(self.frame().head).min(self.frame().w - BAR - 1.0));
+                self.select_lines_again(false, from, col);
+            }
+            Drag::Rows(from) => {
+                let row = self.frame().row_at(y.max(HEAD).min(self.frame().h - BAR - 1.0));
+                self.select_lines_again(true, from, row);
+            }
+            Drag::Pick(from) => self.pick(from, at),
+            Drag::PickCols(from) => self.pick_lines(false, from, at.col),
+            Drag::PickRows(from) => self.pick_lines(true, from, at.row),
+            Drag::Size { is_rows, at, size, has_moved } => {
+                let by = if is_rows { dy } else { dx } / self.zoom;
+                if !has_moved {
+                    if by.abs() < 1.0 {
+                        return;
+                    }
+                    self.doc.begin(if is_rows { "Row height" } else { "Column width" });
+                    self.drag = Some(Drag::Size { is_rows, at, size, has_moved: true });
+                }
+                let new = (size + by).round().max(0.0).min(1200.0);
+                self.set_size(is_rows, at, at + 1, new);
+            }
+            Drag::Fill { from, .. } => {
+                // It goes the way in which the pointer is further out.
+                let down = if at.row > from.bottom { at.row - from.bottom } else { from.top.saturating_sub(at.row) };
+                let right = if at.col > from.right { at.col - from.right } else { from.left.saturating_sub(at.col) };
+                let f = self.frame();
+                let rect = f.rect(from);
+                let (far_x, far_y) = ((x - rect.right()).max(rect.x - x).max(0.0), (y - rect.bottom()).max(rect.y - y).max(0.0));
+                let to = if down == 0 && right == 0 {
+                    from
+                } else if far_y >= far_x && down > 0 || right == 0 {
+                    Area { top: from.top.min(at.row), bottom: from.bottom.max(at.row), ..from }
+                } else {
+                    Area { left: from.left.min(at.col), right: from.right.max(at.col), ..from }
+                };
+                self.drag = Some(Drag::Fill { from, to });
+            }
+            Drag::Move { from, grab, .. } => {
+                let row = (from.top as i64 + at.row as i64 - grab.row as i64).max(0).min((ROWS - from.rows()) as i64);
+                let col = (from.left as i64 + at.col as i64 - grab.col as i64).max(0).min((COLUMNS - from.cols()) as i64);
+                self.drag = Some(Drag::Move { from, grab, to: At::new(row as u32, col as u32) });
+            }
+            Drag::Chart { i, x, y, has_moved } => {
+                if !has_moved {
+                    if dx.abs().max(dy.abs()) < 3.0 {
+                        return;
+                    }
+                    self.doc.begin("Moving a chart");
+                    self.drag = Some(Drag::Chart { i, x, y, has_moved: true });
+                }
+                let (w, h) = self.chart_place(i).map_or((0.0, 0.0), |p| (p.2, p.3));
+                self.put_chart(i, x + dx as f64 / zoom, y + dy as f64 / zoom, w, h);
+            }
+            Drag::ChartSize { i, corner, x, y, w, h, has_moved } => {
+                if !has_moved {
+                    self.doc.begin("Resizing a chart");
+                    self.drag = Some(Drag::ChartSize { i, corner, x, y, w, h, has_moved: true });
+                }
+                let (dx, dy) = (dx as f64 / zoom, dy as f64 / zoom);
+                let is_left = corner == 0 || corner == 3;
+                let is_top = corner < 2;
+                let new_w = (if is_left { w - dx } else { w + dx }).max(LEAST.0);
+                let new_h = (if is_top { h - dy } else { h + dy }).max(LEAST.1);
+                let new_x = if is_left { x + w - new_w } else { x };
+                let new_y = if is_top { y + h - new_h } else { y };
+                self.put_chart(i, new_x, new_y, new_w, new_h);
+            }
+            Drag::ScrollX(from) => {
+                let by = self.frame().thumb(false).2;
+                self.jump_to(from + dx as f64 * by, self.scroll.1);
+            }
+            Drag::ScrollY(from) => {
+                let by = self.frame().thumb(true).2;
+                self.jump_to(self.scroll.0, from + dy as f64 * by);
+            }
+            Drag::Text => {
+                if let (Some(at), Some(editor)) = (self.text_at(x, y), &mut self.editor) {
+                    editor.place(at, true);
+                }
+            }
+            Drag::Reference { i, area, grab } => {
+                let row = (area.top as i64 + at.row as i64 - grab.row as i64).max(0).min((ROWS - area.rows()) as i64);
+                let col = (area.left as i64 + at.col as i64 - grab.col as i64).max(0).min((COLUMNS - area.cols()) as i64);
+                let first = At::new(row as u32, col as u32);
+                let last = At::new(first.row + area.rows() - 1, first.col + area.cols() - 1);
+                self.put_reference(i, Area::between(first, last));
+            }
+            Drag::ReferenceSize { i, first } => self.put_reference(i, Area::between(first, at)),
+        }
+    }
+
+    /// Scrolls while something is dragged over the edge. It gives whether it does.
+    pub fn scroll_while_dragging(&mut self, dt: f32) -> bool {
+        let selects = matches!(
+            self.drag,
+            Some(Drag::Select | Drag::Cols(_) | Drag::Rows(_) | Drag::Pick(_) | Drag::PickCols(_) | Drag::PickRows(_)
+                | Drag::Fill { .. } | Drag::Move { .. })
+        );
+        let (Some((x, y)), true) = (self.pointer, selects) else {
+            return false;
+        };
+        let body = self.frame().body();
+        let over = |at: f32, from: f32, to: f32| if at < from { at - from } else if at > to { at - to } else { 0.0 };
+        let mut dx = over(x, body.x, body.right());
+        let mut dy = over(y, body.y, body.bottom());
+        match self.drag {
+            Some(Drag::Cols(_) | Drag::PickCols(_)) => dy = 0.0,
+            Some(Drag::Rows(_) | Drag::PickRows(_)) => dx = 0.0,
+            _ => {}
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        // The further out, the faster.
+        let speed = |over: f32| (over.signum() * (over.abs() * 14.0).min(4000.0) * dt / self.zoom) as f64;
+        let (sx, sy) = (speed(dx), speed(dy));
+        self.jump_to(self.scroll.0 + sx, self.scroll.1 + sy);
+        self.drag_to(x, y, 0.0, 0.0);
+        true
+    }
+
+    // ---- It goes up
+
+    fn drop(&mut self, p: Pointer) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        match drag {
+            Drag::Size { is_rows, at, has_moved: true, .. } => {
+                // All selected ones get the same size.
+                let sheet = self.doc.now();
+                let size = if is_rows { sheet.rows.size(at) } else { sheet.cols.size(at) };
+                let (from, to) = self.lines_with(is_rows, at);
+                self.set_size(is_rows, from, to, size);
+                self.doc.finish();
+            }
+            Drag::Fill { from, to } if from != to => {
+                let rows = self.rows_that_fit(&[to]);
+                self.doc.fill(from, to, false, p.mods.ctrl);
+                self.fit_again(rows);
+            }
+            Drag::Move { from, to, .. } if from.first() != to => {
+                let id = self.doc.id();
+                let result = if p.mods.ctrl {
+                    self.doc.copy(false).and_then(|clip| {
+                        self.doc.selection = Selection::one(to);
+                        self.doc.paste(&clip, crate::moves::Paste::All, false)
+                    })
+                } else {
+                    self.doc.move_cells(id, from, to)
+                };
+                self.check(result);
+            }
+            Drag::Chart { has_moved: true, .. } | Drag::ChartSize { has_moved: true, .. } => self.doc.finish(),
+            _ => {}
+        }
+    }
+
+    // ---- Parts
+
+    /// Selects whole rows or columns. `adds` keeps what is selected already.
+    fn select_lines(&mut self, is_rows: bool, from: u32, to: u32, adds: bool) {
+        self.chart = None;
+        if !adds {
+            self.doc.selection.areas.clear();
+        }
+        self.doc.selection.areas.push(Area::ALL);
+        self.select_lines_again(is_rows, from, to);
+    }
+
+    /// The same for the last part of the selection.
+    pub fn select_lines_again(&mut self, is_rows: bool, from: u32, to: u32) {
+        let (a, b) = (from.min(to), from.max(to));
+        let f = self.frame();
+        // The cursor is in the first cell that shows.
+        let first = f.at(f.head + f.fixed_w + 1.0, HEAD + f.fixed_h + 1.0);
+        let sheet = self.doc.now();
+        let (row, col) = (if sheet.frozen.0 > 0 { 0 } else { first.row }, if sheet.frozen.1 > 0 { 0 } else { first.col });
+        let (area, cursor, tip) = if is_rows {
+            (Area { top: a, bottom: b, left: 0, right: COLUMNS - 1 }, At::new(from, col), At::new(to, COLUMNS - 1))
+        } else {
+            (Area { top: 0, bottom: ROWS - 1, left: a, right: b }, At::new(row, from), At::new(ROWS - 1, to))
+        };
+        let selection = &mut self.doc.selection;
+        if let Some(last) = selection.areas.last_mut() {
+            *last = area;
+        }
+        selection.cursor = cursor;
+        selection.tip = tip;
+    }
+
+    /// The rows or columns that change together with this one: all that are selected, or only itself.
+    fn lines_with(&self, is_rows: bool, at: u32) -> (u32, u32) {
+        for area in &self.doc.selection.areas {
+            let (is_whole, from, to) = if is_rows { (area.is_whole_rows(), area.top, area.bottom) } else { (area.is_whole_columns(), area.left, area.right) };
+            if is_whole && from <= at && at <= to {
+                return (from, to + 1);
+            }
+        }
+        (at, at + 1)
+    }
+
+    fn set_size(&mut self, is_rows: bool, from: u32, to: u32, size: f32) {
+        let i = self.doc.sheet;
+        let sheet = self.doc.book.sheet(i);
+        let axis = if is_rows { &mut sheet.rows } else { &mut sheet.cols };
+        // One that is pulled out from nothing shows again, and one that is pushed to nothing is hidden.
+        axis.hide(from, to, crate::axis::HIDDEN, size < 2.0);
+        if size >= 2.0 {
+            axis.set_size(from, to, Some(size));
+        }
+    }
+
+    /// Picks an area for the formula.
+    pub fn pick(&mut self, from: At, tip: At) {
+        let area = Area::between(from, tip);
+        let area = if from == tip { area } else { self.doc.now().whole(area) };
+        self.pick_area(area, from, tip);
+    }
+
+    fn pick_lines(&mut self, is_rows: bool, from: u32, to: u32) {
+        let (a, b) = (from.min(to), from.max(to));
+        let area = if is_rows { Area { top: a, bottom: b, left: 0, right: COLUMNS - 1 } } else { Area { top: 0, bottom: ROWS - 1, left: a, right: b } };
+        self.pick_area(area, area.first(), area.last());
+    }
+
+    fn pick_area(&mut self, area: Area, from: At, tip: At) {
+        let name = self.doc.now().name.clone();
+        let id = self.doc.id();
+        if let Some(editor) = &mut self.editor {
+            let other = if editor.sheet == id { None } else { Some(name.as_str()) };
+            editor.pick(&picked_name(area, other), from, tip);
+        }
+        self.caret_shows = true;
+    }
+
+    /// Puts another area in place of one of the references that are typed, with the same dollar signs.
+    fn put_reference(&mut self, i: usize, area: Area) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let Some(mark) = editor.references().get(i).cloned() else {
+            return;
+        };
+        if mark.written.area() == area {
+            return;
+        }
+        let name = mark.written.with_area(area);
+        editor.place(mark.start, false);
+        editor.place(mark.end, true);
+        editor.insert(&name);
+    }
+
+    /// The place in the typed text that is nearest to a place on the canvas.
+    fn text_at(&self, x: f32, y: f32) -> Option<usize> {
+        let editor = self.editor.as_ref()?;
+        let field = paint::cell_editor(self, &self.frame())?;
+        Some(field.index_at(&self.fonts, &editor.text, x, y))
+    }
+
+    /// Where a chart is on the sheet, and its size, in the sheet's points.
+    pub fn chart_place(&self, i: usize) -> Option<(f64, f64, f64, f64)> {
+        let sheet = self.doc.now();
+        let chart = sheet.charts.get(i)?;
+        let (x, y) = (sheet.cols.start(chart.at.col) + chart.dx as f64, sheet.rows.start(chart.at.row) + chart.dy as f64);
+        Some((x, y, chart.w as f64, chart.h as f64))
+    }
+
+    /// Puts a chart somewhere as part of a change that has begun.
+    fn put_chart(&mut self, i: usize, x: f64, y: f64, w: f64, h: f64) {
+        let (x, y) = (x.max(0.0), y.max(0.0));
+        let sheet = self.doc.now();
+        let at = At::new(sheet.rows.at(y), sheet.cols.at(x));
+        let (dx, dy) = ((x - sheet.cols.start(at.col)) as f32, (y - sheet.rows.start(at.row)) as f32);
+        let mut charts = sheet.charts.to_vec();
+        if let Some(chart) = charts.get_mut(i) {
+            (chart.at, chart.dx, chart.dy, chart.w, chart.h) = (at, dx.max(0.0), dy.max(0.0), w as f32, h as f32);
+        }
+        let k = self.doc.sheet;
+        self.doc.book.sheet(k).charts = std::rc::Rc::new(charts);
+    }
+}

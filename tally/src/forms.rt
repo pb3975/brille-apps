@@ -1,0 +1,696 @@
+//! What the dialogs, the panels beside the sheet and the lists below the tools are about, and what they change.
+
+use crate::cell::{Area, At, Value};
+use crate::chart::{Chart, Series, Shape};
+use crate::doc::{Doc, fixed};
+use crate::filter::Pick;
+use crate::format::Format;
+use crate::formula::{Formula, Written};
+use crate::functions::{self, Function};
+use crate::rules::{Compare, Look, Rule, Stop, Test, Words};
+use crate::state::{SHEET_KEY, State};
+use brille::{TextEdit, Tx};
+use brille_kit::Tone;
+use std::rc::Rc;
+
+/// A list below one of the tools.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Popup {
+    Ink,
+    Paint,
+    Edges,
+    Sizes,
+    Patterns,
+    Across,
+    Sums,
+    Zoom,
+    Names,
+    Sheets,
+    TabColor,
+    Filter,
+}
+
+pub enum Dialog {
+    /// Asks how cells make room.
+    Cells { comes: bool },
+    Size { is_rows: bool, value: TextEdit },
+    Format { kind: usize, pattern: TextEdit },
+    Sort(SortForm),
+    Functions { query: TextEdit, chosen: usize },
+    Names { name: TextEdit, means: TextEdit },
+    Keys,
+}
+
+pub enum Panel {
+    Chart(ChartForm),
+    Rules(RuleForm),
+}
+
+pub struct SortForm {
+    pub area: Area,
+    pub has_header: bool,
+    /// Columns by their distance from the first, and whether each goes down.
+    pub keys: Vec<(u32, bool)>,
+    /// Which of them has its list open.
+    pub open: Option<usize>,
+}
+
+pub struct FilterForm {
+    pub col: u32,
+    /// Each value as it shows, how often it is there, and whether its rows stay.
+    pub values: Vec<(String, u32, bool)>,
+    pub query: TextEdit,
+}
+
+pub struct ChartForm {
+    pub i: usize,
+    pub title: TextEdit,
+    pub range: TextEdit,
+    pub error: Option<String>,
+}
+
+pub struct RuleForm {
+    /// Whether a new one is being made.
+    pub adds: bool,
+    pub kind: usize,
+    pub a: TextEdit,
+    pub b: TextEdit,
+    pub color: usize,
+    pub open: bool,
+    pub error: Option<String>,
+}
+
+// ---- Number formats
+
+/// Kinds of number formats, each with patterns to choose from.
+pub const KINDS: [(&str, &[&str]); 9] = [
+    ("General", &["General"]),
+    ("Number", &["0", "0.00", "#,##0", "#,##0.00", "#,##0;[Red]-#,##0", "#,##0.00;(#,##0.00)", "#,##0,K"]),
+    ("Currency", &["$#,##0.00", "$#,##0", "$#,##0.00;[Red]-$#,##0.00", "\"\u{20ac}\"#,##0.00", "\"\u{a3}\"#,##0.00", "\"\u{a5}\"#,##0",
+        "_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)"]),
+    ("Percent", &["0%", "0.0%", "0.00%"]),
+    ("Date", &["yyyy-mm-dd", "d mmm yyyy", "d mmmm yyyy", "dddd, d mmmm yyyy", "mmm yyyy", "m/d/yyyy", "dd.mm.yyyy", "yyyy-mm-dd h:mm"]),
+    ("Time", &["h:mm", "h:mm:ss", "h:mm AM/PM", "[h]:mm", "mm:ss.0"]),
+    ("Scientific", &["0.00E+00", "0E+00", "##0.0E+0"]),
+    ("Fraction", &["# ?/?", "# ??/??", "# ?/4"]),
+    ("Text", &["@"]),
+];
+
+/// The names of patterns in the list of the tools.
+pub const PATTERNS: [(&str, &str); 10] = [
+    ("General", "General"), ("Number", "#,##0.00"), ("Whole number", "#,##0"), ("Currency", "$#,##0.00"),
+    ("Accounting", "_($* #,##0.00_);_($* (#,##0.00);_($* \"-\"??_);_(@_)"), ("Percent", "0%"), ("Date", "yyyy-mm-dd"),
+    ("Time", "h:mm"), ("Scientific", "0.00E+00"), ("Text", "@"),
+];
+
+/// What to call a pattern in the tools.
+pub fn pattern_name(pattern: &str) -> &'static str {
+    if let Some((name, _)) = PATTERNS.iter().find(|p| p.1 == pattern) {
+        return name;
+    }
+    let format = Format::read(pattern);
+    if format.is_percent() {
+        return "Percent";
+    }
+    if format.is_date() {
+        return if pattern.contains(['y', 'Y', 'd', 'D']) { "Date" } else { "Time" };
+    }
+    if format.is_text() {
+        return "Text";
+    }
+    if pattern.contains(['$', '\u{20ac}', '\u{a3}', '\u{a5}']) {
+        return "Currency";
+    }
+    if pattern.contains(['E', 'e']) && pattern.contains("E+") {
+        return "Scientific";
+    }
+    if pattern.chars().all(|c| "0#,.".contains(c)) { "Number" } else { "Custom" }
+}
+
+// ---- Conditional formats
+
+/// The rules that can be made here, and how many values each asks for.
+pub const RULES: [(&str, usize); 13] = [
+    ("Color scale", 0), ("Data bars", 0), ("Greater than", 1), ("Less than", 1), ("Between", 2), ("Equal to", 1),
+    ("Text contains", 1), ("Top values", 1), ("Bottom values", 1), ("Above average", 0), ("Below average", 0), ("Duplicates", 0),
+    ("Formula is true", 1),
+];
+
+/// Fills with the color of their text.
+pub const LOOKS: [(&str, u32, u32); 6] = [
+    ("Green", 0xc6efce, 0x006100), ("Yellow", 0xffeb9c, 0x7a4f00), ("Red", 0xffc7ce, 0x9c0006), ("Blue", 0xcfe2ff, 0x0b3d91),
+    ("Violet", 0xe5dbff, 0x4b2a91), ("Gray", 0xe4e7e5, 0x3a4440),
+];
+
+pub const SCALES: [(&str, &[u32]); 6] = [
+    ("Red, yellow, green", &[0xf8696b, 0xffeb84, 0x63be7b]), ("Green, yellow, red", &[0x63be7b, 0xffeb84, 0xf8696b]),
+    ("White to green", &[0xffffff, 0x57bb8a]), ("White to blue", &[0xffffff, 0x5b9bd5]), ("White to orange", &[0xffffff, 0xf4a261]),
+    ("Blue, white, red", &[0x5a8ac6, 0xfcfcff, 0xf8696b]),
+];
+
+pub const BARS: [(&str, u32); 6] = [
+    ("Blue", 0x638ec6), ("Green", 0x63c384), ("Orange", 0xf4a742), ("Red", 0xe5736f), ("Violet", 0x9a86d8), ("Teal", 0x46b3b0),
+];
+
+/// What a rule does, in a few words.
+pub fn about(rule: &Rule, doc: &Doc) -> String {
+    let host = rule.areas.first().map_or(At::default(), |a| a.first());
+    let say = |formula: &Rc<Formula>| formula.write(host, &doc.book, false);
+    match &rule.test {
+        Test::Scale(stops) => if stops.len() > 2 { "Scale of three colors" } else { "Scale of two colors" }.to_string(),
+        Test::Bar { .. } => "Data bars".to_string(),
+        Test::Value(how, a, b) => {
+            let words = match how {
+                Compare::Less => "Less than",
+                Compare::LessEqual => "At most",
+                Compare::More => "Greater than",
+                Compare::MoreEqual => "At least",
+                Compare::Equal => "Equal to",
+                Compare::NotEqual => "Not equal to",
+                Compare::Between => "Between",
+                Compare::NotBetween => "Not between",
+            };
+            match b {
+                Some(b) => format!("{words} {} and {}", say(a), say(b)),
+                None => format!("{words} {}", say(a)),
+            }
+        }
+        Test::Text(how, text) => format!("{} \u{201c}{text}\u{201d}", match how {
+            Words::Has => "Contains",
+            Words::HasNot => "Doesn't contain",
+            Words::Starts => "Starts with",
+            Words::Ends => "Ends with",
+        }),
+        Test::Rank { count, percent, lowest } => {
+            format!("{} {count}{}", if *lowest { "Lowest" } else { "Highest" }, if *percent { "%" } else { "" })
+        }
+        Test::Average { above } => if *above { "Above average" } else { "Below average" }.to_string(),
+        Test::Repeated { unique } => if *unique { "Only there once" } else { "Duplicates" }.to_string(),
+        Test::Formula(formula) => format!("={}", say(formula)),
+    }
+}
+
+impl RuleForm {
+    pub fn new(adds: bool) -> RuleForm {
+        RuleForm { adds, kind: 0, a: TextEdit::new(""), b: TextEdit::new(""), color: 0, open: false, error: None }
+    }
+
+    fn rule(&self, areas: Vec<Area>, doc: &Doc) -> Result<Rule, String> {
+        let host = areas.first().map_or(At::default(), |a| a.first());
+        let formula = |edit: &TextEdit| -> Result<Rc<Formula>, String> {
+            let text = edit.text().trim();
+            if text.is_empty() {
+                return Err("Type a value first.".to_string());
+            }
+            // Words that are no formula are text, as in a cell.
+            let is_value = !text.starts_with('=') && !matches!(crate::input::read(text).value, Value::Number(_));
+            let text = if is_value { format!("\"{}\"", text.replace('"', "\"\"")) } else {
+                match crate::input::number(text) {
+                    Some(crate::input::Typed { value: Value::Number(n), .. }) => crate::format::full(n),
+                    _ => text.trim_start_matches('=').to_string(),
+                }
+            };
+            Formula::read(&text, host, &doc.book).map(Rc::new).map_err(|p| p.what)
+        };
+        let count = |edit: &TextEdit| edit.text().trim().parse::<u32>().ok().filter(|n| *n > 0).ok_or("Type how many.".to_string());
+        let compare = |how: Compare| -> Result<Test, String> { Ok(Test::Value(how, formula(&self.a)?, None)) };
+        let test = match self.kind {
+            0 => {
+                let colors = SCALES[self.color.min(SCALES.len() - 1)].1;
+                let mut stops = vec![(Stop::Least, colors[0])];
+                if colors.len() > 2 {
+                    stops.push((Stop::Percentile(50.0), colors[1]));
+                }
+                stops.push((Stop::Most, colors[colors.len() - 1]));
+                Test::Scale(stops)
+            }
+            1 => Test::Bar { color: BARS[self.color.min(BARS.len() - 1)].1, low: Stop::Least, high: Stop::Most },
+            2 => compare(Compare::More)?,
+            3 => compare(Compare::Less)?,
+            4 => Test::Value(Compare::Between, formula(&self.a)?, Some(formula(&self.b)?)),
+            5 => compare(Compare::Equal)?,
+            6 => {
+                if self.a.text().is_empty() {
+                    return Err("Type the text to look for.".to_string());
+                }
+                Test::Text(Words::Has, self.a.text().to_string())
+            }
+            7 | 8 => Test::Rank { count: count(&self.a)?, percent: false, lowest: self.kind == 8 },
+            9 | 10 => Test::Average { above: self.kind == 9 },
+            11 => Test::Repeated { unique: false },
+            _ => {
+                let text = self.a.text().trim().trim_start_matches('=');
+                if text.is_empty() {
+                    return Err("Type a formula that is true or false.".to_string());
+                }
+                Test::Formula(Rc::new(Formula::read(text, host, &doc.book).map_err(|p| p.what)?))
+            }
+        };
+        let look = if self.kind < 2 {
+            Look::default()
+        } else {
+            let (_, fill, color) = LOOKS[self.color.min(LOOKS.len() - 1)];
+            Look { fill: Some(fill), color: Some(color), ..Look::default() }
+        };
+        Ok(Rule { areas, test, look, stops: false })
+    }
+}
+
+// ---- Charts
+
+/// A chart of a table: its first row has the names of the series if it has text, and its first column the labels.
+pub fn chart_of(doc: &Doc, area: Area) -> Option<Chart> {
+    let sheet = doc.now();
+    let id = doc.id();
+    let area = sheet.within_used(area)?;
+    let value = |row: u32, col: u32| sheet.value(At::new(row, col));
+    let is_number = |row: u32, col: u32| matches!(value(row, col), Value::Number(_));
+    let is_date = |row: u32, col: u32| doc.styles.format_of(doc.styles.get(sheet.style(At::new(row, col)))).is_date();
+    let has_names = area.rows() > 1 && (area.left..area.right + 1).any(|c| matches!(value(area.top, c), Value::Text(_)))
+        && (area.left + (area.cols() > 1) as u32..area.right + 1).all(|c| !is_number(area.top, c) || is_date(area.top, c));
+    let first = area.top + has_names as u32;
+    let has_labels = area.cols() > 1 && (!is_number(first, area.left) || is_date(first, area.left));
+    let left = area.left + has_labels as u32;
+    if first > area.bottom || left > area.right {
+        return None;
+    }
+    // The longer side is the axis.
+    let by_rows = area.right + 1 - left > area.bottom + 1 - first && area.bottom + 1 - first <= 8;
+    let mut series = Vec::new();
+    if by_rows {
+        for row in first..area.bottom + 1 {
+            series.push(Series {
+                name: has_labels.then_some((id, Area::one(At::new(row, area.left)))),
+                values: (id, Area { top: row, bottom: row, left, right: area.right }),
+            });
+        }
+    } else {
+        for col in left..area.right + 1 {
+            if (first..(area.bottom + 1).min(first + 50)).any(|r| is_number(r, col)) {
+                series.push(Series {
+                    name: has_names.then_some((id, Area::one(At::new(area.top, col)))),
+                    values: (id, Area { top: first, bottom: area.bottom, left: col, right: col }),
+                });
+            }
+        }
+    }
+    if series.is_empty() {
+        return None;
+    }
+    let labels = if by_rows {
+        has_names.then_some((id, Area { top: area.top, bottom: area.top, left, right: area.right }))
+    } else {
+        has_labels.then_some((id, Area { top: first, bottom: area.bottom, left: area.left, right: area.left }))
+    };
+    let title = match &series[..] {
+        [one] => one.name.map_or(String::new(), |n| crate::eval::to_text(sheet.value(n.1.first())).map_or(String::new(), |t| t.to_string())),
+        _ => String::new(),
+    };
+    let is_dated = has_labels && is_date(first, area.left);
+    Some(Chart {
+        shape: if is_dated && area.rows() > 14 { Shape::Line } else { Shape::Column },
+        title,
+        labels,
+        series,
+        is_stacked: false,
+        has_legend: true,
+        at: At::default(),
+        dx: 0.0,
+        dy: 0.0,
+        w: 480.0,
+        h: 288.0,
+    })
+}
+
+/// All the cells of a chart, as one range.
+fn range_of(chart: &Chart, doc: &Doc) -> String {
+    let mut all: Option<(u32, Area)> = None;
+    let mut add = |cells: &(u32, Area)| all = Some(all.map_or(*cells, |a| (a.0, a.1.with(cells.1))));
+    chart.labels.iter().for_each(&mut add);
+    for series in &chart.series {
+        add(&series.values);
+        series.name.iter().for_each(&mut add);
+    }
+    let Some((sheet, area)) = all else {
+        return String::new();
+    };
+    if sheet == doc.id() {
+        return area.name();
+    }
+    let name = doc.book.by_id(sheet).map_or(String::new(), |s| s.name.clone());
+    format!("{}!{}", crate::formula::quoted(&name), area.name())
+}
+
+impl State {
+    // ---- Opening
+
+    pub fn open_size(&mut self, is_rows: bool) {
+        let at = self.doc.cursor();
+        let sheet = self.doc.now();
+        let size = if is_rows { sheet.rows.full_size(at.row) } else { sheet.cols.full_size(at.col) };
+        let mut value = TextEdit::new(&format!("{}", size.round()));
+        value.select_all();
+        self.dialog = Some(Dialog::Size { is_rows, value });
+    }
+
+    pub fn apply_size(&mut self) {
+        let Some(Dialog::Size { is_rows, value }) = &self.dialog else {
+            return;
+        };
+        let is_rows = *is_rows;
+        let Some(size) = value.text().trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s >= 0.0 && *s <= 1200.0) else {
+            self.say(Tone::Danger, "Type a size from 0 to 1200.");
+            return;
+        };
+        let steps = self.doc.steps();
+        for area in self.doc.selection.areas.clone() {
+            let (from, to) = if is_rows { (area.top, area.bottom + 1) } else { (area.left, area.right + 1) };
+            self.doc.set_sizes(is_rows, from, to, Some(size));
+        }
+        self.doc.join(steps);
+        self.dialog = None;
+    }
+
+    pub fn open_format(&mut self) {
+        let pattern = self.doc.pattern_at(self.doc.cursor()).to_string();
+        let kind = KINDS.iter().position(|k| k.1.contains(&pattern.as_str())).unwrap_or_else(|| {
+            let name = pattern_name(&pattern);
+            KINDS.iter().position(|k| k.0 == name).unwrap_or(1)
+        });
+        self.dialog = Some(Dialog::Format { kind, pattern: TextEdit::new(&pattern) });
+    }
+
+    pub fn apply_format(&mut self) {
+        if let Some(Dialog::Format { pattern, .. }) = self.dialog.take() {
+            let pattern = pattern.text().to_string();
+            self.doc.set_pattern(if pattern.trim().is_empty() { "General" } else { &pattern });
+        }
+    }
+
+    /// How the value of the cell with the cursor would look with a pattern.
+    pub fn sample(&self, pattern: &str) -> String {
+        let format = Format::read(pattern);
+        let value = match self.doc.now().value(self.doc.cursor()) {
+            Value::Empty => Value::Number(if format.is_date() { (self.doc.clock)() } else { 1234.5 }),
+            other => other.clone(),
+        };
+        let shown = format.value(&value, 40);
+        if shown.is_too_long { "######".to_string() } else { shown.text.trim().to_string() }
+    }
+
+    pub fn open_functions(&mut self, tx: &mut Tx) {
+        let typed = self.editor.as_ref().and_then(|e| e.typed_name()).map_or(String::new(), |n| n.1.to_string());
+        self.dialog = Some(Dialog::Functions { query: TextEdit::new(&typed), chosen: 0 });
+        tx.focus("functions/query");
+    }
+
+    pub fn found_functions(&self) -> Vec<&'static Function> {
+        let Some(Dialog::Functions { query, .. }) = &self.dialog else {
+            return Vec::new();
+        };
+        let wanted = query.text().trim().to_lowercase();
+        let mut found = functions::starting(&wanted);
+        if !wanted.is_empty() {
+            // Then those that have the word in what is said about them.
+            let more = functions::starting("").into_iter().filter(|f| {
+                let name = f.name.to_lowercase();
+                !name.starts_with(&wanted) && (name.contains(&wanted) || f.about.to_lowercase().contains(&wanted))
+            });
+            found.extend(more);
+        }
+        found
+    }
+
+    /// Puts a function in the formula that is typed, or starts one with it.
+    pub fn take_function(&mut self, i: usize, tx: &mut Tx) {
+        let Some(function) = self.found_functions().get(i).copied() else {
+            return;
+        };
+        self.dialog = None;
+        if self.editor.is_none() {
+            self.edit(Some("="), false);
+        }
+        if let Some(editor) = &mut self.editor {
+            if editor.typed_name().is_some() {
+                editor.complete(function.name, true);
+            } else {
+                if !editor.is_formula() {
+                    editor.select_all();
+                    editor.insert("=");
+                }
+                editor.insert(&format!("{}(", function.name));
+            }
+        }
+        tx.focus(SHEET_KEY);
+    }
+
+    pub fn open_names(&mut self) {
+        let area = self.doc.selection.last();
+        let means = format!("{}!{}", crate::formula::quoted(&self.doc.now().name), fixed(area));
+        self.dialog = Some(Dialog::Names { name: TextEdit::new(""), means: TextEdit::new(&means) });
+    }
+
+    pub fn add_name(&mut self) {
+        let Some(Dialog::Names { name, means }) = &self.dialog else {
+            return;
+        };
+        let (name, means) = (name.text().trim().to_string(), means.text().to_string());
+        let result = self.doc.define(&name, &means);
+        if self.check(result).is_some() {
+            if let Some(Dialog::Names { name, .. }) = &mut self.dialog {
+                name.set("");
+            }
+        }
+    }
+
+    // ---- Sorting
+
+    pub fn open_sort(&mut self) {
+        let area = self.doc.table();
+        let col = self.doc.cursor().col.max(area.left).min(area.right) - area.left;
+        self.doc.selection = crate::doc::Selection::area(area);
+        self.dialog = Some(Dialog::Sort(SortForm { area, has_header: self.doc.has_header(area), keys: vec![(col, false)], open: None }));
+    }
+
+    pub fn sort_columns(&self, form: &SortForm) -> Vec<String> {
+        let area = form.area;
+        (area.left..(area.right + 1).min(area.left + 200)).map(|col| {
+            let own = crate::eval::to_text(self.doc.now().value(At::new(area.top, col))).map_or(String::new(), |t| t.to_string());
+            if form.has_header && !own.is_empty() { own } else { format!("Column {}", crate::cell::column_name(col)) }
+        }).collect()
+    }
+
+    pub fn apply_sort(&mut self) {
+        let Some(Dialog::Sort(form)) = self.dialog.take() else {
+            return;
+        };
+        let area = if form.has_header && form.area.rows() > 1 { Area { top: form.area.top + 1, ..form.area } } else { form.area };
+        let result = self.doc.sort(area, &form.keys);
+        self.check(result);
+    }
+
+    // ---- Filters
+
+    pub fn open_filter(&mut self, col: u32, tx: &mut Tx) {
+        let values = self.doc.filter_values(col);
+        let pick = self.doc.now().filter.as_ref().and_then(|f| f.pick(col).cloned());
+        let keeps = |text: &str| match &pick {
+            None | Some(Pick::Tests { .. }) => true,
+            Some(Pick::Values { keep, blanks }) => if text.is_empty() { *blanks } else { keep.iter().any(|k| k == text) },
+        };
+        let values = values.into_iter().map(|(text, count)| {
+            let is_kept = keeps(&text);
+            (text, count, is_kept)
+        }).collect();
+        self.filter = Some(FilterForm { col, values, query: TextEdit::new("") });
+        self.popup = Some(Popup::Filter);
+        tx.focus("filter/query");
+    }
+
+    /// Opens the list of the filter's column that the cursor is in.
+    pub fn open_filter_here(&mut self, tx: &mut Tx) -> bool {
+        let at = self.doc.cursor();
+        let Some(area) = self.doc.now().filter.as_ref().map(|f| f.area) else {
+            return false;
+        };
+        if !area.has(at) {
+            return false;
+        }
+        self.go(At::new(area.top, at.col));
+        self.open_filter(at.col - area.left, tx);
+        true
+    }
+
+    pub fn apply_filter(&mut self) {
+        self.popup = None;
+        let Some(form) = self.filter.take() else {
+            return;
+        };
+        // What the search hides doesn't stay, as in Excel.
+        let wanted = form.query.text().to_lowercase();
+        let is_shown = |text: &str| wanted.is_empty() || text.to_lowercase().contains(&wanted);
+        if form.values.iter().all(|v| v.2 && is_shown(&v.0)) {
+            self.doc.set_pick(form.col, None);
+            return;
+        }
+        let kept: Vec<&(String, u32, bool)> = form.values.iter().filter(|v| v.2 && is_shown(&v.0)).collect();
+        let blanks = kept.iter().any(|v| v.0.is_empty());
+        let keep = kept.iter().filter(|v| !v.0.is_empty()).map(|v| v.0.clone()).collect();
+        self.doc.set_pick(form.col, Some(Pick::Values { keep, blanks }));
+    }
+
+    pub fn sort_filter(&mut self, goes_down: bool) {
+        self.popup = None;
+        let (Some(form), Some(area)) = (self.filter.take(), self.doc.now().filter.as_ref().map(|f| f.area)) else {
+            return;
+        };
+        let result = self.doc.sort(Area { top: area.top + 1, ..area }, &[(form.col, goes_down)]);
+        self.check(result);
+    }
+
+    // ---- Conditional formats
+
+    pub fn open_rules(&mut self) {
+        let is_empty = self.doc.now().rules.is_empty();
+        self.panel = Some(Panel::Rules(RuleForm::new(is_empty)));
+    }
+
+    pub fn add_rule(&mut self) {
+        let areas: Vec<Area> = self.doc.selection.areas.clone();
+        let Some(Panel::Rules(form)) = &self.panel else {
+            return;
+        };
+        match form.rule(areas, &self.doc) {
+            Ok(rule) => {
+                self.doc.change_sheet("Conditional format", |s| {
+                    // The newest comes first.
+                    let mut rules = vec![rule];
+                    rules.extend(s.rules.iter().cloned());
+                    s.rules = Rc::new(rules);
+                });
+                self.panel = Some(Panel::Rules(RuleForm::new(false)));
+            }
+            Err(problem) => {
+                if let Some(Panel::Rules(form)) = &mut self.panel {
+                    form.error = Some(problem);
+                }
+            }
+        }
+    }
+
+    pub fn change_rules<F: FnOnce(&mut Vec<Rule>)>(&mut self, change: F) {
+        self.doc.change_sheet("Conditional format", |s| {
+            let mut rules = s.rules.to_vec();
+            change(&mut rules);
+            s.rules = Rc::new(rules);
+        });
+    }
+
+    // ---- Charts
+
+    pub fn add_chart(&mut self) {
+        let area = self.doc.table();
+        let Some(mut chart) = chart_of(&self.doc, area) else {
+            self.say(Tone::Warning, "Select cells with numbers for the chart first.");
+            return;
+        };
+        let sheet = self.doc.now();
+        // Beside the table if that is in view, and otherwise in the middle of what is.
+        let f = self.frame();
+        let (w, h) = f.room();
+        let (w, h) = ((w / f.zoom) as f64, (h / f.zoom) as f64);
+        let (left, top) = (self.to.0 + sheet.cols.start(sheet.frozen.1), self.to.1 + sheet.rows.start(sheet.frozen.0));
+        let mut x = sheet.cols.start(area.right + 1) + 24.0;
+        let mut y = sheet.rows.start(area.top) + 12.0;
+        if x + 200.0 > left + w || x < left {
+            x = left + ((w - chart.w as f64) / 2.0).max(12.0);
+        }
+        if y + 120.0 > top + h || y < top {
+            y = top + ((h - chart.h as f64) / 3.0).max(12.0);
+        }
+        chart.at = At::new(sheet.rows.at(y), sheet.cols.at(x));
+        chart.dx = (x - sheet.cols.start(chart.at.col)) as f32;
+        chart.dy = (y - sheet.rows.start(chart.at.row)) as f32;
+        self.doc.change_sheet("Adding a chart", |s| {
+            let mut charts = s.charts.to_vec();
+            charts.push(chart);
+            s.charts = Rc::new(charts);
+        });
+        self.chart = Some(self.doc.now().charts.len() - 1);
+        self.open_chart_form();
+    }
+
+    pub fn open_chart_form(&mut self) {
+        let Some((i, chart)) = self.chart.and_then(|i| self.doc.now().charts.get(i).map(|c| (i, c))) else {
+            return;
+        };
+        let (title, range) = (TextEdit::new(&chart.title), TextEdit::new(&range_of(chart, &self.doc)));
+        self.panel = Some(Panel::Chart(ChartForm { i, title, range, error: None }));
+    }
+
+    pub fn apply_chart_title(&mut self) {
+        let Some(Panel::Chart(form)) = &self.panel else {
+            return;
+        };
+        let (i, title) = (form.i, form.title.text().to_string());
+        // Letters of one title are one step.
+        let steps = self.doc.steps();
+        let goes_on = self.doc.can_undo() == Some("Title of a chart");
+        self.change_chart("Title of a chart", i, |chart| chart.title = title);
+        if goes_on {
+            self.doc.join(steps - 1);
+        }
+    }
+
+    pub fn apply_chart_range(&mut self) {
+        let Some(Panel::Chart(form)) = &self.panel else {
+            return;
+        };
+        let (i, text) = (form.i, form.range.text().trim().trim_start_matches('=').to_string());
+        let area = Written::read(&text).filter(|w| w.sheet.as_ref().map_or(true, |s| s.eq_ignore_ascii_case(&self.doc.now().name))).map(|w| w.area());
+        let new = area.and_then(|area| chart_of(&self.doc, area));
+        let error = match new {
+            Some(new) => {
+                self.change_chart("Cells of a chart", i, |chart| {
+                    chart.labels = new.labels;
+                    chart.series = new.series;
+                });
+                None
+            }
+            None => Some("Type a range of this sheet with numbers in it, such as A1:C9.".to_string()),
+        };
+        if let Some(Panel::Chart(form)) = &mut self.panel {
+            form.error = error;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_becomes_a_chart() {
+        let mut doc = Doc::new();
+        doc.paste_text("Month\tIn\tOut\nJan\t10\t4\nFeb\t20\t5\nMar\t30\t6").unwrap();
+        let id = doc.id();
+        let chart = chart_of(&doc, Area::read("A1:C4").unwrap()).unwrap();
+        assert_eq!(chart.labels, Some((id, Area::read("A2:A4").unwrap())));
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[1], Series { name: Some((id, Area::read("C1").unwrap())), values: (id, Area::read("C2:C4").unwrap()) });
+        assert_eq!(range_of(&chart, &doc), "A1:C4");
+        // Only numbers, with no names.
+        let chart = chart_of(&doc, Area::read("B2:B4").unwrap()).unwrap();
+        assert_eq!((chart.labels, chart.series.len(), chart.series[0].name), (None, 1, None));
+        assert!(chart_of(&doc, Area::read("A1:A4").unwrap()).is_none());
+        assert!(chart_of(&doc, Area::read("H1:J4").unwrap()).is_none());
+    }
+
+    #[test]
+    fn patterns_have_names() {
+        for (pattern, name) in [("General", "General"), ("0.0%", "Percent"), ("d mmm yyyy", "Date"), ("[h]:mm", "Time"), ("$#,##0", "Currency"),
+            ("0.000", "Number"), ("0.0E+00", "Scientific"), ("@", "Text"), ("0 \"kg\"", "Custom")] {
+            assert_eq!(pattern_name(pattern), name, "{pattern}");
+        }
+    }
+}

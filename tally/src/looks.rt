@@ -1,0 +1,343 @@
+//! What conditional formats do to a cell, and how the colors of a workbook show in the light and in the dark.
+
+use crate::cell::{Area, At, Value};
+use crate::doc::Doc;
+use crate::eval::{Cache, Machine, compare};
+use crate::rules::{Compare, Facts, Look, Rule, Test, Words, along, key};
+use brille::tok::Theme;
+use brille::{Color, rgb};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A bar in a cell. Its ends are shares of the cell's width.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Bar {
+    pub from: f32,
+    pub to: f32,
+    pub color: u32,
+}
+
+/// What all rules together do to one cell.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Applied {
+    pub look: Look,
+    pub bar: Option<Bar>,
+}
+
+/// What is known about the rules of one sheet until something changes.
+#[derive(Default)]
+pub struct Looks {
+    version: u64,
+    sheet: u32,
+    facts: Vec<Option<Rc<Facts>>>,
+    known: HashMap<At, Option<Applied>>,
+    cache: Cache,
+}
+
+impl Looks {
+    pub fn at(&mut self, doc: &Doc, at: At) -> Option<Applied> {
+        let sheet = doc.now();
+        if sheet.rules.is_empty() {
+            return None;
+        }
+        if self.version != doc.version || self.sheet != sheet.id || self.known.len() > 100_000 {
+            self.version = doc.version;
+            self.sheet = sheet.id;
+            self.facts = vec![None; sheet.rules.len()];
+            self.known.clear();
+            self.cache.start();
+        }
+        if let Some(known) = self.known.get(&at) {
+            return *known;
+        }
+        let mut applied = Applied::default();
+        for (i, rule) in sheet.rules.iter().enumerate() {
+            if !rule.has(at) {
+                continue;
+            }
+            let facts = self.facts_of(doc, i, rule);
+            if self.apply(doc, rule, &facts, at, &mut applied) && rule.stops {
+                break;
+            }
+        }
+        let result = if applied == Applied::default() { None } else { Some(applied) };
+        self.known.insert(at, result);
+        result
+    }
+
+    fn facts_of(&mut self, doc: &Doc, i: usize, rule: &Rule) -> Rc<Facts> {
+        if let Some(facts) = &self.facts[i] {
+            return facts.clone();
+        }
+        let mut values: Vec<&Value> = Vec::new();
+        if rule.needs_facts() {
+            for area in &rule.areas {
+                doc.now().each_lasting(*area, &mut |_, cell| values.push(&cell.value));
+            }
+        }
+        let facts = Rc::new(rule.facts(&values));
+        self.facts[i] = Some(facts.clone());
+        facts
+    }
+
+    /// Adds what a rule does. The rules before it win. It gives whether the rule holds.
+    fn apply(&mut self, doc: &Doc, rule: &Rule, facts: &Facts, at: At, applied: &mut Applied) -> bool {
+        let value = doc.now().value(at);
+        let holds = match &rule.test {
+            Test::Scale(stops) => {
+                let Value::Number(n) = value else {
+                    return false;
+                };
+                let places: Vec<f64> = stops.iter().map(|s| s.0.place(facts)).collect();
+                if places.is_empty() {
+                    return false;
+                }
+                let (i, part) = along(&places, *n);
+                let (from, to) = (rgb(stops[i].1), rgb(stops.get(i + 1).unwrap_or(&stops[i]).1));
+                if applied.look.fill.is_none() {
+                    applied.look.fill = Some(hex(from.mix(to, part as f32)));
+                }
+                return true;
+            }
+            Test::Bar { color, low, high } => {
+                let Value::Number(n) = value else {
+                    return false;
+                };
+                if applied.bar.is_none() {
+                    let (low, high) = (low.place(facts), high.place(facts));
+                    // Numbers of both signs start from a line between them.
+                    let (low, high) = (low.min(0.0), high.max(0.0).max(low + f64::MIN_POSITIVE));
+                    let share = |n: f64| ((n - low) / (high - low)).max(0.0).min(1.0) as f32;
+                    let (zero, end) = (share(0.0), share(*n));
+                    let color = if *n < 0.0 { 0xe5534b } else { *color };
+                    applied.bar = Some(Bar { from: zero.min(end), to: zero.max(end), color });
+                }
+                return true;
+            }
+            Test::Value(how, a, b) => {
+                let mut result = |formula| self.result(doc, formula, at);
+                let first = compare(value, &result(a));
+                let second = b.as_ref().map(|b| compare(value, &result(b)));
+                let is_between = |second: Option<Ordering>| first.is_ge() && second.map_or(true, |s| s.is_le());
+                match how {
+                    Compare::Less => first.is_lt(),
+                    Compare::LessEqual => first.is_le(),
+                    Compare::More => first.is_gt(),
+                    Compare::MoreEqual => first.is_ge(),
+                    Compare::Equal => first.is_eq(),
+                    Compare::NotEqual => first.is_ne(),
+                    Compare::Between => is_between(second),
+                    Compare::NotBetween => !is_between(second),
+                }
+            }
+            Test::Text(how, wanted) => {
+                let text = crate::eval::to_text(value).map_or(String::new(), |t| t.to_lowercase());
+                let wanted = wanted.to_lowercase();
+                match how {
+                    Words::Has => text.contains(&wanted),
+                    Words::HasNot => !text.contains(&wanted),
+                    Words::Starts => text.starts_with(&wanted),
+                    Words::Ends => text.ends_with(&wanted),
+                }
+            }
+            Test::Rank { count, percent, lowest } => {
+                let Value::Number(n) = value else {
+                    return false;
+                };
+                let all = facts.sorted.len();
+                let count = if *percent { (all * *count as usize / 100).max(1) } else { *count as usize }.min(all);
+                count > 0 && if *lowest { *n <= facts.sorted[count - 1] } else { *n >= facts.sorted[all - count] }
+            }
+            Test::Average { above } => match value {
+                Value::Number(n) => if *above { *n > facts.mean } else { *n < facts.mean },
+                _ => false,
+            },
+            Test::Repeated { unique } => {
+                let key = key(value);
+                !key.is_empty() && facts.repeated.binary_search(&key).is_ok() != *unique
+            }
+            Test::Formula(formula) => match self.result(doc, formula, at) {
+                Value::Bool(b) => b,
+                Value::Number(n) => n != 0.0,
+                _ => false,
+            },
+        };
+        if holds {
+            let (look, new) = (&mut applied.look, &rule.look);
+            look.bold = look.bold.or(new.bold);
+            look.italic = look.italic.or(new.italic);
+            look.underline = look.underline.or(new.underline);
+            look.strike = look.strike.or(new.strike);
+            look.color = look.color.or(new.color);
+            look.fill = look.fill.or(new.fill);
+        }
+        holds
+    }
+
+    fn result(&mut self, doc: &Doc, formula: &crate::formula::Formula, at: At) -> Value {
+        let mut seed = 1;
+        let mut machine = Machine::new(&doc.book, &mut self.cache, &mut seed, (doc.clock)());
+        let result = machine.run(formula, doc.id(), at);
+        machine.one(&result)
+    }
+}
+
+pub fn hex(color: Color) -> u32 {
+    (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32
+}
+
+/// This many colors on the way from the first of these to the last.
+pub fn ramp(colors: &[u32], count: usize) -> Vec<u32> {
+    let last = colors.len().saturating_sub(1);
+    (0..count).map(|i| {
+        let place = i as f32 / (count.max(2) - 1) as f32 * last as f32;
+        let k = (place as usize).min(last.saturating_sub(1));
+        match (colors.get(k), colors.get(k + 1)) {
+            (Some(a), Some(b)) => hex(rgb(*a).mix(rgb(*b), place - k as f32)),
+            (Some(a), None) => *a,
+            _ => 0,
+        }
+    }).collect()
+}
+
+/// How much two colors differ in light, as the web's rules for contrast count it. 21 is the most.
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let light = |c: Color| {
+        let part = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// A cell's fill as it shows. Files have pale fills that are meant for white paper, so in the dark they become deep
+/// ones of the same hue.
+pub fn fill(color: u32, t: &Theme) -> Color {
+    let own = rgb(color);
+    if !t.is_dark {
+        return own;
+    }
+    let light = own.lightness();
+    if light <= 0.62 {
+        // It is deep already, but it still has to stand out from the sheet.
+        return if light < 0.3 { own.mix(t.muted, 0.18) } else { own };
+    }
+    // The hue of a pale color is hard to see, so it is made stronger first.
+    let (r, g, b) = (own.r as f32, own.g as f32, own.b as f32);
+    let most = r.max(g).max(b);
+    let least = r.min(g).min(b);
+    let spread = (most - least).max(1.0);
+    let strong = |v: f32| (255.0 * (v - least) / spread) as u8;
+    let pure = Color { r: strong(r), g: strong(g), b: strong(b), a: 255 };
+    let strength = ((most - least) / 90.0).min(1.0) * 0.30;
+    let ground = t.surface.mix(t.muted, (1.0 - light) * 0.5 + 0.08);
+    if spread < 8.0 { ground } else { ground.mix(pure, strength) }
+}
+
+/// The color of text on a ground: its own if that can be read there, and otherwise a lighter or darker one.
+pub fn ink(color: Option<u32>, ground: Color, t: &Theme) -> Color {
+    let (dark, light) = (rgb(0x161a18), rgb(0xf4f7f5));
+    let best = if contrast(dark, ground) >= contrast(light, ground) { dark } else { light };
+    let Some(color) = color else {
+        return if contrast(t.text, ground) >= 7.0 { t.text } else { best };
+    };
+    let own = rgb(color);
+    // In a light window the file has the last word, as it was made for that.
+    let least = if t.is_dark { 4.5 } else { 1.0 };
+    for i in 0..8 {
+        let mixed = own.mix(best, i as f32 / 8.0);
+        if contrast(mixed, ground) >= least {
+            return mixed;
+        }
+    }
+    best
+}
+
+/// The columns or rows that an area has in common with what shows, for loops that must not run over a whole sheet.
+pub fn within(area: Area, rows: (u32, u32), cols: (u32, u32)) -> Option<Area> {
+    area.common(Area { top: rows.0, bottom: rows.1, left: cols.0, right: cols.1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formula::Formula;
+    use crate::rules::Stop;
+    use brille::tok::theme;
+
+    fn sheet(rules: Vec<Rule>) -> Doc {
+        let mut doc = Doc::new();
+        for (i, text) in ["1", "2", "3", "4", "apple", "Pear", "4"].iter().enumerate() {
+            doc.enter(At::new(i as u32, 0), text, &[]).unwrap();
+        }
+        doc.book.sheet(0).rules = Rc::new(rules);
+        doc
+    }
+
+    fn rule(test: Test) -> Rule {
+        let look = Look { fill: Some(0xff0000), ..Look::default() };
+        Rule { areas: vec![Area { top: 0, left: 0, bottom: 7, right: 0 }], test, look, stops: false }
+    }
+
+    /// The rows in which a rule holds.
+    fn held(doc: &Doc) -> Vec<u32> {
+        let mut looks = Looks::default();
+        (0..9).filter(|row| looks.at(doc, At::new(*row, 0)).is_some()).collect()
+    }
+
+    fn formula(doc: &Doc, text: &str) -> Rc<Formula> {
+        Rc::new(Formula::read(text, At::default(), &doc.book).unwrap())
+    }
+
+    #[test]
+    fn rules_hold_where_they_should() {
+        let doc = sheet(Vec::new());
+        let two = formula(&doc, "2");
+        let three = formula(&doc, "3");
+        let cases = [
+            (Test::Value(Compare::More, two.clone(), None), vec![2, 3, 4, 5, 6]),
+            (Test::Value(Compare::Between, two, Some(three)), vec![1, 2]),
+            (Test::Text(Words::Has, "P".to_string()), vec![4, 5]),
+            (Test::Text(Words::Starts, "p".to_string()), vec![5]),
+            (Test::Rank { count: 2, percent: false, lowest: false }, vec![3, 6]),
+            (Test::Rank { count: 40, percent: true, lowest: true }, vec![0, 1]),
+            (Test::Average { above: true }, vec![2, 3, 6]),
+            (Test::Repeated { unique: false }, vec![3, 6]),
+            (Test::Repeated { unique: true }, vec![0, 1, 2, 4, 5]),
+            (Test::Formula(formula(&doc, "ISEVEN(A1)*ISNUMBER(A1)")), vec![1, 3, 6]),
+        ];
+        for (test, rows) in cases {
+            assert_eq!(held(&sheet(vec![rule(test.clone())])), rows, "{test:?}");
+        }
+    }
+
+    #[test]
+    fn scales_and_bars_have_shares() {
+        let doc = sheet(vec![
+            rule(Test::Scale(vec![(Stop::Least, 0x000000), (Stop::Most, 0xffffff)])),
+            rule(Test::Bar { color: 0x123456, low: Stop::Least, high: Stop::Most }),
+        ]);
+        let mut looks = Looks::default();
+        let first = looks.at(&doc, At::new(0, 0)).unwrap();
+        assert_eq!((first.look.fill, first.bar), (Some(0), Some(Bar { from: 0.0, to: 0.25, color: 0x123456 })));
+        assert_eq!(looks.at(&doc, At::new(3, 0)).unwrap().look.fill, Some(0xffffff));
+        assert_eq!(looks.at(&doc, At::new(4, 0)), None);
+    }
+
+    #[test]
+    fn text_can_be_read_on_every_fill() {
+        for is_dark in [false, true] {
+            let t = theme(is_dark);
+            for color in [0xffffff, 0xfff2cc, 0xc6efce, 0xffc7ce, 0x1f3864, 0xffff00, 0x000000, 0x808080, 0x4472c4, 0xed7d31] {
+                let ground = fill(color, &t);
+                assert!(contrast(ink(None, ground, &t), ground) >= 4.2, "{color:06x} {is_dark}");
+                assert!(!is_dark || contrast(ink(Some(0x9c0006), ground, &t), ground) >= 4.0, "{color:06x}");
+            }
+        }
+        assert_eq!(ink(Some(0x9c0006), rgb(0xffffff), &theme(false)), rgb(0x9c0006));
+    }
+}

@@ -9,13 +9,27 @@ use crate::style::Styles;
 use crate::xlsx;
 
 /// The endings that can be opened.
-pub const ENDINGS: [&str; 5] = [".xlsx", ".xlsm", ".csv", ".tsv", ".txt"];
+pub const ENDINGS: &[&str] = &[".xlsx", ".xlsm", ".csv", ".tsv", ".txt"];
 
 /// No file is this large, and reading one would only fill the memory.
 const LARGEST: u64 = 1 << 30;
 
 fn ending(path: &str) -> String {
     path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map_or(String::new(), |n| n.1.to_ascii_lowercase())
+}
+
+/// Whether a file only has room for the values of one sheet.
+pub fn is_text(path: &str) -> bool {
+    matches!(ending(path).as_str(), "csv" | "tsv" | "txt")
+}
+
+pub fn has_ending(path: &str) -> bool {
+    let ending = ending(path);
+    ENDINGS.iter().any(|e| e[1..] == *ending)
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The name of a file without its folders and its ending.

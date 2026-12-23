@@ -1,0 +1,1044 @@
+//! The window around the sheet: menus, tools, the formula bar, the tabs and the status.
+
+use crate::cell::At;
+use crate::dialogs;
+use crate::doc::Doc;
+use crate::editor::Editor;
+use crate::forms::{PATTERNS, Panel, Popup, pattern_name};
+use crate::format;
+use crate::functions;
+use crate::icons::{Sign, colored, sign};
+use crate::keys::OFFERS;
+use crate::mouse::Hit;
+use crate::moves::Paste;
+use crate::paint;
+use crate::panels;
+use crate::state::{Do, Edges, NAME_KEY, SHEET_KEY, SIZES, State, ZOOMS};
+use crate::style::{Across, Down};
+use crate::type_;
+use brille::tok::{motion, radius, type_ as ui};
+use brille::{
+    Act, Align, Color, Cx, El, Font, Key, KeyPress, Painter, Pointer, Rect, Side, TextEdit, Tx, canvas, col, el, rgb, row, spacer, text,
+};
+use brille_kit::{Icon, button, icon, icon_button, quiet, slider, toast};
+use office::ui::{Item, context_menu, letter_tool, menu_bar, status_bar, swatches, tool, tool_bar, tool_gap};
+use std::rc::Rc;
+
+/// The height of the formula bar with one line, and of a line in it.
+const FORMULA: f32 = 32.0;
+const FORMULA_LINE: f32 = 20.0;
+const TABS: f32 = 32.0;
+
+pub fn view(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    s.is_dark.set(t.is_dark);
+    let (w, h) = cx.size(SHEET_KEY);
+    if w > 0.0 && h > 0.0 {
+        s.canvas.set((w, h, cx.scale));
+    }
+    let in_field = ["find/query", "find/with", NAME_KEY, "rename", "chart/title", "chart/range", "rule/a", "rule/b"].iter().any(|k| cx.has_focus(k));
+    let mut middle = row().grow(1.0).child(col().grow(1.0).child(sheet(s, cx)).child(tabs(s, cx)));
+    if s.panel.is_some() && cx.width >= 620.0 {
+        middle = middle.child(el().w(1.0).fill(t.border)).child(panels::panel(s, cx));
+    }
+    col().full().fill(t.bg).key("window")
+        .on_key(move |s: &mut State, press: KeyPress, tx: &mut Tx| s.window_key(press, in_field, tx))
+        .on_paste(|s: &mut State, text: &str, tx: &mut Tx| s.paste(text, tx))
+        .child(top_bar(s, cx))
+        .child(tools(s, cx))
+        .child(formula_bar(s, cx))
+        .maybe(s.find.is_some().then(|| find_bar(s, cx)))
+        .child(middle)
+        .child(status(s, cx))
+        .maybe(typing_help(s, cx))
+        .maybe(popup(s, cx))
+        .maybe(s.context.map(|at| context(s, cx, at)))
+        .maybe(s.note.as_ref().map(|(tone, note)| toast(cx, "note", *tone, note, None)))
+        .maybe(dialogs::dialog_of(s, cx))
+}
+
+fn sheet(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mut face = canvas(cx, SHEET_KEY, |p: &mut Painter| paint::sheet(p, s, &t)).role("grid").label("Sheet").grow(1.0)
+        .focusable(true).autofocus().no_ring().cursor(s.cursor())
+        .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.on_pointer(p, tx))
+        .on_wheel(|s: &mut State, wheel| s.on_wheel(wheel))
+        .on_menu(|s: &mut State, x, y| if s.editor.is_none() { s.context = Some((x, y)) });
+    // Lists that belong to a place on the sheet hang from an empty box there.
+    let f = s.frame();
+    if let Some(field) = paint::cell_editor(s, &f) {
+        let (x, y) = field.place();
+        face = face.child(el().key("typing").absolute(x, y - field.rect.h).size(field.rect.w.max(1.0), field.rect.h));
+    }
+    if let (Some(form), Some(filter)) = (&s.filter, &s.sheet().filter) {
+        let at = At::new(filter.area.top, filter.area.left + form.col);
+        let rect = f.rect(crate::cell::Area::one(at));
+        face = face.child(el().key("filter/spot").absolute(rect.x, rect.y).size(rect.w.max(1.0), rect.h));
+    }
+    face
+}
+
+// ---- Menus
+
+type Entry = (Item, Do);
+
+fn entry(label: &str, keys: &'static str, what: Do) -> Entry {
+    (Item::new(label, keys), what)
+}
+
+fn line() -> Entry {
+    (Item::line(), Do::Nothing)
+}
+
+fn ticked(entry: Entry, is_on: bool) -> Entry {
+    (entry.0.on(is_on), entry.1)
+}
+
+/// Turns off what can't be done now.
+fn checked(s: &State, all: Vec<Entry>) -> Vec<Entry> {
+    all.into_iter().map(|(item, what)| {
+        let is_off = item.is_off || !s.can(what);
+        (item.off(is_off), what)
+    }).collect()
+}
+
+fn named(verb: &str, what: Option<&str>) -> String {
+    match what {
+        Some(what) => format!("{verb} {}", what.to_lowercase()),
+        None => verb.to_string(),
+    }
+}
+
+fn menus(s: &State) -> Vec<(&'static str, Vec<Entry>)> {
+    let look = s.look();
+    let sheet = s.sheet();
+    let all = vec![
+        ("File", vec![
+            entry("New", "Ctrl+N", Do::New),
+            entry("Open\u{2026}", "Ctrl+O", Do::Open),
+            line(),
+            entry("Save", "Ctrl+S", Do::Save),
+            entry("Save as\u{2026}", "Ctrl+Shift+S", Do::SaveAs),
+            line(),
+            entry("Quit", "Ctrl+Q", Do::Quit),
+        ]),
+        ("Edit", vec![
+            entry(&named("Undo", s.doc.can_undo()), "Ctrl+Z", Do::Undo),
+            entry(&named("Redo", s.doc.can_redo()), "Ctrl+Y", Do::Redo),
+            line(),
+            entry("Cut", "Ctrl+X", Do::Cut),
+            entry("Copy", "Ctrl+C", Do::Copy),
+            entry("Paste", "Ctrl+V", Do::Paste),
+            entry("Paste values", "Ctrl+Shift+V", Do::PasteAs(Paste::Values, false)),
+            entry("Paste formulas", "", Do::PasteAs(Paste::Formulas, false)),
+            entry("Paste formats", "", Do::PasteAs(Paste::Looks, false)),
+            entry("Paste with rows as columns", "", Do::PasteAs(Paste::All, true)),
+            line(),
+            entry("Fill down", "Ctrl+D", Do::Fill(true)),
+            entry("Fill right", "Ctrl+R", Do::Fill(false)),
+            entry("Clear", "Delete", Do::Clear),
+            entry("Select all", "Ctrl+A", Do::SelectAll),
+            line(),
+            entry("Find\u{2026}", "Ctrl+F", Do::Find),
+            entry("Replace\u{2026}", "Ctrl+H", Do::Replace),
+            entry("Go to\u{2026}", "Ctrl+G", Do::GoTo),
+        ]),
+        ("View", vec![
+            entry(if sheet.frozen == (0, 0) { "Freeze above and left of here" } else { "Unfreeze" }, "", Do::Freeze),
+            ticked(entry("Freeze the first row", "", Do::FreezeRow), sheet.frozen == (1, 0)),
+            ticked(entry("Freeze the first column", "", Do::FreezeColumn), sheet.frozen == (0, 1)),
+            line(),
+            ticked(entry("Gridlines", "", Do::Grid), sheet.shows_grid),
+            ticked(entry("Formulas", "Ctrl+`", Do::Formulas), s.shows_formulas),
+            line(),
+            entry("Zoom in", "", Do::ZoomStep(true)),
+            entry("Zoom out", "", Do::ZoomStep(false)),
+            entry("Actual size", "", Do::Zoom(1.0)),
+            line(),
+            ticked(entry("Dark colors", "", Do::Colors), s.is_dark.get()),
+        ]),
+        ("Insert", vec![
+            entry("Rows above", "", Do::Lines(true, true)),
+            entry("Columns to the left", "", Do::Lines(false, true)),
+            entry("Cells\u{2026}", "Ctrl++", Do::AskCells(true)),
+            line(),
+            entry("Chart", "F11", Do::Chart),
+            entry("Function\u{2026}", "Shift+F3", Do::Function),
+            line(),
+            entry("Today's date", "Ctrl+;", Do::Today),
+            entry("The time now", "Ctrl+Shift+;", Do::Time),
+            entry("Sheet", "Shift+F11", Do::AddSheet),
+            entry("Name for cells\u{2026}", "", Do::Names),
+        ]),
+        ("Format", vec![
+            entry("Number format\u{2026}", "Ctrl+1", Do::Format),
+            entry("Conditional formats\u{2026}", "", Do::Rules),
+            line(),
+            ticked(entry("Bold", "Ctrl+B", Do::Bold), look.bold),
+            ticked(entry("Italic", "Ctrl+I", Do::Italic), look.italic),
+            ticked(entry("Underline", "Ctrl+U", Do::Underline), look.underline),
+            ticked(entry("Strikethrough", "Ctrl+5", Do::Strike), look.strike),
+            line(),
+            ticked(entry("Align to the top", "", Do::Down(Down::Top)), look.down == Down::Top),
+            ticked(entry("Align in the middle", "", Do::Down(Down::Middle)), look.down == Down::Middle),
+            ticked(entry("Align to the bottom", "", Do::Down(Down::Bottom)), look.down == Down::Bottom),
+            entry("Indent more", "", Do::Indent(true)),
+            entry("Indent less", "", Do::Indent(false)),
+            ticked(entry("Wrap text", "", Do::Wrap), look.wrap),
+            ticked(entry("Merge cells", "", Do::Merge), s.doc.is_merged()),
+            line(),
+            entry("Clear formats", "", Do::ClearLooks),
+        ]),
+        ("Rows", vec![
+            entry("Row height\u{2026}", "", Do::Size(true)),
+            entry("Fit row height", "", Do::Fit(true)),
+            entry("Hide rows", "Ctrl+9", Do::Hide(true, true)),
+            entry("Show rows", "Ctrl+Shift+9", Do::Hide(true, false)),
+            entry("Delete rows", "", Do::Lines(true, false)),
+            line(),
+            entry("Column width\u{2026}", "", Do::Size(false)),
+            entry("Fit column width", "", Do::Fit(false)),
+            entry("Hide columns", "Ctrl+0", Do::Hide(false, true)),
+            entry("Show columns", "Ctrl+Shift+0", Do::Hide(false, false)),
+            entry("Delete columns", "", Do::Lines(false, false)),
+        ]),
+        ("Data", vec![
+            entry("Sort from A to Z", "", Do::Sort(false)),
+            entry("Sort from Z to A", "", Do::Sort(true)),
+            entry("Sort by columns\u{2026}", "", Do::SortForm),
+            line(),
+            ticked(entry("Filter", "Ctrl+Shift+L", Do::Filter), sheet.filter.is_some()),
+            entry("Show all rows", "", Do::FilterClear),
+            entry("Filter again", "", Do::FilterAgain),
+            line(),
+            entry("Compute everything again", "F9", Do::Recalculate),
+        ]),
+        ("Help", vec![entry("Keys", "F1", Do::Keys), entry("Functions", "Shift+F3", Do::Function)]),
+    ];
+    all.into_iter().map(|(name, entries)| (name, checked(s, entries))).collect()
+}
+
+fn top_bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let menus = menus(s);
+    let names: Vec<(&str, Vec<Item>)> = menus.iter().map(|(name, items)| (*name, items.iter().map(|i| i.0.clone()).collect())).collect();
+    let bar = menu_bar(cx, &names, s.menu, |s: &mut State, open| {
+        s.menu = open;
+        s.popup = None;
+    }, |s: &mut State, m, i, tx: &mut Tx| {
+        let what = self::menus(s).get(m).and_then(|menu| menu.1.get(i)).map(|entry| entry.1);
+        if let Some(what) = what {
+            s.run(what, tx);
+        }
+    });
+    let mut top = row().fill(t.surface).items_center().child(bar).child(spacer());
+    if cx.width >= 760.0 {
+        top = top.child(
+            row().key("name-of-file").pr(14.0).gap(7.0).items_center().max_w(320.0)
+                .maybe(s.doc.is_unsaved().then(|| el().size(6.0, 6.0).radius(radius::FULL).fill(t.accent)))
+                .child(text(&s.name()).font(ui::SMALL).color(t.muted).truncate()),
+        );
+    }
+    top
+}
+
+fn context_entries(s: &State) -> Vec<Entry> {
+    let clipboard = vec![
+        entry("Cut", "Ctrl+X", Do::Cut),
+        entry("Copy", "Ctrl+C", Do::Copy),
+        entry("Paste", "Ctrl+V", Do::Paste),
+        entry("Paste values", "Ctrl+Shift+V", Do::PasteAs(Paste::Values, false)),
+        line(),
+    ];
+    let more = match s.context_on {
+        Hit::Chart(_) => return vec![entry("Edit chart\u{2026}", "", Do::ChartForm), line(), entry("Delete chart", "Delete", Do::ChartDelete)],
+        Hit::Nothing => {
+            let mut all = vec![
+                entry("Rename\u{2026}", "", Do::RenameSheet),
+                entry("Duplicate", "", Do::DuplicateSheet),
+                entry("Move left", "", Do::MoveSheet(-1)),
+                entry("Move right", "", Do::MoveSheet(1)),
+                line(),
+                entry("Hide", "", Do::HideSheet),
+            ];
+            for (i, sheet) in s.doc.book.sheets.iter().enumerate().filter(|k| k.1.is_hidden).take(12) {
+                all.push(entry(&format!("Show {}", sheet.name), "", Do::ShowSheet(i)));
+            }
+            all.extend([line(), entry("Delete", "", Do::DeleteSheet)]);
+            return checked(s, all);
+        }
+        Hit::Col(_) => vec![
+            entry("Insert columns", "", Do::Lines(false, true)),
+            entry("Delete columns", "", Do::Lines(false, false)),
+            entry("Clear", "Delete", Do::Clear),
+            line(),
+            entry("Column width\u{2026}", "", Do::Size(false)),
+            entry("Fit to what is in it", "", Do::Fit(false)),
+            entry("Hide", "Ctrl+0", Do::Hide(false, true)),
+            entry("Show hidden", "Ctrl+Shift+0", Do::Hide(false, false)),
+            line(),
+            entry("Sort from A to Z", "", Do::Sort(false)),
+            entry("Sort from Z to A", "", Do::Sort(true)),
+        ],
+        Hit::Row(_) => vec![
+            entry("Insert rows", "", Do::Lines(true, true)),
+            entry("Delete rows", "", Do::Lines(true, false)),
+            entry("Clear", "Delete", Do::Clear),
+            line(),
+            entry("Row height\u{2026}", "", Do::Size(true)),
+            entry("Fit to what is in it", "", Do::Fit(true)),
+            entry("Hide", "Ctrl+9", Do::Hide(true, true)),
+            entry("Show hidden", "Ctrl+Shift+9", Do::Hide(true, false)),
+        ],
+        _ => vec![
+            entry("Insert\u{2026}", "Ctrl++", Do::AskCells(true)),
+            entry("Delete\u{2026}", "Ctrl+-", Do::AskCells(false)),
+            entry("Clear", "Delete", Do::Clear),
+            line(),
+            entry("Sort from A to Z", "", Do::Sort(false)),
+            entry("Sort from Z to A", "", Do::Sort(true)),
+            ticked(entry("Filter", "Ctrl+Shift+L", Do::Filter), s.sheet().filter.is_some()),
+            line(),
+            entry("Number format\u{2026}", "Ctrl+1", Do::Format),
+            entry("Conditional formats\u{2026}", "", Do::Rules),
+            entry("Chart", "F11", Do::Chart),
+        ],
+    };
+    checked(s, clipboard.into_iter().chain(more).collect())
+}
+
+fn context(s: &State, cx: &Cx, at: (f32, f32)) -> El<State> {
+    let items: Vec<Item> = context_entries(s).into_iter().map(|e| e.0).collect();
+    context_menu(cx, "context", at, &items, |s: &mut State| s.context = None, |s: &mut State, i, tx: &mut Tx| {
+        if let Some((_, what)) = context_entries(s).get(i) {
+            s.run(*what, tx);
+        }
+    })
+}
+
+// ---- Tools
+
+fn act(s: &State, cx: &Cx, key: &str, face: El<State>, help: &str, is_on: bool, what: Do) -> El<State> {
+    tool(cx, key, face, help, is_on).disabled(!s.can(what)).on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(what, tx))
+}
+
+pub fn toggle_popup(s: &mut State, popup: Popup) {
+    s.menu = None;
+    s.popup = if s.popup == Some(popup) { None } else { Some(popup) };
+}
+
+/// A tool that opens a list below it.
+fn opens(s: &State, cx: &Cx, key: &str, face: El<State>, help: &str, popup: Popup) -> El<State> {
+    let is_open = s.popup == Some(popup);
+    tool(cx, key, face, help, false).expanded(is_open).when(is_open, |e| e.fill(cx.theme.control))
+        .on_press(move |s: &mut State| toggle_popup(s, popup))
+}
+
+/// The small arrow beside a tool that has more to choose from.
+fn more(s: &State, cx: &Cx, key: &str, help: &str, popup: Popup) -> El<State> {
+    let t = cx.theme;
+    let is_open = s.popup == Some(popup);
+    row().key(key).role("button").label(help).help(help).expanded(is_open).h(28.0).w(15.0).center().radius(radius::SMALL).color(t.faint)
+        .fill(if is_open { t.control } else { t.control.fade(0.0) }).hover_fill(t.control)
+        .on_press(move |s: &mut State| toggle_popup(s, popup)).child(icon(Icon::Down, 11.0))
+}
+
+/// The same with the choice that holds, as in the names of the number format and of the size.
+fn chooser(s: &State, cx: &Cx, key: &str, shown: &str, help: &str, width: f32, popup: Popup) -> El<State> {
+    let t = cx.theme;
+    let is_open = s.popup == Some(popup);
+    row().key(key).role("combobox").label(shown).help(help).expanded(is_open).h(28.0).w(width).pl(9.0).pr(5.0).gap(4.0)
+        .items_center().radius(radius::SMALL + 1.0).fill(t.sunken).hover_fill(t.control).border(1.0, t.border_strong)
+        .on_press(move |s: &mut State| toggle_popup(s, popup))
+        .child(text(shown).font(ui::SMALL).truncate().grow(1.0))
+        .child(row().color(t.muted).child(icon(Icon::Down, 13.0)))
+}
+
+fn size_text(half_points: u16) -> String {
+    if half_points % 2 == 0 { (half_points / 2).to_string() } else { format!("{}.5", half_points / 2) }
+}
+
+fn tools(s: &State, cx: &Cx) -> El<State> {
+    let look = s.look();
+    let across = if look.across == Across::Usual { None } else { Some(look.across) };
+    // What a narrow window has no room for is still in the menus.
+    let room = cx.width;
+    let picture = |which: Sign| sign(which, 16.0);
+    let mut bar = tool_bar(cx).key("tools")
+        .child(act(s, cx, "tool/undo", icon(Icon::Undo, 16.0), "Undo (Ctrl+Z)", false, Do::Undo))
+        .child(act(s, cx, "tool/redo", icon(Icon::Redo, 16.0), "Redo (Ctrl+Y)", false, Do::Redo))
+        .child(tool_gap(cx))
+        .child(chooser(s, cx, "tool/pattern", pattern_name(s.doc.pattern_at(s.doc.cursor())), "Number format", 112.0, Popup::Patterns));
+    if room >= 700.0 {
+        bar = bar.child(el().w(4.0))
+            .child(act(s, cx, "tool/currency", picture(Sign::Currency), "Currency (Ctrl+Shift+4)", false, Do::Pattern("$#,##0.00")))
+            .child(act(s, cx, "tool/percent", picture(Sign::Percent), "Percent (Ctrl+Shift+5)", false, Do::Pattern("0%")));
+    }
+    if room >= 800.0 {
+        bar = bar.child(act(s, cx, "tool/fewer", picture(Sign::FewerPlaces), "One digit less after the point", false, Do::Places(false)))
+            .child(act(s, cx, "tool/more", picture(Sign::MorePlaces), "One digit more after the point", false, Do::Places(true)));
+    }
+    bar = bar.child(tool_gap(cx));
+    if room >= 860.0 {
+        bar = bar.child(chooser(s, cx, "tool/size", &size_text(look.size), "Size of the letters", 56.0, Popup::Sizes)).child(el().w(4.0));
+    }
+    bar = bar
+        .child(letter_tool(cx, "tool/bold", "B", type_::BOLD, "Bold (Ctrl+B)", look.bold).on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Bold, tx)))
+        .child(letter_tool(cx, "tool/italic", "I", type_::ITALIC, "Italic (Ctrl+I)", look.italic)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Italic, tx)));
+    if room >= 980.0 {
+        bar = bar.child(act(s, cx, "tool/underline", picture(Sign::Underline), "Underline (Ctrl+U)", look.underline, Do::Underline));
+    }
+    if room >= 1200.0 {
+        bar = bar.child(act(s, cx, "tool/strike", picture(Sign::Strike), "Strikethrough (Ctrl+5)", look.strike, Do::Strike));
+    }
+    let (ink, paint) = (s.ink, s.paint);
+    bar = bar
+        .child(tool(cx, "tool/ink", colored(Sign::Ink, 16.0, rgb(ink)), "Color of the letters", false).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.set_ink(Some(ink));
+            tx.focus(SHEET_KEY);
+        }))
+        .child(more(s, cx, "tool/inks", "Other colors for the letters", Popup::Ink))
+        .child(tool(cx, "tool/paint", colored(Sign::Paint, 16.0, rgb(paint)), "Fill", false).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.set_paint(Some(paint));
+            tx.focus(SHEET_KEY);
+        }))
+        .child(more(s, cx, "tool/paints", "Other colors for the fill", Popup::Paint))
+        .child(opens(s, cx, "tool/edges", picture(Sign::Borders(Edges::All)), "Borders", Popup::Edges));
+    if room >= 1040.0 {
+        bar = bar.child(act(s, cx, "tool/merge", picture(Sign::Merge), "Merge the cells, or take them apart", s.doc.is_merged(), Do::Merge));
+    }
+    bar = bar.child(tool_gap(cx));
+    if room >= 1100.0 {
+        let aligns = [(Sign::Left, Across::Left, "left", "Align left"), (Sign::Center, Across::Center, "center", "Center"), (Sign::Right, Across::Right, "right", "Align right")];
+        bar = bar.children(aligns.into_iter().map(|(which, to, key, help)| {
+            act(s, cx, &format!("tool/{key}"), picture(which), help, across == Some(to), Do::Across(to))
+        }));
+    } else {
+        let now = match across {
+            Some(Across::Center) => Sign::Center,
+            Some(Across::Right) => Sign::Right,
+            _ => Sign::Left,
+        };
+        bar = bar.child(opens(s, cx, "tool/across", picture(now), "Alignment", Popup::Across));
+    }
+    if room >= 1000.0 {
+        bar = bar.child(act(s, cx, "tool/wrap", picture(Sign::Wrap), "Wrap text", look.wrap, Do::Wrap));
+    }
+    bar = bar.child(tool_gap(cx))
+        .child(act(s, cx, "tool/sum", picture(Sign::Sum), "Sum (Alt+=)", false, Do::Sum("SUM")))
+        .child(more(s, cx, "tool/sums", "Other functions", Popup::Sums));
+    if room >= 760.0 {
+        bar = bar.child(act(s, cx, "tool/chart", picture(Sign::Chart(crate::chart::Shape::Column)), "Chart (F11)", false, Do::Chart));
+    }
+    bar = bar.child(act(s, cx, "tool/filter", picture(Sign::Filter), "Filter (Ctrl+Shift+L)", s.sheet().filter.is_some(), Do::Filter));
+    if room >= 940.0 {
+        bar = bar.child(act(s, cx, "tool/rules", picture(Sign::Rules), "Conditional formats", matches!(s.panel, Some(Panel::Rules(_))), Do::Rules));
+    }
+    if room >= 1240.0 {
+        bar = bar.child(act(s, cx, "tool/freeze", picture(Sign::Freeze), "Freeze above and left of the cell", s.sheet().frozen != (0, 0), Do::Freeze));
+    }
+    bar.child(spacer()).child(act(s, cx, "tool/find", icon(Icon::Search, 16.0), "Find and replace (Ctrl+F)", s.find.is_some(), Do::Find))
+}
+
+// ---- The formula bar
+
+fn name_edit(s: &mut State) -> &mut TextEdit {
+    &mut s.name_box
+}
+
+fn formula_bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let is_typing = s.editor.is_some();
+    let width = if cx.width < 700.0 { 84.0 } else { 118.0 };
+    let name: El<State> = if s.in_name_box {
+        brille_kit::input(cx, NAME_KEY, &s.name_box, name_edit).h(24.0).px(7.0).py(2.0).font(ui::SMALL).grow(1.0)
+            .on_submit(|s: &mut State, tx: &mut Tx| s.finish_name_box(tx))
+            .on_dismiss(|s: &mut State| s.in_name_box = false)
+    } else {
+        let shown = match &s.editor {
+            Some(editor) => editor.at.name(),
+            None => match s.chart {
+                Some(i) => format!("Chart {}", i + 1),
+                None => s.doc.selection_name(),
+            },
+        };
+        row().key("name/shown").role("button").label("Name of the cell").help("Go to a cell, or name the selected ones (Ctrl+G)").h(24.0).px(8.0).grow(1.0).items_center()
+            .radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::GoTo, tx))
+            .child(text(&shown).font(type_::BAR).truncate())
+    };
+    let small = |key: &str, picture: El<State>, help: &str, color: Color| {
+        row().key(key).role("button").label(help).help(help).size(24.0, 24.0).center().radius(radius::SMALL).color(color)
+            .fill(t.control.fade(0.0)).hover_fill(t.control).child(picture)
+    };
+    let mut lead = row().h(FORMULA).pl(4.0).items_center()
+        .child(row().w(width).items_center().child(name).child(
+            small("names", icon(Icon::Down, 11.0), "Names in this workbook", t.faint).size(18.0, 24.0).on_press(|s: &mut State| toggle_popup(s, Popup::Names)),
+        ))
+        .child(row().px(5.0).child(el().size(1.0, 18.0).fill(t.border)));
+    if is_typing {
+        lead = lead.child(small("cancel", icon(Icon::Close, 13.0), "Cancel (Escape)", t.danger).on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.cancel_edit();
+                tx.focus(SHEET_KEY);
+            }))
+            .child(small("accept", icon(Icon::Check, 14.0), "Enter", t.success).on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.commit(false);
+                tx.focus(SHEET_KEY);
+            }));
+    }
+    lead = lead.child(small("function", sign(Sign::Function, 16.0), "Insert a function (Shift+F3)", t.muted)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::Function, tx)));
+
+    // What the bar shows, as if it were typed.
+    let shown = match &s.editor {
+        Some(editor) => editor.clone(),
+        None => {
+            let at = s.doc.cursor();
+            let source = s.sheet().source(at).unwrap_or(at);
+            Editor::new(s.doc.id(), at, &s.doc.source_of(s.doc.id(), source), true)
+        }
+    };
+    let is_spilled = !is_typing && s.sheet().cell(s.doc.cursor()).is_some_and(|c| c.is_spilled() && c.formula.is_none());
+    let (wide, _) = cx.size("bar");
+    let lines = shown.lines(cx.fonts(), type_::BAR, (wide - 16.0).max(60.0));
+    let is_high = shown.in_bar;
+    let count = if is_high { lines.len().min(8) } else { 1 };
+    let in_bar = is_typing && shown.in_bar;
+    let shows_caret = s.caret_shows && in_bar;
+    let field = canvas(cx, "bar", |p: &mut Painter| {
+        let (x, y) = (7.0, (FORMULA - FORMULA_LINE) / 2.0);
+        // The line with the caret has to be among those that show.
+        let first = (Editor::line_of(&lines, shown.caret) + 1).saturating_sub(count);
+        let first = if is_typing { first } else { 0 };
+        let height = p.height;
+        p.clip(Rect::new(0.0, 0.0, p.width, height), |p| {
+            let some = &lines[first..(first + count).min(lines.len())];
+            if is_spilled {
+                p.text(type_::BAR, &shown.text, x, y, t.faint);
+            } else if first == 0 || !is_typing {
+                paint::typed(p, &shown, if is_typing { &lines } else { some }, type_::BAR, (x, y), &t, shows_caret);
+            } else {
+                paint::typed(p, &shown, &lines, type_::BAR, (x, y - first as f32 * FORMULA_LINE), &t, shows_caret);
+            }
+        });
+        if in_bar {
+            p.rect(Rect::new(0.0, height - 1.5, p.width, 1.5), t.accent);
+        }
+    })
+    .role("textbox").label("Formula").h(FORMULA + (count as f32 - 1.0) * FORMULA_LINE).grow(1.0).cursor(brille::Cursor::Text)
+    .on_pointer(|s: &mut State, p: Pointer, tx: &mut Tx| s.bar_pointer(p, tx));
+    row().fill(t.surface).border(1.0, t.border).items_start().child(lead)
+        .child(col().grow(1.0).child(field).child(el().key("typing/bar").absolute(0.0, 0.0).size(60.0, FORMULA + (count as f32 - 1.0) * FORMULA_LINE)))
+}
+
+impl State {
+    fn bar_pointer(&mut self, p: Pointer, tx: &mut Tx) {
+        let is_down = p.act == Act::Down;
+        if !is_down && p.act != Act::Move {
+            return;
+        }
+        if is_down {
+            tx.focus(SHEET_KEY);
+            self.popup = None;
+            if self.editor.is_none() {
+                self.edit(None, true);
+            }
+        }
+        let fonts = self.fonts.clone();
+        let width = self.canvas.get().0;
+        self.caret_shows = true;
+        if let Some(editor) = &mut self.editor {
+            editor.in_bar = true;
+            editor.moves = true;
+            // The bar is about as wide as the sheet, without what is before it.
+            let lines = editor.lines(&fonts, type_::BAR, (width - 200.0).max(60.0));
+            let line = ((p.y - 6.0) / FORMULA_LINE).max(0.0) as usize;
+            let (start, end) = lines[line.min(lines.len() - 1)];
+            let at = start + fonts.index_at(type_::BAR, &editor.text[start..end], p.x - 7.0);
+            editor.place(at, !is_down || p.mods.shift);
+            match p.clicks {
+                2 if is_down => editor.select_word(),
+                3 if is_down => editor.select_all(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The list of functions, or what the function around the caret takes.
+fn typing_help(s: &State, cx: &Cx) -> Option<El<State>> {
+    let t = cx.theme;
+    let editor = s.editor.as_ref()?;
+    let is_here = editor.sheet == s.doc.id() && !editor.in_bar && paint::cell_editor(s, &s.frame()).is_some();
+    let anchor = if is_here { "typing" } else { "typing/bar" };
+    let float = |key: &str| {
+        col().key(key).radius(radius::CARD - 3.0).fill(t.raised).border(1.0, t.border).shadow(6.0, 22.0, t.shadow)
+            .anchored(anchor, Side::Below, Align::Start, 5.0)
+    };
+    let offers = s.offers();
+    if !offers.is_empty() && s.popup.is_none() && s.dialog.is_none() {
+        let first = (editor.choice + 1).saturating_sub(OFFERS);
+        let lines = offers.iter().enumerate().skip(first).take(OFFERS).map(|(i, offer)| {
+            let is_on = i == editor.choice;
+            let mut line = row().key(&format!("offer/{i}")).role("option").label(&offer.name).checked(is_on).h(26.0).px(8.0).gap(8.0).items_center()
+                .radius(radius::SMALL).fill(if is_on { t.accent_soft } else { t.control.fade(0.0) }).hover_fill(if is_on { t.accent_soft } else { t.control })
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.take_offer(i);
+                    tx.focus(SHEET_KEY);
+                })
+                .child(row().w(18.0).color(if is_on { t.accent } else { t.faint }).child(sign(if offer.is_function { Sign::Function } else { Sign::Borders(Edges::Outer) }, 13.0)))
+                .child(text(&offer.name).font(ui::LABEL));
+            if is_on {
+                line = line.child(text(&offer.about).font(ui::CAPTION).color(t.muted).truncate().grow(1.0));
+            }
+            line
+        });
+        return Some(float("offers").role("listbox").p(4.0).w((cx.width - 24.0).min(400.0)).children(lines));
+    }
+    let (name, at) = editor.call()?;
+    let function = functions::get(functions::find(&name)?);
+    let parts: Vec<&str> = function.args.split(", ").collect();
+    // What is repeated stays the last.
+    let own = if parts.last().is_some_and(|p| p.starts_with("...") || p.ends_with("...")) || at < parts.len() { at.min(parts.len() - 1) } else { parts.len() };
+    let mut words = row().items_center().child(text(&format!("{name}(")).font(ui::SMALL).color(t.muted));
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let is_on = i == own;
+        let shown = if i + 1 < parts.len() { format!("{part}, ") } else { part.to_string() };
+        words = words.child(text(&shown).font(if is_on { Font::new(Font::SEMIBOLD, 13.0, 18.0) } else { ui::SMALL }).color(if is_on { t.text } else { t.muted }));
+    }
+    words = words.child(text(")").font(ui::SMALL).color(t.muted));
+    Some(float("hint").role("tooltip").px(10.0).py(7.0).gap(2.0).child(words).child(text(function.about).font(ui::CAPTION).color(t.faint)))
+}
+
+// ---- Lists below the tools
+
+/// The box that opens below a tool.
+fn below(cx: &Cx, key: &str, anchor: &str) -> El<State> {
+    let t = cx.theme;
+    col().key(key).p(5.0).radius(radius::CARD - 2.0).fill(t.raised).border(1.0, t.border).shadow(8.0, 28.0, t.shadow)
+        .anchored(anchor, Side::Below, Align::Start, 5.0).enter(0.0, -4.0, motion::QUICK).modal()
+        .on_dismiss(|s: &mut State| {
+            s.popup = None;
+            s.filter = None;
+        })
+}
+
+type Run = Rc<dyn Fn(&mut State, &mut Tx)>;
+
+fn runs<F: Fn(&mut State, &mut Tx) + 'static>(run: F) -> Run {
+    Rc::new(run)
+}
+
+fn does(what: Do) -> Run {
+    runs(move |s, tx| s.run(what, tx))
+}
+
+struct Choice {
+    name: String,
+    face: El<State>,
+    is_on: bool,
+    run: Run,
+}
+
+fn plain(name: &str, is_on: bool, run: Run) -> Choice {
+    Choice { name: name.to_string(), face: text(name).font(ui::SMALL).grow(1.0), is_on, run }
+}
+
+/// A list of choices that the arrow keys go through. The one that holds has a tick, and the focus.
+fn choices(cx: &Cx, key: &str, anchor: &str, width: f32, height: f32, all: Vec<Choice>) -> El<State> {
+    let t = cx.theme;
+    let count = all.len();
+    let first = all.iter().position(|c| c.is_on).unwrap_or(0);
+    let mut list = below(cx, key, anchor).role("listbox").w(width).max_h((cx.height - 110.0).max(120.0)).scroll();
+    for (i, choice) in all.into_iter().enumerate() {
+        let name = key.to_string();
+        let run = choice.run;
+        let mut line = row().key(&format!("{key}/{i}")).role("option").label(&choice.name).checked(choice.is_on).h(height)
+            .pl(8.0).pr(10.0).gap(8.0).items_center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .child(row().size(14.0, 14.0).color(t.accent).maybe(choice.is_on.then(|| icon(Icon::Check, 14.0))))
+            .child(choice.face)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.popup = None;
+                tx.focus(SHEET_KEY);
+                run(s, tx);
+            })
+            .on_key(move |_: &mut State, press: KeyPress, tx: &mut Tx| {
+                let to = match press.key {
+                    Key::Down => (i + 1) % count,
+                    Key::Up => (i + count - 1) % count,
+                    Key::Home => 0,
+                    Key::End => count - 1,
+                    _ => return false,
+                };
+                tx.focus(&format!("{name}/{to}"));
+                true
+            });
+        if i == first {
+            line = line.autofocus();
+        }
+        list = list.child(line);
+    }
+    list
+}
+
+/// The colors to choose from: grays, and eight hues from pale to deep.
+pub const COLORS: [(&str, u32); 48] = [
+    ("White", 0xffffff), ("Pale gray", 0xf1f4f2), ("Light gray", 0xd9dfdc), ("Gray", 0xa9b3ae), ("Middle gray", 0x7c8782), ("Dark gray", 0x515b56), ("Deep gray", 0x2f3633), ("Black", 0x000000),
+    ("Pale red", 0xfde3e1), ("Pale orange", 0xffe8d6), ("Pale yellow", 0xfff2cc), ("Pale green", 0xdcf2e0), ("Pale teal", 0xd5f1ef), ("Pale blue", 0xdbe9fc), ("Pale violet", 0xe8e0fb), ("Pale pink", 0xfbe0ec),
+    ("Light red", 0xf6b0ab), ("Light orange", 0xffc79b), ("Light yellow", 0xffe082), ("Light green", 0xa3d9ae), ("Light teal", 0x93d8d3), ("Light blue", 0xa4c8f5), ("Light violet", 0xc3b1f1), ("Light pink", 0xf2adcb),
+    ("Red", 0xe5534b), ("Orange", 0xf08a3c), ("Yellow", 0xf2b705), ("Green", 0x3fa65a), ("Teal", 0x1fa39b), ("Blue", 0x3b82e0), ("Violet", 0x8460dd), ("Pink", 0xd9538f),
+    ("Dark red", 0xb3261e), ("Dark orange", 0xb85c12), ("Dark yellow", 0x9a6b00), ("Dark green", 0x1e7038), ("Dark teal", 0x0b6e68), ("Dark blue", 0x1f57a8), ("Dark violet", 0x5a35b0), ("Dark pink", 0xa12b63),
+    ("Deep red", 0x6d1410), ("Deep orange", 0x6e3407), ("Deep yellow", 0x5c4000), ("Deep green", 0x0f4020), ("Deep teal", 0x053f3b), ("Deep blue", 0x123466), ("Deep violet", 0x351d6d), ("Deep pink", 0x5f1539),
+];
+
+fn colors(cx: &Cx, key: &str, anchor: &str, title: &str, none: &str, now: Option<u32>, set: fn(&mut State, Option<u32>)) -> El<State> {
+    let t = cx.theme;
+    let all: Vec<(&str, Color)> = COLORS.iter().map(|(name, hex)| (*name, rgb(*hex))).collect();
+    below(cx, key, anchor).p(10.0).gap(8.0).child(text(title).font(ui::CAPTION).color(t.muted))
+        .child(swatches(cx, &format!("{key}/color"), &all, 8, now.map(rgb), move |s: &mut State, i| set(s, Some(COLORS[i].1))))
+        .child(quiet(cx, none).key(&format!("{key}/none")).h(28.0).on_press(move |s: &mut State| set(s, None)))
+}
+
+const EDGES: [(Edges, &str); 9] = [
+    (Edges::All, "All borders"), (Edges::Outer, "Around"), (Edges::Inner, "Between"), (Edges::Top, "Top"), (Edges::Bottom, "Bottom"),
+    (Edges::Left, "Left"), (Edges::Right, "Right"), (Edges::Total, "Total"), (Edges::None, "No borders"),
+];
+
+fn popup(s: &State, cx: &Cx) -> Option<El<State>> {
+    let t = cx.theme;
+    let look = s.look();
+    Some(match s.popup? {
+        Popup::Ink => colors(cx, "inks", "tool/ink", "Color of the letters", "Automatic", look.color, State::set_ink),
+        Popup::Paint => colors(cx, "paints", "tool/paint", "Fill", "No fill", look.fill, State::set_paint),
+        Popup::TabColor => colors(cx, "tab-colors", "tab/now", "Color of the tab", "No color", s.sheet().color, |s: &mut State, color| {
+            s.popup = None;
+            s.doc.change_sheet("Color of a tab", |k| k.color = color);
+        }),
+        Popup::Edges => {
+            let all = EDGES.iter().map(|(edges, name)| {
+                let face = row().gap(10.0).items_center().child(sign(Sign::Borders(*edges), 16.0)).child(text(name).font(ui::SMALL));
+                Choice { name: name.to_string(), face, is_on: false, run: does(Do::Edges(*edges)) }
+            });
+            choices(cx, "edges", "tool/edges", 172.0, 28.0, all.collect())
+        }
+        Popup::Sizes => {
+            let all = SIZES.iter().map(|size| {
+                let own = *size;
+                plain(&size_text(own), look.size == own, runs(move |s, _| s.restyle("Size of text", |k| k.size = own)))
+            });
+            choices(cx, "sizes", "tool/size", 92.0, 27.0, all.collect())
+        }
+        Popup::Patterns => {
+            let now = s.doc.pattern_at(s.doc.cursor()).to_string();
+            let mut all: Vec<Choice> = PATTERNS.iter().map(|(name, pattern)| {
+                let face = row().grow(1.0).gap(14.0).items_center().child(text(name).font(ui::SMALL)).child(spacer())
+                    .child(text(&s.sample(pattern)).font(Font::new(type_::PLAIN, 12.0, 17.0)).color(t.faint).truncate());
+                let pattern = *pattern;
+                Choice { name: name.to_string(), face, is_on: now == pattern, run: runs(move |s, _| s.doc.set_pattern(pattern)) }
+            }).collect();
+            all.push(plain("More formats\u{2026}", false, does(Do::Format)));
+            choices(cx, "patterns", "tool/pattern", 272.0, 29.0, all)
+        }
+        Popup::Across => {
+            let all = [(Sign::Left, Across::Left, "Left"), (Sign::Center, Across::Center, "Center"), (Sign::Right, Across::Right, "Right")].into_iter().map(|(which, to, name)| {
+                let face = row().gap(10.0).items_center().child(sign(which, 16.0)).child(text(name).font(ui::SMALL));
+                Choice { name: name.to_string(), face, is_on: look.across == to, run: does(Do::Across(to)) }
+            });
+            choices(cx, "aligns", "tool/across", 140.0, 28.0, all.collect())
+        }
+        Popup::Sums => {
+            let all = [("Sum", "SUM"), ("Average", "AVERAGE"), ("Count", "COUNT"), ("Highest", "MAX"), ("Lowest", "MIN")].into_iter()
+                .map(|(name, function)| plain(name, false, does(Do::Sum(function))));
+            choices(cx, "sums", "tool/sum", 150.0, 28.0, all.collect())
+        }
+        Popup::Zoom => {
+            let all = ZOOMS.into_iter().rev().map(|zoom| plain(&format!("{:.0}%", zoom * 100.0), (s.zoom - zoom).abs() < 0.004, does(Do::Zoom(zoom))));
+            choices(cx, "zooms", "zoom", 112.0, 27.0, all.collect()).anchored("zoom", Side::Above, Align::End, 6.0)
+        }
+        Popup::Names => {
+            let mut all: Vec<Choice> = s.doc.book.names.iter().map(|name| {
+                let means = name.formula.write(At::default(), &s.doc.book, false);
+                let face = row().grow(1.0).gap(14.0).items_center().child(text(&name.name).font(ui::SMALL)).child(spacer())
+                    .child(text(&means).font(ui::CAPTION).color(t.faint).truncate().max_w(160.0));
+                let own = name.name.clone();
+                Choice {
+                    name: name.name.clone(),
+                    face,
+                    is_on: false,
+                    run: runs(move |s, tx| {
+                        s.name_box = TextEdit::new(&own);
+                        s.finish_name_box(tx);
+                    }),
+                }
+            }).collect();
+            all.push(plain("Name for cells\u{2026}", false, does(Do::Names)));
+            choices(cx, "names/list", "names", 280.0, 28.0, all).anchored("names", Side::Below, Align::Start, 5.0)
+        }
+        Popup::Sheets => {
+            let all = s.doc.book.sheets.iter().enumerate().map(|(i, sheet)| {
+                let face = text(&sheet.name).font(ui::SMALL).color(if sheet.is_hidden { t.faint } else { t.text }).truncate().grow(1.0);
+                let what = if sheet.is_hidden { does(Do::ShowSheet(i)) } else { runs(move |s, _| s.show_sheet(i)) };
+                Choice { name: sheet.name.clone(), face, is_on: i == s.doc.sheet, run: what }
+            });
+            choices(cx, "sheets/list", "sheets", 220.0, 28.0, all.collect()).anchored("sheets", Side::Above, Align::Start, 6.0)
+        }
+        Popup::Filter => panels::filter(s, below(cx, "filter", "filter/spot"), cx)?,
+    })
+}
+
+// ---- Searching
+
+fn query(s: &mut State) -> &mut TextEdit {
+    s.ask_find();
+    &mut s.find.as_mut().unwrap().query
+}
+
+fn with(s: &mut State) -> &mut TextEdit {
+    s.ask_find();
+    &mut s.find.as_mut().unwrap().with
+}
+
+fn find_bar(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let Some(find) = &s.find else {
+        return el();
+    };
+    let is_asked = !find.query.text().is_empty();
+    let cursor = s.doc.cursor();
+    let count = find.found.len();
+    let mut order: Vec<(u32, u32)> = if count <= 5000 { find.found.iter().map(|at| (at.row, at.col)).collect() } else { Vec::new() };
+    order.sort();
+    let shown = match order.binary_search(&(cursor.row, cursor.col)) {
+        _ if !is_asked => String::new(),
+        _ if count == 0 => "Not found".to_string(),
+        Ok(i) => format!("{} of {count}", i + 1),
+        Err(_) => format!("{} found", format::full(count as f64)),
+    };
+    let none = count == 0;
+    let field = brille_kit::input(cx, "find/query", &find.query, query).role("searchbox").placeholder("Find").pl(32.0).grow(1.0)
+        .on_change(State::find_changed)
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
+            Key::Enter => {
+                s.find_next(press.mods.shift);
+                true
+            }
+            Key::Escape => {
+                s.close_find(tx);
+                true
+            }
+            _ => false,
+        });
+    let glass = row().inset(Some(10.0), Some(0.0), None, Some(0.0)).items_center().color(t.muted).child(icon(Icon::Search, 15.0));
+    let option = |key: &str, face: El<State>, help: &str, is_on: bool, flip: fn(&mut crate::tables::Query)| {
+        tool(cx, key, face, help, is_on).checked(is_on).on_press(move |s: &mut State| {
+            if let Some(find) = &mut s.find {
+                flip(&mut find.how);
+            }
+            s.find_changed();
+        })
+    };
+    let first = row().gap(4.0).items_center().child(row().w(220.0).child(field).child(glass))
+        .child(row().w(74.0).justify(brille::Justify::Center).child(
+            text(&shown).font(ui::CAPTION).color(if is_asked && none { t.danger } else { t.muted }),
+        ))
+        .child(tool(cx, "find/before", icon(Icon::Up, 15.0), "Previous (Shift+F3)", false).disabled(none).on_press(|s: &mut State| s.find_next(true)))
+        .child(tool(cx, "find/next", icon(Icon::Down, 15.0), "Next (F3)", false).disabled(none).on_press(|s: &mut State| s.find_next(false)))
+        .child(option("find/case", text("Aa").font(ui::LABEL), "Match the case", find.how.has_case, |q| q.has_case = !q.has_case))
+        .child(option("find/whole", text("Cell").font(ui::LABEL), "Only whole cells", find.how.is_whole, |q| q.is_whole = !q.is_whole))
+        .child(option("find/formulas", sign(Sign::Function, 15.0), "Look in formulas", find.how.in_formulas, |q| q.in_formulas = !q.in_formulas));
+    let close = icon_button(cx, Icon::Close, "Close (Escape)").key("find/close").size(28.0, 28.0)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| s.close_find(tx));
+    let field = brille_kit::input(cx, "find/with", &find.with, with).placeholder("Replace with").w(220.0)
+        .on_key(|s: &mut State, press: KeyPress, tx: &mut Tx| match press.key {
+            Key::Enter => {
+                s.replace_found(false);
+                true
+            }
+            Key::Escape => {
+                s.close_find(tx);
+                true
+            }
+            _ => false,
+        });
+    let second = row().gap(6.0).items_center().child(field)
+        .child(button(cx, "Replace").key("find/replace").h(30.0).disabled(none).on_press(|s: &mut State| s.replace_found(false)))
+        .child(button(cx, "Replace all").key("find/all").h(30.0).disabled(none).on_press(|s: &mut State| s.replace_found(true)));
+    let bar = col().key("find").fill(t.surface).border(1.0, t.border).px(10.0).py(6.0).gap(6.0);
+    if cx.width >= 1000.0 {
+        return bar.child(first.child(tool_gap(cx)).child(second).child(spacer()).child(close));
+    }
+    bar.child(first.child(spacer()).child(close)).child(second)
+}
+
+// ---- Sheets and the status
+
+fn tab_name(s: &mut State) -> &mut TextEdit {
+    if s.tab_name.is_none() {
+        s.tab_name = Some(TextEdit::new(""));
+    }
+    s.tab_name.as_mut().unwrap()
+}
+
+fn tabs(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let small = |key: &str, picture: Icon, help: &str| {
+        row().key(key).role("button").label(help).help(help).size(24.0, 24.0).center().radius(radius::SMALL).color(t.muted)
+            .fill(t.control.fade(0.0)).hover_fill(t.control).child(icon(picture, 14.0))
+    };
+    let mut bar = row().key("tabs").role("tablist").h(TABS).px(8.0).gap(2.0).items_center().fill(if t.is_dark { t.sunken } else { t.bg })
+        .child(small("sheets", Icon::More, "All sheets").on_press(|s: &mut State| toggle_popup(s, Popup::Sheets)))
+        .child(small("tab/add", Icon::Plus, "Add a sheet (Shift+F11)").on_press_tx(|s: &mut State, tx: &mut Tx| s.run(Do::AddSheet, tx)))
+        .child(el().w(4.0));
+    // As many as there is room for, with the one that shows among them.
+    let width = |i: usize| cx.text_width(ui::LABEL, &s.doc.book.sheets[i].name).min(180.0) + 30.0;
+    let shown: Vec<usize> = (0..s.doc.book.sheets.len()).filter(|i| !s.doc.book.sheets[*i].is_hidden || *i == s.doc.sheet).collect();
+    let room = (s.canvas.get().0 - 90.0).max(80.0);
+    let now = shown.iter().position(|i| *i == s.doc.sheet).unwrap_or(0);
+    let (mut first, mut used) = (now, width(s.doc.sheet));
+    while first > 0 && used + width(shown[first - 1]) < room {
+        first -= 1;
+        used += width(shown[first]);
+    }
+    for i in shown.into_iter().skip(first) {
+        let sheet = &s.doc.book.sheets[i];
+        let is_now = i == s.doc.sheet;
+        if is_now {
+            if let Some(name) = &s.tab_name {
+                bar = bar.child(brille_kit::input(cx, "rename", name, tab_name).h(26.0).px(9.0).py(3.0).font(ui::LABEL).w((width(i) + 20.0).max(110.0))
+                    .on_submit(|s: &mut State, tx: &mut Tx| s.finish_rename(tx))
+                    .on_dismiss(|s: &mut State| s.finish_rename(&mut Tx::new())));
+                continue;
+            }
+        }
+        let mut tab = row().key(&format!("tab/{i}")).role("tab").label(&sheet.name).checked(is_now).h(26.0).px(13.0).items_center().max_w(210.0)
+            .radius(radius::SMALL + 1.0).fill(if is_now { t.surface } else { t.control.fade(0.0) }).hover_fill(if is_now { t.surface } else { t.control })
+            .on_pointer(move |s: &mut State, p: Pointer, tx: &mut Tx| s.tab_pointer(i, p, tx))
+            .on_menu(move |s: &mut State, x, y| {
+                s.context_on = Hit::Nothing;
+                s.context = Some((x, y));
+            })
+            .child(text(&sheet.name).font(ui::LABEL).color(if is_now { t.text } else { t.muted }).truncate());
+        if is_now {
+            tab = tab.border(1.0, t.border_strong).child(el().key("tab/now").inset(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0));
+        }
+        if let Some(color) = sheet.color {
+            tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(crate::looks::fill(color, &t)));
+        } else if is_now {
+            tab = tab.child(el().inset(Some(10.0), None, Some(10.0), Some(2.5)).h(2.5).radius(1.2).fill(t.accent));
+        }
+        bar = bar.child(tab);
+    }
+    bar.clip()
+}
+
+impl State {
+    /// Makes sure that there is something to type into, for a key that comes just after the bar was closed.
+    fn ask_find(&mut self) {
+        if self.find.is_none() {
+            self.open_find(&mut Tx::new());
+        }
+    }
+
+    fn tab_pointer(&mut self, i: usize, p: Pointer, tx: &mut Tx) {
+        match p.act {
+            Act::Down => {
+                // Cells of another sheet can be picked for the formula that is typed.
+                let picks = self.editor.as_ref().is_some_and(|e| e.takes_reference());
+                if self.editor.is_some() && !picks && !self.commit(false) {
+                    return;
+                }
+                self.popup = None;
+                self.show_sheet(i);
+                tx.focus(SHEET_KEY);
+                if p.clicks == 2 && self.editor.is_none() {
+                    self.run(Do::RenameSheet, tx);
+                }
+            }
+            // Dragged past half of its neighbor, it changes places with it.
+            Act::Up if p.dx.abs() > 40.0 && self.editor.is_none() => {
+                let by = (p.dx / 90.0).round() as i64;
+                let last = self.doc.book.sheets.len() as i64 - 1;
+                let to = (i as i64 + by).max(0).min(last) as usize;
+                if to != i {
+                    self.doc.move_sheet(i, to);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A number with a comma between thousands, for the status.
+pub fn grouped(doc: &Doc, number: f64) -> String {
+    // In the format of the selected cells, if they have one.
+    let pattern = doc.pattern_at(doc.cursor());
+    let own = format::Format::read(pattern);
+    if !own.is_general() && !own.is_date() && !own.is_text() {
+        return own.number(number, 40).text.trim().to_string();
+    }
+    let is_whole = number == number.round();
+    let pattern = if number.abs() >= 1.0e15 { "0.00E+00" } else if is_whole { "#,##0" } else { "#,##0.00##" };
+    format::Format::read(pattern).number(number, 40).text
+}
+
+fn status(s: &State, cx: &Cx) -> El<State> {
+    let t = cx.theme;
+    let mode = match &s.editor {
+        Some(editor) if editor.picked.is_some() => "Point",
+        Some(editor) if editor.moves => "Edit",
+        Some(_) => "Enter",
+        None => "Ready",
+    };
+    let mut bar = status_bar(cx).gap(14.0).child(row().w(34.0).child(text(mode)));
+    if let Some((shown, all)) = s.doc.filtered() {
+        bar = bar.child(text(&format!("{} of {} rows", grouped_count(shown as u64), grouped_count(all as u64))).color(t.accent));
+    }
+    if let Some(circle) = s.doc.engine.circle {
+        let name = circle.at().name();
+        let sheet = if circle.sheet() == s.doc.id() { String::new() } else { s.doc.book.by_id(circle.sheet()).map_or(String::new(), |k| format!("{}!", k.name)) };
+        bar = bar.child(text(&format!("Circle at {sheet}{name}")).color(t.warning));
+    }
+    bar = bar.child(spacer());
+    let totals = s.totals();
+    if totals.filled > 1 && s.editor.is_none() {
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if totals.numbers > 0 {
+            if cx.width >= 900.0 && totals.numbers > 1 {
+                facts.push(("Lowest", grouped(&s.doc, totals.least)));
+                facts.push(("Highest", grouped(&s.doc, totals.most)));
+            }
+            facts.push(("Average", grouped(&s.doc, totals.sum / totals.numbers as f64)));
+        }
+        facts.push(("Count", grouped_count(totals.filled)));
+        if totals.numbers > 0 {
+            facts.push(("Sum", grouped(&s.doc, totals.sum)));
+        }
+        if cx.width >= 560.0 {
+            bar = bar.children(facts.into_iter().map(|(name, value)| {
+                row().gap(5.0).child(text(name)).child(text(&value).font(Font::new(type_::PLAIN, 11.5, 16.0)).color(t.text))
+            }));
+        }
+    }
+    let step = |key: &str, picture: Icon, help: &str, is_in: bool| {
+        row().key(key).role("button").label(help).help(help).size(20.0, 20.0).center().radius(radius::SMALL).fill(t.control.fade(0.0)).hover_fill(t.control)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.run(Do::ZoomStep(is_in), tx)).child(icon(picture, 13.0))
+    };
+    let is_open = s.popup == Some(Popup::Zoom);
+    if cx.width >= 640.0 {
+        bar = bar.child(row().gap(8.0).items_center().child(step("zoom/out", Icon::Minus, "Zoom out", false))
+            .child(slider(cx, "zoom/slider", "Zoom", s.zoom * 100.0, 50.0..=200.0, 5.0, |s: &mut State, zoom| s.set_zoom(zoom / 100.0)).w(110.0))
+            .child(step("zoom/in", Icon::Plus, "Zoom in", true)));
+    }
+    bar.child(row().key("zoom").role("button").label("Zoom").help("Zoom").expanded(is_open).h(20.0).w(44.0).center().radius(radius::SMALL)
+        .fill(t.control.fade(0.0)).hover_fill(t.control)
+        .on_press(|s: &mut State| toggle_popup(s, Popup::Zoom))
+        .child(text(&format!("{:.0}%", s.zoom * 100.0))))
+}
+
+fn grouped_count(count: u64) -> String {
+    format::Format::read("#,##0").number(count as f64, 40).text
+}
