@@ -229,7 +229,7 @@ fn picture_beside(path: &str, to: &str) -> Option<Object> {
         return None;
     };
     let (width, height) = usual_size(&image);
-    Some(Object::Picture { image: Rc::new(image), width, height, about: name("") })
+    Some(Object::Picture { image: Rc::new(image), width, height, cut: [0.0; 4], about: name("") })
 }
 
 /// How large a picture is on paper if nothing says so: as on a screen, but no wider than the text.
@@ -396,9 +396,9 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
             let is_plain = f.bold != Some(false) && f.italic != Some(false) && f.size.is_none() && f.color.is_none()
                 && f.highlight.map_or(true, |h| h == rgb(markdown::HIGHLIGHT)) && f.font.as_ref().map_or(true, |f| type_::family(f) == Family::Mono);
             let is_resized = match &f.object {
-                Some(Object::Picture { image, width, height, .. }) if !image.bytes.is_empty() => {
+                Some(Object::Picture { image, width, height, cut, .. }) if !image.bytes.is_empty() => {
                     let usual = usual_size(image);
-                    (width - usual.0).abs() > 1.0 || (height - usual.1).abs() > 1.0
+                    (width - usual.0).abs() > 1.0 || (height - usual.1).abs() > 1.0 || *cut != [0.0; 4]
                 }
                 _ => false,
             };
@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(read_bytes(&path("n.md")).unwrap(), text.as_bytes());
         // One that is new gets a name that is free, and keeps it. Under another name, all of them go along.
         let image = Image { bytes: [bytes(one), b"more".to_vec()].concat(), ending: "png".to_string(), picture: None, from: None };
-        let two = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, about: name("New") };
+        let two = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, cut: [0.0; 4], about: name("New") };
         let mut para = Para::body("");
         para.insert(0, &OBJECT.to_string(), Format { object: Some(two), ..Format::default() });
         let mut paras: Vec<Para> = opened.doc.paras.iter().map(|p| (**p).clone()).collect();

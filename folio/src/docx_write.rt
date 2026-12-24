@@ -521,7 +521,7 @@ impl Writer<'_> {
     }
 
     fn picture(&mut self, object: &Object) -> String {
-        let Object::Picture { image, width, height, about } = object else {
+        let Object::Picture { image, width, height, cut, about } = object else {
             return String::new();
         };
         let known = self.images.iter().position(|i| Rc::ptr_eq(i, image));
@@ -534,13 +534,15 @@ impl Writer<'_> {
         // In parts of which there are 914,400 to the inch.
         let (cx, cy) = ((width * 12700.0).round() as i64, (height * 12700.0).round() as i64);
         let about = clean(about).replace('"', "&quot;");
+        let [left, top, right, bottom] = cut.map(|share| (share * 100000.0).round() as i64);
+        let cut = if *cut == [0.0; 4] { String::new() } else { format!("<a:srcRect l=\"{left}\" t=\"{top}\" r=\"{right}\" b=\"{bottom}\"/>") };
         format!(
             "<w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>\
 <wp:docPr id=\"{number}\" name=\"Picture {number}\" descr=\"{about}\"/><wp:cNvGraphicFramePr>\
 <a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic>\
 <a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic>\
 <pic:nvPicPr><pic:cNvPr id=\"{number}\" name=\"Picture {number}\"/><pic:cNvPicPr/></pic:nvPicPr>\
-<pic:blipFill><a:blip r:embed=\"image{}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
+<pic:blipFill><a:blip r:embed=\"image{}\"/>{cut}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
 <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
 <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>",
             i + 1

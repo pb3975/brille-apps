@@ -5,7 +5,8 @@ use super::files::{self, Form, Kind};
 use super::layout::Pos;
 use super::state::{After, Dialog, Do, Drag, Popup, State};
 use super::{sample, type_, view};
-use brille::{Env, Key, KeyPress, Mods, Runtime, Tx};
+use brille::{Env, Key, KeyPress, Mods, Picture, Pixmap, Runtime, Tx, rgb};
+use brille_paint::png;
 use std::fs;
 use std::rc::Rc;
 
@@ -485,6 +486,30 @@ fn a_picture_by_its_corner() {
     assert_eq!(size(&d), (451.0, 186.0));
 }
 
+/// Only the right half of the picture shows, over all of its place.
+#[test]
+fn a_cut_picture_fills_its_place() {
+    let mut d = Desk::with(&[""]);
+    let (red, blue) = (rgb(0xcc0000), rgb(0x0000cc));
+    let mut pixels = Pixmap::new(40, 40, blue);
+    (0..40).for_each(|y| pixels.row_mut(y)[..20].fill(red.pack()));
+    let image = Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string(), from: None };
+    d.r.state.editor.insert_object(Object::Picture { image: Rc::new(image), width: 60.0, height: 60.0, cut: [0.5, 0.0, 0.0, 0.0], about: name("") });
+    d.r.state.editor.select(Pos::new(0, 0), Pos::new(0, 3));
+    d.r.state.sync();
+    d.r.touch();
+    d.r.frame(0.0);
+    let canvas = d.r.rect("page").unwrap();
+    let (_, frame) = d.r.state.picture_rect().unwrap();
+    d.r.state.editor.select(Pos::new(0, 0), Pos::new(0, 0));
+    d.r.touch();
+    d.r.frame(0.0);
+    d.r.render();
+    let color = |x: f32| d.r.pixels().at((canvas.x + x) as usize, (canvas.y + frame.y + frame.h / 2.0) as usize);
+    assert_eq!([0.1, 0.5, 0.9].map(|share| color(frame.x + frame.w * share)), [blue; 3]);
+    assert_ne!(color(frame.x - 6.0), red);
+}
+
 /// Undo takes away what the pointer holds, and then letting go of it changes nothing.
 #[test]
 fn what_is_held_may_be_undone() {
@@ -672,7 +697,7 @@ fn a_file_that_would_lose_something_asks_once() {
 fn a_picture_that_is_kept_is_not_told_as_lost() {
     let path = std::env::temp_dir().join(format!("folio-kept-{}.docx", std::process::id())).to_string_lossy().to_string();
     let image = Image { bytes: b"no picture that Folio reads".to_vec(), ending: "jpg".to_string(), picture: None, from: None };
-    let picture = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, about: name("") };
+    let picture = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, cut: [0.0; 4], about: name("") };
     let mut para = Para::body("");
     para.insert(0, &OBJECT.to_string(), Format { object: Some(picture), ..Format::default() });
     files::save(&path, &Document::from(vec![para], Default::default()), Kind::Word, Form::default()).unwrap();

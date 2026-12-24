@@ -1196,7 +1196,7 @@ fn stand_in(address: &str, label: &str) -> Object {
     let ending = file.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map_or(String::new(), |(_, e)| e.to_lowercase());
     let image = Image { bytes: Vec::new(), ending, picture: None, from: Some(address.to_string()) };
     let width = (label.chars().count().max(12) as f32 * 5.6 + 16.0).min(240.0);
-    Object::Picture { image: Rc::new(image), width, height: 18.0, about: name(label) }
+    Object::Picture { image: Rc::new(image), width, height: 18.0, cut: [0.0; 4], about: name(label) }
 }
 
 /// What stays as it is in the middle of a text has no breaks, but for a line that ends with a backslash.
@@ -1334,7 +1334,7 @@ fn inline(text: &str, addresses: &Addresses, load: Load, has_titles: &mut bool) 
                         if is_picture {
                             let label: String = label.chars().filter(|c| *c != OBJECT).collect();
                             let object = match load(&address) {
-                                Some(Object::Picture { image, width, height, .. }) => Object::Picture { image, width, height, about: name(&label) },
+                                Some(Object::Picture { image, width, height, cut, .. }) => Object::Picture { image, width, height, cut, about: name(&label) },
                                 _ => stand_in(&address, &label),
                             };
                             tokens.truncate(start);

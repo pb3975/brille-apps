@@ -33,7 +33,9 @@ pub struct Image {
 /// What an `OBJECT` stands for. Lengths are in points.
 #[derive(Clone)]
 pub enum Object {
-    Picture { image: Rc<Image>, width: f32, height: f32, about: Name },
+    /// `cut` is how much of the image is hidden at the left, the top, the right and the bottom, as shares of its sides.
+    /// Below 0, that side has room beside the image.
+    Picture { image: Rc<Image>, width: f32, height: f32, cut: [f32; 4], about: Name },
     /// A line from one margin to the other.
     Rule,
 }
@@ -42,8 +44,8 @@ impl PartialEq for Object {
     fn eq(&self, other: &Object) -> bool {
         match (self, other) {
             (Object::Rule, Object::Rule) => true,
-            (Object::Picture { image, width, height, about }, Object::Picture { image: i, width: w, height: h, about: a }) => {
-                Rc::ptr_eq(image, i) && width == w && height == h && about == a
+            (Object::Picture { image, width, height, cut, about }, Object::Picture { image: i, width: w, height: h, cut: c, about: a }) => {
+                Rc::ptr_eq(image, i) && width == w && height == h && cut == c && about == a
             }
             _ => false,
         }

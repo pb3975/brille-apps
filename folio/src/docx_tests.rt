@@ -35,8 +35,8 @@ fn told(doc: &Document) -> Vec<String> {
         let mut start = 0;
         for run in &p.runs {
             line.push_str(&format!("\n    {:?} {:?}", &p.text[start..run.end], run.format));
-            if let Some(Object::Picture { image, about, .. }) = &run.format.object {
-                line.push_str(&format!(" {about} {} {} {}", image.ending, image.bytes.len(), image.picture.is_some()));
+            if let Some(Object::Picture { image, cut, about, .. }) = &run.format.object {
+                line.push_str(&format!(" {about} {cut:?} {} {} {}", image.ending, image.bytes.len(), image.picture.is_some()));
             }
             start = run.end;
         }
@@ -99,7 +99,8 @@ fn some_para(dice: &mut Dice, images: &[Rc<Image>], cell: Option<Cell>) -> Para 
         let format = some_look(dice);
         para.push(text, format);
         if dice.below(8) == 0 {
-            let object = Object::Picture { image: images[dice.below(images.len())].clone(), width: 40.5, height: 30.25, about: name("a \"b\" & c") };
+            let cut = [[0.0; 4], [0.2, 0.00001, -0.3, 0.33333]][dice.below(2)];
+            let object = Object::Picture { image: images[dice.below(images.len())].clone(), width: 40.5, height: 30.25, cut, about: name("a \"b\" & c") };
             para.push(&OBJECT.to_string(), Format { object: Some(object), ..Format::default() });
         }
     }
@@ -453,20 +454,49 @@ fn a_picture_that_was_not_found_becomes_a_link() {
     assert_eq!((again.paras[0].text.as_str(), links), ("a The view b https://a.org/b.png", vec!["view.jpg", "https://a.org/b.png"]));
 }
 
+/// A file with a picture that `one` stands for.
+fn with_picture(body: &str) -> Opened {
+    let relation = "<Relationship Id=\"one\" Type=\"x/image\" Target=\"one.png\"/>";
+    // `file` only takes text, so the picture is added to what it gives.
+    let mut zip = Builder::new();
+    let archive = Archive::read(file(body, STYLED, &[("@", relation)])).unwrap();
+    for name in archive.names() {
+        zip.add(name, &archive.get(name, 1 << 24).unwrap());
+    }
+    zip.add("word/one.png", &image(40).bytes);
+    opened(zip.finish().unwrap())
+}
+
+/// What is hidden of a picture stays hidden.
+#[test]
+fn a_cut_picture_stays_cut() {
+    let new = |rect: &str| format!("<w:drawing><wp:inline><wp:extent cx=\"127000\" cy=\"127000\"/><a:graphic><a:graphicData><pic:pic>\
+<pic:blipFill><a:blip r:embed=\"one\"/><a:srcRect {rect}/><a:stretch/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>");
+    let old = |cut: &str| format!("<w:pict><v:shape style=\"width:10pt;height:10pt\"><v:imagedata r:id=\"one\" {cut}/></v:shape></w:pict>");
+    let whole = [0.0; 4];
+    for (shape, expected) in [
+        (new("l=\"50000\""), [0.5, 0.0, 0.0, 0.0]),
+        (new("l=\"1\" t=\"25%\" r=\"12345\" b=\"-10000\""), [0.00001, 0.25, 0.12345, -0.1]),
+        (new("t=\"25000.4\""), [0.0, 0.25, 0.0, 0.0]),
+        (new("l=\"0\" t=\"0\" r=\"0\" b=\"0\""), whole),
+        (new("l=\"60000\" r=\"40000\""), whole),
+        (old("croptop=\"16384f\" cropright=\".1\""), [0.0, 0.25, 0.1, 0.0]),
+        (old("cropleft=\"0f\" cropbottom=\"-.5\""), [0.0, 0.0, 0.0, -0.5]),
+    ] {
+        let all = with_picture(&format!("<w:p><w:r>{shape}</w:r></w:p>"));
+        let again = opened(write(&all.doc));
+        assert!(all.lost.is_empty() && again.lost.is_empty(), "{:?}", all.lost);
+        for doc in [&all.doc, &again.doc] {
+            assert!(matches!(doc.paras[0].runs[0].format.object, Some(Object::Picture { cut, .. }) if cut == expected), "{shape}");
+        }
+    }
+}
+
 /// Files that were made long ago have their pictures and boxes in shapes of another kind.
 #[test]
 fn older_shapes_keep_their_text_and_pictures() {
     let read = |shape: &str| {
-        let relation = "<Relationship Id=\"one\" Type=\"x/image\" Target=\"one.png\"/>";
-        let body = format!("<w:p><w:r><w:t>here</w:t></w:r><w:r>{shape}</w:r></w:p>");
-        // `file` only takes text, so the picture is added to what it gives.
-        let mut zip = Builder::new();
-        let archive = Archive::read(file(&body, STYLED, &[("@", relation)])).unwrap();
-        for name in archive.names() {
-            zip.add(name, &archive.get(name, 1 << 24).unwrap());
-        }
-        zip.add("word/one.png", &image(40).bytes);
-        let all = opened(zip.finish().unwrap());
+        let all = with_picture(&format!("<w:p><w:r><w:t>here</w:t></w:r><w:r>{shape}</w:r></w:p>"));
         let pictures: Vec<(f32, f32, String)> = all.doc.paras.iter().flat_map(|p| p.runs.iter()).filter_map(|r| match &r.format.object {
             Some(Object::Picture { width, height, about, .. }) => {
                 Some((*width, *height, r.format.link.as_ref().map_or(about.to_string(), |to| format!("{about} to {to}"))))
@@ -477,7 +507,7 @@ fn older_shapes_keep_their_text_and_pictures() {
         (texts.join("|"), pictures, all.lost)
     };
     let picture = "<v:imagedata r:id=\"one\"/>";
-    let placed = "how pictures are placed, cut and turned";
+    let placed = "how pictures are placed and turned";
     let text = "<v:textbox><w:txbxContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:txbxContent></v:textbox>";
     for kind in ["v:shape", "v:rect"] {
         assert_eq!(
@@ -496,10 +526,6 @@ fn older_shapes_keep_their_text_and_pictures() {
     }
     let linked = format!("<w:pict><v:shape style=\"width:60pt;height:30pt\" alt=\"A view\" href=\"https://a.org\">{picture}</v:shape></w:pict>");
     assert_eq!(read(&linked), ("here".to_string(), vec![(60.0, 30.0, "A view to https://a.org".to_string())], vec![]));
-    for (cut, is_told) in [("0f", false), ("0", false), ("6554f", true), (".1", true)] {
-        let told = read(&format!("<w:pict><v:shape style=\"width:60pt;height:30pt\"><v:imagedata r:id=\"one\" croptop=\"{cut}\"/></v:shape></w:pict>")).2;
-        assert_eq!(told, if is_told { vec![placed] } else { vec![] }, "{cut}");
-    }
     let within = format!("<w:object><v:shape style=\"width:60pt;height:30pt\">{picture}</v:shape></w:object>");
     assert_eq!(read(&within).1.len(), 1);
     assert_eq!(read("<w:pict><v:shape style=\"width:9pt;height:9pt\"/></w:pict>").2, vec!["drawings"]);

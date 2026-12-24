@@ -1072,6 +1072,7 @@ impl State {
             image: Rc::new(image),
             width: width * fits,
             height: height * fits,
+            cut: [0.0; 4],
             about: Rc::new(about),
         });
         self.follow();

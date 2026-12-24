@@ -38,7 +38,7 @@ pub fn takes(body: &str, numbering: &str) -> bool {
 /// What is told when several places can lose the same.
 const CHANGES: &str = "changes that were marked";
 const FIELDS: &str = "fields, but for their text";
-const PLACED: &str = "how pictures are placed, cut and turned";
+const PLACED: &str = "how pictures are placed and turned";
 const CELLS: &str = "the look of cells";
 const BAND_PICTURES: &str = "pictures and tables in headers and footers";
 const BAND_LOOK: &str = "the look of headers and footers";
@@ -143,6 +143,23 @@ fn length(text: Option<&str>) -> Option<f32> {
 
 fn within(value: f32, from: f32, to: f32) -> f32 {
     value.max(from).min(to)
+}
+
+/// How much of a picture is cut off at each side, as shares of `whole`. With an f behind it, a number is one of 65536
+/// parts.
+fn cut_of(sides: [Option<&str>; 4], whole: f32) -> [f32; 4] {
+    let cut = sides.map(|side| {
+        let text = side.unwrap_or("0").trim();
+        let (number, all) = match text.strip_suffix('f') {
+            Some(parts) => (parts, 65536.0),
+            None if text.ends_with('%') => (text.trim_end_matches('%'), 100.0),
+            None => (text, whole),
+        };
+        let share = number.parse::<f32>().ok().filter(|n| n.is_finite()).unwrap_or(0.0) / all;
+        (within(share, -100.0, 1.0) * 100000.0).round() / 100000.0
+    });
+    // Nothing would be left of it.
+    if cut[0] + cut[2] > 0.999 || cut[1] + cut[3] > 0.999 { [0.0; 4] } else { cut }
 }
 
 /// Whether a border is there.
@@ -1514,8 +1531,9 @@ impl Reader<'_> {
         let mut has_any = false;
         let mut is_told = false;
         let mut own_link: Option<Name> = None;
-        // Whether it is somewhere else than in the text, or only a part of it is shown, or it is turned.
+        // Whether it is somewhere else than in the text, or it is turned.
         let mut is_placed = false;
+        let mut cut = [0.0; 4];
         let mut is_grouped = false;
         while let Some(part) = open.pop() {
             // The shapes of older files say this in a style. Within a group, lengths are in a unit of the group.
@@ -1547,17 +1565,16 @@ impl Reader<'_> {
                     let target = part.child("a:hlinkClick").and_then(|n| n.get("r:id")).and_then(|i| self.relations.target(i));
                     own_link = target.filter(|t| t.3 && !t.2.is_empty()).map(|t| name(&t.2));
                 }
-                "a:srcRect" => is_placed |= part.attributes.iter().any(|a| a.1 != "0"),
                 "a:blip" | "v:imagedata" => {
-                    // A cut is a share, or with an f behind it one of 65536 parts.
-                    let is_cut = |v: &str| v.trim_end_matches('f').parse::<f32>() != Ok(0.0);
-                    is_placed |= ["croptop", "cropbottom", "cropleft", "cropright"].iter().any(|n| part.get(n).map_or(false, is_cut));
+                    if part.name == "v:imagedata" {
+                        cut = cut_of(["cropleft", "croptop", "cropright", "cropbottom"].map(|side| part.get(side)), 1.0);
+                    }
                     let id = part.get("r:embed").or(part.get("r:id")).or(part.get("r:link"));
                     let found = id.and_then(|i| self.relations.target(i)).filter(|r| !r.3).map(|r| r.2.clone());
                     match found.ok_or(ELSEWHERE).and_then(|path| self.image(&path)) {
                         Ok(image) => {
                             has_any = true;
-                            self.place(image, size, &about, draft, own_link.as_ref().or(link));
+                            self.place(image, size, cut, &about, draft, own_link.as_ref().or(link));
                             if is_placed {
                                 self.lose(PLACED);
                             }
@@ -1599,6 +1616,10 @@ impl Reader<'_> {
                     if part.name == "wp:anchor" {
                         is_placed = true;
                     }
+                    if part.name.ends_with(":blipFill") {
+                        let rect = part.child("a:srcRect");
+                        cut = cut_of(["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.get(side))), 100000.0);
+                    }
                     if part.name == "a:xfrm" && ["rot", "flipH", "flipV"].iter().any(|n| part.get(n).map_or(false, |v| v != "0")) && has_any {
                         self.lose(PLACED);
                     }
@@ -1630,12 +1651,12 @@ impl Reader<'_> {
         Ok(Rc::new(Image { bytes, ending, picture, from: None }))
     }
 
-    fn place(&mut self, image: Rc<Image>, size: Option<(f32, f32)>, about: &str, draft: &mut Draft, link: Option<&Name>) {
+    fn place(&mut self, image: Rc<Image>, size: Option<(f32, f32)>, cut: [f32; 4], about: &str, draft: &mut Draft, link: Option<&Name>) {
         let own = image.picture.as_ref().map_or((160.0, 120.0), |p| (p.size().0 as f32 * 0.75, p.size().1 as f32 * 0.75));
         let (width, height) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0).unwrap_or(own);
         let round = |v: f32| (within(v, 2.0, 4000.0) * 100.0).round() / 100.0;
         self.has_unshown |= image.picture.is_none();
-        let object = Object::Picture { image, width: round(width), height: round(height), about: name(about) };
+        let object = Object::Picture { image, width: round(width), height: round(height), cut, about: name(about) };
         let format = Format { object: Some(object), link: link.cloned(), ..Format::default() };
         draft.text.push(OBJECT);
         draft.runs.push(Run { end: draft.text.len(), format });
