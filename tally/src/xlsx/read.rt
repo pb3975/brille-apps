@@ -1322,8 +1322,10 @@ impl Reader {
         let chart = tree.child("chart")?;
         let plot = chart.child("plotArea")?;
         let mut found: Option<Chart> = None;
+        let legend = chart.child("legend");
+        let own_side = legend.and_then(|l| l.child("legendPos")).and_then(|p| p.get("val"));
         // Whether there is more to it than Tally keeps.
-        let mut has_more = has_details(plot);
+        let mut has_more = has_details(plot) || tree.child("style").is_some_and(|s| s.get("val") != Some("2"));
         for group in plot.nodes() {
             let value = |name: &str| group.child(name).and_then(|n| n.get("val")).unwrap_or("");
             let shape = match group.name.as_str() {
@@ -1346,7 +1348,9 @@ impl Reader {
                 labels: None,
                 series: Vec::new(),
                 is_stacked,
-                has_legend: chart.child("legend").is_some(),
+                has_legend: legend.is_some(),
+                legend_side: ["b", "t", "l", "tr"].into_iter().find(|side| own_side == Some(*side)).unwrap_or(if legend.is_some() { "r" } else { "b" }),
+                is_upward: false,
                 at: At::default(),
                 dx: 0.0,
                 dy: 0.0,
@@ -1370,6 +1374,13 @@ impl Reader {
                 has_more |= own.labels.is_some() && labels.is_some() && own.labels != labels;
                 own.series.push(Series { name, values });
                 own.labels = own.labels.or(labels);
+            }
+        }
+        for axis in plot.nodes().into_iter().filter(|n| n.name.ends_with("Ax")) {
+            let is_turned = axis.find(&["scaling", "orientation"]).is_some_and(|o| o.get("val") == Some("maxMin"));
+            match &mut found {
+                Some(bars) if bars.shape == Shape::Bar && axis.name != "valAx" => bars.is_upward = !is_turned,
+                _ => has_more |= is_turned,
             }
         }
         // Without any series it is a chart whose cells were deleted. It stays, as an empty one.
@@ -1399,7 +1410,7 @@ fn words_of(paragraph: &Node) -> String {
 }
 
 /// Whether a chart has something that people add to it: other colors, trend lines, numbers at its points, names of axes, or
-/// axes with their own ends.
+/// axes that are hidden or have their own ends.
 fn has_details(plot: &Node) -> bool {
     let mut open = vec![plot];
     let mut axes = 0;
@@ -1411,7 +1422,7 @@ fn has_details(plot: &Node) -> bool {
             "scaling" if ["min", "max", "logBase"].iter().any(|n| node.child(n).is_some()) => return true,
             "catAx" | "valAx" | "dateAx" | "serAx" => {
                 axes += 1;
-                if node.child("title").is_some() || axes > 2 {
+                if node.child("title").is_some() || is_on("delete") || axes > 2 {
                     return true;
                 }
             }

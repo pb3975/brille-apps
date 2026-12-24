@@ -215,6 +215,8 @@ fn plan(page: &mut Page) {
         series: vec![series("A10", "B10:G10"), series("A19", "B19:G19")],
         is_stacked: false,
         has_legend: true,
+        legend_side: "b",
+        is_upward: false,
         at: At::new(3, 9),
         dx: 26.0,
         dy: 0.0,

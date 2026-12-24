@@ -335,6 +335,8 @@ pub fn chart_of(doc: &Doc, areas: &[Area]) -> Option<Chart> {
         series,
         is_stacked: false,
         has_legend: true,
+        legend_side: "b",
+        is_upward: false,
         at: At::default(),
         dx: 0.0,
         dy: 0.0,

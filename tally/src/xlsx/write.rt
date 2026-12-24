@@ -674,14 +674,15 @@ impl<'a> Writer<'a> {
         }
         let has_axes = chart.shape != Shape::Pie;
         let (across, down) = if chart.shape == Shape::Bar { ("l", "b") } else { ("b", "l") };
+        let is_turned = chart.shape == Shape::Bar && !chart.is_upward;
         let axis = |name: &str, id: u32, other: u32, place: &str, more: &str, grid: bool| {
             format!(
                 "<c:{name}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"{}\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{place}\"/>{}\
                 <c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
                 <c:crossAx val=\"{other}\"/><c:crosses val=\"{}\"/>{more}</c:{name}>",
-                if chart.shape == Shape::Bar && name == "catAx" { "maxMin" } else { "minMax" },
+                if is_turned && name == "catAx" { "maxMin" } else { "minMax" },
                 if grid { "<c:majorGridlines/>" } else { "" },
-                if chart.shape == Shape::Bar && name == "valAx" { "max" } else { "autoZero" },
+                if is_turned && name == "valAx" { "max" } else { "autoZero" },
             )
         };
         let axes = if !has_axes {
@@ -701,7 +702,7 @@ impl<'a> Writer<'a> {
                 escape(&chart.title)
             )
         };
-        let legend = if chart.has_legend { "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>" } else { "" };
+        let legend = if chart.has_legend { format!("<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>", chart.legend_side) } else { String::new() };
         format!(
             "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\"><c:roundedCorners val=\"0\"/><c:chart>{title}\
             <c:plotArea><c:layout/><c:{group}>{before}{series}{after}{ids}</c:{group}>{axes}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/>\

@@ -36,6 +36,10 @@ pub struct Chart {
     pub series: Vec<Series>,
     pub is_stacked: bool,
     pub has_legend: bool,
+    /// Where other programs have the names of the series: b, t, l, r or tr. Here they are at the top, or beside a pie.
+    pub legend_side: &'static str,
+    /// Whether the first bar is at the bottom, as Excel has it in its own charts.
+    pub is_upward: bool,
     /// The cell that its corner is on, and how far from that cell's corner it is.
     pub at: At,
     pub dx: f32,

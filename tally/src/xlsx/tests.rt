@@ -85,6 +85,8 @@ fn full() -> Doc {
         series: vec![Series { name: Some((id, area("B1"))), values: (id, area("B2:B4")) }, Series { name: None, values: (id, area("D2:D4")) }],
         is_stacked: true,
         has_legend: true,
+        legend_side: "b",
+        is_upward: false,
         at: At::new(5, 3),
         dx: 12.0,
         dy: 7.0,
@@ -847,6 +849,9 @@ fn charts_say_what_they_lose() {
         ]).unwrap()
     };
     let series = |more: &str| format!("<c:ser>{more}<c:val><c:numRef><c:f>A!$A$1:$A$3</c:f></c:numRef></c:val></c:ser>");
+    let turned = |bars: &str, axis: &str, way: &str| {
+        format!("<c:barChart><c:barDir val='{bars}'/>{}</c:barChart><c:{axis}><c:scaling><c:orientation val='{way}'/></c:scaling></c:{axis}>", series(""))
+    };
     let opened = chart(&format!("<c:barChart><c:grouping val='stacked'/>{}</c:barChart><c:catAx/><c:valAx/>", series("<c:spPr><a:solidFill><a:schemeClr val='accent1'/></a:solidFill></c:spPr>")));
     assert_eq!(flaws(&opened), (vec![], vec![]));
     let doc = opened.doc();
@@ -857,10 +862,25 @@ fn charts_say_what_they_lose() {
         format!("<c:lineChart>{}</c:lineChart><c:valAx><c:title/></c:valAx>", series("")), format!("<c:lineChart>{}</c:lineChart>", series("<c:trendline/>")),
         format!("<c:lineChart>{}</c:lineChart>", series("<c:tx><c:v>a name</c:v></c:tx>")), format!("<c:lineChart>{0}</c:lineChart><c:barChart>{0}</c:barChart>", series("")),
         format!("<c:barChart>{}</c:barChart>", series("<c:spPr><a:solidFill><a:srgbClr val='FF0000'/></a:solidFill></c:spPr>")),
+        format!("<c:lineChart>{}</c:lineChart><c:catAx><c:delete val='1'/></c:catAx>", series("")), turned("col", "catAx", "maxMin"),
+        turned("col", "valAx", "maxMin"), turned("bar", "valAx", "maxMin"),
     ] {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
     }
     assert_eq!(chart("<c:radarChart/>").lost, vec!["some charts"]);
+    // Which end the bars start from and where the names are stays.
+    for (way, legend, expected) in [
+        ("minMax", "", (true, false, "b")), ("maxMin", "<c:legend><c:legendPos val='tr'/></c:legend>", (false, true, "tr")),
+        ("minMax", "<c:legend/>", (true, true, "r")), ("maxMin", "<c:legend><c:legendPos val='b'/></c:legend>", (false, true, "b")),
+    ] {
+        let opened = chart(&format!("{}</c:plotArea>{legend}<c:plotArea>", turned("bar", "catAx", way)));
+        assert!(opened.lost.is_empty(), "{way} {legend}");
+        let doc = opened.doc();
+        for doc in [&doc, &read(&write(&doc, false).unwrap()).unwrap().doc()] {
+            let chart = &doc.now().charts[0];
+            assert_eq!((chart.is_upward, chart.has_legend, chart.legend_side), expected);
+        }
+    }
 }
 
 #[test]
