@@ -1,4 +1,4 @@
-//! Fonts for this crate to embed. `fonts/build.py` writes this file.
+//! Fonts for this crate to embed. Brille's `fonts/build.py` writes this file.
 //!
 //! Copyright (c) 2016 The Inter Project Authors: under the SIL Open Font License 1.1, see `fonts/OFL-Inter.txt`.
 //! Copyright 2017 The Literata Project Authors: under the SIL Open Font License 1.1, see `fonts/OFL-Literata.txt`.

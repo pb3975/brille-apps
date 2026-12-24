@@ -1,0 +1,15 @@
+Brille apps: Folio, Tally, Adder, Iris, Helix and Sidewinder
+Copyright 2026 Will Metz (pb3975)
+
+These apps include Brille, a UI library for Rattle, made by Will Metz (pb3975):
+https://github.com/pb3975/brille
+
+Brille embeds two fonts, and so does each app, under the SIL Open Font License 1.1:
+Inter, Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+JetBrains Mono, Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
+Tally embeds more faces of Inter. Folio embeds more faces of these two and a third font, under the same license:
+Literata, Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+
+Helix shows crambin with the coordinates of entry 1CRN of the Protein Data Bank (https://www.rcsb.org/structure/1CRN),
+by M. M. Teeter, PNAS 81, 6014, 1984. The data of that bank are in the public domain, under CC0 1.0.
