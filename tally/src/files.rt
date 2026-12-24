@@ -300,8 +300,8 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), old);
         }
         // Another ending is another kind of file.
-        let old = Some(("a.csv", Form::new(';')));
-        assert!(form_for("a.xlsx", old).is_none() && form_for("b.csv", old).is_some_and(|f| f.between == ';') && form_for("b.tsv", old).is_some_and(|f| f.between == '\t'));
+        let between = |path: &str| form_for(path, Some(("a.csv", Form::new(';')))).map(|f| f.between);
+        assert_eq!((between("a.xlsx"), between("b.csv"), between("b.tsv")), (None, Some(';'), Some('\t')));
         fs::remove_dir_all(&folder).unwrap();
     }
 

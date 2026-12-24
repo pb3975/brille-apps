@@ -1,5 +1,8 @@
 //! Text with a cell for each part: `.csv` files, and what other apps put on the clipboard.
 
+use crate::cell::At;
+use std::rc::Rc;
+
 /// How a file writes its characters.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Letters {
@@ -12,7 +15,7 @@ pub enum Letters {
 }
 
 /// How a text file is written, so that it can be saved in the same way.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Form {
     pub between: char,
     pub letters: Letters,
@@ -29,6 +32,29 @@ pub struct Form {
     pub names_sign: bool,
     /// What stands for yes and for no.
     pub bools: [&'static str; 2],
+    /// Which kinds of cells are mostly in quotes: those with text, with a day or a time, with another value, and empty ones.
+    pub quotes: [bool; 4],
+    pub spelled: Rc<Spelled>,
+}
+
+/// Cells that a file has in another spelling than Tally's, such as `2e-3` for 2E-03, or with other quotes.
+#[derive(Default, PartialEq, Debug)]
+pub struct Spelled {
+    /// All of their texts, and where that of each cell ends. The cells are in the order of the file.
+    text: String,
+    ends: Vec<(At, usize)>,
+}
+
+impl Spelled {
+    pub fn add(&mut self, at: At, text: &str) {
+        self.text.push_str(text);
+        self.ends.push((at, self.text.len()));
+    }
+
+    pub fn get(&self, at: At) -> Option<&str> {
+        let i = self.ends.binary_search_by(|own| own.0.cmp(&at)).ok()?;
+        Some(&self.text[if i == 0 { 0 } else { self.ends[i - 1].1 }..self.ends[i].1])
+    }
 }
 
 /// The ways to write yes and no, with that of a new file first.
@@ -69,8 +95,19 @@ impl Quotes {
 impl Form {
     /// That of a new file.
     pub fn new(between: char) -> Form {
-        let bools = BOOLS[0];
-        Form { between, letters: Letters::Utf8, ending: "\n", has_last_ending: true, fills_empty: false, is_even: true, extra: 0, names_sign: false, bools }
+        Form {
+            between,
+            letters: Letters::Utf8,
+            ending: "\n",
+            has_last_ending: true,
+            fills_empty: false,
+            is_even: true,
+            extra: 0,
+            names_sign: false,
+            bools: BOOLS[0],
+            quotes: [false; 4],
+            spelled: Rc::default(),
+        }
     }
 
     pub fn of(text: &str, between: char, letters: Letters) -> Form {
@@ -121,6 +158,11 @@ pub fn named_sign(text: &str) -> Option<(char, &str)> {
 
 /// Reads rows of cells. A cell in quotes may hold the sign between cells, new lines, and quotes that are doubled.
 pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
+    read_marked(text, between, &mut |_, _| {})
+}
+
+/// The same. `mark` gets the row and the column of each cell in quotes.
+pub fn read_marked(text: &str, between: char, mark: &mut dyn FnMut(usize, usize)) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -150,6 +192,7 @@ pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
             rows.push(std::mem::take(&mut row));
             is_fresh = true;
         } else if c == '"' && is_fresh {
+            mark(rows.len(), row.len());
             is_quoted = true;
             is_fresh = false;
         } else {
@@ -204,15 +247,27 @@ pub fn sign(text: &str) -> Option<char> {
     best.0
 }
 
+pub fn needs_quotes(text: &str, between: char) -> bool {
+    text.contains([between, '"', '\n', '\r'])
+}
+
 /// A cell as a file needs it. With `more`, quotes are also around what could pass for the sign between the cells, or for
 /// a line that names it.
 pub fn quoted(text: &str, between: char, more: bool) -> String {
-    let is_risky = text.contains([between, '"', '\n', '\r']);
-    if is_risky || (more && (text.contains([',', ';', '\t', '|']) || named_sign(&format!("{text}\n")).is_some())) {
-        format!("\"{}\"", text.replace('"', "\"\""))
+    if needs_quotes(text, between) || (more && (text.contains([',', ';', '\t', '|']) || named_sign(&format!("{text}\n")).is_some())) {
+        in_quotes(text)
     } else {
         text.to_string()
     }
+}
+
+pub fn in_quotes(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// The text of a cell that may be in quotes.
+pub fn out_of_quotes(own: &str) -> String {
+    own.strip_prefix('"').and_then(|t| t.strip_suffix('"')).map_or(own.to_string(), |inner| inner.replace("\"\"", "\""))
 }
 
 /// Bytes as text: UTF-8 or UTF-16 if they say so, and otherwise as Windows writes it. It also says whether some of them
