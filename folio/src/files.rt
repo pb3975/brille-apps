@@ -26,6 +26,11 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Whether two paths are of one file.
+pub fn is_same(a: &str, b: &str) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// How a document is written.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -513,13 +518,18 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
     // Its name is short, as that of the file may be as long as names can be.
     let beside = (0..100).map(|i| format!("{}.folio-{}-{i}.part", folder(&whole), std::process::id()))
         .find(|p| fs::symlink_metadata(p).is_err()).unwrap_or(format!("{whole}.part"));
-    let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| file.write_all(bytes));
+    let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| {
+        // Before there is anything in it that others may not read.
+        if let Some(old) = &old {
+            let _ = file.set_permissions(old.permissions());
+        }
+        file.write_all(bytes)?;
+        // The old one goes only when this is on the disk.
+        file.sync_all()
+    });
     if let Err(e) = written {
         let _ = fs::remove_file(&beside);
         return Err(fail(e));
-    }
-    if let Some(old) = old {
-        let _ = fs::set_permissions(&beside, old.permissions());
     }
     fs::rename(&beside, &whole).map_err(|e| {
         let _ = fs::remove_file(&beside);
