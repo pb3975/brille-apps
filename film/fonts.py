@@ -14,9 +14,9 @@ HOME = Path(__file__).resolve().parent.parent
 OUT = HOME / "build/film/fonts"
 PLAIN = OUT / "plain"
 
-source = (HOME / "fonts/build.py").read_text().rsplit("\nmain()", 1)[0]
+source = (HOME / "brille/fonts/build.py").read_text().rsplit("\nmain()", 1)[0]
 builder = {"__name__": "builder"}
-exec(compile(source, "fonts/build.py", "exec"), builder)
+exec(compile(source, "brille/fonts/build.py", "exec"), builder)
 
 
 def fonts():
