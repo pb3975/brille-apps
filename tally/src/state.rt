@@ -2,7 +2,7 @@
 //! keys can do.
 
 use crate::cell::{Area, At, COLUMNS, ROWS, Value};
-use crate::doc::{Doc, Selection};
+use crate::doc::{Doc, MOST_TEXT, Selection, TOO_LONG};
 use crate::editor::Editor;
 use crate::files;
 use crate::forms::{Dialog, FilterForm, Panel, Popup};
@@ -223,8 +223,6 @@ pub struct State {
 pub const ZOOMS: [f32; 9] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 pub const NAME_KEY: &str = "name";
 pub const SHEET_KEY: &str = "sheet";
-/// The characters that a cell has room for, as in Excel.
-const MOST_TEXT: usize = 32_767;
 /// The room between a cell's edge and its text.
 pub const PAD: f32 = 5.0;
 
@@ -912,7 +910,7 @@ impl State {
             editor.insert(&text[..end]);
             self.caret_shows = true;
             if end < text.len() {
-                self.say(Tone::Warning, "A cell has room for 32,767 characters, so the rest of the text was left out.");
+                self.say(Tone::Warning, TOO_LONG);
             }
             return;
         }
@@ -924,10 +922,14 @@ impl State {
         let is_moved = clip.as_ref().is_some_and(|c| c.is_moved(&self.doc));
         let steps = self.doc.steps();
         let result = match &clip {
-            Some(clip) => self.doc.paste(clip, what, turned),
+            Some(clip) => self.doc.paste(clip, what, turned).map(|_| false),
             None => self.doc.paste_text(&text),
         };
-        if self.check(result).is_some() && is_moved {
+        let is_cut = self.check(result);
+        if is_cut == Some(true) {
+            self.say(Tone::Warning, TOO_LONG);
+        }
+        if is_cut.is_some() && is_moved {
             // What was cut is gone from where it was.
             self.clip = None;
             self.cells_moved();

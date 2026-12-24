@@ -3,7 +3,7 @@
 use crate::axis::FILTERED;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value};
 use crate::chart::Chart;
-use crate::doc::{Doc, MOST_CELLS, Selection, TOO_MANY};
+use crate::doc::{Doc, MOST_CELLS, MOST_TEXT, Selection, TOO_MANY};
 use crate::formula::{Formula, HERE, Op};
 use crate::recompute::cells;
 use crate::rules::{Rule, Test, frame};
@@ -809,11 +809,19 @@ impl Doc {
         }
     }
 
-    /// Text from other apps, with tabs between cells. Each is read as if it had been typed.
-    pub fn paste_text(&mut self, text: &str) -> Result<(), String> {
-        let rows = crate::csv::read(text, '\t');
+    /// Text from other apps, with tabs between cells. Each is read as if it had been typed. It gives whether a cell had no
+    /// room for all of its text.
+    pub fn paste_text(&mut self, text: &str) -> Result<bool, String> {
+        let mut rows = crate::csv::read(text, '\t');
         if rows.is_empty() {
-            return Ok(());
+            return Ok(false);
+        }
+        let mut is_cut = false;
+        for cell in rows.iter_mut().flatten() {
+            if let Some((end, _)) = cell.char_indices().nth(MOST_TEXT) {
+                cell.truncate(end);
+                is_cut = true;
+            }
         }
         let area = self.selection.last();
         let (high, wide) = (rows.len() as u32, rows.iter().map(|r| r.len()).max().unwrap_or(1) as u32);
@@ -849,7 +857,7 @@ impl Doc {
         }
         self.finish();
         self.selection = Selection::area(target);
-        Ok(())
+        Ok(is_cut)
     }
 
     /// Puts what a text means into a cell. A formula that can't be read stays text.
