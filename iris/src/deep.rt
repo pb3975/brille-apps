@@ -1,0 +1,97 @@
+//! What Brille leaves out of a PNG with 16 bits a channel: it reads the first byte of each, and here are the second ones.
+
+use super::image::Size;
+use brille_paint::flate;
+
+fn long(data: &[u8], at: usize) -> Option<usize> {
+    let b = data.get(at..at + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+/// The passes of an interlaced picture: the first column and row of each, and how far it is to the next ones.
+const PASSES: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// The second bytes of the red, green, blue and opacity of each pixel. The file is one that Brille has read and found to
+/// be whole. `None` if it has only 8 bits a channel or fewer.
+pub fn second_bytes(file: &[u8], size: Size) -> Option<Vec<[u8; 4]>> {
+    let (depth, kind, is_interlaced) = (*file.get(24)?, *file.get(25)?, *file.get(28)? != 0);
+    let channels = match (depth, kind) {
+        (16, 0) => 1,
+        (16, 2) => 3,
+        (16, 4) => 2,
+        (16, 6) => 4,
+        _ => return None,
+    };
+    let (mut packed, mut at) = (Vec::new(), 8);
+    while let Some(length) = long(file, at) {
+        match file.get(at + 4..at + 8)? {
+            b"IDAT" => packed.extend_from_slice(file.get(at + 8..at + 8 + length)?),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += length + 12;
+    }
+    let passes: &[(usize, usize, usize, usize)] = if is_interlaced { &PASSES } else { &[(0, 0, 1, 1)] };
+    let back = channels * 2;
+    let sizes: Vec<(usize, usize)> = passes.iter()
+        .map(|(x, y, dx, dy)| ((size.w + dx - 1 - x) / dx, (size.h + dy - 1 - y) / dy))
+        .map(|(columns, rows)| (columns, if columns == 0 { 0 } else { rows }))
+        .collect();
+    let most = sizes.iter().map(|(columns, rows)| (columns * back + 1) * rows).sum();
+    let mut raw = flate::unzlib(&packed, most)?;
+    if raw.len() != most {
+        return None;
+    }
+    let mut seconds = vec![[0u8; 4]; size.pixels()];
+    let mut rest = &mut raw[..];
+    for ((left, top, dx, dy), (columns, rows)) in passes.iter().zip(sizes) {
+        let mut above = vec![0u8; columns * back];
+        for y in 0..rows {
+            let (line, after) = std::mem::take(&mut rest).split_at_mut(columns * back + 1);
+            rest = after;
+            let (filter, row) = line.split_at_mut(1);
+            undo_filter(filter[0], row, &above, back)?;
+            let out = &mut seconds[(top + y * dy) * size.w..];
+            for (x, pixel) in row.chunks_exact(back).enumerate() {
+                let second = |channel: usize| pixel[channel * 2 + 1];
+                out[left + x * dx] = match channels {
+                    1 => [second(0), second(0), second(0), 255],
+                    2 => [second(0), second(0), second(0), second(1)],
+                    3 => [second(0), second(1), second(2), 255],
+                    _ => [second(0), second(1), second(2), second(3)],
+                };
+            }
+            above.copy_from_slice(row);
+        }
+    }
+    Some(seconds)
+}
+
+/// Adds back what each byte of a row was stored as a difference from.
+fn undo_filter(filter: u8, row: &mut [u8], above: &[u8], back: usize) -> Option<()> {
+    for i in 0..row.len() {
+        let (left, corner) = if i >= back { (row[i - back], above[i - back]) } else { (0, 0) };
+        let up = above[i];
+        let add = match filter {
+            0 => 0,
+            1 => left,
+            2 => up,
+            3 => ((left as u32 + up as u32) / 2) as u8,
+            4 => {
+                let guess = left as i32 + up as i32 - corner as i32;
+                let away = |v: u8| (guess - v as i32).abs();
+                if away(left) <= away(up) && away(left) <= away(corner) {
+                    left
+                } else if away(up) <= away(corner) {
+                    up
+                } else {
+                    corner
+                }
+            }
+            _ => return None,
+        };
+        row[i] = row[i].wrapping_add(add);
+    }
+    Some(())
+}

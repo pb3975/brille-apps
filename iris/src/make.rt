@@ -1,5 +1,6 @@
 //! The nodes that make a picture from nothing.
 
+use super::deep;
 use super::disk;
 use super::evaluate::{Assets, Settings};
 use super::image::{Image, Part, Size, Source, View};
@@ -306,6 +307,8 @@ pub fn text(set: &Settings, plan: &mut Plan, assets: &Assets) -> Source {
 pub struct Photo {
     pub size: Size,
     pub pixels: Vec<[u8; 4]>,
+    /// The second bytes of a file that has 16 bits for each of them, and nothing for any other.
+    pub seconds: Vec<[u8; 4]>,
 }
 
 impl Photo {
@@ -318,8 +321,12 @@ impl Photo {
         let (width, height, colors) = brille_paint::png::read(file)?;
         let size = Size::new(width, height);
         // Where nothing shows, black is as good as any other color, and doesn't bleed when the picture is made smaller.
-        let pixels = colors.into_iter().map(|c| if c.a == 0 { [0; 4] } else { [c.r, c.g, c.b, c.a] }).collect();
-        Some(Photo { size, pixels })
+        let pixels: Vec<[u8; 4]> = colors.into_iter().map(|c| if c.a == 0 { [0; 4] } else { [c.r, c.g, c.b, c.a] }).collect();
+        let mut seconds = deep::second_bytes(file, size).unwrap_or_default();
+        for (second, _) in seconds.iter_mut().zip(&pixels).filter(|(_, pixel)| pixel[3] == 0) {
+            *second = [0; 4];
+        }
+        Some(Photo { size, pixels, seconds })
     }
 }
 
@@ -348,6 +355,16 @@ pub fn file(set: &Settings, plan: &mut Plan, assets: &Assets) -> Source {
 }
 
 impl Photo {
+    /// A pixel in steps of 8 bits, and what is between them if the file says it.
+    #[inline]
+    fn pixel(&self, at: usize) -> [f32; 4] {
+        let first = self.pixels[at];
+        match self.seconds.get(at) {
+            Some(second) => std::array::from_fn(|c| (first[c] as f32 * 256.0 + second[c] as f32) / 257.0),
+            None => first.map(|v| v as f32),
+        }
+    }
+
     /// The mean of an area, or a mix of the nearest pixels if it is smaller than one.
     fn mean(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
         let (w, h) = (self.size.w as f32, self.size.h as f32);
@@ -367,11 +384,11 @@ impl Photo {
             let row = y * self.size.w;
             for x in (x0.max(0.0) as usize..(x1.ceil() as usize).min(self.size.w)).step_by(every(x0, x1)) {
                 let part = ((x as f32 + 1.0).min(x1) - (x as f32).max(x0)) * down;
-                let pixel = self.pixels[row + x];
+                let pixel = self.pixel(row + x);
                 // What is see-through lends less of its color.
-                let seen = part * pixel[3] as f32;
+                let seen = part * pixel[3];
                 for c in 0..3 {
-                    sum[c] += pixel[c] as f32 * seen;
+                    sum[c] += pixel[c] * seen;
                 }
                 sum[3] += seen;
                 weight += part;

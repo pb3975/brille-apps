@@ -6,6 +6,7 @@ mod adjust;
 mod bar;
 mod combine;
 mod controls;
+mod deep;
 mod dialogs;
 mod disk;
 mod evaluate;
