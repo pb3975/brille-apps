@@ -141,8 +141,8 @@ pub struct LinkForm {
 pub enum Dialog {
     None,
     Unsaved(After),
-    /// Another program has written to the file since Folio did.
-    Changed(After),
+    /// Reasons not to save over the file, which a person has to know first.
+    Doubts(After, Vec<String>),
     Page(PageForm),
     Bands(BandForm),
     Link(LinkForm),
@@ -283,6 +283,8 @@ pub struct State {
     kind: Kind,
     form: Form,
     print: Option<Print>,
+    /// What is in the file that Folio can't keep.
+    lost: Vec<&'static str>,
     /// Whether it was said already that such a file can't keep all that is in the document.
     has_told: bool,
     /// `None` fits the page's width in the window, but makes it no larger than 100%.
@@ -342,6 +344,11 @@ pub const MARKERS: [(&str, u32); 6] = [
 ];
 pub const SPACINGS: [(&str, f32); 5] = [("Single", 1.0), ("1.15", 1.15), ("1.5", 1.5), ("Double", 2.0), ("2.5", 2.5)];
 
+/// What a person has to know of a file before a save over it.
+fn would_lose(lost: &[&str]) -> String {
+    format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; "))
+}
+
 impl State {
     pub fn new(fonts: &Rc<Fonts>, doc: Document) -> State {
         let layout = Layout::new(fonts, &doc);
@@ -354,6 +361,7 @@ impl State {
             kind: Kind::Word,
             form: Form::default(),
             print: None,
+            lost: Vec::new(),
             has_told: false,
             zoom: None,
             scroll: (0.0, 0.0),
@@ -404,6 +412,7 @@ impl State {
         self.kind = Kind::Word;
         self.form = Form::default();
         self.print = None;
+        self.lost = Vec::new();
         self.has_told = false;
         self.copied_here = false;
         self.note = None;
@@ -429,12 +438,13 @@ impl State {
                 self.print = Some(print);
                 let unshown = "Pictures that aren't PNG are kept, but not shown.";
                 if !lost.is_empty() {
-                    let told = format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; "));
+                    let told = would_lose(&lost);
                     self.say(Tone::Warning, &if has_unshown { format!("{told} {unshown}") } else { told });
                     self.note_left = self.note_left.max(24);
                 } else if has_unshown {
                     self.say(Tone::Neutral, unshown);
                 }
+                self.lost = lost;
             }
             Err(message) => self.say(Tone::Danger, &message),
         }
@@ -915,9 +925,9 @@ impl State {
         }
     }
 
-    /// Writes over what another program wrote.
+    /// Saves in spite of the doubts.
     pub fn save_anyway(&mut self, tx: &mut Tx) {
-        if let (Dialog::Changed(after), Some(path)) = (&self.dialog, self.path.clone()) {
+        if let (Dialog::Doubts(after, _), Some(path)) = (&self.dialog, self.path.clone()) {
             self.after = *after;
             self.dialog = Dialog::None;
             tx.focus("page");
@@ -926,7 +936,7 @@ impl State {
     }
 
     pub fn save_elsewhere(&mut self, tx: &mut Tx) {
-        if let Dialog::Changed(after) = self.dialog {
+        if let Dialog::Doubts(after, _) = self.dialog {
             self.after = after;
             self.dialog = Dialog::None;
             self.pick(Purpose::Save, tx);
@@ -964,20 +974,30 @@ impl State {
 
     fn save(&mut self, tx: &mut Tx) -> bool {
         match self.path.clone() {
-            Some(path) if self.print.map_or(false, |print| files::has_changed(&path, print)) => {
-                self.dialog = Dialog::Changed(std::mem::replace(&mut self.after, After::Nothing));
-                tx.focus("changed/other");
-                false
-            }
-            Some(path) => {
-                self.save_to(&path, tx);
-                true
-            }
+            Some(path) => self.save_over(&path, tx),
             None => {
                 self.pick(Purpose::Save, tx);
                 false
             }
         }
+    }
+
+    /// Saves as the file that the document is from, or asks first if that would lose something.
+    fn save_over(&mut self, path: &str, tx: &mut Tx) -> bool {
+        let mut reasons = Vec::new();
+        if self.print.map_or(false, |print| files::has_changed(path, print)) {
+            reasons.push("Another program has changed this file since Folio last read it. Those changes would be lost.".to_string());
+        }
+        if !self.lost.is_empty() {
+            reasons.push(would_lose(&self.lost));
+        }
+        if reasons.is_empty() {
+            self.save_to(path, tx);
+            return true;
+        }
+        self.dialog = Dialog::Doubts(std::mem::replace(&mut self.after, After::Nothing), reasons);
+        tx.focus("doubt/other");
+        false
     }
 
     fn save_to(&mut self, path: &str, tx: &mut Tx) {
@@ -991,6 +1011,7 @@ impl State {
                 self.kind = kind;
                 self.form = saved.form;
                 self.print = Some(saved.print);
+                self.lost = Vec::new();
                 self.editor.mark_saved();
                 // It is said once what a file can't keep.
                 let loses = (is_new || !self.has_told) && files::loses(kind, &self.editor.doc);
@@ -1022,11 +1043,12 @@ impl State {
         self.picker = None;
         match self.purpose {
             Purpose::Open => self.open_path(path),
+            Purpose::Save if self.path.as_ref().map_or(false, |own| files::is_same(own, path)) => _ = self.save_over(path, tx),
             Purpose::Save => self.save_to(path, tx),
             Purpose::Picture => self.insert_picture(path),
         }
         self.show_title(tx);
-        if self.picker.is_none() {
+        if self.picker.is_none() && matches!(self.dialog, Dialog::None) {
             tx.focus("page");
         }
     }

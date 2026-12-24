@@ -594,12 +594,12 @@ fn what_another_program_wrote_is_asked_for() {
     fs::write(path("n.txt"), "theirs\n").unwrap();
     d.type_("own ");
     d.ctrl('s');
-    assert!(matches!(d.r.state.dialog, Dialog::Changed(After::Nothing)) && d.focused() == "changed/other");
-    d.press("changed/cancel");
+    assert!(matches!(d.r.state.dialog, Dialog::Doubts(After::Nothing, _)) && d.focused() == "doubt/other");
+    d.press("doubt/cancel");
     assert_eq!((read("n.txt").as_str(), d.r.state.editor.is_saved()), ("theirs\n", false));
     // Another name keeps both.
     d.ctrl('s');
-    d.press("changed/other");
+    d.press("doubt/other");
     d.ctrl('a');
     d.type_(&path("mine.txt"));
     d.key(Key::Enter, PLAIN);
@@ -610,13 +610,61 @@ fn what_another_program_wrote_is_asked_for() {
     d.ctrl('q');
     d.press("unsaved/save");
     assert!(!d.r.quits());
-    d.press("changed/replace");
+    d.press("doubt/save");
     assert_eq!((read("mine.txt").as_str(), d.r.quits()), ("my own very one\n", true));
     // A file that is gone is written again.
     fs::remove_file(path("mine.txt")).unwrap();
     d.type_("x");
     d.ctrl('s');
     assert!(matches!(d.r.state.dialog, Dialog::None) && read("mine.txt") == "my own very xone\n");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_file_that_would_lose_something_asks_once() {
+    let folder = std::env::temp_dir().join(format!("folio-lost-{}", std::process::id())).to_string_lossy().to_string();
+    fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| format!("{folder}/{name}");
+    // Lines that end in two ways are written in one.
+    let old = "one\r\ntwo\nthree\r\n";
+    fs::write(path("n.txt"), old).unwrap();
+    let mut d = Desk::with(&[""]);
+    d.r.state.open_path(&path("n.txt"));
+    let told = "Folio can't keep all of this file. A save would lose: lines that end in different ways.";
+    assert_eq!(d.note(), told);
+    let reasons = |d: &Desk| match &d.r.state.dialog {
+        Dialog::Doubts(_, reasons) => reasons.join(" "),
+        _ => String::new(),
+    };
+    d.type_("my ");
+    d.ctrl('s');
+    assert_eq!((reasons(&d).as_str(), d.focused().as_str()), (told, "doubt/other"));
+    // A picked name can be the same. The picker only asks whether the file may be replaced.
+    d.press("doubt/other");
+    d.ctrl('a');
+    d.type_(&path("n.txt"));
+    d.key(Key::Enter, PLAIN);
+    assert!(d.r.state.picker.is_some());
+    d.key(Key::Enter, PLAIN);
+    assert_eq!((reasons(&d).as_str(), d.focused().as_str(), fs::read_to_string(path("n.txt")).unwrap().as_str()), (told, "doubt/other", old));
+    d.press("doubt/save");
+    assert_eq!((fs::read_to_string(path("n.txt")).unwrap().as_str(), d.focused().as_str()), ("my one\r\ntwo\r\nthree\r\n", "page"));
+    // Now it has nothing more to lose.
+    d.type_("own ");
+    d.ctrl('s');
+    assert_eq!((reasons(&d).as_str(), d.note()), ("", "Saved n.txt"));
+    // Another file keeps the first one whole.
+    fs::write(path("n.txt"), old).unwrap();
+    d.r.state.open_path(&path("n.txt"));
+    d.type_("a ");
+    d.ctrl('q');
+    d.press("unsaved/save");
+    assert!(!d.r.quits());
+    d.press("doubt/other");
+    d.ctrl('a');
+    d.type_(&path("m.txt"));
+    d.key(Key::Enter, PLAIN);
+    assert_eq!((fs::read_to_string(path("n.txt")).unwrap().as_str(), d.r.quits()), (old, true));
     fs::remove_dir_all(&folder).unwrap();
 }
 

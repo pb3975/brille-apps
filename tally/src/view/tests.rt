@@ -775,6 +775,10 @@ fn what_couldnt_be_opened_isnt_overwritten_without_asking() {
     assert!(app.state.doubts.is_some());
     app.click("doubt/cancel");
     assert!(app.state.doubts.is_none() && std::fs::read(&path).unwrap() == old.as_bytes());
+    // The sheet has the keys again.
+    write(&mut app, "5");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(source(&app, "A1"), "5");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

@@ -123,6 +123,23 @@ where
     dialog(cx, "unsaved", &format!("Save changes to {name}?"), body, actions, cancel)
 }
 
+/// Says what saving over a file would lose, a sentence for each reason, and asks for another name or whether to do it all
+/// the same. Its buttons' keys are `doubt/other`, `doubt/save` and `doubt/cancel`.
+pub fn ask_to_replace<S: 'static, A, B, C>(cx: &Cx, name: &str, reasons: &[String], save: A, elsewhere: B, cancel: C) -> El<S>
+where
+    A: Fn(&mut S, &mut Tx) + 'static,
+    B: Fn(&mut S, &mut Tx) + 'static,
+    C: Fn(&mut S) + Copy + 'static,
+{
+    let body = col().gap(8.0).children(reasons.iter().map(|reason| text(reason).font(type_::SMALL).color(cx.theme.muted).wrap()));
+    let actions = vec![
+        button(cx, "Cancel").key("doubt/cancel").on_press(move |s: &mut S| cancel(s)),
+        danger(cx, "Save anyway").key("doubt/save").on_press_tx(save),
+        primary(cx, "Save as\u{2026}").key("doubt/other").on_press_tx(elsewhere),
+    ];
+    dialog(cx, "doubt", &format!("Save over {name}?"), body, actions, cancel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

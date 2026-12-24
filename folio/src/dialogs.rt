@@ -5,7 +5,7 @@ use super::view::count;
 use brille::tok::{radius, type_ as ui};
 use brille::{Cx, El, Justify, TextEdit, Tx, col, el, row, spacer, text};
 use brille_kit::{button, checkbox, danger, dialog, file_picker, input, keys, labeled, primary, quiet, segmented, stepper};
-use office::ui::ask_to_save;
+use office::ui::{ask_to_replace, ask_to_save};
 
 pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
     if let Some(picker) = &s.picker {
@@ -16,7 +16,7 @@ pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
     match &s.dialog {
         Dialog::None => None,
         Dialog::Unsaved(_) => Some(ask_to_save(cx, &s.name(), State::save_then_go_on, State::give_up_changes, State::close_dialog)),
-        Dialog::Changed(_) => Some(changed(cx, &s.name())),
+        Dialog::Doubts(_, reasons) => Some(ask_to_replace(cx, &s.name(), reasons, State::save_anyway, State::save_elsewhere, State::close_dialog)),
         Dialog::Page(form) => Some(page_setup(cx, form)),
         Dialog::Bands(form) => Some(bands(cx, form)),
         Dialog::Link(form) => Some(link(cx, form)),
@@ -27,18 +27,6 @@ pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
 
 fn cancel(cx: &Cx, key: &str) -> El<State> {
     button(cx, "Cancel").key(key).on_press(State::close_dialog)
-}
-
-/// Asks before a save takes away what another program wrote.
-fn changed(cx: &Cx, name: &str) -> El<State> {
-    let body = text("Another program has changed this file since Folio last read it. If you replace it, those changes are lost.")
-        .font(ui::SMALL).color(cx.theme.muted).wrap();
-    let actions = vec![
-        danger(cx, "Replace").key("changed/replace").on_press_tx(State::save_anyway),
-        cancel(cx, "changed/cancel"),
-        primary(cx, "Save as\u{2026}").key("changed/other").on_press_tx(State::save_elsewhere),
-    ];
-    dialog(cx, "changed", &format!("Replace {name}?"), body, actions, State::close_dialog)
 }
 
 fn page_form(s: &mut State) -> Option<&mut PageForm> {

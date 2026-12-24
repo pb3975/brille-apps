@@ -14,7 +14,7 @@ build/o3/folio "My report.docx"
 - **Paragraphs** can be justified, spaced, indented and put in nested lists that number themselves.
 - **Tables** get rows and columns from their menu, and wider columns by dragging a line. **Pictures** are PNG files, and their corners resize them.
 - **Around it** are an outline that jumps to headings, find and replace, a word count, and undo for all of it.
-- **Files** are `.docx`, `.md` and `.txt`. When a file has something that Folio can't keep, such as the comments in a Word file, it says so when it opens it. What Markdown has beyond text, such as HTML and formulas, stays as it is written. The rest of a Markdown file is written in one way: a paragraph is one line, lists have `-`, and a link has its address beside it. If another program changed the file meanwhile, Folio asks before it saves over that.
+- **Files** are `.docx`, `.md` and `.txt`. When a file has something that Folio can't keep, such as the comments in a Word file, it says so when it opens it, and asks before it saves over it. What Markdown has beyond text, such as HTML and formulas, stays as it is written. The rest of a Markdown file is written in one way: a paragraph is one line, lists have `-`, and a link has its address beside it. If another program changed the file meanwhile, Folio asks too.
 
 ## Keys
 

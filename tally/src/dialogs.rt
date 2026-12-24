@@ -6,8 +6,8 @@ use crate::state::{After, Do, SHEET_KEY, State};
 use crate::type_;
 use brille::tok::{motion, radius, type_ as ui};
 use brille::{Cx, El, Font, Key, KeyPress, Pointer, TextEdit, Tx, col, el, row, spacer, text};
-use brille_kit::{FilePicker, Icon, button, checkbox, danger, file_picker, icon, input, keys, labeled, primary, segmented};
-use office::ui::ask_to_save;
+use brille_kit::{FilePicker, Icon, button, checkbox, file_picker, icon, input, keys, labeled, primary, segmented};
+use office::ui::{ask_to_replace, ask_to_save};
 
 pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
     if s.asks.is_some() {
@@ -20,7 +20,10 @@ pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
         }, |s: &mut State| s.asks = None));
     }
     if let Some(doubts) = &s.doubts {
-        return Some(doubt(s, cx, &doubts.reasons));
+        return Some(ask_to_replace(cx, doubts.name(), &doubts.reasons, |s: &mut State, tx: &mut Tx| {
+            s.save_anyway(tx);
+            tx.focus(SHEET_KEY);
+        }, |s: &mut State, _: &mut Tx| s.save_elsewhere(), |s: &mut State| s.doubts = None));
     }
     if let Some((picker, _)) = &s.picker {
         return Some(file_picker(cx, "files", picker, find_picker, |s: &mut State, path: &str, tx: &mut Tx| s.picked(path, tx), |s: &mut State| s.picker = None));
@@ -34,24 +37,6 @@ pub fn dialog_of(s: &State, cx: &Cx) -> Option<El<State>> {
         Dialog::Names { name, means } => names(s, cx, name, means),
         Dialog::Keys => help(cx),
     })
-}
-
-/// Says what saving would lose, and asks for another name or whether to do it all the same.
-fn doubt(s: &State, cx: &Cx, reasons: &[String]) -> El<State> {
-    let body = col().gap(8.0).children(reasons.iter().map(|reason| text(reason).font(ui::SMALL).color(cx.theme.muted).wrap()));
-    let actions = vec![
-        button(cx, "Cancel").key("doubt/cancel").on_press_tx(|s: &mut State, tx: &mut Tx| {
-            s.doubts = None;
-            tx.focus(SHEET_KEY);
-        }),
-        danger(cx, "Save anyway").key("doubt/save").on_press_tx(|s: &mut State, tx: &mut Tx| {
-            s.save_anyway(tx);
-            tx.focus(SHEET_KEY);
-        }),
-        primary(cx, "Save as\u{2026}").key("doubt/other").on_press(State::save_elsewhere),
-    ];
-    let name = s.doubts.as_ref().map_or("", |d| d.name());
-    brille_kit::dialog(cx, "doubt", &format!("Save over {name}?"), body, actions, |s: &mut State| s.doubts = None)
 }
 
 fn find_picker(s: &mut State) -> Option<&mut FilePicker> {
