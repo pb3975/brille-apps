@@ -51,7 +51,7 @@ const PLAIN: [&str; 9] = ["SUM", "PRODUCT", "AVERAGE", "MIN", "MAX", "COUNT", "C
 /// A formula as Excel reads it from a cell that has no array. `None` if that is the same. `is_range` says whether a name
 /// stands for several cells.
 pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Option<Formula> {
-    if !formula.ops.iter().any(|op| matches!(op, Op::Area(..) | Op::Name(_))) {
+    if formula.is_unread() || !formula.ops.iter().any(|op| matches!(op, Op::Area(..) | Op::Name(_))) {
         return None;
     }
     let mut stack: Vec<Part> = Vec::new();
@@ -121,7 +121,7 @@ pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Op
 /// The same formula without any `@`, if a file has to have it like that. Only new programs know another way to write one.
 pub fn unsingled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Option<Formula> {
     let singles: Vec<usize> = formula.ops.iter().enumerate().filter(|(_, op)| **op == Op::Single).map(|(i, _)| i).collect();
-    if singles.is_empty() {
+    if singles.is_empty() || formula.is_unread() {
         return None;
     }
     let steps = formula.ops.iter().filter(|op| **op != Op::Single);

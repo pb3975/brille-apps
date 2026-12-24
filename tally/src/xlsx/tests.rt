@@ -415,12 +415,13 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     doc.selection = Selection::one(At::new(8, 8));
     doc.enter(At::new(8, 8), "=NOW()", &[]).unwrap();
     doc.change_lines(true, 0, 2, true).unwrap();
+    // Nobody knows what `rate` is, so it could have been this.
+    let wanted = "10 11 2 3 Error(Name)";
     assert_eq!(all(&doc, 2), wanted);
-    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && !part(&doc, "xl/workbook.xml").contains("fullCalc"));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
     // Then it isn't known here, but Excel may find out.
     doc.enter(At::new(2, 0), "4", &[]).unwrap();
     assert_eq!(all(&doc, 2), "Error(Name) Error(Name) Error(Name) Empty Error(Name)");
-    assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
     doc.enter(At::new(2, 0), "2", &[]).unwrap();
     assert_eq!(all(&doc, 2), wanted);
     doc.define("rate", "5").unwrap();
@@ -428,7 +429,81 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     for _ in 0..9 {
         doc.undo();
     }
-    assert_eq!(all(&doc, 0), wanted);
+    assert_eq!(all(&doc, 0), "10 11 2 3 8");
+}
+
+/// Everything in a workbook that can be read, by a formula that can't, in every way that files have.
+#[test]
+fn no_old_result_stays_when_what_it_reads_changes() {
+    let open = |formula: &str| {
+        let book = "<workbook><sheets><sheet name='All' r:id='a'/><sheet name='Jan' r:id='b'/><sheet name='Feb' r:id='c'/><sheet name='Mar 1' r:id='d'/></sheets>\
+            <definedNames><definedName name='both'>Jan!$B$2,Feb!$B$2</definedName><definedName name='other'>[1]Costs!$B$2</definedName></definedNames></workbook>";
+        let links = ["a", "b", "c", "d"].map(|id| format!("<Relationship Id='{id}' Type='x/worksheet' Target='{id}.xml'/>")).concat();
+        let cells = format!(
+            "<worksheet><sheetData><row><c><f>{formula}</f><v>600</v></c><c><f>IFERROR(A1,0)*2</f><v>1200</v></c><c r='C1'><v>1</v></c></row><row><c><v>1</v></c></row></sheetData></worksheet>"
+        );
+        let month = "<worksheet><sheetData><row r='2'><c r='B2'><v>200</v></c></row></sheetData></worksheet>";
+        with_parts(&[
+            ("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &format!("<Relationships>{links}</Relationships>")), ("xl/a.xml", &cells), ("xl/b.xml", month),
+            ("xl/c.xml", month), ("xl/d.xml", month),
+        ]).unwrap()
+    };
+    let result = |doc: &Doc| doc.book.sheets[0].value(At::default()).clone();
+    // Sheets with other names, a table, several areas, a function that is made and used at once, a name that a sheet has for
+    // itself, and names of a table and of several areas. What is around it may not hide that.
+    for formula in [
+        "SUM(Jan:Gone!B2)", "MEDIAN(Jan:Feb!B2)", "COUNT(Jan:Feb!B2*1)", "IFERROR(MEDIAN('Jan:Mar 1'!B2),0)", "COUNTA(Jan:'Mar 1'!B2)", "SUM(Sales[Amount])",
+        "IFERROR(SUBTOTAL(109,Sales[Amount]),0)", "SUM((Jan!B2,Feb!B2))", "RANK(200,(Jan!B2,Feb!B2))", "COUNT(LARGE((Jan!B2,Feb!B2),1))",
+        "_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)(Jan!B2)", "Feb!Total*2", "SUM(Sales)", "COUNTA(Sales)", "IFERROR(SUM(both),0)", "SUM(Jan!B2:Total)", "OFFSET(Feb!B2,0,0)+SUM((A2,A2))",
+        "IFERROR(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3),0)", "COUNT(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3))",
+    ] {
+        let opened = open(formula);
+        assert!(opened.has_unknown, "{formula}");
+        let mut doc = opened.doc();
+        doc.recalculate();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        doc.show_sheet(1);
+        doc.enter(At::new(1, 1), "250", &[]).unwrap();
+        assert_eq!(result(&doc), Value::Error(Error::Name), "{formula}");
+        let is_kept = !formula.contains('[');
+        let file = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
+        assert_eq!((file.0.contains("t=\"e\"><f>"), file.0.contains("<v>#NAME?</v>"), file.1.contains("fullCalcOnLoad=\"1\"")), (is_kept, true, is_kept), "{formula}");
+        doc.undo();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        // Excel computes it, whether it changed here or not.
+        assert_eq!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""), is_kept, "{formula}");
+    }
+    // What isn't read can change. What is in another file can't, and only its result has a place in a new one.
+    for (formula, is_kept) in [
+        ("SUM((Jan!B2,Feb!B2))", true), ("_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)(Jan!B2)", true), ("[1]Costs!B2*3", false), ("'[1]All costs'!B2*3", false), ("SUM([1]Jan:Mar!B2,[2]!Total)", false),
+        ("other*3", false),
+    ] {
+        let opened = open(formula);
+        assert_eq!(opened.lost.contains(&"formulas that use tables or other files"), !is_kept, "{formula}");
+        let mut doc = opened.doc();
+        doc.enter(At::new(5, 5), "250", &[]).unwrap();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        let file = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
+        assert_eq!((file.0.contains(&format!("<f>{formula}</f><v>600</v>")), file.0.contains("<v>600</v>"), file.1.contains("[1]")), (is_kept, true, false), "{formula}");
+    }
+}
+
+/// Excel would compute them with what is in their places now.
+#[test]
+fn formulas_that_cant_be_read_follow_their_cells() {
+    let mut doc = with_sheet(
+        "<sheetData><row><c><v>1</v></c><c><f>SUM((A1,$A$3))+\"A1\"</f><v>4</v></c><c><f>_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(A1)</f><v>2</v></c><c><f t='shared' si='0' ref='D1:D2'>SUM((A1,A2))</f><v>3</v></c></row>\
+        <row><c><v>2</v></c><c r='D2'><f t='shared' si='0'/><v>5</v></c></row><row><c><v>3</v></c></row></sheetData>",
+    ).doc();
+    let written = |doc: &Doc| part(doc, "xl/worksheets/sheet1.xml");
+    let shared = written(&doc);
+    assert!(shared.contains("<f>SUM((A1,A2))</f><v>3</v>") && shared.contains("<f>SUM((A2,A3))</f><v>5</v>"));
+    doc.change_lines(true, 1, 1, false).unwrap();
+    doc.rename_sheet(0, "It's");
+    doc.move_cells(doc.id(), area("A1"), At::new(6, 6)).unwrap();
+    let file = written(&doc);
+    assert!(file.contains("<f>SUM((G7,$A$2))+&quot;A1&quot;</f><v>4</v>") && file.contains("<f>_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(G7)</f><v>2</v>"), "{file}");
+    assert!(file.contains("<c r=\"D1\" t=\"e\"><f>SUM((G7,#REF!))</f><v>#NAME?</v>"), "{file}");
 }
 
 /// The same text can give something else in each cell, so none may get the result of another one.
@@ -533,7 +608,7 @@ fn results_of_formulas_that_cant_be_read_go_with_them() {
     assert_eq!(all(&doc, "A2 B2 C2 C3 C4 D2"), "4 5 1 2 3 6");
     doc.move_cells(doc.id(), area("C2"), At::new(5, 5)).unwrap();
     assert_eq!(all(&doc, "C2 C3 F6 F7 F8"), "Empty Empty 1 2 3");
-    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f t=\"array\" ref=\"F6:F8\">TRANSPOSE((A9,A9))</f><v>1</v>"));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f t=\"array\" ref=\"F6:F8\">TRANSPOSE((A11,A11))</f><v>1</v>"));
     // Nobody knows what it would be in another cell, so only the result comes there.
     doc.selection = Selection::area(area("F6:F8"));
     let clip = doc.copy(false).unwrap();

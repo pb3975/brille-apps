@@ -263,13 +263,12 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         };
         let formula = match Formula::read_from_file(&text, At::default(), &reader.book) {
             Ok(formula) => formula,
-            Err(_) if is_linked(&text) => {
-                reader.lose("names for tables and other files");
-                continue;
-            }
             // Such as several areas at once.
-            Err(_) => Formula::unread(&text, reader.next_unread()),
+            Err(_) => Formula::unread(&text, reader.next_unread(), At::default(), &reader.book),
         };
+        if formula.is_linked() {
+            reader.lose("names for tables and other files");
+        }
         reader.has_unknown |= formula.is_unread() || formula.has_unknown();
         found.push(Name { name, sheet, formula: Rc::new(formula) });
     }
@@ -315,12 +314,6 @@ const MINOR: [&str; 7] = [
     "print settings", "properties of the file", "hidden zeros and headings", "settings for computing", "looks of single words in cells",
     "signs for how words sound", "fonts",
 ];
-
-/// Whether a formula has brackets outside its texts, as names of tables and of other files do. Without the table or the
-/// link, Excel calls a file with such a formula damaged.
-pub fn is_linked(formula: &str) -> bool {
-    formula.split('"').step_by(2).any(|part| part.contains('['))
-}
 
 /// One of the looks that cells of a file have.
 struct FileLook {
@@ -1073,8 +1066,6 @@ impl Reader {
                     if text.trim().is_empty() {
                         // It is the same as in another cell, some way from there.
                         match index.filter(|_| is_shared).and_then(|i| shared.get(&i)) {
-                            // Without reading it, nobody knows what it is some way from there.
-                            Some(formula) if formula.is_unread() => self.lose("some formulas"),
                             Some(formula) => cell.formula = Some(Formula::copied_to(formula, at)),
                             None if is_shared => self.damage("some formulas"),
                             None => {}
@@ -1085,7 +1076,7 @@ impl Reader {
                     let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
-                        Err(_) => Formula::unread(text.trim(), self.next_unread()),
+                        Err(_) => Formula::unread(text.trim(), self.next_unread(), at, &self.book),
                     });
                     if let Some(i) = index.filter(|_| is_shared) {
                         shared.insert(i, formula.clone());
@@ -1109,15 +1100,15 @@ impl Reader {
         // Results that say that something was in the way may be out of date. Files also have no other words for that and
         // for some newer errors.
         let is_unsure = matches!(cell.value, Value::Error(error) if cell.flags & ARRAY != 0 || error == Error::Value);
+        if cell.formula.as_ref().is_some_and(|f| self.book.is_linked(f, sheet)) {
+            self.lose("formulas that use tables or other files");
+        }
         if cell.formula.as_ref().is_some_and(|f| f.is_unread()) {
             // It can't be computed, so what the file says stays.
             if !has_value {
                 cell.value = Value::Error(Error::Name);
             }
             self.has_unknown = true;
-            if cell.formula.as_ref().and_then(|f| f.raw.as_ref()).is_some_and(|text| is_linked(text)) {
-                self.lose("formulas that use tables or other files");
-            }
             return true;
         }
         self.has_unknown |= cell.formula.as_ref().is_some_and(|f| f.has_unknown());

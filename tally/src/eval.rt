@@ -20,6 +20,8 @@ pub enum Arg {
     Value(Value),
     /// Cells, by their sheet's number.
     Area(u32, Area),
+    /// The same cells of all sheets from one to another. Only functions that take each of them for itself get this.
+    Sheets(u32, u32, Area),
     Array(Rc<Array>),
     /// An argument that was left out.
     Missing,
@@ -300,6 +302,7 @@ impl<'a> Machine<'a> {
             Arg::Array(array) => Ok(array.clone()),
             Arg::Value(value) => Ok(Rc::new(Array { rows: 1, cols: 1, data: vec![value.clone()] })),
             Arg::Missing | Arg::Decided => Ok(Rc::new(Array { rows: 1, cols: 1, data: vec![Value::Empty] })),
+            Arg::Sheets(..) => Err(Error::Value),
             Arg::Area(sheet, area) => {
                 let is_whole = area.is_whole_columns() || area.is_whole_rows();
                 let area = if is_whole { self.trimmed(*sheet, *area) } else { *area };
@@ -342,7 +345,7 @@ impl<'a> Machine<'a> {
         match arg {
             Arg::Value(value) => value.clone(),
             Arg::Area(sheet, area) if area.is_one() => self.cell(*sheet, area.first()).clone(),
-            Arg::Area(..) => Value::Error(Error::Value),
+            Arg::Area(..) | Arg::Sheets(..) => Value::Error(Error::Value),
             Arg::Array(array) => array.data.first().cloned().unwrap_or(Value::Empty),
             Arg::Missing | Arg::Decided => Value::Empty,
         }
@@ -432,6 +435,7 @@ impl<'a> Machine<'a> {
             Arg::Value(Value::Empty) => {}
             Arg::Value(value) => take(&Value::Number(to_number(value)?)),
             Arg::Missing => take(&Value::Number(0.0)),
+            Arg::Sheets(..) => return Err(Error::Value),
             Arg::Decided => {}
         }
         match error {
@@ -564,8 +568,16 @@ impl<'a> Machine<'a> {
         let mut all = Digester::new();
         let mut areas = vec![(sheet, Area::one(host))];
         for formula in formulas {
+            finds_cells |= (formula.is_unread() && formula.is_volatile) || self.book.lacks_name(formula, sheet);
             let mut last: Option<(u32, Area)> = None;
             for op in &formula.ops {
+                if let Op::Sheets(first, end, from, to) = op {
+                    let area = from.at(host).zip(to.at(host)).map(|(a, b)| Area::between(a, b));
+                    for (sheet, area) in self.book.between(*first, *end).iter().zip(area.iter().cycle()) {
+                        areas.push((sheet.id, *area));
+                        all.add((area.rows(), area.cols(), self.contents(sheet.id, *area, is_total)));
+                    }
+                }
                 let place = |own: u32| if own == HERE { sheet } else { own };
                 last = match op {
                     Op::Cell(sheet, spot) => spot.at(host).map(|at| (place(*sheet), Area::one(at))),
@@ -592,6 +604,9 @@ impl<'a> Machine<'a> {
         }
         if finds_cells {
             all.add(self.typed());
+            for sheet in self.book.sheets.iter().filter(|_| is_total) {
+                all.add((sheet.id, sheet.rows.hidden_runs()));
+            }
         }
         if names_sheets {
             self.book.sheets.iter().for_each(|sheet| all.add((sheet.id, &sheet.name)));
@@ -650,7 +665,8 @@ impl<'a> Machine<'a> {
                 Op::Text(text) => Arg::Value(Value::Text(text.clone())),
                 Op::Bool(value) => Arg::Value(Value::Bool(*value)),
                 Op::Error(error) => Arg::Value(Value::Error(*error)),
-                Op::Unread(_) => Arg::Value(Value::Error(Error::Name)),
+                // Nothing around it may take this for one error of many, as `IFERROR` and `COUNT` do.
+                Op::Unread(_) | Op::Unknown(..) => return Err(Error::Name),
                 Op::Array(array) => Arg::Array(array.clone()),
                 Op::Missing => Arg::Missing,
                 Op::Cell(sheet, spot) => match spot.at(host) {
@@ -659,6 +675,10 @@ impl<'a> Machine<'a> {
                 },
                 Op::Area(sheet, from, to) => match (from.at(host), to.at(host)) {
                     (Some(a), Some(b)) => Arg::Area(own(*sheet, self.sheet), Area::between(a, b)),
+                    _ => Arg::Value(Value::Error(Error::Ref)),
+                },
+                Op::Sheets(first, last, from, to) => match (from.at(host), to.at(host)) {
+                    (Some(a), Some(b)) => Arg::Sheets(*first, *last, Area::between(a, b)),
                     _ => Arg::Value(Value::Error(Error::Ref)),
                 },
                 Op::Name(name) => self.name(name)?,
@@ -699,11 +719,6 @@ impl<'a> Machine<'a> {
                     let result = self.call(*id, &stack[from..]);
                     stack.truncate(from);
                     result
-                }
-                Op::Unknown(_, count) => {
-                    let from = stack.len().saturating_sub(*count as usize);
-                    stack.truncate(from);
-                    Arg::Value(Value::Error(Error::Name))
                 }
                 Op::Unless(to) => {
                     let condition = stack.pop().unwrap_or(Arg::Missing);
@@ -776,7 +791,7 @@ impl<'a> Machine<'a> {
     fn name(&mut self, name: &str) -> Answer {
         let book = self.book;
         let Some(found) = book.name(name, self.sheet) else {
-            return Ok(Arg::Value(Value::Error(Error::Name)));
+            return Err(Error::Name);
         };
         let known = self.cache.names.iter().find(|n| Rc::ptr_eq(&n.0, &found.formula)).map(|n| n.1.clone());
         if let Some(Some(known)) = known {
@@ -823,6 +838,16 @@ impl<'a> Machine<'a> {
 
     fn call(&mut self, id: u16, args: &[Arg]) -> Arg {
         let function = functions::get(id);
+        if args.iter().any(|arg| matches!(arg, Arg::Sheets(..))) {
+            let mut all = Vec::new();
+            for arg in args {
+                match arg {
+                    Arg::Sheets(first, last, area) => all.extend(self.book.between(*first, *last).iter().map(|s| Arg::Area(s.id, *area))),
+                    other => all.push(other.clone()),
+                }
+            }
+            return self.call_one(function, &all);
+        }
         // A function of single values that gets several gives as many results.
         let mut is_many = false;
         for (i, arg) in args.iter().enumerate() {

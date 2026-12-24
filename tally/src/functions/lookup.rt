@@ -125,10 +125,11 @@ pub static ALL: &'static [Function] = &[
         let is_a1 = m.flag_or(a, 1, true)?;
         let book = m.book;
         if let Some(name) = book.name(written.trim(), m.sheet) {
+            // Only one that stands for cells, and not for something that is computed from them.
             let formula = name.formula.clone();
-            return match formula.areas(m.host).first() {
-                Some((sheet, area)) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
-                None => Err(Error::Ref),
+            return match (formula.ops.len(), formula.areas(m.host).first()) {
+                (1, Some((sheet, area))) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
+                _ => Err(Error::Ref),
             };
         }
         let found = if is_a1 { Written::read(written.trim()) } else { Written::read_numbered(written.trim(), m.host) }.ok_or(Error::Ref)?;

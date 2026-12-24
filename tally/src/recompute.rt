@@ -165,15 +165,15 @@ struct Graph {
 impl Graph {
     /// Adds what a formula reads, also by its names.
     fn add(&mut self, book: &Book, place: Place, formula: &Formula) {
-        self.add_own(place, formula);
+        self.add_own(book, place, formula);
         for name in book.named(formula, place.sheet()) {
-            self.add_own(place, &name);
+            self.add_own(book, place, &name);
         }
     }
 
-    fn add_own(&mut self, place: Place, formula: &Formula) {
+    fn add_own(&mut self, book: &Book, place: Place, formula: &Formula) {
         let host = place.at();
-        let mut is_volatile = formula.is_volatile;
+        let mut is_volatile = formula.is_volatile || book.lacks_name(formula, place.sheet());
         for op in &formula.ops {
             let (sheet, area) = match op {
                 Op::Cell(sheet, spot) => match spot.at(host) {
@@ -184,6 +184,14 @@ impl Graph {
                     (Some(a), Some(b)) => (*sheet, Area::between(a, b)),
                     _ => continue,
                 },
+                Op::Sheets(first, last, from, to) => {
+                    if let (Some(a), Some(b)) = (from.at(host), to.at(host)) {
+                        for sheet in book.between(*first, *last) {
+                            self.reads(place, sheet.id, Area::between(a, b));
+                        }
+                    }
+                    continue;
+                }
                 // What is between two cells is only known once both are.
                 Op::Two(Two::Range) => {
                     is_volatile = true;

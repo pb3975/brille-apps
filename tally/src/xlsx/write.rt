@@ -1,6 +1,5 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
-use super::read::is_linked;
 use super::single::{Ranges, singled, unsingled};
 use super::{FORMATS, LINES, LONGEST, is_local, is_too_long, to_height, to_points, to_width};
 use crate::cell::{Area, At, Error, ROWS, Value, column_name};
@@ -11,6 +10,7 @@ use crate::formula::{HERE, quoted};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::sheet::{ARRAY, Book, Cell, Sheet, shortened};
 use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
+use office::xml::escape;
 use office::zip::Builder;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -34,19 +34,6 @@ const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spre
 
 /// More parts than these aren't written. The archive has room for 65,535.
 const MOST_PARTS: usize = 20_000;
-
-/// The two characters that XML has no place for and that `office` lets through.
-const NEVER: [char; 2] = ['\u{fffe}', '\u{ffff}'];
-
-fn escape(text: &str) -> String {
-    let safe = office::xml::escape(text);
-    if safe.contains(NEVER) { safe.replace(NEVER, "") } else { safe }
-}
-
-/// Text in quotes, where a new line that is only written as one would be read as a space.
-fn attribute(text: &str) -> String {
-    escape(text).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
-}
 
 /// Things that are kept once, and are named by their numbers.
 #[derive(Default)]
@@ -87,8 +74,8 @@ struct Writer<'a> {
     strings_text: String,
     strings_used: usize,
     has_arrays: bool,
-    /// Whether some formulas have no result, only because they can't be computed here.
-    lacks_results: bool,
+    /// Whether some formulas can't be computed here, so that their results may be out of date.
+    has_unknown: bool,
     ranges: Ranges,
 }
 
@@ -120,7 +107,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings_text: String::new(),
         strings_used: 0,
         has_arrays: false,
-        lacks_results: false,
+        has_unknown: false,
         ranges: Ranges::of(book),
     };
     // The first two fills are the same in every file.
@@ -223,7 +210,7 @@ fn text(name: &str, text: &str) -> String {
     let keeps = short.starts_with(char::is_whitespace) || short.ends_with(char::is_whitespace) || short.contains('\n');
     // What looks like an escaped character has to be escaped itself.
     let mut safe = if short.contains("_x") { short.replace("_x", "_x005F_x") } else { short.to_string() };
-    let is_odd = |c: char| (c.is_ascii_control() && c != '\n' && c != '\t') || NEVER.contains(&c);
+    let is_odd = |c: char| (c.is_ascii_control() && c != '\n' && c != '\t') || matches!(c, '\u{fffe}' | '\u{ffff}');
     if safe.contains(is_odd) {
         safe = safe.chars().map(|c| if is_odd(c) { format!("_x{:04X}_", c as u32) } else { c.to_string() }).collect();
     }
@@ -238,7 +225,7 @@ impl<'a> Writer<'a> {
         );
         for (i, sheet) in self.book.sheets.iter().enumerate() {
             let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };
-            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", attribute(&sheet.name), i + 1, i + 1);
+            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&sheet.name), i + 1, i + 1);
         }
         out.push_str("</sheets>");
         let mut names = String::new();
@@ -247,7 +234,7 @@ impl<'a> Writer<'a> {
                 let _ = write!(names, "<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"{i}\" hidden=\"1\">{}</definedName>", escape(&self.cells(&(sheet.id, filter.area))));
             }
         }
-        for name in self.book.names.iter() {
+        for name in self.book.names.iter().filter(|n| !n.formula.is_linked()) {
             let own = match self.book.position(name.sheet) {
                 Some(i) if name.sheet != HERE => format!(" localSheetId=\"{i}\""),
                 _ => String::new(),
@@ -258,7 +245,7 @@ impl<'a> Writer<'a> {
             let _ = write!(out, "<definedNames>{names}</definedNames>");
         }
         // Excel may know what Tally doesn't, but it computes a file again only if it is told to.
-        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.lacks_results { " fullCalcOnLoad=\"1\"" } else { "" });
+        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.has_unknown { " fullCalcOnLoad=\"1\"" } else { "" });
         out
     }
 
@@ -280,7 +267,7 @@ impl<'a> Writer<'a> {
             Some((n, _)) => *n as usize,
             None => {
                 let next = self.formats.all.len();
-                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), attribute(pattern)))
+                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), escape(pattern)))
             }
         };
         let mut align = String::new();
@@ -506,7 +493,7 @@ impl<'a> Writer<'a> {
             out.push_str("/>");
             return;
         }
-        let formula = cell.formula.as_ref().filter(|f| !f.raw.as_ref().is_some_and(|text| is_linked(text)));
+        let formula = cell.formula.as_ref().filter(|f| !self.book.is_linked(f, sheet.id));
         // What could fill several cells is an array for Excel, even if it gives only one value now.
         let is_range = |name: &Rc<String>| self.ranges.has(name, sheet.id);
         let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || singled(f, is_range).is_some());
@@ -514,7 +501,7 @@ impl<'a> Writer<'a> {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
         }
-        self.lacks_results |= cell.value == Value::Error(Error::Name) && formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
+        self.has_unknown |= formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
         let kind = match &cell.value {
             Value::Text(_) if formula.is_some() => " t=\"str\"",
             Value::Text(_) => " t=\"s\"",
@@ -601,7 +588,7 @@ impl<'a> Writer<'a> {
                     Words::Starts => ("beginsWith", "beginsWith", format!("LEFT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                     Words::Ends => ("endsWith", "endsWith", format!("RIGHT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                 };
-                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", attribute(wanted)), format!("<formula>{}</formula>", escape(&test)))
+                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", escape(wanted)), format!("<formula>{}</formula>", escape(&test)))
             }
             Test::Rank { count, percent, lowest } => {
                 let flags = format!("{}{}", if *percent { " percent=\"1\"" } else { "" }, if *lowest { " bottom=\"1\"" } else { "" });
@@ -717,7 +704,7 @@ impl<'a> Writer<'a> {
 
 /// The place of a number format that is there already.
 fn known(formats: &Parts, pattern: &str) -> Option<usize> {
-    let ending = format!("formatCode=\"{}\"/>", attribute(pattern));
+    let ending = format!("formatCode=\"{}\"/>", escape(pattern));
     formats.all.iter().position(|f| f.ends_with(&ending))
 }
 
@@ -735,7 +722,7 @@ fn font(style: &Style, name: &str) -> String {
         }
         None => out.push_str("<color theme=\"1\"/>"),
     }
-    let _ = write!(out, "<name val=\"{}\"/></font>", attribute(name));
+    let _ = write!(out, "<name val=\"{}\"/></font>", escape(name));
     out
 }
 
@@ -795,7 +782,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
             Pick::Values { keep, blanks } => {
                 let _ = write!(out, "<filters{}>", if *blanks { " blank=\"1\"" } else { "" });
                 for value in keep {
-                    let _ = write!(out, "<filter val=\"{}\"/>", attribute(value));
+                    let _ = write!(out, "<filter val=\"{}\"/>", escape(value));
                 }
                 out.push_str("</filters>");
             }
@@ -806,7 +793,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
                     let found = signs.iter().find_map(|s| test.strip_prefix(s.0).map(|rest| (s.1, rest)));
                     let (name, value) = found.unwrap_or(("", test));
                     let operator = if name.is_empty() { String::new() } else { format!(" operator=\"{name}\"") };
-                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", attribute(value));
+                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", escape(value));
                 }
                 out.push_str("</customFilters>");
             }

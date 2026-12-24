@@ -916,8 +916,10 @@ impl Doc {
         }
         self.begin("Moving a sheet");
         let shown = self.id();
+        let before: Vec<u32> = self.book.sheets.iter().map(|s| s.id).collect();
         let sheet = self.book.sheets.remove(from);
         self.book.sheets.insert(to, sheet);
+        self.follow_sheets(&before, before[from]);
         self.sheet = self.book.position(shown).unwrap_or(0);
         self.finish_all();
     }
@@ -961,7 +963,9 @@ impl Doc {
             return;
         }
         self.begin("Deleting a sheet");
+        let before: Vec<u32> = self.book.sheets.iter().map(|s| s.id).collect();
         let gone = self.book.sheets.remove(i).id;
+        self.follow_sheets(&before, gone);
         self.follow_all(gone, &|sheet, area| if sheet == gone { None } else { Some((sheet, area)) });
         let names: Vec<Name> = self.book.names.iter().filter(|n| n.sheet != gone).cloned().collect();
         self.book.names = Rc::new(names);
@@ -1017,7 +1021,7 @@ impl Doc {
             self.select_area(Area::between(written.from.0, to));
             return Ok(());
         }
-        let known = self.book.name(text, self.id()).map(|n| n.formula.areas(At::default()));
+        let known = self.book.name(text, self.id()).map(|n| if n.formula.is_unread() { Vec::new() } else { n.formula.areas(At::default()) });
         if let Some(areas) = known {
             let Some((sheet, area)) = areas.first().copied() else {
                 return Err(format!("{text} isn't a name for cells."));
