@@ -1662,6 +1662,26 @@ fn the_measurement_bar_stays_in_the_view() {
 }
 
 #[test]
+fn a_picture_drawn_at_half_size_is_as_bright_as_a_whole_one() {
+    let mol = Molecule::new("one", "", vec![Atom::simple(6, 0.0, 0.0, 0.0)], Vec::new());
+    let mut cam = Camera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 200.0;
+    let settings = RenderSettings { quality: RenderQuality::Interactive, ..RenderSettings::default() };
+    // The mean of red, green and blue.
+    let mean = |w: usize, h: usize| {
+        let out = render_molecule(&mol, &cam, &settings, w, h, &mut RenderScratch::default());
+        [16, 8, 0].map(|shift| out.pixels.iter().map(|p| (p >> shift & 255) as f64).sum::<f64>() / (w * h) as f64)
+    };
+    // So many pixels that a moving picture is drawn at half its size and then enlarged, here not quite to twice that.
+    assert!(internal_size(RenderQuality::Interactive, 1401, 901, 1).0 == 700);
+    assert!(internal_size(RenderQuality::Interactive, 700, 450, 1).0 == 700);
+    for (large, small) in mean(1401, 901).iter().zip(mean(700, 450).iter()) {
+        assert!((large - small).abs() < 0.1, "{large} instead of {small}");
+    }
+}
+
+#[test]
 fn a_click_to_measure_keeps_the_picture_sharp() {
     let mut r = Runtime::new(State::new(), view, (900.0, 700.0), Env { is_dark: true, scale: 2.0 });
     r.on_frame(State::step);

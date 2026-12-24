@@ -121,6 +121,8 @@ struct State {
     toast_left: f32,
     render_version: u64,
     is_sharp: bool,
+    /// Draws every frame as finely as an exported picture, however long that takes. Only a scene turns it on.
+    is_finest: bool,
     still_time: f32,
     viewport_size: RefCell<(f32, f32)>,
     cache: RefCell<RenderCache>,
@@ -160,6 +162,7 @@ impl State {
             toast_left: 0.0,
             render_version: 1,
             is_sharp: true,
+            is_finest: false,
             still_time: 0.0,
             is_narrow: Cell::new(false),
             viewport_size: RefCell::new((640.0, 640.0)),
@@ -267,7 +270,9 @@ impl State {
         let pw = (w_pt * scale).round().max(1.0).min(8192.0) as usize;
         let ph = (h_pt * scale).round().max(1.0).min(8192.0) as usize;
         // A press alone is no drag, so a click to measure doesn't blur the view.
-        let quality = if self.is_sharp && !self.cam.auto_spin && (self.cam.drag.is_none() || !self.cam.drag_moved) {
+        let quality = if self.is_finest {
+            RenderQuality::Export
+        } else if self.is_sharp && !self.cam.auto_spin && (self.cam.drag.is_none() || !self.cam.drag_moved) {
             RenderQuality::Sharp
         } else {
             RenderQuality::Interactive
@@ -1761,6 +1766,17 @@ fn main() -> u8 {
             s.show_left = false;
             s.show_right = false;
             s.cam.auto_spin = true;
+            s.dirty_interactive();
+        })
+        // The same in its finest quality from the first frame on, for a film that is recorded frame by frame.
+        .scene("finest50k", |s| {
+            s.load_sample("bench50k");
+            s.view_mode = ViewMode::SpaceFilling;
+            s.color_mode = ColorMode::Chain;
+            s.show_left = false;
+            s.show_right = false;
+            s.cam.auto_spin = true;
+            s.is_finest = true;
             s.dirty_interactive();
         })
         .scene("focus", |s| {
