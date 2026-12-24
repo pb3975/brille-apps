@@ -9,6 +9,7 @@ use crate::axis::{FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
 use crate::doc::Selection;
+use crate::eval;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
@@ -950,6 +951,10 @@ impl Reader {
                     if !is_empty {
                         has_value = self.read_cell(scan, id, at, kind, &mut cell, &mut shared, &mut filled);
                     }
+                    // This says that an array formula takes as many cells as it needs.
+                    if let Some(formula) = cell.formula.as_mut().filter(|f| f.fills.is_some() && whole(a, "cm").is_some_and(|m| m > 0)) {
+                        Rc::make_mut(formula).fills = None;
+                    }
                     let Some(at) = at else {
                         continue;
                     };
@@ -1085,19 +1090,23 @@ impl Reader {
                     }
                     let is_array = raw(a, "t") == Some("array");
                     let text = self.tables.resolved(&text, at, sheet).unwrap_or(text);
-                    let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
+                    let mut formula = match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
                         Err(_) => Formula::unread(text.trim(), self.next_unread(), at, &self.book),
-                    });
+                    };
+                    let area = raw(a, "ref").and_then(Area::read).filter(|r| is_array && r.first() == at);
+                    if is_array {
+                        let area = area.unwrap_or(Area::one(at));
+                        formula.fills = Some((area.rows(), area.cols())).filter(|_| area.count() <= eval::MOST);
+                    }
+                    let formula = Rc::new(formula);
                     if let Some(i) = index.filter(|_| is_shared) {
                         shared.insert(i, formula.clone());
                     }
                     if is_array {
                         cell.flags |= ARRAY;
-                        if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|r| r.first() == at && !r.is_one()) {
-                            filled.push(area);
-                        }
+                        filled.extend(area.filter(|a| !a.is_one()));
                     }
                     cell.formula = Some(formula);
                 }

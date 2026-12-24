@@ -211,6 +211,9 @@ pub struct Formula {
     /// The text of a formula from a file that can't be read here, in parts, with its references and names left out between
     /// them. It keeps its value as long as nothing that it reads changes.
     pub raw: Option<Rc<Vec<String>>>,
+    /// How many rows and columns the results of an older array formula take, which was entered into just those cells.
+    /// Others take as many as they need.
+    pub fills: Option<(u32, u32)>,
 }
 
 /// Why a formula can't be read, and the byte where that shows.
@@ -1026,7 +1029,7 @@ impl Formula {
             }
             is_fresh = false;
         }
-        Ok(Formula { ops: r.ops, is_volatile, raw: None })
+        Ok(Formula { ops: r.ops, is_volatile, raw: None, fills: None })
     }
 
     /// A formula from a file that isn't understood. The same text can have another result in each cell, so each has a
@@ -1078,7 +1081,7 @@ impl Formula {
                 raw.last_mut().expect("it starts with one").push_str(part);
             }
         }
-        Formula { ops: r.ops, is_volatile, raw: Some(Rc::new(raw)) }
+        Formula { ops: r.ops, is_volatile, raw: Some(Rc::new(raw)), fills: None }
     }
 
     /// Whether it has brackets outside its texts, as those of tables and of other files do. Without the table or the
@@ -1227,7 +1230,7 @@ impl Formula {
             has_changed |= new != *op;
             ops.push(new);
         }
-        if has_changed { Some(Formula { ops, is_volatile: self.is_volatile, raw: self.raw.clone() }) } else { None }
+        if has_changed { Some(Formula { ops, ..self.clone() }) } else { None }
     }
 
     /// The same after sheets went or changed places, if it goes through several. `ends` gives the first and the last of
@@ -1257,6 +1260,7 @@ impl Formula {
             Some(Spot { row: spot.col, col: spot.row, ..spot })
         };
         let mut new = self.clone();
+        new.fills = self.fills.map(|(rows, cols)| (cols, rows));
         for op in new.ops.iter_mut() {
             let turned = match op {
                 Op::Cell(sheet, spot) => turn(*spot).map(|spot| Op::Cell(*sheet, spot)),

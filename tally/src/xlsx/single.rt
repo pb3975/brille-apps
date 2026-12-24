@@ -30,6 +30,8 @@ struct Part {
     ranges: Vec<usize>,
     /// Those of ranges in it that have to be one value, unless what is around it takes several.
     singles: Vec<usize>,
+    /// It is 0 or left out, which stands for a whole row or column.
+    is_none: bool,
 }
 
 impl Part {
@@ -48,10 +50,16 @@ impl Part {
 /// Functions that take ranges, but don't make the signs in their arguments go through all cells. `SUMPRODUCT` does.
 const PLAIN: [&str; 9] = ["SUM", "PRODUCT", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "AND", "OR"];
 
+/// Functions that can give several values, or a range. `INDEX`, `ROW` and `COLUMN` only do with some arguments.
+const MANY: [&str; 26] = [
+    "CHOOSECOLS", "CHOOSEROWS", "COLUMN", "DROP", "FILTER", "FREQUENCY", "HSTACK", "INDEX", "INDIRECT", "MINVERSE", "MMULT", "MUNIT", "OFFSET", "RANDARRAY", "ROW",
+    "SEQUENCE", "SORT", "SORTBY", "TAKE", "TEXTSPLIT", "TOCOL", "TOROW", "TRANSPOSE", "TREND", "UNIQUE", "VSTACK",
+];
+
 /// A formula as Excel reads it from a cell that has no array. `None` if that is the same. `is_range` says whether a name
 /// stands for several cells.
 pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Option<Formula> {
-    if formula.is_unread() || !formula.ops.iter().any(|op| matches!(op, Op::Area(..) | Op::Name(_))) {
+    if formula.is_unread() || !formula.ops.iter().any(|op| matches!(op, Op::Area(..) | Op::Name(_) | Op::Call(..))) {
         return None;
     }
     let mut stack: Vec<Part> = Vec::new();
@@ -75,11 +83,17 @@ pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Op
             Op::Call(id, count) => {
                 let function = functions::get(*id);
                 let mut all = Part::default();
+                let mut is_many = MANY.contains(&function.name) && !matches!(function.name, "INDEX" | "ROW" | "COLUMN");
                 for (k, part) in stack.split_off(stack.len().saturating_sub(*count as usize)).into_iter().enumerate() {
                     // These give one of their arguments as it is.
                     let gives = match function.name {
                         "IF" | "CHOOSE" => k > 0,
                         "IFERROR" | "IFNA" => true,
+                        _ => false,
+                    };
+                    is_many |= match function.name {
+                        "INDEX" => (k == 1 || k == 2) && part.is_none,
+                        "ROW" | "COLUMN" => !part.ranges.is_empty(),
                         _ => false,
                     };
                     if gives {
@@ -90,8 +104,13 @@ pub fn singled<F: Fn(&Rc<String>) -> bool>(formula: &Formula, is_range: F) -> Op
                         all.join(Part { ranges: Vec::new(), ..part });
                     }
                 }
+                if is_many {
+                    all.ranges.push(i);
+                }
                 all
             }
+            Op::Missing => Part { is_none: true, ..Part::default() },
+            Op::Number(n) => Part { is_none: *n == 0.0, ..Part::default() },
             Op::Unknown(_, count) => {
                 stack.truncate(stack.len().saturating_sub(*count as usize));
                 Part::default()
@@ -156,13 +175,14 @@ mod tests {
             ("A:A*2", "@A:A*2"), ("A1:A9", "@A1:A9"), ("-(A:A)%", "-(@A:A)%"), ("many+one", "@many+one"), ("IF(A:A>2,B:B,\"\")", "IF(@A:A>2,@B:B,\"\")"),
             ("VLOOKUP(A:A,D1:E9,2,FALSE)", "VLOOKUP(@A:A,D1:E9,2,FALSE)"), ("IFERROR(VLOOKUP(A:A,D1:E9,2,0),C:C)", "IFERROR(VLOOKUP(@A:A,D1:E9,2,0),@C:C)"),
             ("IF(AND(A:A>1,B:B<3),1,2)", "IF(AND(@A:A>1,@B:B<3),1,2)"), ("SUM(A:A,B:B*2)", "SUM(A:A,@B:B*2)"), ("SUM(IF(A:A>1,B:B))", "SUM(IF(@A:A>1,B:B))"),
-            ("A1:C3 B1:B9+1", "@A1:C3 B1:B9+1"), ("INDEX(A:A,MATCH(B:B,C:C,0))", "INDEX(A:A,MATCH(@B:B,C:C,0))"), ("CHOOSE(2,A:A,B:B)&\"x\"", "CHOOSE(2,@A:A,@B:B)&\"x\""),
+            ("FREQUENCY(A1:A4,2)", "@FREQUENCY(A1:A4,2)"), ("SUM(COLUMN(B1:D1)*2)", "SUM(@COLUMN(B1:D1)*2)"), ("INDEX(A1:C3,0,2)", "@INDEX(A1:C3,0,2)"),
+            ("IF(A1,OFFSET(A1,0,0,3,1),2)", "IF(A1,@OFFSET(A1,0,0,3,1),2)"), ("A1:C3 B1:B9+1", "@A1:C3 B1:B9+1"), ("INDEX(A:A,MATCH(B:B,C:C,0))", "INDEX(A:A,MATCH(@B:B,C:C,0))"), ("CHOOSE(2,A:A,B:B)&\"x\"", "CHOOSE(2,@A:A,@B:B)&\"x\""),
         ] {
             let new = singled(&read(in_file), is_range).unwrap();
             assert_eq!(new, read(shown), "{in_file}");
             assert_eq!(unsingled(&new, is_range), Some(read(in_file)), "{in_file}");
         }
-        for same in ["SUM(A:A)", "SUMPRODUCT(A1:A3*B1:B3)", "LOOKUP(2,1/(A1:A9=1),B1:B9)", "A1+one", "SUM(OFFSET(A1,0,0,3,1))", "ROWS(A:A)*2", "NEWER(A:A)", "@A:A", "COUNTIF(A:A,\">2\")"] {
+        for same in ["SUM(A:A)", "SUMPRODUCT(A1:A3*B1:B3)", "LOOKUP(2,1/(A1:A9=1),B1:B9)", "A1+one", "SUM(OFFSET(A1,0,0,3,1))", "ROWS(A:A)*2", "ROW(A1)*2", "INDEX(A1:C3,1,2)", "SUMPRODUCT(1/FREQUENCY(A1:A4,2))", "NEWER(A:A)", "@A:A", "COUNTIF(A:A,\">2\")"] {
             assert_eq!(singled(&read(same), is_range), None, "{same}");
         }
         // Somebody wanted this one, and a file has to say so.

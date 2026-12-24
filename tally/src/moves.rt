@@ -239,7 +239,15 @@ impl Doc {
             self.book.sheets[i].each(Area::ALL, |at, cell| {
                 if let Some(formula) = &cell.formula {
                     let from = if id == changed { before(at) } else { at };
-                    if let Some(formula) = formula.moved(from, at, own) {
+                    let mut moved = formula.moved(from, at, own);
+                    if let Some((rows, cols)) = formula.fills {
+                        // Once lines come or go inside, it takes as many cells as it needs now.
+                        let area = Area { bottom: from.row + rows - 1, right: from.col + cols - 1, ..Area::one(from) };
+                        if place(id, area).is_some_and(|(_, new)| (new.rows(), new.cols()) != (rows, cols)) {
+                            moved.get_or_insert_with(|| (**formula).clone()).fills = None;
+                        }
+                    }
+                    if let Some(formula) = moved {
                         new.push((at, Rc::new(formula)));
                     }
                 }

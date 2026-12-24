@@ -607,6 +607,42 @@ fn the_last_digits_of_what_others_computed_make_no_difference() {
     assert_eq!((value(&doc, "C1"), value(&doc, "C2")), (Value::Error(Error::Name), Value::Error(Error::Name)));
 }
 
+/// Those from before formulas could fill other cells by themselves. A label below one of them stays.
+#[test]
+fn old_array_formulas_keep_their_size() {
+    let label = "<c t='str'><v>label</v></c>";
+    let mut doc = with_sheet(&format!(
+        "<sheetData><row><c><v>1</v></c><c><f t='array' ref='B1'>A1:A4*2</f><v>2</v></c><c><f t='array' ref='C1:C2'>A1:A4*2</f><v>2</v></c>\
+        <c><f t='array' ref='D1:D6'>A1:A4*2</f><v>2</v></c><c><f>FREQUENCY(A1:A4,2)</f><v>2</v></c><c><f>SUM(COLUMN(B1:D1)*A1)</f><v>2</v></c>\
+        <c cm='1'><f t='array' ref='G1:G4'>A1:A4*2</f><v>2</v></c><c><f>SUM(C1:C2,G1:G4)</f></c></row>\
+        <row><c><v>2</v></c>{label}<c r='C2'><v>4</v></c><c r='E2' t='str'><v>label</v></c></row><row><c><v>3</v></c><c r='C3' t='str'><v>label</v></c></row><row><c><v>4</v></c></row></sheetData>"
+    )).doc();
+    let all = |doc: &Doc, cells: &str| {
+        let sheet = doc.now();
+        crate::recompute::cells(area(cells)).map(|at| crate::eval::to_text(sheet.value(at)).map_or_else(|e| e.name().to_string(), |t| t.to_string())).collect::<Vec<String>>().join(" ")
+    };
+    doc.enter(At::new(0, 0), "10", &[]).unwrap();
+    assert_eq!([all(&doc, "B1:H1"), all(&doc, "B2:C3"), all(&doc, "D2:D6"), all(&doc, "E2:G2")], ["20 20 20 1 20 20 62", "label 4  label", "4 6 8 #N/A #N/A", "label  4"]);
+    let written = part(&doc, "xl/worksheets/sheet1.xml");
+    for cell in [
+        "<c r=\"B1\"><f t=\"array\" ref=\"B1\">A1:A4*2</f><v>20</v>", "<c r=\"C1\"><f t=\"array\" ref=\"C1:C2\">", "<c r=\"D1\"><f t=\"array\" ref=\"D1:D6\">",
+        "<c r=\"E1\"><f>FREQUENCY(A1:A4,2)</f><v>1</v>", "<c r=\"G1\" cm=\"1\"><f t=\"array\" ref=\"G1:G4\">",
+    ] {
+        assert!(written.contains(cell), "{cell} in {written}");
+    }
+    // It goes to other places as it is.
+    doc.selection = Selection::area(area("C1"));
+    let clip = doc.copy(false).unwrap();
+    doc.select(At::new(0, 9));
+    doc.paste(&clip, crate::moves::Paste::All, false).unwrap();
+    doc.move_cells(doc.id(), area("B1"), At::new(0, 11)).unwrap();
+    assert_eq!((all(&doc, "J1:J3"), all(&doc, "L1:L3")), ("124 0 ".to_string(), "20  ".to_string()));
+    // A line that comes in between has a place in it too, and so has what was below.
+    doc.change_lines(true, 1, 1, true).unwrap();
+    doc.enter(At::new(1, 0), "5", &[]).unwrap();
+    assert_eq!((all(&doc, "D1:D6"), all(&doc, "L1:L3"), all(&doc, "G1:G5")), ("20 10 4 6 8 ".to_string(), "20  ".to_string(), "20 10 4 6 8".to_string()));
+}
+
 /// Each cell of a table can have another result for the same text.
 #[test]
 fn results_of_formulas_that_cant_be_read_go_with_them() {
