@@ -543,6 +543,7 @@ fn work_is_saved_and_asked_for() {
     let ask = |s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx);
     assert!(!d.r.may_close(ask));
     d.r.frame(0.0);
+    assert_eq!(d.focused(), "unsaved/save");
     d.press("unsaved/cancel");
     assert!(!d.r.quits());
     d.ctrl('q');

@@ -880,7 +880,6 @@ impl State {
     pub fn leave(&mut self, after: After, tx: &mut Tx) -> bool {
         if !self.editor.is_saved() {
             self.dialog = Dialog::Unsaved(after);
-            tx.focus("unsaved/save");
             return false;
         }
         self.go_on(after, tx)

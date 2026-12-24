@@ -118,7 +118,7 @@ where
     let actions = vec![
         danger(cx, "Don't save").key("unsaved/discard").on_press_tx(discard),
         button(cx, "Cancel").key("unsaved/cancel").on_press(move |s: &mut S| cancel(s)),
-        primary(cx, "Save").key("unsaved/save").on_press_tx(save),
+        primary(cx, "Save").key("unsaved/save").autofocus().on_press_tx(save),
     ];
     dialog(cx, "unsaved", &format!("Save changes to {name}?"), body, actions, cancel)
 }

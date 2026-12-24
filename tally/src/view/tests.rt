@@ -608,6 +608,8 @@ fn unsaved_work_is_asked_about() {
     assert!(app.click("unsaved/cancel"));
     assert_eq!(source(&app, "A1"), "1");
     assert!(!app.may_close(|s, tx| s.leave(After::Quit, tx)));
+    // A key that was meant for something else loses nothing.
+    assert_eq!(key_of(&mut app), "unsaved/save");
     app.render();
     assert!(app.click("unsaved/discard"));
     assert!(app.quits());
