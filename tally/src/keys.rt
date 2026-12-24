@@ -19,10 +19,15 @@ pub struct Offer {
 pub const OFFERS: usize = 9;
 
 impl State {
+    /// Whether something covers the window that has to be answered first.
+    pub fn has_dialog(&self) -> bool {
+        self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some()
+    }
+
     /// Every key that nothing else uses. `in_field` says that one of the window's fields has the focus.
     pub fn window_key(&mut self, press: KeyPress, in_field: bool, tx: &mut Tx) -> bool {
         let is_beside = std::mem::replace(&mut self.is_beside, false) && !in_field;
-        if self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() {
+        if self.has_dialog() {
             return false;
         }
         if self.drag.is_some() {
