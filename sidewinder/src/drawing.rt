@@ -723,7 +723,7 @@ fn panel(p: &mut Pen, s: &State) {
         "Check the scores file."
     } else if g.over {
         "I need a bigger den."
-    } else if g.pause {
+    } else if g.pause.get() {
         "Time for a sunbath."
     } else if g.settle > 0 {
         "Mind the gap!"
@@ -783,8 +783,8 @@ fn panel(p: &mut Pen, s: &State) {
         703.,
         155.,
         44.,
-        if g.pause { "Resume   F3" } else { "Pause   F3" },
-        g.pause,
+        if g.pause.get() { "Resume   F3" } else { "Pause   F3" },
+        g.pause.get(),
     );
 }
 /// Where the scores are, on up to three lines. Of a longer path the middle is left out. It gives where the next line
@@ -884,7 +884,7 @@ fn overlay(p: &mut Pen, s: &State) {
                 s.scores.can_save(),
             );
         }
-    } else if g.pause || g.settle > 0 {
+    } else if g.pause.get() || g.settle > 0 {
         p.boxy(83., 331., 334., 121., 16., INK);
         p.border(83., 331., 334., 121., 16., GOLD);
         p.text(
@@ -892,7 +892,7 @@ fn overlay(p: &mut Pen, s: &State) {
             370.,
             27.,
             GOLD,
-            if g.pause {
+            if g.pause.get() {
                 "Paused"
             } else if g.tilt {
                 "Tilt"
@@ -905,7 +905,7 @@ fn overlay(p: &mut Pen, s: &State) {
             414.,
             19.,
             WHITE,
-            &if g.pause {
+            &if g.pause.get() {
                 "F3 to resume".to_string()
             } else {
                 format!("{} × {} = +{}", g.bonus, g.mult, g.award)

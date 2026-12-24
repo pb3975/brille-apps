@@ -2,7 +2,7 @@
 
 Play three balls under a canyon moon. Pip watches from the burrow and calls out saves and rewards.
 
-Hold **Space** to pull the plunger, then release. A short pull can fall back. Use **Z** and **/**, the left and right arrows or the two Shift keys for the flippers. Hold one up to catch the ball. Nudge with **X**, **Up** and **.** Three quick nudges tilt the table and cost the flippers, save and bonus for that ball. **F2** starts over and **F3** pauses or resumes.
+Hold **Space** to pull the plunger, then release. A short pull can fall back. Use **Z** and **/**, the left and right arrows or the two Shift keys for the flippers. Hold one up to catch the ball. Nudge with **X**, **Up** and **.** Three quick nudges tilt the table and cost the flippers, save and bonus for that ball. **F2** starts over and **F3** pauses or resumes. While a ball is in play, the game also pauses when another window gets the keyboard.
 
 With the pointer, hold the chute or the launch button, then hold either half of the table to flip. The side panel has the other controls.
 

@@ -9,7 +9,7 @@ mod tests;
 use brille::{canvas, rgb, Act, App, Cursor, Cx, El, Key, Picture};
 use physics::Ball;
 use rules::Game;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 struct State {
     g: Game,
     scores: scores::Scores,
@@ -19,6 +19,8 @@ struct State {
     pointer: Option<Key>,
     demo: bool,
     still: bool,
+    /// Whether the window had the keyboard when it was last drawn.
+    had_keys: Cell<bool>,
     cache: RefCell<Option<(f32, Picture)>>,
 }
 /// A key as it is without Shift. Shift is a flipper too, and a key that is held repeats under another name once it is
@@ -89,7 +91,7 @@ impl State {
             Key::Left | Key::Right => g.flip(if k == Key::Left { 0 } else { 1 }, on),
             Key::Char(' ') => g.pull(on),
             Key::F(3) if on => {
-                g.pause = !g.pause;
+                g.pause.set(!g.pause.get());
                 g.charging = false;
                 g.charge = 0;
             }
@@ -105,7 +107,7 @@ impl State {
         if self.g.over && self.demo {
             self.g = Game::new();
         }
-        if self.still || self.g.pause || self.g.over {
+        if self.still || self.g.pause.get() || self.g.over {
             return false;
         }
         // Round elapsed time once. Keep the signed fraction for the next frame.
@@ -190,6 +192,12 @@ fn pointer(x: f32, y: f32, g: &Game) -> Option<Key> {
     None
 }
 fn view(s: &State, cx: &Cx) -> El<State> {
+    // Nobody can flip while another window has the keyboard. Only the change counts, as a click on "Resume" can come
+    // before the keyboard does.
+    let has_keys = cx.is_active();
+    if s.had_keys.replace(has_keys) && !has_keys && !s.g.balls.is_empty() && !s.demo {
+        s.g.pause.set(true);
+    }
     let scale = (cx.width / 900.).min(cx.height / 800.);
     let ox = (cx.width - 900. * scale) * 0.5;
     let oy = (cx.height - 800. * scale) * 0.5;
@@ -238,6 +246,7 @@ fn main() -> u8 {
         pointer: None,
         demo: bench,
         still: false,
+        had_keys: Cell::new(false),
         cache: RefCell::new(None),
     };
     App::new("Sidewinder", (900., 800.), s, view)
