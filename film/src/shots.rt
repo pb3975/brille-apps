@@ -439,13 +439,17 @@ impl Film {
             }
         }));
         self.rises(s, t - 68.4, |s| {
-            s.text(self.medium(30.0), "Recorded frame by frame, not in real time.", 120.0, 988.0, rgb(MUTED));
+            for (i, line) in ["Recorded frame by frame,", "not in real time."].iter().enumerate() {
+                s.text(self.medium(44.0), line, 119.5, 932.0 + 56.0 * i as f32, rgb(MUTED));
+            }
         });
         self.rises(s, t - 70.2, |s| s.text(self.heavy(190.0, -0.035), "Brille", 109.0, 430.0, rgb(INK)));
-        self.rises(s, t - 71.4, |s| s.text(self.heavy(52.0, -0.015), "The source is open, too.", 119.0, 532.0, rgb(INK)));
+        self.rises(s, t - 71.4, |s| s.text(self.heavy(52.0, -0.015), "The source is open, too.", 119.0, 526.0, rgb(INK)));
         self.rises(s, t - 72.6, |s| {
-            s.text(Font::new(self.faces.code, 38.0, 38.0), "github.com/pb3975/brille", 119.0, 644.0, rgb(EMERALD));
-            s.text(self.medium(28.0), "Apache License 2.0. For x86-64 Linux, on X11.", 120.0, 698.0, rgb(MUTED));
+            s.text(Font::new(self.faces.code, 40.0, 40.0), "github.com/pb3975/brille", 119.0, 690.0, rgb(EMERALD));
+            for (i, line) in ["Apache License 2.0.", "For x86-64 Linux, on X11."].iter().enumerate() {
+                s.text(self.medium(44.0), line, 119.5, 752.0 + 56.0 * i as f32, rgb(MUTED));
+            }
         });
     }
 
@@ -612,7 +616,7 @@ impl Film {
             }
         });
         self.rises(s, since - 0.6, |s| {
-            s.text(self.medium(30.0), "In the Bazel build. An app can still panic.", 94.5, 988.0, rgb(SLATE));
+            s.text(self.medium(44.0), "In the Bazel build. An app can still panic.", 94.0, 1002.0, rgb(SLATE));
         });
     }
 
