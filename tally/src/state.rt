@@ -204,7 +204,7 @@ pub struct State {
     pub caches: RefCell<Caches>,
     pub is_dark: Cell<bool>,
     pub caret_shows: bool,
-    /// Whether the sheet has the keyboard. A caret shows only then.
+    /// Whether what is typed goes into the cell. A caret shows only then.
     pub has_keys: Cell<bool>,
     pub shows_formulas: bool,
     /// The colors that the tools give without asking.
