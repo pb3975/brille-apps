@@ -1,6 +1,6 @@
 # Helix
 
-A real-time 3D molecule viewer built with Brille in Rattle. Every frame is computed on the CPU by a memory-safe, multi-threaded ray-intersection renderer with a depth buffer, screen-space ambient occlusion, depth cueing, and 2x2 supersampled antialiasing when still.
+A real-time 3D molecule viewer built with Brille in Rattle. Every frame is computed on the CPU by a memory-safe, multi-threaded ray-intersection renderer with a depth buffer, screen-space ambient occlusion, and depth cueing. A still picture has 2x2 supersampled antialiasing. In a large window, over 2.4 million pixels, that takes a few more frames and then replaces the first picture.
 
 ![Helix](helix.png)
 
@@ -26,7 +26,7 @@ Run tests with `brille/tools/test.sh helix`. Use `--scenes` to list built-in sce
 ## What it doesn't do
 
 - Formula and mass count the atoms that are there. Most files of proteins and DNA have no hydrogens, and nor do the built-in ones, so the real mass is higher. The panel then says "no H".
-- An export of 4096x4096 pixels, the largest, needs about 1.6 GB of memory, since it is drawn at twice the size in one piece.
+- While a molecule turns, it is drawn coarser: with one sample for each pixel, or one for each 2x2 pixels if the view has more than 1.1 million, or 400,000 with more than 14,000 atoms. From 25,000 atoms on it also has no shade between atoms then. The scene `finest50k`, which the film uses, turns in the quality of an export, and is slower than real time on most computers.
 - In old PDB files that name no elements, a ligand's atom can be misread, such as `HO1` as holmium.
 - Bonds are guessed from distances when a file has none. That works for proteins, metals and salts, but boron cages lose some.
 - Changed nucleotides show as `N` in the sequence.

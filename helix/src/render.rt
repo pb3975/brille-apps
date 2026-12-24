@@ -1,8 +1,8 @@
 //! Multi-threaded CPU 3D software renderer for molecules.
 //!
-//! Renders true per-pixel ray-intersected spheres, cylinders and extruded backbone ribbons into a
-//! depth/normal G-buffer, followed by screen-space ambient occlusion, studio lighting, depth cueing
-//! and 2x2 supersampled antialiasing when still. Uses `std::thread::scope` (<= 12 threads).
+//! Spheres and cylinders are intersected with the ray of each pixel, and ribbons are triangles. What is in front goes into
+//! buffers of depths and normals. From those come the light, the shade near other atoms (screen-space ambient occlusion)
+//! and the fading into the depth. A still picture has 2x2 samples for each pixel, and is drawn in bands of rows.
 
 use crate::camera::Camera;
 use crate::molecule::{ColorMode, Molecule, SecStruct, Vec3, ViewMode, atom_color, element};
@@ -16,7 +16,7 @@ pub enum RenderQuality {
     Interactive,
     /// Full resolution with 2x2 supersampled antialiasing when still.
     Sharp,
-    /// Like Sharp, but antialiased at every size, however much memory that takes.
+    /// Like Sharp, but antialiased at every size at once, however long that takes.
     Export,
 }
 
@@ -93,7 +93,6 @@ pub struct RenderScratch {
     ny: Vec<i16>,
     col: Vec<u32>,
     pick: Vec<i32>,
-    hi_pixels: Vec<u32>,
     spheres: Vec<ProjSphere>,
     cyls: Vec<ProjCyl>,
     tris: Vec<ProjTri>,
@@ -174,13 +173,13 @@ fn tag_color(rgb24: u32, flags: u8) -> u32 {
 
 /// The resolution the picture is drawn at, and how it is scaled to the window:
 /// - Export: always 2x2 supersampled, so a picture of any size is smooth.
-/// - Sharp: 2x2 supersampled, capped so the internal pixels stay <= 9.6M.
+/// - Sharp: 2x2 supersampled up to `AT_ONCE` pixels. A larger one is native at first, and `Fine` makes it smooth.
 /// - Interactive: native, or half when pixels and atoms are many.
 pub fn internal_size(quality: RenderQuality, w: usize, h: usize, atoms: usize) -> (usize, usize, ScaleMode) {
     match quality {
         RenderQuality::Export => (w * 2, h * 2, ScaleMode::Downsample2x),
         RenderQuality::Sharp => {
-            if w * h <= 2_400_000 {
+            if w * h <= AT_ONCE {
                 (w * 2, h * 2, ScaleMode::Downsample2x)
             } else {
                 (w, h, ScaleMode::Native)
@@ -196,6 +195,9 @@ pub fn internal_size(quality: RenderQuality, w: usize, h: usize, atoms: usize) -
         }
     }
 }
+
+/// The most pixels of a still picture that a window draws at 2x2 samples in one frame.
+pub const AT_ONCE: usize = 2_400_000;
 
 fn shade_flags(atom_idx: usize, z: u8, s: &RenderSettings) -> u8 {
     let mut f = 0u8;
@@ -213,6 +215,24 @@ fn shade_flags(atom_idx: usize, z: u8, s: &RenderSettings) -> u8 {
     f
 }
 
+
+/// So many samples are drawn at once of a picture that has four for each pixel.
+const BAND_SAMPLES: usize = 2_400_000;
+
+/// What is the same for all rows of a picture, in the size that it is drawn in.
+struct Scene {
+    /// As many rows and columns away as the shade of a pixel looks for what is in front of it.
+    reach: usize,
+    w: usize,
+    h: usize,
+    focal: f32,
+    z_near: f32,
+    z_span: f32,
+    is_dark: bool,
+    use_ao: bool,
+    depth_cue: f32,
+}
+
 /// Renders a molecule to `width x height` pixels, reusing `scratch` memory across frames.
 pub fn render_molecule(
     mol: &Molecule,
@@ -222,23 +242,70 @@ pub fn render_molecule(
     height: usize,
     scratch: &mut RenderScratch,
 ) -> RenderOutput {
-    let w = width.max(1);
-    let h = height.max(1);
-
+    let (w, h) = (width.max(1), height.max(1));
     let (rw, rh, mode) = internal_size(settings.quality, w, h, mol.atoms.len());
+    if mode == ScaleMode::Downsample2x {
+        let mut fine = Fine::new(mol, cam, settings, w, h, scratch);
+        while !fine.go_on(scratch) {}
+        return fine.out;
+    }
+    let scene = prepare_geometry(mol, cam, settings, rw, rh, scratch);
+    let mut pixels = vec![0u32; rw * rh];
+    draw_rows(&scene, 0, rh, scratch, &mut pixels);
+    let pick = &scratch.pick[..rw * rh];
+    if mode == ScaleMode::Native {
+        return RenderOutput { width: w, height: h, pixels, pick: pick.to_vec() };
+    }
+    enlarge(&pixels, pick, rw, rh, w, h)
+}
 
-    let threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(MAX_THREADS)
-        .min((rh / 16).max(1))
-        .max(1);
+/// A picture with 2x2 samples for each pixel, drawn some rows at a time. So a large one needs no more memory than a small
+/// one, and a window can go on with it from frame to frame.
+pub struct Fine {
+    scene: Scene,
+    pub out: RenderOutput,
+    /// Rows that are done, and how many more each time.
+    done: usize,
+    pub rows: usize,
+    samples: Vec<u32>,
+}
 
-    // 1. Prepare projected geometry into `scratch`.
-    let (z_near_mol, z_far_mol) = prepare_geometry(mol, cam, settings, rw, rh, threads, scratch);
+impl Fine {
+    /// Puts what there is to draw into `scratch`, which has to stay as it is until all rows are done.
+    pub fn new(mol: &Molecule, cam: &Camera, settings: &RenderSettings, w: usize, h: usize, scratch: &mut RenderScratch) -> Fine {
+        let scene = prepare_geometry(mol, cam, settings, w * 2, h * 2, scratch);
+        let out = RenderOutput { width: w, height: h, pixels: vec![0; w * h], pick: vec![-1; w * h] };
+        Fine { scene, out, done: 0, rows: (BAND_SAMPLES / (w * 4)).max(1), samples: Vec::new() }
+    }
 
-    // 2. Ensure G-buffer capacity.
-    let npix = rw * rh;
+    /// Draws the next rows, and gives whether those were the last.
+    pub fn go_on(&mut self, scratch: &mut RenderScratch) -> bool {
+        let (w, rw) = (self.scene.w / 2, self.scene.w);
+        let (from, to) = (self.done, (self.done + self.rows).min(self.out.height));
+        self.samples.resize((to - from) * 2 * rw, 0);
+        draw_rows(&self.scene, from * 2, to * 2, scratch, &mut self.samples);
+        // The depths and atoms begin above the first row.
+        let above = (from * 2).min(self.scene.reach) * rw;
+        halve(
+            &self.samples, &scratch.pick[above..], &scratch.zbuf[above..], w,
+            &mut self.out.pixels[from * w..to * w], &mut self.out.pick[from * w..to * w],
+        );
+        self.done = to;
+        to == self.out.height
+    }
+}
+
+fn threads_for(rows: usize) -> usize {
+    let cores = thread::available_parallelism().map_or(4, |n| n.get());
+    cores.min(MAX_THREADS).min(rows / 16).max(1)
+}
+
+/// Draws the rows from `y0` to before `y1`. What `scratch` has of them afterward begins `reach` rows above, or at the top
+/// of the picture.
+fn draw_rows(scene: &Scene, y0: usize, y1: usize, scratch: &mut RenderScratch, out: &mut [u32]) {
+    let rw = scene.w;
+    let (top, bottom) = (y0.saturating_sub(scene.reach), (y1 + scene.reach).min(scene.h));
+    let npix = rw * (bottom - top);
     if scratch.zbuf.len() < npix {
         scratch.zbuf.resize(npix, f32::INFINITY);
         scratch.nx.resize(npix, 0);
@@ -246,62 +313,39 @@ pub fn render_molecule(
         scratch.col.resize(npix, 0);
         scratch.pick.resize(npix, -1);
     }
+    let threads = threads_for(bottom - top);
+    let strip_h = (bottom - top).div_ceil(threads);
+    let (half_w, half_h, focal) = (rw as f32 * 0.5, scene.h as f32 * 0.5, scene.focal);
 
-    let strip_h = (rh + threads - 1) / threads;
-    let focal = cam.focal(rw.min(rh) as f32);
-    let half_w = rw as f32 * 0.5;
-    let half_h = rh as f32 * 0.5;
-
-    // 3. Parallel Pass 1: Clear + Rasterize binned spheres, cylinders, triangles per horizontal strip.
+    // What is in front goes into the buffers of depths, normals, colors and atoms.
     {
-        let zbuf = &mut scratch.zbuf[..npix];
-        let nx = &mut scratch.nx[..npix];
-        let ny = &mut scratch.ny[..npix];
-        let col = &mut scratch.col[..npix];
-        let pick = &mut scratch.pick[..npix];
-        let spheres = &scratch.spheres;
-        let cyls = &scratch.cyls;
-        let tris = &scratch.tris;
-        let sphere_bins = &scratch.sphere_bins;
-        let cyl_bins = &scratch.cyl_bins;
-        let tri_bins = &scratch.tri_bins;
+        let RenderScratch { spheres, cyls, tris, sphere_bins, cyl_bins, tri_bins, .. } = scratch;
+        fill_bins(spheres, sphere_bins, threads, top, bottom, strip_h, |s| (s.y0, s.y1));
+        fill_bins(cyls, cyl_bins, threads, top, bottom, strip_h, |c| (c.y0, c.y1));
+        fill_bins(tris, tri_bins, threads, top, bottom, strip_h, |t| (t.min_y, t.max_y));
+        let (spheres, cyls, tris) = (&*spheres, &*cyls, &*tris);
 
         thread::scope(|scope| {
             let chunk_len = strip_h * rw;
-            let mut z_it = zbuf.chunks_mut(chunk_len);
-            let mut nx_it = nx.chunks_mut(chunk_len);
-            let mut ny_it = ny.chunks_mut(chunk_len);
-            let mut c_it = col.chunks_mut(chunk_len);
-            let mut p_it = pick.chunks_mut(chunk_len);
-
-            for t in 0..threads {
-                let y_start = t * strip_h;
-                if y_start >= rh {
-                    break;
-                }
-                let y_end = (y_start + strip_h).min(rh);
-                let z_s = z_it.next().unwrap();
-                let nx_s = nx_it.next().unwrap();
-                let ny_s = ny_it.next().unwrap();
-                let c_s = c_it.next().unwrap();
-                let p_s = p_it.next().unwrap();
-                let s_bin = &sphere_bins[t];
-                let cy_bin = &cyl_bins[t];
-                let tr_bin = &tri_bins[t];
-
+            let strips = scratch.zbuf[..npix].chunks_mut(chunk_len)
+                .zip(scratch.nx[..npix].chunks_mut(chunk_len))
+                .zip(scratch.ny[..npix].chunks_mut(chunk_len))
+                .zip(scratch.col[..npix].chunks_mut(chunk_len))
+                .zip(scratch.pick[..npix].chunks_mut(chunk_len));
+            for (t, ((((z_s, nx_s), ny_s), c_s), p_s)) in strips.enumerate() {
+                let y_start = top + t * strip_h;
+                let y_end = (y_start + strip_h).min(bottom);
+                let (s_bin, cy_bin, tr_bin) = (&sphere_bins[t], &cyl_bins[t], &tri_bins[t]);
                 scope.spawn(move || {
                     z_s.fill(f32::INFINITY);
                     p_s.fill(-1);
-
-                    // Spheres (front-to-back bucketed for early-Z rejection)
+                    // The spheres go from front to back, so that most of what is hidden is never drawn.
                     for &si in s_bin {
                         raster_sphere(&spheres[si as usize], rw, y_start, y_end, half_w, half_h, focal, z_s, nx_s, ny_s, c_s, p_s);
                     }
-                    // Cylinders (bonds and ribbon tubes/rungs)
                     for &ci in cy_bin {
                         raster_cylinder(&cyls[ci as usize], rw, y_start, y_end, half_w, half_h, focal, z_s, nx_s, ny_s, c_s, p_s);
                     }
-                    // Ribbon triangles (alpha helices and beta sheets)
                     for &ti in tr_bin {
                         raster_triangle(&tris[ti as usize], rw, y_start, y_end, z_s, nx_s, ny_s, c_s, p_s);
                     }
@@ -310,161 +354,111 @@ pub fn render_molecule(
         });
     }
 
-    // 4. Parallel Pass 2: Deferred shading (SSAO + 3-point lighting + depth cueing + vignette).
-    let need_hi = mode != ScaleMode::Native;
-    let mut direct_pixels: Vec<u32> = if need_hi { Vec::new() } else { vec![0u32; npix] };
-    if need_hi && scratch.hi_pixels.len() < npix {
-        scratch.hi_pixels.resize(npix, 0);
+    // Light, shade and depth, from those buffers.
+    let zbuf = &scratch.zbuf[..npix];
+    let (nx, ny, col) = (&scratch.nx[..npix], &scratch.ny[..npix], &scratch.col[..npix]);
+    let strip_h = (y1 - y0).div_ceil(threads);
+    thread::scope(|scope| {
+        for (t, px_s) in out.chunks_mut(strip_h * rw).enumerate() {
+            let y_start = y0 + t * strip_h;
+            let y_end = (y_start + strip_h).min(y1);
+            scope.spawn(move || shade_strip(scene, top, y_start, y_end, zbuf, nx, ny, col, px_s));
+        }
+    });
+}
+
+/// Notes for each strip of rows what reaches into it. `rows` gives the first row of a thing, and the one after its last.
+fn fill_bins<T, F: Fn(&T) -> (i32, i32)>(
+    all: &[T],
+    bins: &mut Vec<Vec<u32>>,
+    threads: usize,
+    top: usize,
+    bottom: usize,
+    strip_h: usize,
+    rows: F,
+) {
+    if bins.len() < threads {
+        bins.resize_with(threads, Vec::new);
     }
-
-    {
-        let out_slice: &mut [u32] = if need_hi { &mut scratch.hi_pixels[..npix] } else { &mut direct_pixels[..npix] };
-        let zbuf = &scratch.zbuf[..npix];
-        let nx = &scratch.nx[..npix];
-        let ny = &scratch.ny[..npix];
-        let col = &scratch.col[..npix];
-        let use_ao = settings.ao && !(settings.quality == RenderQuality::Interactive && mol.atoms.len() > 25_000);
-        let is_sharp = settings.quality != RenderQuality::Interactive;
-        let is_dark = settings.is_dark;
-        let depth_cue = settings.depth_cue.max(0.0).min(1.0);
-        let z_span = (z_far_mol - z_near_mol).max(2.0);
-        let ao_scale = focal * 2.2; // screen radius ~2.2 A in world units
-
-        thread::scope(|scope| {
-            let chunk_len = strip_h * rw;
-            for (t, px_s) in out_slice.chunks_mut(chunk_len).enumerate() {
-                let y_start = t * strip_h;
-                if y_start >= rh {
-                    break;
-                }
-                let y_end = (y_start + strip_h).min(rh);
-                scope.spawn(move || {
-                    shade_strip(
-                        rw, rh, y_start, y_end, zbuf, nx, ny, col, px_s,
-                        is_dark, use_ao, is_sharp, depth_cue, z_near_mol, z_span, ao_scale,
-                    );
-                });
+    for bin in bins.iter_mut() {
+        bin.clear();
+    }
+    for (i, thing) in all.iter().enumerate() {
+        let (from, to) = rows(thing);
+        let (from, to) = ((from.max(0) as usize).max(top), (to.max(0) as usize).min(bottom));
+        if from < to {
+            for bin in &mut bins[(from - top) / strip_h..=(to - 1 - top) / strip_h] {
+                bin.push(i as u32);
             }
-        });
-    }
-
-    // 5. Resolve to final output resolution `w x h`.
-    match mode {
-        ScaleMode::Native => {
-            let pick = scratch.pick[..npix].to_vec();
-            RenderOutput { width: w, height: h, pixels: direct_pixels, pick }
-        }
-        ScaleMode::Downsample2x => {
-            let mut pixels = vec![0u32; w * h];
-            let mut pick = vec![-1i32; w * h];
-            let hi = &scratch.hi_pixels[..npix];
-            let hi_pick = &scratch.pick[..npix];
-            let hi_z = &scratch.zbuf[..npix];
-            let out_strip = (h + threads - 1) / threads;
-            thread::scope(|scope| {
-                let mut p_it = pixels.chunks_mut(out_strip * w);
-                let mut id_it = pick.chunks_mut(out_strip * w);
-                for t in 0..threads {
-                    let y0 = t * out_strip;
-                    if y0 >= h {
-                        break;
-                    }
-                    let y1 = (y0 + out_strip).min(h);
-                    let ps = p_it.next().unwrap();
-                    let ids = id_it.next().unwrap();
-                    scope.spawn(move || {
-                        for oy in y0..y1 {
-                            let sy = oy * 2;
-                            let r0 = sy * rw;
-                            let r1 = (sy + 1) * rw;
-                            let out_row = (oy - y0) * w;
-                            for ox in 0..w {
-                                let sx = ox * 2;
-                                let c00 = hi[r0 + sx];
-                                let c10 = hi[r0 + sx + 1];
-                                let c01 = hi[r1 + sx];
-                                let c11 = hi[r1 + sx + 1];
-                                let r = (((c00 >> 16) & 255) + ((c10 >> 16) & 255) + ((c01 >> 16) & 255) + ((c11 >> 16) & 255) + 2) >> 2;
-                                let g = (((c00 >> 8) & 255) + ((c10 >> 8) & 255) + ((c01 >> 8) & 255) + ((c11 >> 8) & 255) + 2) >> 2;
-                                let b = ((c00 & 255) + (c10 & 255) + (c01 & 255) + (c11 & 255) + 2) >> 2;
-                                ps[out_row + ox] = 0xff000000 | (r << 16) | (g << 8) | b;
-
-                                // Choose closest hit subpixel for exact picking.
-                                let idxs = [r0 + sx, r0 + sx + 1, r1 + sx, r1 + sx + 1];
-                                let mut best_z = f32::INFINITY;
-                                let mut best_id = -1i32;
-                                for k in idxs {
-                                    let z = hi_z[k];
-                                    if z < best_z {
-                                        best_z = z;
-                                        best_id = hi_pick[k];
-                                    }
-                                }
-                                ids[out_row + ox] = best_id;
-                            }
-                        }
-                    });
-                }
-            });
-            RenderOutput { width: w, height: h, pixels, pick }
-        }
-        ScaleMode::Upscale => {
-            let mut pixels = vec![0u32; w * h];
-            let mut pick = vec![-1i32; w * h];
-            let lo = &scratch.hi_pixels[..npix];
-            let lo_pick = &scratch.pick[..npix];
-            let out_strip = (h + threads - 1) / threads;
-            let sx_step = rw as f32 / w as f32;
-            let sy_step = rh as f32 / h as f32;
-            thread::scope(|scope| {
-                let mut p_it = pixels.chunks_mut(out_strip * w);
-                let mut id_it = pick.chunks_mut(out_strip * w);
-                for t in 0..threads {
-                    let y0 = t * out_strip;
-                    if y0 >= h {
-                        break;
-                    }
-                    let y1 = (y0 + out_strip).min(h);
-                    let ps = p_it.next().unwrap();
-                    let ids = id_it.next().unwrap();
-                    scope.spawn(move || {
-                        for oy in y0..y1 {
-                            let fy = ((oy as f32 + 0.5) * sy_step - 0.5).max(0.0);
-                            let iy0 = (fy as usize).min(rh - 1);
-                            let iy1 = (iy0 + 1).min(rh - 1);
-                            let wy = ((fy - iy0 as f32) * 256.0) as u32;
-                            let wy0 = 256 - wy;
-                            let row0 = iy0 * rw;
-                            let row1 = iy1 * rw;
-                            let out_row = (oy - y0) * w;
-                            for ox in 0..w {
-                                let fx = ((ox as f32 + 0.5) * sx_step - 0.5).max(0.0);
-                                let ix0 = (fx as usize).min(rw - 1);
-                                let ix1 = (ix0 + 1).min(rw - 1);
-                                let wx = ((fx - ix0 as f32) * 256.0) as u32;
-                                let wx0 = 256 - wx;
-                                let c00 = lo[row0 + ix0];
-                                let c10 = lo[row0 + ix1];
-                                let c01 = lo[row1 + ix0];
-                                let c11 = lo[row1 + ix1];
-                                // They add up to 256, so that an even color stays as it is.
-                                let w11 = (wx * wy) >> 8;
-                                let w10 = wx - w11;
-                                let w01 = wy - w11;
-                                let w00 = 256 - wx - w01;
-                                let r = (((c00 >> 16) & 255) * w00 + ((c10 >> 16) & 255) * w10 + ((c01 >> 16) & 255) * w01 + ((c11 >> 16) & 255) * w11 + 128) >> 8;
-                                let g = (((c00 >> 8) & 255) * w00 + ((c10 >> 8) & 255) * w10 + ((c01 >> 8) & 255) * w01 + ((c11 >> 8) & 255) * w11 + 128) >> 8;
-                                let b = ((c00 & 255) * w00 + (c10 & 255) * w10 + (c01 & 255) * w01 + (c11 & 255) * w11 + 128) >> 8;
-                                ps[out_row + ox] = 0xff000000 | (r << 16) | (g << 8) | b;
-                                ids[out_row + ox] = lo_pick[row0 + ix0];
-                            }
-                        }
-                    });
-                }
-            });
-            RenderOutput { width: w, height: h, pixels, pick }
         }
     }
+}
+
+/// The mean of each 2x2 samples, and the atom of the nearest of them. `w` is the width of what comes out.
+fn halve(samples: &[u32], pick: &[i32], zbuf: &[f32], w: usize, out: &mut [u32], out_pick: &mut [i32]) {
+    let (rw, rows) = (w * 2, out.len() / w);
+    let strip_h = rows.div_ceil(threads_for(rows));
+    thread::scope(|scope| {
+        for (t, (out, out_pick)) in out.chunks_mut(strip_h * w).zip(out_pick.chunks_mut(strip_h * w)).enumerate() {
+            scope.spawn(move || {
+                for (i, (out, out_pick)) in out.chunks_mut(w).zip(out_pick.chunks_mut(w)).enumerate() {
+                    let row = (t * strip_h + i) * 2 * rw;
+                    for (x, (out, out_pick)) in out.iter_mut().zip(out_pick).enumerate() {
+                        let at = row + x * 2;
+                        // Two channels fit into one sum, with room between them.
+                        let (mut red_blue, mut green) = (0x0002_0002u32, 0x0200u32);
+                        let (mut near, mut atom) = (f32::INFINITY, -1);
+                        for k in [at, at + 1, at + rw, at + rw + 1] {
+                            red_blue += samples[k] & 0x00ff_00ff;
+                            green += samples[k] & 0x0000_ff00;
+                            if zbuf[k] < near {
+                                (near, atom) = (zbuf[k], pick[k]);
+                            }
+                        }
+                        *out = 0xff00_0000 | red_blue >> 2 & 0x00ff_00ff | green >> 2 & 0x0000_ff00;
+                        *out_pick = atom;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Stretches a picture that was drawn smaller, with a mix of the nearest four pixels.
+fn enlarge(samples: &[u32], pick: &[i32], rw: usize, rh: usize, w: usize, h: usize) -> RenderOutput {
+    let mut out = RenderOutput { width: w, height: h, pixels: vec![0; w * h], pick: vec![-1; w * h] };
+    let strip_h = h.div_ceil(threads_for(h));
+    // For a pixel, the sample before it, the one after it, and how much of 256 the second has.
+    let place = |i: usize, to: usize, from: usize| {
+        let at = ((i as f32 + 0.5) * (from as f32 / to as f32) - 0.5).max(0.0);
+        let first = (at as usize).min(from - 1);
+        (first, (first + 1).min(from - 1), ((at - first as f32) * 256.0) as u32)
+    };
+    thread::scope(|scope| {
+        for (t, (out, out_pick)) in out.pixels.chunks_mut(strip_h * w).zip(out.pick.chunks_mut(strip_h * w)).enumerate() {
+            scope.spawn(move || {
+                for (i, (out, out_pick)) in out.chunks_mut(w).zip(out_pick.chunks_mut(w)).enumerate() {
+                    let (y0, y1, wy) = place(t * strip_h + i, h, rh);
+                    let (row0, row1) = (&samples[y0 * rw..(y0 + 1) * rw], &samples[y1 * rw..(y1 + 1) * rw]);
+                    for (ox, (out, out_pick)) in out.iter_mut().zip(out_pick).enumerate() {
+                        let (x0, x1, wx) = place(ox, w, rw);
+                        // They add up to 256, so that an even color stays as it is.
+                        let w11 = (wx * wy) >> 8;
+                        let (w10, w01) = (wx - w11, wy - w11);
+                        let w00 = 256 - wx - w01;
+                        let (a, b, c, d) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+                        let mix = |shift: u32| {
+                            let of = |color: u32| color >> shift & 255;
+                            (of(a) * w00 + of(b) * w10 + of(c) * w01 + of(d) * w11 + 128) >> 8
+                        };
+                        *out = 0xff00_0000 | mix(16) << 16 | mix(8) << 8 | mix(0);
+                        *out_pick = pick[y0 * rw + x0];
+                    }
+                }
+            });
+        }
+    });
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -480,22 +474,11 @@ fn prepare_geometry(
     settings: &RenderSettings,
     rw: usize,
     rh: usize,
-    threads: usize,
     scratch: &mut RenderScratch,
-) -> (f32, f32) {
+) -> Scene {
     scratch.spheres.clear();
     scratch.cyls.clear();
     scratch.tris.clear();
-    if scratch.sphere_bins.len() < threads {
-        scratch.sphere_bins.resize_with(threads, Vec::new);
-        scratch.cyl_bins.resize_with(threads, Vec::new);
-        scratch.tri_bins.resize_with(threads, Vec::new);
-    }
-    for t in 0..threads {
-        scratch.sphere_bins[t].clear();
-        scratch.cyl_bins[t].clear();
-        scratch.tri_bins[t].clear();
-    }
 
     let rows = cam.rot.to_rows();
     let target = cam.target;
@@ -503,7 +486,6 @@ fn prepare_geometry(
     let focal = cam.focal(rw.min(rh) as f32);
     let half_w = rw as f32 * 0.5;
     let half_h = rh as f32 * 0.5;
-    let strip_h = (rh + threads - 1) / threads;
 
     let to_cam = |p: Vec3| -> Vec3 {
         let d = p.sub(target);
@@ -752,30 +734,19 @@ fn prepare_geometry(
         scratch.spheres = sorted;
     }
 
-    // Bin primitives into the horizontal thread strips they overlap.
-    for (idx, s) in scratch.spheres.iter().enumerate() {
-        let b0 = (s.y0.max(0) as usize / strip_h).min(threads - 1);
-        let b1 = ((s.y1 - 1).max(0) as usize / strip_h).min(threads - 1);
-        for b in b0..=b1 {
-            scratch.sphere_bins[b].push(idx as u32);
-        }
+    // The same part of the picture at every size, so that the shade looks the same.
+    let reach = rw.min(rh) as f32 * if settings.quality == RenderQuality::Interactive { 14.0 / 740.0 } else { 24.0 / 1480.0 };
+    Scene {
+        reach: reach.max(3.0) as usize,
+        w: rw,
+        h: rh,
+        focal,
+        z_near: z_min,
+        z_span: (z_max - z_min).max(2.0),
+        is_dark: settings.is_dark,
+        use_ao: settings.ao && !(settings.quality == RenderQuality::Interactive && n_atoms > 25_000),
+        depth_cue: settings.depth_cue.max(0.0).min(1.0),
     }
-    for (idx, c) in scratch.cyls.iter().enumerate() {
-        let b0 = (c.y0.max(0) as usize / strip_h).min(threads - 1);
-        let b1 = ((c.y1 - 1).max(0) as usize / strip_h).min(threads - 1);
-        for b in b0..=b1 {
-            scratch.cyl_bins[b].push(idx as u32);
-        }
-    }
-    for (idx, t) in scratch.tris.iter().enumerate() {
-        let b0 = (t.min_y.max(0) as usize / strip_h).min(threads - 1);
-        let b1 = ((t.max_y - 1).max(0) as usize / strip_h).min(threads - 1);
-        for b in b0..=b1 {
-            scratch.tri_bins[b].push(idx as u32);
-        }
-    }
-
-    (z_min, z_max)
 }
 
 fn ribbon_color(mol: &Molecule, atom_idx: usize, sec: SecStruct, mode: ColorMode) -> u32 {
@@ -1187,7 +1158,8 @@ const AO_DIRS: [(f32, f32); 8] = [
     ( 0.707, -0.707),
 ];
 
-/// Precomputed rotation cosines/sines for 8 interleaved jitter angles.
+/// The cosine and sine of eight turns, from none to nearly a quarter. The four samples of a pixel have every second one,
+/// so that their mean is nearly the same in each pixel and no pattern shows.
 const AO_ROT: [(f32, f32); 8] = [
     (1.0000, 0.0000),
     (0.9808, 0.1951),
@@ -1199,10 +1171,10 @@ const AO_ROT: [(f32, f32); 8] = [
     (0.1951, 0.9808),
 ];
 
-#[inline]
+/// Colors some rows. The buffers begin at the row `top`.
 fn shade_strip(
-    rw: usize,
-    rh: usize,
+    scene: &Scene,
+    top: usize,
     y_start: usize,
     y_end: usize,
     zbuf: &[f32],
@@ -1210,14 +1182,9 @@ fn shade_strip(
     ny_buf: &[i16],
     col_buf: &[u32],
     out_pixels: &mut [u32],
-    is_dark: bool,
-    use_ao: bool,
-    is_sharp: bool,
-    depth_cue: f32,
-    z_near: f32,
-    z_span: f32,
-    ao_scale: f32,
 ) {
+    let Scene { w: rw, h: rh, is_dark, use_ao, depth_cue, z_near, z_span, .. } = *scene;
+    let ao_scale = scene.focal * 2.2; // screen radius ~2.2 A in world units
     // Key light (warm upper-left-front), fill light (cool right-bottom) and specular half-vector.
     let (klx, kly, klz) = (-0.42f32, 0.62f32, 0.663f32);
     // Half vector between key light and view (0, 0, 1): normalize(-0.42, 0.62, 1.663)
@@ -1235,10 +1202,10 @@ fn shade_strip(
     let inv_z_span = 1.0 / z_span;
     let ao_range = (z_span * 0.16).max(2.2).min(7.5);
     let inv_ao_range = 1.0 / ao_range;
-    let max_ao_r = if is_sharp { 24.0f32 } else { 14.0f32 };
+    let max_ao_r = scene.reach as f32;
 
     for py in y_start..y_end {
-        let row = py * rw;
+        let row = (py - top) * rw;
         let out_row = (py - y_start) * rw;
         let v_n = py as f32 * inv_rh * 2.0 - 1.0;
         let v2 = v_n * v_n;
@@ -1282,7 +1249,7 @@ fn shade_strip(
             // Screen-space ambient occlusion: samples a rotated ring around `(px, py)`.
             let ao = if use_ao {
                 let rad = (ao_scale / z).max(2.5).min(max_ao_r);
-                let (rc, rs) = AO_ROT[((px * 3 + py * 5) & 7) as usize];
+                let (rc, rs) = AO_ROT[(px & 1) * 2 + (py & 1) * 4 + ((px >> 1) + (py >> 1) & 1)];
                 let mut occ = 0.0f32;
                 let w_i = rw as i32 - 1;
                 let h_i = rh as i32 - 1;
@@ -1293,12 +1260,13 @@ fn shade_strip(
                     let ox = (dx * rc - dy * rs) * r_step;
                     let oy = (dx * rs + dy * rc) * r_step;
                     let sx = (pxi + ox as i32).max(0).min(w_i) as usize;
-                    let sy = (pyi + oy as i32).max(0).min(h_i) as usize;
+                    let sy = (pyi + oy as i32).max(0).min(h_i) as usize - top;
                     let sz = zbuf[sy * rw + sx];
                     let dz = z - sz;
                     if dz > 0.14 && dz < ao_range {
+                        // It sets in softly, or a ball would show a ring where its own edge begins to count.
                         let w_fall = 1.0 - dz * inv_ao_range;
-                        occ += w_fall * w_fall;
+                        occ += w_fall * w_fall * ((dz - 0.14) * 3.0).min(1.0);
                     }
                 }
                 (1.0 - occ * 0.135).max(0.32)
