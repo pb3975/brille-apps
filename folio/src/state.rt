@@ -879,6 +879,8 @@ impl State {
     /// Leaves the document that is open, once its changes are saved or given up. It gives whether that is done.
     pub fn leave(&mut self, after: After, tx: &mut Tx) -> bool {
         if !self.editor.is_saved() {
+            // It would stay in front of the question.
+            self.close_picker();
             self.dialog = Dialog::Unsaved(after);
             return false;
         }

@@ -531,7 +531,13 @@ fn work_is_saved_and_asked_for() {
     let mut d = Desk::with(&[""]);
     d.type_("words to keep");
     assert!(d.r.take_title().unwrap().starts_with("• Untitled"));
-    // Without a name it asks for one.
+    // Without a name it asks for one. Closing the window then asks about the work instead.
+    d.ctrl('s');
+    assert_eq!(d.focused(), "file/name");
+    let ask = |s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx);
+    assert!(!d.r.may_close(ask));
+    assert_eq!((d.focused().as_str(), d.r.state.picker.is_none()), ("unsaved/save", true));
+    d.press("unsaved/cancel");
     d.ctrl('s');
     d.ctrl('a');
     d.type_(&path);
@@ -540,7 +546,6 @@ fn work_is_saved_and_asked_for() {
     assert_eq!(d.r.take_title().as_deref(), Some("Note.docx – Folio"));
     assert_eq!(d.focused(), "page");
     d.type_(" more");
-    let ask = |s: &mut State, tx: &mut Tx| s.leave(After::Quit, tx);
     assert!(!d.r.may_close(ask));
     d.r.frame(0.0);
     assert_eq!(d.focused(), "unsaved/save");
