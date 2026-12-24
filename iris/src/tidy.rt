@@ -1,4 +1,5 @@
-//! Puts nodes in columns, so that wires go from left to right and cross as little as they can.
+//! Puts nodes in columns, so that wires go from left to right and cross as little as they can, in the steps of Sugiyama,
+//! Tagawa and Toda, 1981.
 //!
 //! A node's column is given by its longest way to the end. A wire that passes a column gets a narrow lane there, as
 //! if it were a node, so that it doesn't run behind one. Then each column is sorted, and moved so that its wires

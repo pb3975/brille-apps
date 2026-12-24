@@ -120,7 +120,7 @@ fn mixes(fine: usize, coarse: usize, scale: usize) -> Vec<([u32; 4], [f32; 4])> 
         .collect()
 }
 
-/// Back to the full size, along a curve with no corners.
+/// Back to the full size, along a curve with no corners: a cubic B-spline.
 fn enlarged(plan: &mut Plan, image: Source, size: Size, across: usize, down: usize) -> Source {
     let (old, count) = (image.image.size, image.count);
     let (columns, rows) = (mixes(size.w, old.w, across), mixes(size.h, old.h, down));

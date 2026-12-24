@@ -151,12 +151,14 @@ fn length(x: f32, y: f32) -> f32 {
     (x * x + y * y).sqrt()
 }
 
+/// After `sdRoundedBox` by Inigo Quilez, as the two below are after his `sdStar` and `sdHeart`. They are under the MIT
+/// License, which NOTICE has: https://iquilezles.org/articles/distfunctions2d/
 fn to_box(x: f32, y: f32, w: f32, h: f32, round: f32) -> f32 {
     let (qx, qy) = (x.abs() - w + round, y.abs() - h + round);
     length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - round
 }
 
-/// A star with so many points. `sharp` goes from 2, which makes a polygon, to
+/// A star with so many points, after `sdStar` by Inigo Quilez, MIT License. `sharp` goes from 2, which makes a polygon, to
 /// `points`, where nothing is left between its rays.
 fn to_star(x: f32, y: f32, r: f32, points: f32, sharp: f32) -> f32 {
     let (half, lean) = (PI / points, PI / sharp);
@@ -171,6 +173,7 @@ fn to_star(x: f32, y: f32, r: f32, points: f32, sharp: f32) -> f32 {
     if px > 0.0 { length(px, py) } else { -length(px, py) }
 }
 
+/// After `sdHeart` by Inigo Quilez, MIT License.
 fn to_heart(x: f32, y: f32) -> f32 {
     let x = x.abs();
     if x + y > 1.0 {
