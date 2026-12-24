@@ -204,6 +204,8 @@ pub struct State {
     pub caches: RefCell<Caches>,
     pub is_dark: Cell<bool>,
     pub caret_shows: bool,
+    /// Whether the sheet has the keyboard. A caret shows only then.
+    pub has_keys: Cell<bool>,
     pub shows_formulas: bool,
     /// The colors that the tools give without asking.
     pub ink: u32,
@@ -269,6 +271,7 @@ impl State {
             caches: RefCell::new(Caches::default()),
             is_dark: Cell::new(false),
             caret_shows: true,
+            has_keys: Cell::new(true),
             shows_formulas: false,
             ink: 0xc83c36,
             paint: 0xfff2cc,
