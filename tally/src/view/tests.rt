@@ -1408,6 +1408,14 @@ fn a_cell_takes_only_as_much_text_as_it_has_room_for() {
     key(&mut app, Key::Char('a'), CTRL);
     app.paste("short");
     assert_eq!(count(&app), 5);
+    // The same without typing.
+    key(&mut app, Key::Escape, Mods::NONE);
+    app.state.note = None;
+    app.paste(&format!("{}\tnext", "\u{e4}".repeat(50_000)));
+    assert!(app.state.note.is_some());
+    let text = |name: &str| app.state.doc.now().cell(at(name)).map(|c| c.value.clone());
+    assert_eq!(text("A1"), Some(Value::text(&"\u{e4}".repeat(32_767))));
+    assert_eq!(text("B1"), Some(Value::text("next")));
 }
 
 #[test]

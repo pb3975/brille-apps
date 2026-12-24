@@ -26,6 +26,9 @@ const OLD_CELLS: u64 = 4_000_000;
 /// Cells that a change with one by one may touch, so that nothing takes forever.
 pub const MOST_CELLS: u64 = 5_000_000;
 pub const TOO_MANY: &str = "These are too many cells to change one by one. Five million is the most.";
+/// The characters that a cell has room for, as in Excel.
+pub const MOST_TEXT: usize = 32_767;
+pub const TOO_LONG: &str = "A cell has room for 32,767 characters, so the rest of the text was left out.";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Selection {

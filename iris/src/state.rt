@@ -761,7 +761,8 @@ impl State {
 
     /// Whether a file is being made that somebody still wants.
     pub fn is_exporting(&self) -> bool {
-        self.export.as_ref().is_some_and(|e| !e.is_stopped())
+        // Of one that is done, `tick` tells, which only runs while the window can be seen.
+        self.export.as_ref().is_some_and(|e| !e.is_stopped() && e.result() != Some(Ok(())))
     }
 
     /// Does this now, or after asking about unsaved work.

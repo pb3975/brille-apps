@@ -47,6 +47,7 @@ use state::{Dialog, Next, State};
 fn main() -> u8 {
     let app = App::new("Iris", (1440.0, 900.0), State::new(), view::view)
         .min_size(780.0, 540.0)
+        .icon(bar::icon)
         .on_frame(|s: &mut State, dt: f32| s.tick(dt))
         .on_close(may_close);
     scenes::all(app).run()

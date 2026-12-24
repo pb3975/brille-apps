@@ -703,6 +703,10 @@ fn it_asks_before_an_export_is_lost() {
     assert!(matches!(r.state.dialog, Some(Dialog::Exporting)));
     for _ in 0..3000 {
         std::thread::sleep(std::time::Duration::from_millis(10));
+        if r.state.export.as_ref().is_some_and(|e| e.result().is_some()) {
+            // A window that is hidden has no frame that would notice.
+            assert!(r.may_close(ask));
+        }
         r.frame(1.0 / 60.0);
         if r.state.export.is_none() {
             break;
