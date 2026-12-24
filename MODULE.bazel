@@ -1,0 +1,16 @@
+"""Six apps made with Brille, a UI library for Rattle, and the film that shows them."""
+
+module(name = "brille-apps")
+
+bazel_dep(name = "brille")
+local_path_override(
+    module_name = "brille",
+    path = "brille",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # Brille's README.md says how to get Rattle into this folder.
+    path = "brille/.toolchain/rattle-src/rattle",
+)

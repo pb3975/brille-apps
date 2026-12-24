@@ -1,0 +1,3 @@
+# Bazel takes Brille from MODULE.bazel, and doesn't read the builds of its tools.
+brille
+build

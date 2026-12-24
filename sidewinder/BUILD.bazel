@@ -4,7 +4,7 @@ rattle_binary(
     name = "sidewinder",
     o3 = True,
     deps = [
-        "//crates/brille",
+        "@brille//crates/brille",
         "@rattle//library/std",
     ],
 )
