@@ -5,7 +5,7 @@ A spreadsheet, made with Brille. With Folio, the word processor, it is an office
 ![A budget in Tally](tally.png)
 
 ```bash
-tools/build.sh --o3 apps/tally
+brille/tools/build.sh --o3 tally
 build/o3/tally "My budget.xlsx"
 ```
 
@@ -47,4 +47,4 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
 
-Cells are set in [Inter](../../fonts/OFL-Inter.txt), under the SIL Open Font License, with digits that are all as wide. `fonts.py` made [faces.rt](src/faces.rt) from its official release.
+Cells are set in [Inter](../fonts/OFL-Inter.txt), under the SIL Open Font License, with digits that are all as wide. `fonts.py` made [faces.rt](src/faces.rt) from its official release.

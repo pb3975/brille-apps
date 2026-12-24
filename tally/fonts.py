@@ -4,7 +4,7 @@
 # ///
 """Builds the fonts that cells are shown in, as byte strings in Rattle source.
 
-    uv run apps/tally/fonts.py INTER_TTF_DIR apps/tally/src/faces.rt
+    uv run tally/fonts.py INTER_TTF_DIR tally/src/faces.rt
 
 They are Inter's, as the library's are, but every digit is as wide as the others, so that numbers in a
 column line up. There are also two italics, which the library doesn't have.

@@ -5,7 +5,7 @@ A word processor, made with Brille. With Tally, the spreadsheet, it is an office
 ![A report in Folio](folio.png)
 
 ```bash
-tools/build.sh --o3 apps/folio
+brille/tools/build.sh --o3 folio
 build/o3/folio "My report.docx"
 ```
 
@@ -41,4 +41,4 @@ They are as in Word, and F1 lists them.
 - In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.
 - It was checked with python-docx and with 3,000 real Markdown files, but not in Word itself.
 
-The text is set in [Literata](../../fonts/OFL-Literata.txt), [Inter](../../fonts/OFL-Inter.txt) and [JetBrains Mono](../../fonts/OFL-JetBrainsMono.txt), all under the SIL Open Font License. `fonts/build.py` made [faces.rt](src/faces.rt) from their official releases.
+The text is set in [Literata](../fonts/OFL-Literata.txt), [Inter](../fonts/OFL-Inter.txt) and [JetBrains Mono](../fonts/OFL-JetBrainsMono.txt), all under the SIL Open Font License. Brille's [fonts/build.py](https://github.com/pb3975/brille/blob/main/fonts/build.py) made [faces.rt](src/faces.rt) from their official releases.

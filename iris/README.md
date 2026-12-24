@@ -5,7 +5,7 @@ Pictures made by wiring nodes together. Every change shows at once, computed on 
 ![A planet made of twenty nodes](iris.png)
 
 ```sh
-tools/build.sh --o3 apps/iris
+brille/tools/build.sh --o3 iris
 build/o3/iris
 ```
 

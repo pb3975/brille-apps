@@ -5,7 +5,7 @@ A calculator that keeps numbers exact, shows the result while you type, and draw
 ![Adder's four modes](adder.png)
 
 ```
-tools/build.sh --o3 apps/adder && build/o3/adder
+brille/tools/build.sh --o3 adder && build/o3/adder
 ```
 
 - **Numbers stay exact.** Results are fractions of whole numbers of any size, so `0.1 + 0.2` is 0.3, `1 ÷ 3 × 3` is 1, and `2^200` has all of its 61 digits on the clipboard. What can't be exact, such as `√2`, has 15 digits and says ≈. Such a result can go from about 10⁻³⁰⁸ to 10³⁰⁸, and an exact one much further. Beyond that it says so, and doesn't show 0.

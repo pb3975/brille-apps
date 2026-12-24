@@ -15,4 +15,4 @@ With the pointer, hold the chute or the launch button, then hold either half of 
 
 ## Headless play
 
-Build with `tools/build.sh --o3 apps/sidewinder`. Run `build/o3/sidewinder --bench 5` for automatic play or pass `--script apps/sidewinder/game.script` for two games. Scenes are `start`, `play`, `multiball`, `mission`, `over` and `demo`. For a picture use `--scene play --scale 2 --snap sidewinder.png`.
+Build with `brille/tools/build.sh --o3 sidewinder`. Run `build/o3/sidewinder --bench 5` for automatic play or pass `--script sidewinder/game.script` for two games. Scenes are `start`, `play`, `multiball`, `mission`, `over` and `demo`. For a picture use `--scene play --scale 2 --snap sidewinder.png`.

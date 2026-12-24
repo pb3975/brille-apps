@@ -7,11 +7,11 @@ A real-time 3D molecule viewer built with Brille in Rattle. Every frame is compu
 ## Build and run
 
 ```sh
-tools/build.sh --o3 apps/helix
+brille/tools/build.sh --o3 helix
 build/o3/helix [FILE.pdb|FILE.xyz|FILE.sdf|FILE.mol]
 ```
 
-Run tests with `tools/test.sh apps/helix`. Use `--scenes` to list built-in scenes (including `dna`, `dna-ribbon`, `protein`, `caffeine`, `spacefill`, `sticks`, `buckyball`, `bench5k`, and `bench50k`) and `--bench 5` to measure frame times.
+Run tests with `brille/tools/test.sh helix`. Use `--scenes` to list built-in scenes (including `dna`, `dna-ribbon`, `protein`, `caffeine`, `spacefill`, `sticks`, `buckyball`, `bench5k`, and `bench50k`) and `--bench 5` to measure frame times.
 
 ## What it does
 
