@@ -9,7 +9,7 @@ use super::nodes::{Form, GROUPS, Gives, Kind, SPECS, Spec};
 use super::pack;
 use super::state::{Palette, Purpose, State, search};
 use brille::tok::{motion, radius, type_};
-use brille::{Align, Cx, El, Key, KeyPress, Picture, Point, Rect, Tx, canvas, col, el, row, text, text_input};
+use brille::{Align, Cx, El, Key, KeyPress, Picture, Point, Rect, Side, Tx, canvas, col, el, row, text, text_input};
 use std::collections::HashMap;
 
 const WIDE: f32 = 310.0;
@@ -236,9 +236,6 @@ pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
     items.push(("Reset all settings", "", only.is_some(), |s, _| s.reset()));
     items.push(("", "", true, |_, _| {}));
     items.push(("Delete", "Del", !is_output, |s, _| s.delete()));
-    let high = items.iter().map(|i| if i.0.is_empty() { 9.0 } else { 28.0 }).sum::<f32>() + 10.0;
-    let wide = 220.0;
-    let (x, y) = (at.x.min(cx.width - wide - 8.0).max(4.0), at.y.min(cx.height - high - 8.0).max(4.0));
     let names: Vec<String> = items.iter().filter(|i| !i.0.is_empty() && i.2).map(|i| format!("menu/{}", i.0)).collect();
     let first = names.first().cloned();
     let rows = items.into_iter().map(|(name, keys, is_on, run)| {
@@ -271,8 +268,10 @@ pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
         if first.as_deref() == Some(&key) { line.autofocus() } else { line }
     });
     let rows: Vec<El<State>> = rows.collect();
-    col().key("menu").role("menu").absolute(x, y).w(wide).p(5.0).radius(radius::CONTROL + 1.0).fill(t.raised).border(1.0, t.border_strong)
+    let list = col().key("menu").role("menu").anchored("menu/place", Side::Below, Align::Start, 0.0).w(220.0).p(5.0)
+        .radius(radius::CONTROL + 1.0).fill(t.raised).border(1.0, t.border_strong)
         .shadow(10.0, 30.0, t.shadow).enter(0.0, -4.0, motion::QUICK).modal()
         .on_dismiss(|s: &mut State| s.menu = None)
-        .children(rows)
+        .children(rows);
+    el().absolute(at.x, at.y).child(el().key("menu/place").size(0.0, 0.0)).child(list)
 }

@@ -824,6 +824,12 @@ fn nodes_turn_off_and_on_again() {
     assert!(r.rect("menu/Turn on").is_some());
     r.click("menu/Turn on");
     assert_eq!((off(&r), r.state.are_off(), r.state.has_time()), (0, false, true));
+    // Its menu closes when another window gets the keyboard.
+    r.button_down(Button::Right, at.0, at.1);
+    r.button_up(Button::Right, at.0, at.1);
+    r.set_active(false);
+    assert!(r.state.menu.is_none());
+    r.set_active(true);
 
     // The output alone can't be turned at all, and that is no step.
     r.state.select(vec![OUTPUT]);
