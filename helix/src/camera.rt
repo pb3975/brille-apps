@@ -216,7 +216,8 @@ impl Camera {
         Some((sx, sy, depth))
     }
 
-    /// Maps screen point `(x, y)` onto a trackball sphere with a smooth hyperbolic skirt beyond corners.
+    /// Maps screen point `(x, y)` onto a trackball: a sphere that goes over into a hyperbolic sheet further out, as in
+    /// Gavin Bell's trackball.c (Silicon Graphics, 1988).
     fn arcball_vec(x: f32, y: f32, width: f32, height: f32) -> Vec3 {
         let r = width.min(height).max(1.0) * 0.45;
         let nx = (x - width * 0.5) / r;

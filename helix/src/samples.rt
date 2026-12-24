@@ -66,8 +66,8 @@ pub fn build_sample(id: &str, dna_seq: &str) -> Molecule {
     }
 }
 
-/// Natural Extension Reference Frame (NeRF): places D at exact distance `len` from C,
-/// angle B-C-D = `angle_deg`, and IUPAC dihedral A-B-C-D = `torsion_deg`.
+/// Natural Extension Reference Frame (NeRF, Parsons et al. 2005, doi 10.1002/jcc.20237): places D at exact distance `len`
+/// from C, angle B-C-D = `angle_deg`, and IUPAC dihedral A-B-C-D = `torsion_deg`.
 pub fn nerf(a: Vec3, b: Vec3, c: Vec3, len: f32, angle_deg: f32, torsion_deg: f32) -> Vec3 {
     let bc = c.sub(b).norm();
     let ab = b.sub(a);
@@ -917,8 +917,8 @@ fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], 
 
 // ---- Procedural Protein Builder (Exact NeRF Peptide Geometry) ----
 
-/// The torsions of the ideal alpha helix. With the angles below they give 3.6 residues a turn, 1.5 A of rise for each and
-/// hydrogen bonds of 2.9 A.
+/// The torsions of the ideal alpha helix, as IUPAC gives them (<https://iupac.qmul.ac.uk/misc/ppep4.html>). With the
+/// angles below they give 3.6 residues a turn, 1.5 A of rise for each and hydrogen bonds of 2.9 A.
 const HELIX_PHI: f32 = -57.0;
 const HELIX_PSI: f32 = -47.0;
 
