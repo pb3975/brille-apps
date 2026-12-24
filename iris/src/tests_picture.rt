@@ -4,7 +4,7 @@ use super::evaluate::{Assets, Engine, Wish, whole};
 use super::file::random_graph;
 use super::graph::{End, Graph, Stop, Tap, Value};
 use super::image::{Image, Size, Source};
-use super::nodes::{Kind, SPECS};
+use super::nodes::{Form, Kind, SPECS};
 use brille::rgb;
 use std::sync::Arc;
 use std::time::Duration;
@@ -204,8 +204,8 @@ fn edges_and_relief_of_a_slope() {
     let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Edges]);
     number(&mut graph, ids[1], "strength", 1.0);
     let picture = draw(&graph, ids[1], SMALL);
-    // From one pixel to the one after the next it rises by 2/64.
-    assert!(near(level(&picture, 0, 30, 30), 2.0 / 64.0));
+    // It is measured from 1/512 of the picture to the left, to as far to the right.
+    assert!(near(level(&picture, 0, 30, 30), 2.0 / 512.0));
     // Flat ground is a middle gray. What faces the light is lighter.
     let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Relief]);
     number(&mut graph, ids[1], "angle", 180.0);
@@ -236,6 +236,60 @@ fn parts(source: &Source, channel: usize) -> (Vec<f32>, f32) {
     (means, away / (size.w * size.h) as f32)
 }
 
+/// A preview is a promise of what the export will look like.
+#[test]
+fn every_node_looks_the_same_at_every_size() {
+    for spec in SPECS.iter().filter(|s| s.is_picture() && !matches!(s.kind, Kind::Output | Kind::File)) {
+        let kinds: Vec<usize> = match spec.params.iter().find_map(|p| if let Form::Choice { names, .. } = p.form { Some(names.len()) } else { None }) {
+            Some(count) => (0..count).collect(),
+            None => vec![0],
+        };
+        for kind in kinds {
+            let mut graph = Graph::new();
+            let node = graph.add(spec.kind, 0.0, 0.0);
+            if let Some(param) = spec.params.iter().find(|p| matches!(p.form, Form::Choice { .. })) {
+                set(&mut graph, node, param.id, Value::Choice(kind));
+            }
+            for slot in 0..spec.inputs.len() {
+                let source = graph.add(if slot == 0 { Kind::Cells } else { Kind::Noise }, 0.0, 0.0);
+                let _ = graph.connect(Tap { node: source, out: 0 }, End { node, slot });
+            }
+            let (small, large) = (draw(&graph, node, Size::new(256, 256)), draw(&graph, node, Size::new(380, 380)));
+            let ((a, a_away), (b, b_away)) = (parts(&small, 0), parts(&large, 0));
+            let most = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(most < 0.025 && (a_away - b_away).abs() < 0.025, "{} {kind}: {most} {a_away} {b_away}", spec.id);
+        }
+    }
+}
+
+#[test]
+fn grain_is_as_strong_in_the_export_as_in_the_preview() {
+    let mut graph = Graph::new();
+    let ground = gray(&mut graph, 0.5);
+    let grain = graph.add(Kind::Grain, 0.0, 0.0);
+    let _ = graph.connect(Tap { node: ground, out: 0 }, End { node: grain, slot: 0 });
+    number(&mut graph, grain, "amount", 0.3);
+    for size in [1.0, 2.0] {
+        number(&mut graph, grain, "size", size);
+        // How strong it is once the picture is 256 pixels wide.
+        let seen = |side: usize| {
+            let picture = draw(&graph, grain, Size::new(side, side));
+            let (view, step) = (picture.view(), side / 256);
+            let mut sum = 0.0;
+            for y in 0..256 {
+                for x in 0..256 {
+                    let block = (0..step * step).map(|i| view.row(0, y * step + i / step)[x * step + i % step]).sum::<f32>();
+                    let away = block / (step * step) as f32 - 0.5;
+                    sum += away * away;
+                }
+            }
+            (sum / 65536.0).sqrt()
+        };
+        let (small, large) = (seen(512), seen(1536));
+        assert!((small / large - 1.0).abs() < 0.12, "{size}: {small} {large}");
+    }
+}
+
 #[test]
 fn a_polygon_is_full_and_a_deep_star_is_thin() {
     let (mut graph, ids) = chain(&[Kind::Shape]);
@@ -255,6 +309,29 @@ fn a_polygon_is_full_and_a_deep_star_is_thin() {
         let now = area(&graph);
         assert!(now < before * 0.8, "{depth}: {now} {before}");
         before = now;
+    }
+}
+
+/// Such a blur works on a picture of a few pixels, and those at the border stand for all beyond it.
+#[test]
+fn a_very_wide_blur_is_right_at_the_border() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Blur]);
+    number(&mut graph, ids[1], "radius", 0.45);
+    let picture = draw(&graph, ids[1], Size::new(300, 300));
+    let sigma = 0.225f64;
+    let expected = |at: f64| {
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for i in -2000..2001 {
+            let away = i as f64 * 0.0005 * 4.0 * sigma;
+            let weight = (-away * away / (2.0 * sigma * sigma)).exp();
+            sum += weight * (at + away).clamp(0.0, 1.0);
+            weights += weight;
+        }
+        (sum / weights) as f32
+    };
+    for x in [0, 30, 150, 299] {
+        let (now, right) = (level(&picture, 0, x, 150), expected((x as f64 + 0.5) / 300.0));
+        assert!((now - right).abs() < 0.015, "{x}: {now} {right}");
     }
 }
 
