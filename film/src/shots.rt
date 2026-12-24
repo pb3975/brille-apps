@@ -445,6 +445,7 @@ impl Film {
         });
         self.rises(s, t - 70.2, |s| s.text(self.heavy(190.0, -0.035), "Brille", 109.0, 430.0, rgb(INK)));
         self.rises(s, t - 71.4, |s| s.text(self.heavy(52.0, -0.015), "The source is open, too.", 119.0, 526.0, rgb(INK)));
+        self.rises(s, t - 72.0, |s| s.text(self.medium(44.0), "Written by Claude, an AI.", 119.5, 586.0, rgb(INK)));
         self.rises(s, t - 72.6, |s| {
             s.text(Font::new(self.faces.code, 40.0, 40.0), "github.com/pb3975/brille", 119.0, 690.0, rgb(EMERALD));
             for (i, line) in ["Apache License 2.0.", "For x86-64 Linux, on X11."].iter().enumerate() {
