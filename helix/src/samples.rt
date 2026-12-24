@@ -833,16 +833,16 @@ pub fn build_dna(seq_input: &str) -> Result<Molecule, String> {
 
     // Both strands run the same way through the same frames. Strand B takes the complementary bases in reverse, and
     // each of its residues is turned by 180 degrees about the pair's own x axis, which makes the two antiparallel.
-    build_dna_strand(&mut atoms, &mut bonds, &seq, 'A', false);
+    build_dna_strand(&mut atoms, &mut bonds, &seq, "A", false);
     let comp: Vec<char> = seq.iter().rev().map(|&b| dna_complement(b)).collect();
-    build_dna_strand(&mut atoms, &mut bonds, &comp, 'B', true);
+    build_dna_strand(&mut atoms, &mut bonds, &comp, "B", true);
 
     let seq_str: String = seq.iter().collect();
     let desc = format!("B-form DNA duplex ({n} bp: 5'-{seq_str}-3')");
     Ok(Molecule::new("B-DNA Double Helix", &desc, atoms, bonds))
 }
 
-fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, seq: i32, chain: char, sec: SecStruct) -> usize {
+fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, seq: i32, chain: &str, sec: SecStruct) -> usize {
     let i = atoms.len();
     atoms.push(Atom {
         pos,
@@ -851,7 +851,7 @@ fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, 
         res_name: res.to_string(),
         res_seq: seq,
         icode: ' ',
-        chain,
+        chain: chain.to_string(),
         is_het: false,
         sec,
         chain_t: 0.0,
@@ -861,7 +861,7 @@ fn add_bio_atom(atoms: &mut Vec<Atom>, z: u8, pos: Vec3, name: &str, res: &str, 
 }
 
 /// Builds one strand of the duplex, 5' to 3' along +Y.
-fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], chain: char, dyad: bool) {
+fn build_dna_strand(atoms: &mut Vec<Atom>, bonds: &mut Vec<Bond>, seq: &[char], chain: &str, dyad: bool) {
     let n = seq.len();
     let mut prev_o3: Option<usize> = None;
 
@@ -927,7 +927,7 @@ fn build_helix_chain(residues: &[&'static str]) -> (Vec<Atom>, Vec<Bond>) {
     let mut atoms: Vec<Atom> = Vec::new();
     let mut bonds: Vec<Bond> = Vec::new();
     let sec = SecStruct::Helix;
-    let chain = 'A';
+    let chain = "A";
 
     // Seed first residue N, CA, C in local coordinates with exact bond lengths & angle.
     let mut prev_n = Vec3::new(0.0, 0.0, 0.0);
@@ -998,7 +998,7 @@ fn add_sidechain(
     bonds: &mut Vec<Bond>,
     res: &str,
     seq: i32,
-    chain: char,
+    chain: &str,
     sec: SecStruct,
     p_n: Vec3,
     p_ca: Vec3,
@@ -1144,13 +1144,13 @@ fn place_unit(
     centre: Vec3,
     frame: (Vec3, Vec3, Vec3),
 ) {
-    const CHAINS: [char; 8] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    const CHAINS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
     let offset = atoms.len();
     let (e1, e2, e3) = frame;
     for (a, p) in unit.0.iter().zip(unit.2.iter()) {
         let mut copied = a.clone();
         copied.pos = centre.add(e1.scale(p.x)).add(e2.scale(p.y)).add(e3.scale(p.z));
-        copied.chain = CHAINS[copy % CHAINS.len()];
+        copied.chain = CHAINS[copy % CHAINS.len()].to_string();
         copied.res_seq += copy as i32 * 100;
         atoms.push(copied);
     }

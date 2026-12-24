@@ -4,6 +4,7 @@
 use super::*;
 use crate::bonds::perceive_bonds;
 use crate::camera::{Camera, DragKind, NavKeys};
+use crate::cif::parse_cif;
 use crate::molecule::{
     Atom, Bond, ColorMode, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance,
     measure_torsion,
@@ -337,9 +338,9 @@ fn sugars_turn_the_way_they_should() {
 
     // Every deoxyribose of the DNA is the same: C1' R, C3' S, C4' R.
     let dna = build_dna("ATGC").unwrap();
-    let mut residues: HashMap<(char, i32), HashMap<String, usize>> = HashMap::new();
+    let mut residues: HashMap<(&str, i32), HashMap<String, usize>> = HashMap::new();
     for (i, a) in dna.atoms.iter().enumerate() {
-        residues.entry((a.chain, a.res_seq)).or_default().insert(a.name.clone(), i);
+        residues.entry((a.chain.as_str(), a.res_seq)).or_default().insert(a.name.clone(), i);
     }
     assert_eq!(residues.len(), 8);
     for ((chain, seq), at) in &residues {
@@ -353,7 +354,7 @@ fn sugars_turn_the_way_they_should() {
 
 /// The place of an atom of chain A by its residue's number and its name.
 fn place(mol: &Molecule, number: i32, name: &str) -> Vec3 {
-    let found = mol.atoms.iter().find(|a| a.chain == 'A' && a.res_seq == number && a.name == name);
+    let found = mol.atoms.iter().find(|a| a.chain == "A" && a.res_seq == number && a.name == name);
     found.unwrap_or_else(|| panic!("residue {number} has no {name}")).pos
 }
 
@@ -417,16 +418,16 @@ fn crambin_is_the_one_of_its_crystal() {
 #[test]
 fn the_dna_duplex_is_b_form() {
     let mol = build_dna("CGCGAATTCGCG").unwrap();
-    let mut residues: HashMap<(char, i32), HashMap<String, usize>> = HashMap::new();
+    let mut residues: HashMap<(&str, i32), HashMap<String, usize>> = HashMap::new();
     for (i, a) in mol.atoms.iter().enumerate() {
-        residues.entry((a.chain, a.res_seq)).or_default().insert(a.name.clone(), i);
+        residues.entry((a.chain.as_str(), a.res_seq)).or_default().insert(a.name.clone(), i);
     }
-    let at = |chain: char, seq: i32, name: &str| -> Vec3 { mol.atoms[residues[&(chain, seq)][name]].pos };
+    let at = |chain: &str, seq: i32, name: &str| -> Vec3 { mol.atoms[residues[&(chain, seq)][name]].pos };
 
     // Watson-Crick hydrogen bonds. Strand B runs the other way, so residue i of A pairs with 13 - i of B.
     let mut bonds = 0;
     for i in 1..=12 {
-        let base = mol.atoms[residues[&('A', i)]["C1'"]].res_name.clone();
+        let base = mol.atoms[residues[&("A", i)]["C1'"]].res_name.clone();
         let pairs: &[(&str, &str)] = match base.as_str() {
             "DG" => &[("O6", "N4"), ("N1", "N3"), ("N2", "O2")],
             "DC" => &[("N4", "O6"), ("N3", "N1"), ("O2", "N2")],
@@ -434,20 +435,20 @@ fn the_dna_duplex_is_b_form() {
             _ => &[("O4", "N6"), ("N3", "N1")],
         };
         for &(a, b) in pairs {
-            let d = at('A', i, a).dist(at('B', 13 - i, b));
+            let d = at("A", i, a).dist(at("B", 13 - i, b));
             assert!(d > 2.8 && d < 3.0, "{base}{i} {a}-{b} is {d:.3} A");
             bonds += 1;
         }
         // The bond from the base to its sugar.
         let n = if base == "DG" || base == "DA" { "N9" } else { "N1" };
-        let d = at('A', i, "C1'").dist(at('A', i, n));
+        let d = at("A", i, "C1'").dist(at("A", i, n));
         assert!(d > 1.44 && d < 1.50, "{base}{i} C1'-{n} is {d:.3} A");
     }
     assert_eq!(bonds, 8 * 3 + 4 * 2);
 
     // 3.38 A of rise and 36 degrees of twist for each pair, and a right-handed helix.
     for i in 1..12 {
-        let (here, next) = (at('A', i, "C1'"), at('A', i + 1, "C1'"));
+        let (here, next) = (at("A", i, "C1'"), at("A", i + 1, "C1'"));
         assert!((next.y - here.y - 3.38).abs() < 0.01, "rise at {i}");
         let mut turn = (next.z.atan2(next.x) - here.z.atan2(here.x)).to_degrees();
         while turn > 180.0 {
@@ -458,11 +459,11 @@ fn the_dna_duplex_is_b_form() {
         }
         assert!((turn + 36.0).abs() < 0.01, "twist at {i}: {turn}");
         // The phosphates lie on a cylinder of about 9.5 A, as fiber B-DNA has them.
-        let p = at('A', i + 1, "P");
+        let p = at("A", i + 1, "P");
         assert!((p.x.hypot(p.z) - 9.6).abs() < 0.1, "P of {i} is at {:.2} A", p.x.hypot(p.z));
     }
     // Torsions of the backbone as B-DNA has them, in both strands: alpha, beta, gamma, delta, epsilon, zeta and chi.
-    for chain in ['A', 'B'] {
+    for chain in ["A", "B"] {
         for i in 2..12 {
             let n = if residues[&(chain, i)].contains_key("N9") { ("N9", "C4") } else { ("N1", "C2") };
             let torsions = [
@@ -483,15 +484,15 @@ fn the_dna_duplex_is_b_form() {
         }
     }
     // The strands are antiparallel: B goes down where A goes up.
-    assert!(at('B', 2, "C1'").y < at('B', 1, "C1'").y);
+    assert!(at("B", 2, "C1'").y < at("B", 1, "C1'").y);
 
     // The sugar is a real furanose: its five ring angles are near 105 degrees.
     let ring = ["C1'", "C2'", "C3'", "C4'", "O4'"];
     for i in 1..=12 {
         for k in 0..5 {
-            let a = at('A', i, ring[(k + 4) % 5]);
-            let b = at('A', i, ring[k]);
-            let c = at('A', i, ring[(k + 1) % 5]);
+            let a = at("A", i, ring[(k + 4) % 5]);
+            let b = at("A", i, ring[k]);
+            let c = at("A", i, ring[(k + 1) % 5]);
             let ang = measure_angle(a, b, c).expect("an angle");
             assert!(ang > 99.0 && ang < 112.0, "{} of residue {i} is {ang:.1} degrees", ring[k]);
         }
@@ -501,7 +502,7 @@ fn the_dna_duplex_is_b_form() {
     let mut minor = f32::INFINITY;
     for i in 2..=12 {
         for j in 2..=12 {
-            minor = minor.min(at('A', i, "P").dist(at('B', j, "P")));
+            minor = minor.min(at("A", i, "P").dist(at("B", j, "P")));
         }
     }
     assert!(minor > 11.0 && minor < 13.5, "minor groove {minor:.1} A");
@@ -722,10 +723,13 @@ fn damaged_and_hostile_inputs_return_errors_never_panic() {
         assert!(parse_pdb("bad", bad).is_err(), "pdb accepted: {bad:?}");
         assert!(parse_xyz("bad", bad).is_err(), "xyz accepted: {bad:?}");
         assert!(parse_sdf("bad", bad).is_err(), "sdf accepted: {bad:?}");
+        assert!(parse_cif("bad", bad).is_err(), "cif accepted: {bad:?}");
     }
 
-    // Deterministic mutation fuzzing across all three parsers.
+    // Deterministic mutation fuzzing across all four parsers.
+    let cif = to_cif(&small_helix()[..3], |_, _| true) + "_struct.title\n;Two\nlines\n;\n_struct_conf.conf_type_id 'HELX_P'\n";
     let seeds = [
+        ("cif", cif.as_str()),
         ("pdb", "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 10.00           C\nCONECT    1    2\n"),
         ("xyz", "2\nH2\nH 0.0 0.0 0.0\nH 0.74 0.0 0.0\n"),
         ("sdf", "h\np\nc\n  2  1  0  0  0  0  0  0  0  0999 V2000\n 0.0 0.0 0.0 H\n 0.7 0.0 0.0 H\n  1  2  1\nM  END\n"),
@@ -751,7 +755,7 @@ fn damaged_and_hostile_inputs_return_errors_never_panic() {
     assert!(load_file("/tmp").is_err());
 }
 
-/// One line of a PDB file, which a test can change before it is written.
+/// One atom of a PDB or mmCIF file, which a test can change before it is written.
 struct PdbLine {
     record: &'static str,
     name: String,
@@ -762,9 +766,9 @@ struct PdbLine {
     element: String,
 }
 
-/// Writes atoms as a PDB file. `edit` gets each line with its residue's number, and says whether to write it.
-fn to_pdb(atoms: &[Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> String {
-    let mut out = String::new();
+/// The lines of a file with these atoms. `edit` gets each with its residue's number, and says whether to write it.
+fn lines_of<'a>(atoms: &'a [Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> Vec<(usize, &'a Atom, PdbLine)> {
+    let mut out = Vec::new();
     for (i, a) in atoms.iter().enumerate() {
         let mut l = PdbLine {
             record: "ATOM",
@@ -775,16 +779,273 @@ fn to_pdb(atoms: &[Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> String {
             icode: ' ',
             element: element(a.z).symbol.to_uppercase(),
         };
-        if !edit(a.res_seq, &mut l) {
-            continue;
+        if edit(a.res_seq, &mut l) {
+            out.push((i + 1, a, l));
         }
+    }
+    out
+}
+
+fn to_pdb(atoms: &[Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> String {
+    let mut out = String::new();
+    for (serial, a, l) in lines_of(atoms, edit) {
         let name = if l.name.len() < 4 { format!(" {}", l.name) } else { l.name.clone() };
         out.push_str(&format!(
             "{:<6}{:>5} {:<4}{}{:>3} {}{:>4}{}   {:>8.3}{:>8.3}{:>8.3}  1.00 10.00          {:>2}\n",
-            l.record, i + 1, name, l.alt, l.res_name, a.chain, l.number, l.icode, a.pos.x, a.pos.y, a.pos.z, l.element
+            l.record, serial, name, l.alt, l.res_name, a.chain, l.number, l.icode, a.pos.x, a.pos.y, a.pos.z, l.element
         ));
     }
     out
+}
+
+/// The `_atom_site` table of the same atoms, with the columns that the Protein Data Bank writes. The format's own
+/// residue numbers are those of `atoms`, and its chain `A` has the name `Ax`.
+fn to_cif(atoms: &[Atom], edit: impl Fn(i32, &mut PdbLine) -> bool) -> String {
+    let mut out = "loop_\n".to_string();
+    for column in [
+        "group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id", "label_comp_id", "label_asym_id", "label_entity_id",
+        "label_seq_id", "pdbx_PDB_ins_code", "Cartn_x", "Cartn_y", "Cartn_z", "occupancy", "B_iso_or_equiv",
+        "pdbx_formal_charge", "auth_seq_id", "auth_comp_id", "auth_asym_id", "auth_atom_id", "pdbx_PDB_model_num",
+    ] {
+        out.push_str(&format!("_atom_site.{column} \n"));
+    }
+    for (serial, a, l) in lines_of(atoms, edit) {
+        let or = |c: char, none: char| if c == ' ' { none } else { c };
+        let name = if l.name.contains('\'') { format!("\"{}\"", l.name) } else { l.name.clone() };
+        let number = if l.record == "ATOM" { a.res_seq.to_string() } else { ".".to_string() };
+        out.push_str(&format!(
+            "{} {serial} {} {name} {} {} {}x 1 {number} {} {:.3} {:.3} {:.3} 1.00 10.00 ? {} {} {} {name} 1 \n",
+            l.record, l.element, or(l.alt, '.'), l.res_name, a.chain, or(l.icode, '?'), a.pos.x, a.pos.y, a.pos.z, l.number,
+            l.res_name, a.chain
+        ));
+    }
+    out + "# \n"
+}
+
+/// All of a molecule that comes from a file, to compare two.
+fn facts(mol: &Molecule) -> (String, String) {
+    (format!("{:?} {:?}", mol.atoms, mol.bonds), format!("{:?} {:?} {:?}", mol.chains, mol.ribbons, mol.models))
+}
+
+#[test]
+fn a_protein_is_the_same_in_mmcif_and_in_the_old_format() {
+    // Crambin with a ligand, one residue twice, and numbers that differ from the format's own: 110, 110A and 110B, and
+    // two less from there on.
+    let mut atoms = build_sample("protein", DEFAULT_DNA_SEQ).atoms;
+    let serine = atoms.iter().filter(|a| a.res_seq == 6).cloned().collect::<Vec<_>>();
+    atoms.extend(serine);
+    atoms.push(Atom { res_name: "ZN".to_string(), name: "ZN".to_string(), res_seq: 90, ..Atom::simple(30, 30.0, 30.0, 30.0) });
+    let count = std::cell::Cell::new(0);
+    let edit = |res: i32, l: &mut PdbLine| {
+        (l.number, l.icode) = match res {
+            11 => (110, 'A'),
+            12 => (110, 'B'),
+            13..=46 => (res + 98, ' '),
+            _ => (res + 100, ' '),
+        };
+        if res == 6 {
+            count.set(count.get() + 1);
+            l.alt = if count.get() <= 6 { 'B' } else { 'A' };
+        }
+        l.record = if res == 90 { "HETATM" } else { "ATOM" };
+        true
+    };
+    let pdb = "\
+TITLE     CRAMBIN
+HELIX    1  H1 ILE A  107  ALA A  110A 13/10 CONFORMATION RES 17,19        5
+HELIX    2  H2 GLU A  121  THR A  128  1DISTORTED 3/10 AT RES 30           8
+SHEET    1  S1 2 THR A 101  CYS A 104  0
+SHEET    2  S1 2 CYS A 130  ILE A 133 -1
+"
+    .to_string()
+        + &to_pdb(&atoms, &edit);
+    count.set(0);
+    let cif = "\
+data_1CRN
+#
+_struct.entry_id                  1CRN
+_struct.title                     CRAMBIN
+#
+loop_
+_struct_conf.conf_type_id
+_struct_conf.id
+_struct_conf.beg_label_asym_id
+_struct_conf.beg_label_seq_id
+_struct_conf.pdbx_beg_PDB_ins_code
+_struct_conf.end_label_asym_id
+_struct_conf.end_label_seq_id
+_struct_conf.pdbx_end_PDB_ins_code
+_struct_conf.beg_auth_asym_id
+_struct_conf.beg_auth_seq_id
+_struct_conf.end_auth_asym_id
+_struct_conf.end_auth_seq_id
+HELX_P HELX_P1 Ax 7  ? Ax 11 A A 107 A 110
+HELX_P HELX_P2 Ax 23 ? Ax 30 ? A 121 A 128
+#
+loop_
+_struct_sheet_range.id
+_struct_sheet_range.beg_label_asym_id
+_struct_sheet_range.beg_label_seq_id
+_struct_sheet_range.end_label_asym_id
+_struct_sheet_range.end_label_seq_id
+_struct_sheet_range.beg_auth_asym_id
+_struct_sheet_range.beg_auth_seq_id
+_struct_sheet_range.end_auth_asym_id
+_struct_sheet_range.end_auth_seq_id
+1 Ax 1  Ax 4  A 101 A 104
+2 Ax 32 Ax 35 A 130 A 133
+#
+"
+    .to_string()
+        + &to_cif(&atoms, &edit);
+    let old = parse_pdb("1CRN", &pdb).unwrap();
+    for new in [parse_str("1CRN", &cif, "cif").unwrap(), parse_str("1CRN", &cif, "").unwrap()] {
+        assert_eq!((&new.name, &new.description, &new.formula), (&old.name, &old.description, &old.formula));
+        assert_eq!(facts(&new), facts(&old));
+    }
+    assert_eq!(old.atoms.len(), 328);
+    // A program can leave out the authors' names.
+    let own = parse_cif("1CRN", &cif.replace("auth_", "other_")).unwrap();
+    assert_eq!((own.atoms[0].describe(0).as_str(), own.chains.len()), ("N1 \u{b7} Nitrogen \u{b7} THR 1 \u{b7} Chain Ax", 1));
+    for mol in [&old, &own] {
+        // One letter for each residue. A helix ends at 110A, and 110B is outside.
+        let sec = mol.atoms.iter().filter(|a| a.name == "CA").map(|a| match a.sec {
+            molecule::SecStruct::Helix => 'H',
+            molecule::SecStruct::Sheet => 'E',
+            _ => '-',
+        });
+        assert_eq!(sec.collect::<String>(), "EEEE--HHHHH-----------HHHHHHHH-EEEE-----------");
+    }
+}
+
+#[test]
+fn mmcif_is_read_as_its_grammar_allows() {
+    let text = "\
+#\\#CIF_1.1
+data_first
+_STRUCT.Title
+;A title of
+  two lines; with a semicolon
+;
+_struct_conf.conf_type_id        HELX_P # Only one, so without a loop.
+_struct_conf.beg_auth_asym_id    \"Long-1\"
+_struct_conf.beg_auth_seq_id     6
+_struct_conf.end_auth_asym_id    Long-1
+_struct_conf.end_auth_seq_id     7
+LOOP_
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_symmetry
+covale Long-1 7 \"O5'\" 1_555 B 1 C1 1_555
+hydrog Long-1 7 N       1_555 B 1 C1 1_555
+covale Long-1 8 N       1_555 B 1 C1 2_655
+loop_
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_comp_id
+_atom_site.pdbx_PDB_model_num
+0 0 0 N N \"Long-1\" 7 A 1
+MSE 5 10.25(3) -.5 1e1 O 'O5''
+Long-1 7 A 1 MSE 5
+20 0 0 N N Long-1 8 A 3 'a \"b\" c' 5
+13 0 10 C C1 B 1 B . ? 5
+0 0 9 N N Long-1 7 A 1 MSE 6
+data_second
+loop_ _atom_site.Cartn_x _atom_site.Cartn_y _atom_site.Cartn_z 1 2 3
+";
+    for text in [text.to_string(), text.replace('\n', "\r\n")] {
+        let mol = parse_cif("x", &text).unwrap();
+        assert_eq!(mol.description, "A title of two lines; with a semicolon");
+        let atoms: Vec<String> = mol.atoms.iter().enumerate().map(|(i, a)| a.describe(i)).collect();
+        assert_eq!(
+            atoms,
+            [
+                "N1 \u{b7} Nitrogen \u{b7} MSE 7 \u{b7} Chain Long-1",
+                "O5' \u{b7} Oxygen \u{b7} MSE 7 \u{b7} Chain Long-1",
+                "N3 \u{b7} Nitrogen \u{b7} a \"b\" c 8 \u{b7} Chain Long-1",
+                "C1 \u{b7} Carbon",
+            ]
+        );
+        assert_eq!(mol.atoms[1].pos, Vec3::new(10.25, -0.5, 10.0));
+        assert_eq!(mol.atoms.iter().map(|a| a.sec == molecule::SecStruct::Helix).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(mol.bonds, [Bond { a: 1, b: 3, order: 1 }]);
+        assert_eq!(mol.models, 2);
+    }
+    // Of what AlphaFold calls structure, the turns, the bends and the stretched helix of polyproline are none here.
+    for (kind, is) in [
+        ("HELX_RH_3T_P", molecule::SecStruct::Helix),
+        ("STRN", molecule::SecStruct::Sheet),
+        ("HELX_LH_PP_P", molecule::SecStruct::None),
+        ("TURN_TY1_P", molecule::SecStruct::None),
+    ] {
+        assert_eq!(parse_cif("x", &text.replace("HELX_P", kind)).unwrap().atoms[0].sec, is, "{kind}");
+    }
+}
+
+#[test]
+fn a_damaged_mmcif_file_says_where() {
+    let good = "data_x\n".to_string() + &to_cif(&small_helix(), |_, _| true);
+    assert_eq!(parse_cif("good", &good).unwrap().atoms.len(), 64);
+    let cut = &good[..good.find("ATOM 9 ").unwrap() + 20];
+    let crystal = "data_x\n_cell_length_a 5.6\nloop_\n_atom_site_label\n_atom_site_fract_x\nNa1 0.5\n";
+    for (text, says) in [
+        (cut, "A row of _atom_site ends early on mmCIF line 32"),
+        (&good.replace("ATOM 2 C CA", "ATOM 2 C 'CA"), "A quote isn't closed on mmCIF line 25"),
+        (&good.replace("ATOM 2 C", "\n;ATOM 2 C"), "A text isn't closed; it begins on mmCIF line 26"),
+        (&good.replace("Cartn_y", "y"), "Invalid Y coordinate on mmCIF line 24"),
+        ("data_x\n_entry.id x\n", "No atoms found in the mmCIF file"),
+        (crystal, "This is the CIF of a crystal"),
+    ] {
+        let err = parse_cif("bad", text).unwrap_err();
+        assert!(err.starts_with(says), "{err}");
+    }
+}
+
+#[test]
+fn a_file_with_several_models_says_which_one_is_shown() {
+    let atoms = small_helix();
+    let model = to_pdb(&atoms, |_, _| true);
+    // The bonds that a file lists come after its last model.
+    let pdb = format!("MODEL        1\n{model}ENDMDL\nMODEL        2\n{model}ENDMDL\nCONECT    1   64\n");
+    let cif = to_cif(&atoms, |_, _| true);
+    let second = cif.lines().filter(|l| l.starts_with("ATOM")).map(|l| l.trim_end().trim_end_matches('1').to_string() + "2\n");
+    let cif = "data_x\n".to_string() + &cif + &second.collect::<String>();
+    let xyz = "2\nH2\nH 0 0 0\nH 0.74 0 0\n";
+    let sdf = "H2\n\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n 0 0 0 H\n 0.74 0 0 H\n  1  2  1\nM  END\n$$$$\n";
+    let dir = std::env::temp_dir().display().to_string();
+    let mut r = Runtime::new(State::new(), view, (1160.0, 740.0), Env { is_dark: true, scale: 1.0 });
+    for (ext, text, atoms, bonds, models) in [
+        ("pdb", pdb, 64, 64, 2),
+        ("pdb", model, 64, 63, 1),
+        ("cif", cif, 64, 63, 2),
+        ("xyz", xyz.repeat(3) + "\n", 2, 1, 3),
+        ("xyz", xyz.to_string() + "2\ncut off\nH 0 0 0\n", 2, 1, 1),
+        ("sdf", sdf.repeat(4), 2, 1, 4),
+        ("sdf", sdf.to_string(), 2, 1, 1),
+    ] {
+        let path = format!("{dir}/helix-models-{}.{ext}", std::process::id());
+        std::fs::write(&path, text).unwrap();
+        r.state.open_file(&path);
+        let _ = std::fs::remove_file(&path);
+        r.touch();
+        r.finish_motion();
+        assert_eq!((r.state.mol.atoms.len(), r.state.mol.bonds.len(), r.state.mol.models), (atoms, bonds, models), "{ext}");
+        assert_eq!(r.shows(&format!("atoms, model 1 of {models})")), models > 1, "{ext}");
+        assert_eq!(r.shows(&format!("Model 1 of {models} in this file")), models > 1, "{ext}");
+    }
 }
 
 /// The backbone of 16 residues of an alpha helix: 64 atoms with 63 bonds.
@@ -1127,7 +1388,7 @@ fn a_gap_in_a_strand_breaks_its_ribbon() {
     let kept: Vec<Atom> = whole
         .atoms
         .iter()
-        .filter(|a| !(a.chain == 'A' && (5..=8).contains(&a.res_seq)))
+        .filter(|a| !(a.chain == "A" && (5..=8).contains(&a.res_seq)))
         .cloned()
         .collect();
     let mol = parse_pdb("gap", &to_pdb(&kept, |_, _| true)).unwrap();

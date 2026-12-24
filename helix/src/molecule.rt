@@ -391,7 +391,8 @@ pub struct Atom {
     pub res_seq: i32,
     /// Tells residues of one number apart, as in 52, 52A and 52B. A blank if there is none.
     pub icode: char,
-    pub chain: char,
+    /// Empty if the file gives it none.
+    pub chain: String,
     /// Not part of a chain: a ligand, an ion or water.
     pub is_het: bool,
     pub sec: SecStruct,
@@ -410,7 +411,7 @@ impl Atom {
             res_name: String::new(),
             res_seq: 1,
             icode: ' ',
-            chain: 'A',
+            chain: "A".to_string(),
             is_het: false,
             sec: SecStruct::None,
             chain_t: 0.0,
@@ -432,7 +433,7 @@ impl Atom {
             self.name.clone()
         };
         if !self.res_name.is_empty() {
-            if self.chain != ' ' {
+            if !self.chain.is_empty() {
                 format!("{label} \u{00b7} {} \u{00b7} {} {} \u{00b7} Chain {}", el.name, self.res_name, self.res_number(), self.chain)
             } else {
                 format!("{label} \u{00b7} {} \u{00b7} {} {}", el.name, self.res_name, self.res_number())
@@ -464,7 +465,7 @@ pub struct Bond {
 
 #[derive(Clone, Debug)]
 pub struct ChainInfo {
-    pub id: char,
+    pub id: String,
     pub atom_count: usize,
     pub residue_count: usize,
     pub sequence: String,
@@ -515,6 +516,8 @@ pub struct Molecule {
     pub chains: Vec<ChainInfo>,
     pub ribbons: Vec<RibbonChain>,
     pub rungs: Vec<RibbonRung>,
+    /// How many the file has: models, molecules of an SDF file, or steps of a movement in XYZ. This is the first.
+    pub models: usize,
 }
 
 impl Molecule {
@@ -532,6 +535,7 @@ impl Molecule {
             chains: Vec::new(),
             ribbons: Vec::new(),
             rungs: Vec::new(),
+            models: 1,
         };
         mol.finalize();
         mol
@@ -631,19 +635,19 @@ impl Molecule {
     }
 
     fn compute_chains(&mut self) {
-        let mut order: Vec<char> = Vec::new();
-        let mut by_chain: HashMap<char, Vec<usize>> = HashMap::new();
+        // The atoms of each chain, in the order in which the chains begin.
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut order: HashMap<&str, usize> = HashMap::new();
         for (i, a) in self.atoms.iter().enumerate() {
-            let entry = by_chain.entry(a.chain).or_insert_with(|| {
-                order.push(a.chain);
-                Vec::new()
-            });
-            entry.push(i);
+            let chain_idx = *order.entry(a.chain.as_str()).or_insert(members.len());
+            if chain_idx == members.len() {
+                members.push(Vec::new());
+            }
+            members[chain_idx].push(i);
         }
 
         let mut chains = Vec::new();
-        for (chain_idx, &ch) in order.iter().enumerate() {
-            let indices = &by_chain[&ch];
+        for (chain_idx, indices) in members.iter().enumerate() {
             let mut seen_res: Vec<((i32, char), String)> = Vec::new();
             let mut protein_hits = 0usize;
             let mut nucleic_hits = 0usize;
@@ -699,7 +703,7 @@ impl Molecule {
             }
 
             chains.push(ChainInfo {
-                id: ch,
+                id: self.atoms[indices[0]].chain.clone(),
                 atom_count: indices.len(),
                 residue_count: seen_res.len(),
                 sequence,
@@ -714,25 +718,18 @@ impl Molecule {
         self.rungs.clear();
 
         // Collect residues per chain.
-        let mut chain_order: Vec<char> = Vec::new();
-        let mut chain_atoms: HashMap<char, Vec<usize>> = HashMap::new();
+        let mut chain_atoms: Vec<Vec<usize>> = vec![Vec::new(); self.chains.len()];
         for (i, a) in self.atoms.iter().enumerate() {
-            if a.is_het {
-                continue;
+            if !a.is_het {
+                chain_atoms[a.chain_idx].push(i);
             }
-            let entry = chain_atoms.entry(a.chain).or_insert_with(|| {
-                chain_order.push(a.chain);
-                Vec::new()
-            });
-            entry.push(i);
         }
 
         // Collect nucleic base tips for pairing rungs across strands.
-        let mut nucleic_anchors: Vec<(char, usize, Vec3, usize, Vec3)> = Vec::new();
+        let mut nucleic_anchors: Vec<(usize, usize, Vec3, usize, Vec3)> = Vec::new();
 
-        for ch in chain_order {
-            let indices = &chain_atoms[&ch];
-            let kind = self.chains.iter().find(|c| c.id == ch).map(|c| c.kind).unwrap_or(ChainKind::Small);
+        for (ch, indices) in chain_atoms.iter().enumerate() {
+            let kind = self.chains[ch].kind;
 
             // Group atoms by residue sequence preserving appearance order.
             let mut res_order: Vec<(i32, char)> = Vec::new();

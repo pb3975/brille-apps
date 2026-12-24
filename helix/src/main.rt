@@ -4,6 +4,7 @@
 
 mod bonds;
 mod camera;
+mod cif;
 mod crambin;
 mod molecule;
 mod parse;
@@ -29,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::Rc;
 
-const OPEN_EXTS: &[&str] = &[".pdb", ".ent", ".xyz", ".sdf", ".mol"];
+const OPEN_EXTS: &[&str] = &[".pdb", ".ent", ".cif", ".mmcif", ".xyz", ".sdf", ".mol"];
 const PNG_EXTS: &[&str] = &[".png"];
 const EXPORT_PRESETS: [(&str, usize, usize); 3] = [
     ("1280 x 800", 1280, 800),
@@ -251,9 +252,10 @@ impl State {
             Ok(mol) => {
                 let count = mol.atoms.len();
                 let name = parse::shortened(&mol.name, 32);
+                let which = if mol.models > 1 { format!(", model 1 of {}", mol.models) } else { String::new() };
                 self.source_path = Some(path.to_string());
                 self.set_molecule(mol, "");
-                self.say(Tone::Success, format!("Opened {name} ({count} atoms)"));
+                self.say(Tone::Success, format!("Opened {name} ({count} atoms{which})"));
             }
             Err(err) => {
                 self.say(Tone::Danger, err);
@@ -609,7 +611,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     let spin_label = if s.cam.auto_spin { "Stop spinning" } else { "Auto-spin" };
 
     let open_btn = if narrow {
-        icon_button(cx, Icon::Folder, "Open a PDB, XYZ, SDF or MOL file (Ctrl+O)")
+        icon_button(cx, Icon::Folder, "Open a PDB, mmCIF, XYZ, SDF or MOL file (Ctrl+O)")
             .key("open")
             .on_press(|s: &mut State| {
                 let start = s.source_path.as_deref().unwrap_or("");
@@ -618,7 +620,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     } else {
         button(cx, "Open")
             .key("open")
-            .help("Open a PDB, XYZ, SDF or MOL file (Ctrl+O)")
+            .help("Open a PDB, mmCIF, XYZ, SDF or MOL file (Ctrl+O)")
             .on_press(|s: &mut State| {
                 let start = s.source_path.as_deref().unwrap_or("");
                 s.open_picker = Some(FilePicker::open(start, OPEN_EXTS));
@@ -875,6 +877,9 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
                 .child(stat("Bonds", mol.bonds.len().to_string()))
                 .child(stat("Chains", mol.chains.len().to_string())),
         )
+        .maybe((mol.models > 1).then(|| {
+            text(&format!("Model 1 of {} in this file", mol.models)).font(type_::CAPTION).color(t.muted).wrap()
+        }))
         .maybe(mol.lacks_structure().then(|| {
             text("No helices or strands in this file: Ribbon draws a plain tube").font(type_::CAPTION).color(t.muted).wrap()
         }));

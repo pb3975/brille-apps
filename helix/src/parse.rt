@@ -1,8 +1,9 @@
-//! Parsers for PDB, XYZ and SDF/MOL molecular structure files.
+//! Parsers for PDB, XYZ and SDF/MOL molecular structure files. The one for mmCIF is in `cif`.
 //!
 //! Input is treated as untrusted: malformed or hostile files return a clear error and never panic.
 
 use crate::bonds::perceive_bonds;
+use crate::cif::parse_cif;
 use crate::molecule::{Atom, Bond, Molecule, SecStruct, Vec3, element_by_symbol, element_from_pdb_name};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -52,6 +53,7 @@ pub fn parse_str(name: &str, text: &str, ext: &str) -> Result<Molecule, String> 
     let text = text.trim_start_matches('\u{feff}');
     match ext.to_ascii_lowercase().as_str() {
         "pdb" | "ent" => parse_pdb(name, text),
+        "cif" | "mmcif" => parse_cif(name, text),
         "xyz" => parse_xyz(name, text),
         "mol" | "sdf" => parse_sdf(name, text),
         _ => sniff_and_parse(name, text),
@@ -63,6 +65,9 @@ fn sniff_and_parse(name: &str, text: &str) -> Result<Molecule, String> {
         if line.starts_with("ATOM  ") || line.starts_with("HETATM") || line.starts_with("HEADER") {
             return parse_pdb(name, text);
         }
+        if line.starts_with("data_") {
+            return parse_cif(name, text);
+        }
         if line.contains("V2000") {
             return parse_sdf(name, text);
         }
@@ -72,7 +77,7 @@ fn sniff_and_parse(name: &str, text: &str) -> Result<Molecule, String> {
             return parse_xyz(name, text);
         }
     }
-    Err("Unrecognized format; open a .pdb, .xyz, .mol or .sdf file".to_string())
+    Err("Unrecognized format; open a .pdb, .cif, .xyz, .mol or .sdf file".to_string())
 }
 
 /// Safely slices 1-based inclusive character columns `[from..=to]` without panicking on short or UTF-8 lines.
@@ -143,7 +148,7 @@ fn join_linked_residues(atoms: &mut [Atom]) {
     for i in 0..atoms.len() {
         let same = i > 0 && {
             let (a, b) = (&atoms[i - 1], &atoms[i]);
-            (a.chain, a.res_seq, a.icode) == (b.chain, b.res_seq, b.icode)
+            (&a.chain, a.res_seq, a.icode) == (&b.chain, b.res_seq, b.icode)
         };
         match runs.last_mut() {
             Some(run) if same => run.1 = i + 1,
@@ -179,24 +184,102 @@ fn join_linked_residues(atoms: &mut [Atom]) {
     }
 }
 
-fn valid_coord(text: &str) -> Option<f32> {
+pub fn valid_coord(text: &str) -> Option<f32> {
     let v = text.trim().parse::<f32>().ok()?;
     if v.is_finite() && v.abs() <= MAX_COORD { Some(v) } else { None }
+}
+
+/// A residue's chain, number and insertion code.
+pub type Place = (String, i32, char);
+
+/// What the Protein Data Bank writes about a structure, in its old format or in mmCIF.
+#[derive(Default)]
+pub struct Entry {
+    pub atoms: Vec<Atom>,
+    /// The first and the last residue of each.
+    pub helices: Vec<(Place, Place)>,
+    pub strands: Vec<(Place, Place)>,
+    /// Bonds that the file lists.
+    pub bonds: Vec<Bond>,
+    pub models: usize,
+    /// Which of a residue's alternate locations is shown, and what is kept of it.
+    shown_alt: HashMap<Place, String>,
+    kept: HashSet<(Place, String)>,
+}
+
+impl Entry {
+    /// Adds an atom and gives its index. Of the alternate locations of a residue, only the first in the file is shown.
+    /// It needn't be A.
+    pub fn add(&mut self, atom: Atom, alt: &str) -> Result<Option<usize>, String> {
+        if self.atoms.len() >= MAX_ATOMS {
+            return Err(format!("Too many atoms (limit is {MAX_ATOMS})"));
+        }
+        let residue = (atom.chain.clone(), atom.res_seq, atom.icode);
+        let is_other = !alt.is_empty() && self.shown_alt.entry(residue.clone()).or_insert_with(|| alt.to_string()).as_str() != alt;
+        if is_other || (!self.kept.insert((residue, atom.name.clone())) && !alt.is_empty()) {
+            return Ok(None);
+        }
+        self.atoms.push(atom);
+        Ok(Some(self.atoms.len() - 1))
+    }
+
+    pub fn finish(mut self, name: &str, description: &str) -> Result<Molecule, String> {
+        check_crowding(&self.atoms)?;
+        join_linked_residues(&mut self.atoms);
+        let helices = joined(self.helices);
+        let strands = joined(self.strands);
+        for atom in &mut self.atoms {
+            let place = (atom.chain.clone(), atom.res_seq, atom.icode);
+            if holds(&helices, &place) {
+                atom.sec = SecStruct::Helix;
+            } else if holds(&strands, &place) {
+                atom.sec = SecStruct::Sheet;
+            }
+        }
+        let bonds = perceive_bonds(&self.atoms, &self.bonds);
+        let mut mol = Molecule::new(&shortened(name, MAX_NAME), &shortened(description, MAX_DESCRIPTION), self.atoms, bonds);
+        mol.models = self.models.max(1);
+        Ok(mol)
+    }
+}
+
+/// Sorts ranges, and has each end no sooner than those before it in its chain. So the last one that starts before a
+/// residue holds it if any does.
+fn joined(mut ranges: Vec<(Place, Place)>) -> Vec<(Place, Place)> {
+    for (first, last) in &mut ranges {
+        if *last < *first {
+            std::mem::swap(first, last);
+        }
+    }
+    ranges.sort();
+    for i in 1..ranges.len() {
+        let end = ranges[i - 1].1.clone();
+        if end.0 == ranges[i].1.0 && end > ranges[i].1 {
+            ranges[i].1 = end;
+        }
+    }
+    ranges
+}
+
+fn holds(ranges: &[(Place, Place)], place: &Place) -> bool {
+    let started = ranges.partition_point(|(first, _)| first <= place);
+    started > 0 && ranges[started - 1].1 >= *place
 }
 
 /// Parses Protein Data Bank (`.pdb`) files.
 pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     let mut title = String::new();
     let mut header = String::new();
-    let mut atoms: Vec<Atom> = Vec::new();
+    let mut entry = Entry::default();
     let mut serial_to_idx: HashMap<i32, usize> = HashMap::new();
-    let mut explicit_bonds: Vec<Bond> = Vec::new();
-    let mut sec_ranges: Vec<(char, i32, i32, SecStruct)> = Vec::new();
-    let mut in_model = false;
-    let mut saw_atom = false;
-    // Each residue is (chain, number, insertion code). Which of its alternate locations is shown, and what is kept of it.
-    let mut shown_alt: HashMap<(char, i32, char), char> = HashMap::new();
-    let mut kept: HashSet<(char, i32, char, String)> = HashSet::new();
+    let mut is_model_over = false;
+
+    // A residue's place in one of the two records that name helices and strands.
+    let place = |line: &str, chain: usize, number: usize| -> Option<Place> {
+        let number_text = cols(line, number, number + 3).trim();
+        let icode = cols(line, number + 4, number + 4).chars().next().unwrap_or(' ');
+        Some((cols(line, chain, chain).trim().to_string(), number_text.parse().ok()?, icode))
+    };
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim_end_matches('\r');
@@ -223,44 +306,26 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 }
             }
             "HELIX " => {
-                let chain = cols(line, 20, 20).chars().next().unwrap_or(' ');
-                if let (Ok(s), Ok(e)) = (cols(line, 22, 25).trim().parse::<i32>(), cols(line, 34, 37).trim().parse::<i32>()) {
-                    sec_ranges.push((chain, s.min(e), s.max(e), SecStruct::Helix));
+                if let (Some(first), Some(last)) = (place(line, 20, 22), place(line, 20, 34)) {
+                    entry.helices.push((first, last));
                 }
             }
             "SHEET " => {
-                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
-                if let (Ok(s), Ok(e)) = (cols(line, 23, 26).trim().parse::<i32>(), cols(line, 34, 37).trim().parse::<i32>()) {
-                    sec_ranges.push((chain, s.min(e), s.max(e), SecStruct::Sheet));
+                if let (Some(first), Some(last)) = (place(line, 22, 23), place(line, 22, 34)) {
+                    entry.strands.push((first, last));
                 }
             }
+            // Only the first model is shown, but what follows the last one counts for it too.
             "MODEL " => {
-                if saw_atom {
-                    break;
-                }
-                in_model = true;
+                entry.models += 1;
+                is_model_over = !entry.atoms.is_empty();
             }
-            "ENDMDL" => {
-                if in_model && saw_atom {
-                    break;
-                }
-            }
-            "ATOM  " | "HETATM" => {
-                if atoms.len() >= MAX_ATOMS {
-                    return Err(format!("Too many atoms (limit is {MAX_ATOMS})"));
-                }
+            "ENDMDL" => is_model_over |= entry.models > 0 && !entry.atoms.is_empty(),
+            "ATOM  " | "HETATM" if !is_model_over => {
                 let atom_name = cols(line, 13, 16).trim().to_string();
-                let chain = cols(line, 22, 22).chars().next().unwrap_or(' ');
+                let chain = cols(line, 22, 22).trim().to_string();
                 let res_seq = cols(line, 23, 26).trim().parse::<i32>().unwrap_or(1);
                 let icode = cols(line, 27, 27).chars().next().unwrap_or(' ');
-                // Of the alternate locations of a residue, only the first in the file is shown. It needn't be A.
-                let alt = cols(line, 17, 17).chars().next().unwrap_or(' ');
-                if alt != ' ' {
-                    let is_shown = *shown_alt.entry((chain, res_seq, icode)).or_insert(alt) == alt;
-                    if !is_shown || kept.contains(&(chain, res_seq, icode, atom_name.clone())) {
-                        continue;
-                    }
-                }
                 let x = valid_coord(cols(line, 31, 38))
                     .ok_or_else(|| format!("Invalid X coordinate on PDB line {}", line_no + 1))?;
                 let y = valid_coord(cols(line, 39, 46))
@@ -269,31 +334,18 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     .ok_or_else(|| format!("Invalid Z coordinate on PDB line {}", line_no + 1))?;
 
                 let is_het = rec == "HETATM";
-                let serial = cols(line, 7, 11).trim().parse::<i32>().unwrap_or((atoms.len() + 1) as i32);
+                let serial = cols(line, 7, 11).trim().parse::<i32>().unwrap_or((entry.atoms.len() + 1) as i32);
                 let res_name = cols(line, 18, 20).trim().to_string();
                 // Files from before 1996 have a line number where the element is now.
                 let elem_col = cols(line, 77, 78).trim();
                 let has_element = !elem_col.is_empty() && elem_col.chars().all(|c| c.is_ascii_alphabetic());
                 let found = if has_element { element_by_symbol(elem_col) } else { 0 };
                 let z = if found != 0 { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
-                kept.insert((chain, res_seq, icode, atom_name.clone()));
 
-                let idx = atoms.len();
-                serial_to_idx.insert(serial, idx);
-                atoms.push(Atom {
-                    pos: Vec3::new(x, y, z_pos),
-                    z,
-                    name: atom_name,
-                    res_name,
-                    res_seq,
-                    icode,
-                    chain,
-                    is_het,
-                    sec: SecStruct::None,
-                    chain_t: 0.0,
-                    chain_idx: 0,
-                });
-                saw_atom = true;
+                let atom = Atom { name: atom_name, res_name, res_seq, icode, chain, is_het, ..Atom::simple(z, x, y, z_pos) };
+                if let Some(idx) = entry.add(atom, cols(line, 17, 17).trim())? {
+                    serial_to_idx.insert(serial, idx);
+                }
             }
             "CONECT" => {
                 if let Ok(src_serial) = cols(line, 7, 11).trim().parse::<i32>() {
@@ -305,8 +357,8 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                             }
                             if let Ok(dst_serial) = s.parse::<i32>() {
                                 if let Some(&b) = serial_to_idx.get(&dst_serial) {
-                                    if a != b && explicit_bonds.len() < MAX_BONDS {
-                                        explicit_bonds.push(Bond { a, b, order: 1 });
+                                    if a != b && entry.bonds.len() < MAX_BONDS {
+                                        entry.bonds.push(Bond { a, b, order: 1 });
                                     }
                                 }
                             }
@@ -318,42 +370,13 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         }
     }
 
-    if atoms.is_empty() {
+    if entry.atoms.is_empty() {
         return Err("No ATOM or HETATM records found in PDB file".to_string());
     }
-
-    check_crowding(&atoms)?;
-    join_linked_residues(&mut atoms);
-
-    // Apply HELIX/SHEET annotations.
-    if !sec_ranges.is_empty() {
-        for atom in &mut atoms {
-            for &(ch, s, e, kind) in &sec_ranges {
-                if atom.chain == ch && atom.res_seq >= s && atom.res_seq <= e {
-                    atom.sec = kind;
-                    break;
-                }
-            }
-        }
-    }
-
-    let bonds = perceive_bonds(&atoms, &explicit_bonds);
-    let name = if !fallback_name.is_empty() {
-        fallback_name.to_string()
-    } else if !header.is_empty() {
-        header.clone()
-    } else {
-        "PDB Structure".to_string()
-    };
-    let description = if !title.is_empty() {
-        title
-    } else if !header.is_empty() {
-        header
-    } else {
-        "Loaded from PDB".to_string()
-    };
-
-    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
+    let first_of = |texts: [&str; 3]| texts.into_iter().find(|t| !t.is_empty()).unwrap_or("").to_string();
+    let name = first_of([fallback_name, &header, "PDB Structure"]);
+    let description = first_of([&title, &header, "Loaded from PDB"]);
+    entry.finish(&name, &description)
 }
 
 /// Parses `.xyz` coordinate files.
@@ -398,7 +421,15 @@ pub fn parse_xyz(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         "XYZ Molecule".to_string()
     };
     let description = if !comment.is_empty() { comment } else { "Loaded from XYZ".to_string() };
-    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
+    let mut mol = Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds);
+    // Each further step has its count, its title and as many atoms.
+    while let Some(count) = lines.next().and_then(|l| l.trim().parse::<usize>().ok()) {
+        if lines.nth(count).is_none() {
+            break;
+        }
+        mol.models += 1;
+    }
+    Ok(mol)
 }
 
 /// Parses MDL Molfile / SDF V2000 (`.mol`, `.sdf`).
@@ -502,5 +533,7 @@ pub fn parse_sdf(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         "MOL Structure".to_string()
     };
     let description = if !comment.is_empty() { comment } else { "Loaded from MOL/SDF".to_string() };
-    Ok(Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds))
+    let mut mol = Molecule::new(&shortened(&name, MAX_NAME), &shortened(&description, MAX_DESCRIPTION), atoms, bonds);
+    mol.models = text.split("\n$$$$").filter(|part| !part.trim().is_empty()).count();
+    Ok(mol)
 }
