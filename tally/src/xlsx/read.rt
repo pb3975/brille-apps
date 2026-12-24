@@ -707,7 +707,7 @@ impl Reader {
         let mut scan = Scan::new(text);
         let mut rows = FileRows::default();
         let mut filter: Option<Filter> = None;
-        let mut is_filtered = false;
+        let mut filtered_areas: Vec<Area> = Vec::new();
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
         let mut cols = 0;
@@ -787,14 +787,8 @@ impl Reader {
                     }
                 }
                 "autoFilter" => {
-                    if let Some(area) = raw(a, "ref").and_then(Area::read) {
-                        let mut own = Filter::new(area);
-                        if !is_empty && !read_filter(&mut scan, &mut own) {
-                            is_filtered = true;
-                            self.lose("filters by dates, colors and ranks");
-                        }
-                        is_filtered |= !own.picks.is_empty();
-                        filter = Some(own);
+                    if let Some(own) = raw(a, "ref").and_then(Area::read) {
+                        filter = Some(self.read_filter(&mut scan, own, is_empty, &mut filtered_areas));
                     }
                 }
                 "conditionalFormatting" if is_extra => self.read_extra_rules(&mut scan, is_empty),
@@ -859,17 +853,46 @@ impl Reader {
             Some((_, path)) => self.read_drawing(file, &path, id),
             None => Vec::new(),
         };
+        // A table can have a filter of its own. One that is used becomes that of the sheet, if there is no other.
+        for path in links.values().filter(|l| l.0 == "table").map(|l| &l.1) {
+            let text = file.text(path, MOST_SMALL).unwrap_or_default();
+            let mut scan = Scan::new(&text);
+            while let Some(part) = scan.next() {
+                if let Part::Open("autoFilter", a, is_empty) = part {
+                    if let Some(area) = raw(a, "ref").and_then(Area::read) {
+                        let own = self.read_filter(&mut scan, area, is_empty, &mut filtered_areas);
+                        if filtered_areas.last() == Some(&area) {
+                            filter.get_or_insert(own);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let sheet = self.book.sheet(place);
         sheet.merges = Rc::new(kept);
         sheet.rules = Rc::new(rules.into_iter().map(|r| r.1).collect());
         sheet.charts = Rc::new(charts);
         // Files don't say why a row is hidden, but within a filter that is used it is because of that.
-        let (first, end) = filter.as_ref().filter(|_| is_filtered).map_or((ROWS, ROWS), |f| (f.area.top + 1, f.area.bottom + 1));
-        let (filtered, others): (Vec<u32>, Vec<u32>) = rows.hidden().into_iter().flat_map(|run| run.0..run.1).partition(|row| *row >= first && *row < end);
+        let is_filtered = |row: &u32| filtered_areas.iter().any(|a| a.top < *row && *row <= a.bottom);
+        let (filtered, others): (Vec<u32>, Vec<u32>) = rows.hidden().into_iter().flat_map(|run| run.0..run.1).partition(is_filtered);
         sheet.rows.hide_only(0, ROWS, HIDDEN, &others);
         sheet.rows.hide_only(0, ROWS, FILTERED, &filtered);
         sheet.filter = filter.map(Rc::new);
         Ok(())
+    }
+
+    /// A filter of an area, which is added to `used` if it hides rows.
+    fn read_filter(&mut self, scan: &mut Scan, area: Area, is_empty: bool, used: &mut Vec<Area>) -> Filter {
+        let mut filter = Filter::new(area);
+        let is_all = is_empty || read_picks(scan, &mut filter);
+        if !is_all {
+            self.lose("filters by dates, colors and ranks");
+        }
+        if !is_all || !filter.picks.is_empty() {
+            used.push(area);
+        }
+        filter
     }
 
     fn read_col(&mut self, place: usize, a: &str) {
@@ -1451,7 +1474,7 @@ pub fn plain(text: &str) -> String {
 }
 
 /// Reads what shows. It says whether that is all: rows can also be picked by dates, colors and ranks.
-fn read_filter(scan: &mut Scan, filter: &mut Filter) -> bool {
+fn read_picks(scan: &mut Scan, filter: &mut Filter) -> bool {
     let mut is_all = true;
     let mut is_known = true;
     let mut col = 0;

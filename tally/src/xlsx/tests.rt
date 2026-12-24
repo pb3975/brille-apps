@@ -508,6 +508,31 @@ fn formulas_that_use_tables_get_their_cells() {
     assert!(part(&doc, "xl/workbook.xml").contains("<definedName name=\"days\">A!$A$2:$A$3</definedName>"));
 }
 
+/// `SUBTOTAL` leaves out what a filter hides, and also counts what somebody hid.
+#[test]
+fn a_filter_of_a_table_is_kept() {
+    let table = |filter: &str| {
+        let table = format!("<table displayName='Sales' ref='A1:B5'>{filter}<tableColumns><tableColumn name='Day'/><tableColumn name='Amount'/></tableColumns></table>");
+        let row = |n: u32, more: &str| format!("<row r='{n}'{more}><c r='A{n}'><v>{n}</v></c><c r='B{n}'><v>{n}0</v></c></row>");
+        let sheet = format!(
+            "<worksheet><sheetData>{}{}{}{}{}{}<row r='8'><c r='B8'><f>SUBTOTAL(9,Sales[Amount])</f><v>0</v></c></row></sheetData><tableParts><tablePart r:id='x'/></tableParts></worksheet>",
+            row(1, ""), row(2, ""), row(3, " hidden='1'"), row(4, " hidden='1'"), row(5, ""), row(6, " hidden='1'"),
+        );
+        with_parts(&[
+            ("xl/s.xml", &sheet), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='x' Type='x/table' Target='tables/t.xml'/></Relationships>"),
+            ("xl/tables/t.xml", &table), ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
+        ]).unwrap().doc()
+    };
+    let mut doc = table("<autoFilter ref='A1:B5'><filterColumn colId='1'><filters><filter val='20'/><filter val='50'/></filters></filterColumn></autoFilter>");
+    doc.recalculate();
+    assert_eq!((doc.now().value(At::new(7, 1)), doc.now().filter.as_ref().map(|f| f.area)), (&Value::Number(70.0), Some(area("A1:B5"))));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A1:B5\">"));
+    // The buttons of one that hides nothing are only a look of the table.
+    let mut doc = table("<autoFilter ref='A1:B5'/>");
+    doc.recalculate();
+    assert_eq!((doc.now().value(At::new(7, 1)), doc.now().filter.is_none()), (&Value::Number(140.0), true));
+}
+
 /// Excel would compute them with what is in their places now.
 #[test]
 fn formulas_that_cant_be_read_follow_their_cells() {
