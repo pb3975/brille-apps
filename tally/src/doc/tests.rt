@@ -1,6 +1,7 @@
 //! Changes to a workbook: whether references follow, and whether undoing gives back what was there.
 
 use super::*;
+use crate::cell::Error;
 use crate::filter::Pick;
 use crate::moves::Paste;
 use crate::recompute::cells;

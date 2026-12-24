@@ -528,7 +528,8 @@ fn binomial(k: i64, n: i64, p: f64) -> f64 {
     if k == 0 || k == n {
         return (x * p.ln() + y * (-p).ln_1p()).exp();
     }
-    // By Loader's formula, since the logarithms of so many factors would add up to too large an error.
+    // By Catherine Loader's formula, https://www.r-project.org/doc/reports/CLoader-dbinom-2002.pdf, since the logarithms of
+    // so many factors would add up to too large an error.
     let log = beyond_stirling(n) - beyond_stirling(k) - beyond_stirling(n - k) - apart(x, all * p) - apart(y, all * (1.0 - p));
     log.exp() * (all / (2.0 * std::f64::consts::PI * x * y)).sqrt()
 }
@@ -626,7 +627,7 @@ pub fn normal_inverse(p: f64) -> f64 {
     if p == 0.5 {
         return 0.0;
     }
-    // A rough start in the tail, then a few steps closer.
+    // A rough start in the tail by formula 26.2.23 of Abramowitz and Stegun, then a few steps closer.
     let q = p.min(1.0 - p);
     let t = (-2.0 * q.ln()).sqrt();
     let mut z = -(t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t));

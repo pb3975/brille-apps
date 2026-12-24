@@ -5,6 +5,8 @@
 /// The first day after what can be shown, which is in the year 10000.
 pub const END: f64 = 2_958_466.0;
 
+// Howard Hinnant's days_from_civil and civil_from_days, https://howardhinnant.github.io/date_algorithms.html
+
 /// Days since 1970, by the calendar that goes on forever both ways.
 fn civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };

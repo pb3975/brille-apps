@@ -979,6 +979,3 @@ fn turn(formula: &Rc<Formula>, from: At, to: At) -> Rc<Formula> {
     let new = formula.turned(from, to);
     new.map_or(formula.clone(), Rc::new)
 }
-
-/// The error for a reference that leads nowhere.
-pub const LOST: Value = Value::Error(Error::Ref);

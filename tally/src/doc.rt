@@ -3,7 +3,7 @@
 //! Each change starts with `begin`, which keeps the workbook as it was, and ends with `finish`, which computes what
 //! depends on the change. The kept workbooks share all cells that are the same.
 
-use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, column_name, read_at};
+use crate::cell::{Area, At, COLUMNS, Place, ROWS, Value, column_name, read_at};
 use crate::dates;
 use crate::format;
 use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
@@ -1127,9 +1127,4 @@ pub fn fixed(area: Area) -> String {
     }
     let one = |at: At| format!("${}${}", column_name(at.col), at.row + 1);
     if area.is_one() { one(area.first()) } else { format!("{}:{}", one(area.first()), one(area.last())) }
-}
-
-/// The error for something that can't be done, if a value is one.
-pub fn error_of(value: &Value) -> Option<Error> {
-    if let Value::Error(error) = value { Some(*error) } else { None }
 }

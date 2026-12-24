@@ -177,11 +177,6 @@ impl Editor {
         self.group = Group::None;
     }
 
-    /// For a document that is in no file, though nobody changed it yet.
-    pub fn mark_unsaved(&mut self) {
-        self.saved = u64::MAX;
-    }
-
     pub fn can_undo(&self) -> bool {
         !self.past.is_empty()
     }
@@ -1248,11 +1243,6 @@ impl Editor {
             para.shape.left = if (left - usual).abs() < 0.5 { None } else { Some(left.min(setup.page.inner_width() - 72.0)) };
         });
         self.commit(Group::None);
-    }
-
-    /// Gives each chosen paragraph the look that its style has.
-    pub fn clear_shape(&mut self) {
-        self.shape(|s| *s = Shape::default());
     }
 
     pub fn shown(&self) -> Shown {
