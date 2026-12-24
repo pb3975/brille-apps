@@ -41,7 +41,9 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 
 - It was checked with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with files made by them, but not in Excel or LibreOffice themselves.
 - Pivot tables, macros, comments and pictures of an `.xlsx` file can't be kept. Tally names what a file has of these when it opens it. A part that is damaged is named too.
-- `LET`, `LAMBDA` and other functions that Tally doesn't know keep the results that their file has, until something that they read changes. With `INDIRECT` or `OFFSET` in the formula that may be any cell. Then they give `#NAME?`, and Excel computes them again when it opens the file.
+- Formulas that Tally can't compute, such as those with `LET`, `LAMBDA` or several ranges in parentheses, keep the results that their file has until something that they read changes. With `INDIRECT` or `OFFSET` in the formula that may be any cell. Then they give `#NAME?`, and so does what uses them. Excel computes them again when it opens the file.
+- References through several sheets, such as `Jan:Mar!B2`, work in `SUM`, `COUNT`, `COUNTA`, `AVERAGE`, `MIN` and `MAX` only.
+- There are no tables with names. Formulas that name one, such as `SUM(Sales[Amount])`, get its cells when a file is opened. New rows below them don't count by themselves then.
 - A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes.
 - `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
