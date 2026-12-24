@@ -217,6 +217,47 @@ fn edges_and_relief_of_a_slope() {
     assert!(near(flat, 0.5) && lit > 0.52 && dark < 0.48, "{lit} {dark} {flat}");
 }
 
+/// How bright each part of a picture is, in 8 by 8 parts, and how far its pixels are from that on average.
+fn parts(source: &Source, channel: usize) -> (Vec<f32>, f32) {
+    let (size, view) = (source.image.size, source.view());
+    let part = |x: usize, y: usize| y * 8 / size.h * 8 + x * 8 / size.w;
+    let (mut sums, mut counts) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+    for y in 0..size.h {
+        for (x, level) in view.row(channel, y).iter().enumerate() {
+            sums[part(x, y)] += *level;
+            counts[part(x, y)] += 1.0;
+        }
+    }
+    let means: Vec<f32> = sums.iter().zip(&counts).map(|(sum, count)| sum / count).collect();
+    let mut away = 0.0;
+    for y in 0..size.h {
+        away += view.row(channel, y).iter().enumerate().map(|(x, level)| (level - means[part(x, y)]).abs()).sum::<f32>();
+    }
+    (means, away / (size.w * size.h) as f32)
+}
+
+#[test]
+fn a_polygon_is_full_and_a_deep_star_is_thin() {
+    let (mut graph, ids) = chain(&[Kind::Shape]);
+    let area = |graph: &Graph| parts(&draw(graph, ids[0], Size::new(256, 256)), 0).0.iter().sum::<f32>() / 64.0;
+    set(&mut graph, ids[0], "kind", Value::Choice(2));
+    number(&mut graph, ids[0], "size", 0.8);
+    for sides in [3.0f32, 5.0, 8.0] {
+        number(&mut graph, ids[0], "sides", sides);
+        // Its corners are on a circle that is 0.8 wide.
+        let whole = sides / 2.0 * (std::f32::consts::TAU / sides).sin() * 0.16;
+        assert!((area(&graph) - whole).abs() < 0.005, "{sides}: {} {whole}", area(&graph));
+    }
+    set(&mut graph, ids[0], "kind", Value::Choice(3));
+    let mut before = 1.0;
+    for depth in [0.0, 0.5, 1.0] {
+        number(&mut graph, ids[0], "depth", depth);
+        let now = area(&graph);
+        assert!(now < before * 0.8, "{depth}: {now} {before}");
+        before = now;
+    }
+}
+
 #[test]
 fn blends_are_as_defined() {
     let mut graph = Graph::new();

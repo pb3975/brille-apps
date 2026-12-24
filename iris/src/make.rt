@@ -156,7 +156,8 @@ fn to_box(x: f32, y: f32, w: f32, h: f32, round: f32) -> f32 {
     length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - round
 }
 
-/// A star with so many points. `sharp` goes from 2, where they are thin, to `points`, which makes a polygon.
+/// A star with so many points. `sharp` goes from 2, which makes a polygon, to
+/// `points`, where nothing is left between its rays.
 fn to_star(x: f32, y: f32, r: f32, points: f32, sharp: f32) -> f32 {
     let (half, lean) = (PI / points, PI / sharp);
     let (across, up) = (half.cos(), half.sin());
@@ -199,8 +200,8 @@ pub fn shape(set: &Settings, plan: &mut Plan) -> Source {
         let (u, v) = (u / wide, v * wide);
         let own = match kind {
             0 => length(u, v) - r,
-            2 => to_star(u, v, r * (1.0 - round * 0.6), sides, sides) - r * round * 0.6 * (PI / sides).cos(),
-            3 => to_star(u, v, r * (1.0 - round * 0.5), sides, sides + (2.0 - sides) * (0.15 + depth * 0.8)) - r * round * 0.3,
+            2 => to_star(u, v, r * (1.0 - round * 0.6), sides, 2.0) - r * round * 0.6 * (PI / sides).cos(),
+            3 => to_star(u, v, r * (1.0 - round * 0.5), sides, 2.0 + (sides - 2.0) * (0.05 + depth * 0.8)) - r * round * 0.3,
             4 => (length(u, v) - r * (1.0 - depth * 0.5)).abs() - r * depth * 0.5,
             _ => to_heart(u / size * 1.1, 0.54 - v / size * 1.1) * size / 1.1 - r * round * 0.3,
         };
