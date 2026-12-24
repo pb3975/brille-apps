@@ -26,7 +26,8 @@ Run tests with `brille/tools/test.sh helix`. Use `--scenes` to list built-in sce
 ## What it doesn't do
 
 - Formula and mass count the atoms that are there. Most files of proteins and DNA have no hydrogens, and nor do the built-in ones, so the real mass is higher. The panel then says "no H".
-- While a molecule turns, it is drawn coarser: with one sample for each pixel, or one for each 2x2 pixels if the view has more than 1.1 million, or 400,000 with more than 14,000 atoms. From 25,000 atoms on it also has no shade between atoms then. The scene `finest50k`, which the film uses, turns in the quality of an export, and is slower than real time on most computers.
+- While a molecule turns, it is drawn coarser: with one sample for each pixel, or one for each 2x2 pixels if the view has more than 1.1 million, or 400,000 with more than 14,000 atoms. From 25,000 atoms on it also has no shade between atoms then. The scene `finest50k`, which the film uses, turns in the quality of an export, and takes many times as long for each frame.
+- Helices and strands are only those that a file names. If it names none, as models from a prediction often don't, the ribbon is a plain tube, and the panel says so.
 - In old PDB files that name no elements, a ligand's atom can be misread, such as `HO1` as holmium.
 - Bonds are guessed from distances when a file has none. That works for proteins, metals and salts, but boron cages lose some.
 - Changed nucleotides show as `N` in the sequence.

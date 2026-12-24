@@ -1141,6 +1141,31 @@ fn a_gap_in_a_strand_breaks_its_ribbon() {
 }
 
 #[test]
+fn helices_and_strands_are_those_that_the_file_names() {
+    let atoms = small_helix();
+    let secs = |mol: &Molecule| mol.ribbons.iter().flat_map(|r| &r.points).map(|p| p.sec).collect::<Vec<_>>();
+    // A perfect helix, and nobody says so.
+    let silent = parse_pdb("silent", &to_pdb(&atoms, |_, _| true)).unwrap();
+    assert!(silent.has_backbone() && silent.lacks_structure());
+    assert!(secs(&silent).iter().all(|s| !matches!(s, molecule::SecStruct::Helix | molecule::SecStruct::Sheet)));
+    let widest = silent.ribbons[0].points.iter().map(|p| p.width.max(p.thickness)).fold(0.0, f32::max);
+    let thinnest = silent.ribbons[0].points.iter().map(|p| p.width.min(p.thickness)).fold(9.0, f32::min);
+    assert!(widest - thinnest < 0.05, "the tube is {thinnest} to {widest} thick");
+
+    let record = "HELIX    1   1 ALA A    2  ALA A    6  1                                   5\n";
+    let told = parse_pdb("told", &(record.to_string() + &to_pdb(&atoms, |_, _| true))).unwrap();
+    assert!(!told.lacks_structure() && secs(&told).contains(&molecule::SecStruct::Helix));
+
+    let mut r = Runtime::new(State::new(), view, (1160.0, 740.0), Env { is_dark: true, scale: 1.0 });
+    for (mol, says) in [(silent, true), (told, false)] {
+        r.state.set_molecule(mol, "");
+        r.touch();
+        r.finish_motion();
+        assert!(r.shows("No helices or strands in this file") == says);
+    }
+}
+
+#[test]
 fn a_ligand_keeps_its_bonds_in_ribbon() {
     let mut atoms = small_helix();
     let base = atoms[0].pos;

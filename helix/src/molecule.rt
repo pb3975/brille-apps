@@ -541,6 +541,12 @@ impl Molecule {
         !self.ribbons.is_empty()
     }
 
+    /// Whether there is a protein of which nothing says where its helices and strands are. Its ribbon is a plain tube.
+    pub fn lacks_structure(&self) -> bool {
+        self.chains.iter().any(|c| c.kind == ChainKind::Protein)
+            && !self.atoms.iter().any(|a| matches!(a.sec, SecStruct::Helix | SecStruct::Sheet))
+    }
+
     pub fn finalize(&mut self) {
         self.compute_bounds();
         self.compute_composition();
@@ -764,42 +770,6 @@ impl Molecule {
                 if nodes.len() < 3 {
                     continue;
                 }
-                // Infer secondary structure if none was annotated in the file.
-                let has_sec = nodes.iter().any(|n| n.sec == SecStruct::Helix || n.sec == SecStruct::Sheet);
-                if !has_sec {
-                    let n = nodes.len();
-                    let mut inferred = vec![SecStruct::Coil; n];
-                    for i in 0..n {
-                        if i + 3 < n {
-                            let d3 = nodes[i].pos.dist(nodes[i + 3].pos);
-                            if d3 > 4.6 && d3 < 6.4 {
-                                let d1 = nodes[i].pos.dist(nodes[i + 1].pos);
-                                if d1 > 3.2 && d1 < 4.4 {
-                                    for k in i..=i + 3 {
-                                        inferred[k] = SecStruct::Helix;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        if inferred[i] == SecStruct::Coil && i + 2 < n {
-                            let d2 = nodes[i].pos.dist(nodes[i + 2].pos);
-                            if d2 > 6.2 && d2 < 7.6 {
-                                for k in i..=i + 2 {
-                                    if inferred[k] == SecStruct::Coil {
-                                        inferred[k] = SecStruct::Sheet;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        nodes[i].sec = inferred[i];
-                        self.atoms[nodes[i].atom_idx].sec = inferred[i];
-                    }
-                }
-
                 // Split into continuous segments if CA-CA distance jumps (> 5.5 A).
                 let mut seg_start = 0;
                 while seg_start < nodes.len() {

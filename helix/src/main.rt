@@ -874,7 +874,10 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
                 .child(stat("Atoms", mol.atoms.len().to_string()))
                 .child(stat("Bonds", mol.bonds.len().to_string()))
                 .child(stat("Chains", mol.chains.len().to_string())),
-        );
+        )
+        .maybe(mol.lacks_structure().then(|| {
+            text("No helices or strands in this file: Ribbon draws a plain tube").font(type_::CAPTION).color(t.muted).wrap()
+        }));
 
     let seq_chains: Vec<&molecule::ChainInfo> = mol.chains.iter().filter(|c| !c.sequence.is_empty()).collect();
     if !seq_chains.is_empty() {
