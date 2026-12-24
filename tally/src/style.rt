@@ -141,6 +141,13 @@ impl Styles {
         id
     }
 
+    /// Makes this the usual look, before there are any others.
+    pub fn start_with(&mut self, usual: Style) {
+        self.all.clear();
+        self.index.clear();
+        self.add(usual);
+    }
+
     /// The number of a pattern such as `0.00`.
     pub fn format(&mut self, pattern: &str) -> u32 {
         if let Some(id) = self.pattern_index.get(pattern) {

@@ -750,7 +750,8 @@ impl Doc {
 
     /// Gives the selected cells the usual look.
     pub fn clear_looks(&mut self) {
-        self.restyle("Clearing formats", |s| *s = Style::default());
+        let usual = *self.styles.get(0);
+        self.restyle("Clearing formats", |s| *s = usual);
     }
 
     // ---- Merged cells, sizes, and what doesn't show

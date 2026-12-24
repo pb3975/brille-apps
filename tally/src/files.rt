@@ -133,7 +133,8 @@ pub fn no_place_for(doc: &Doc, is_text: bool) -> Vec<&'static str> {
     }
     let sheet = doc.now();
     // Numbers are written the way they look, so their patterns count as kept.
-    let is_plain = |id: u32| Style { format: 0, ..*doc.styles.get(id) } == Style::default();
+    let usual = Style { format: 0, ..*doc.styles.get(0) };
+    let is_plain = |id: u32| Style { format: 0, ..*doc.styles.get(id) } == usual;
     let mut has_looks = !sheet.rules.is_empty() || !sheet.merges.is_empty();
     has_looks |= sheet.row_styles.all().iter().chain(sheet.col_styles.all()).any(|band| !is_plain(band.2));
     let mut has_formulas = false;

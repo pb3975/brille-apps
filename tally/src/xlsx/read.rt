@@ -636,6 +636,10 @@ impl Reader {
             if named.contains(&place(node, "xfId")) {
                 flaws.push("names of cell styles");
             }
+            // Cells that say nothing about their look have the first one.
+            if looks.is_empty() {
+                self.styles.start_with(style);
+            }
             looks.push(FileLook { style: self.styles.add(style), flaws, is_used: false });
         }
         if !looks.is_empty() {
@@ -656,7 +660,7 @@ impl Reader {
     }
 
     fn look(&mut self, attributes: &str, name: &str) -> u32 {
-        match whole(attributes, name).and_then(|i| self.looks.get_mut(i as usize)) {
+        match self.looks.get_mut(whole(attributes, name).unwrap_or(0) as usize) {
             Some(look) => {
                 look.is_used = true;
                 look.style
