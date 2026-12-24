@@ -3,7 +3,7 @@
 use super::icons::{Glyph, tool};
 use super::state::{Dialog, Next, State};
 use brille::tok::{radius, type_};
-use brille::{Color, Cx, El, Fill, Tx, el, row, spacer, text};
+use brille::{Color, Cx, El, Fill, Painter, Rect, Tx, el, row, spacer, text};
 
 pub const HIGH: f32 = 44.0;
 /// What the buttons on the left take, which are more than those on the right.
@@ -21,6 +21,20 @@ pub fn mark(size: f32) -> El<State> {
         .child(ring(0.72, 0xe9b04a, 0xdd6f63))
         .child(ring(0.4, 0x15181b, 0x15181b))
         .child(el().size(size * 0.13, size * 0.13).radius(size).fill(Color::WHITE.fade(0.9)).absolute(size * 0.52, size * 0.34))
+}
+
+/// The same mark as the window's icon.
+pub fn icon(p: &mut Painter) {
+    let size = p.width - 4.0;
+    let mut circle = |share: f32, x: f32, y: f32, a: u32, b: u32| {
+        let own = size * share;
+        let rect = Rect::new(2.0 + size * x - own / 2.0, 2.0 + size * y - own / 2.0, own, own);
+        p.fill(rect, own / 2.0, Fill::Down(brille::rgb(a), brille::rgb(b)));
+    };
+    circle(1.0, 0.5, 0.5, 0x5ba4dc, 0x7d5fd3);
+    circle(0.72, 0.5, 0.5, 0xe9b04a, 0xdd6f63);
+    circle(0.4, 0.5, 0.5, 0x15181b, 0x15181b);
+    circle(0.13, 0.585, 0.405, 0xe8e8e8, 0xe8e8e8);
 }
 
 fn act(button: El<State>, run: fn(&mut State, &mut Tx)) -> El<State> {
