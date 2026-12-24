@@ -298,6 +298,9 @@ fn damage_is_said() {
     zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='c' Type='x/sharedStrings' Target='no.xml'/></Relationships>");
     zip.add("xl/s.xml", sheet.as_bytes());
     assert!(read(&zip.finish().unwrap()).is_err());
+    // As a mark for the end of a line can be there in two ways, and in both at once.
+    let sheet = "<worksheet><sheetData><row><c t='inlineStr'><is><t>a_x000d_\r\nb\r\nc</t></is></c></row></sheetData></worksheet>";
+    assert_eq!(with_parts(&[("xl/s.xml", sheet)]).unwrap().book.sheets[0].value(At::default()), &Value::text("a\nb\nc"));
 }
 
 #[test]
@@ -343,12 +346,28 @@ fn days_since_1904_are_moved_but_times_arent() {
     let formats = ["0", "14", "20", "46", "22"].map(|n| format!("<xf numFmtId='{n}'/>")).concat();
     let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c s='1'><v>1</v></c><c s='2'><v>0.5</v></c><c s='3'><v>1.5</v></c><c s='4'><v>2.5</v></c>\
         <c s='1' t='d'><v>2020-05-05</v></c></row></sheetData></worksheet>";
-    let opened = with_parts(&[
-        ("xl/workbook.xml", "<workbook><workbookPr date1904='1'/><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
-        ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
-    ]).unwrap();
-    let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
-    assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+    // Excel has something of its own at the end that sounds the same.
+    for more in ["", "<extLst><ext><x15:workbookPr chartTrackingRefBase='1'/></ext></extLst>"] {
+        let opened = with_parts(&[
+            ("xl/workbook.xml", &format!("<workbook><workbookPr date1904='1'/><sheets><sheet name='A' r:id='a'/></sheets>{more}</workbook>")),
+            ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
+        ]).unwrap();
+        let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
+        assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+    }
+}
+
+#[test]
+fn cells_with_odd_names_arent_lost() {
+    let cell = |name: &str| format!("<c r='{name}'><v>7</v></c>");
+    let sheet = |cells: &[&str]| with_sheet(&format!("<sheetData><row r='1'>{}</row></sheetData>", cells.iter().map(|name| cell(name)).collect::<String>()));
+    let opened = sheet(&["1_1", "2_1", "B", ""]);
+    assert_eq!((opened.damaged.len(), opened.book.sheets[0].used()), (0, Some(area("A1:D1"))));
+    // There is no place for these.
+    for name in ["XFE1", "A1048577", "AAAA9"] {
+        let opened = sheet(&["A1", name]);
+        assert_eq!((opened.damaged, opened.book.sheets[0].used()), (vec!["the cells after row 1,048,576 or column XFD"], Some(area("A1"))), "{name}");
+    }
 }
 
 #[test]

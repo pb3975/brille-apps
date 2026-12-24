@@ -173,7 +173,8 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     let mut scan = Scan::new(&text);
     while let Some(part) = scan.next() {
         match part {
-            Part::Open("workbookPr", a, _) => reader.is_1904 = flag(a, "date1904", false),
+            // Newer files have another one at the end, which doesn't say it again.
+            Part::Open("workbookPr", a, _) => reader.is_1904 |= flag(a, "date1904", false),
             Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
             Part::Open("calcPr", a, _) => {
                 reader.computes_all = flag(a, "fullCalcOnLoad", false);
@@ -962,11 +963,13 @@ impl Reader {
                     }
                 }
                 Part::Open("c", a, is_empty) => {
-                    let at = match raw(a, "r") {
-                        Some(name) => read_at(name),
-                        None => Some(At::new(row, next_col)),
-                    };
+                    let next = At::new(row, next_col);
+                    // What is no name of a cell, as some programs write, says no more than none does.
+                    let at = raw(a, "r").map_or(Some(next), |name| read_at(name).or(if is_beyond(name) { None } else { Some(next) }));
                     let at = at.filter(|at| at.row < ROWS && at.col < COLUMNS);
+                    if at.is_none() && !is_empty {
+                        self.damage("the cells after row 1,048,576 or column XFD");
+                    }
                     next_col = at.map_or(next_col, |at| at.col + 1);
                     let mut cell = Cell::new(self.look(a, "s"));
                     let kind = raw(a, "t").unwrap_or("n");
@@ -1458,13 +1461,20 @@ fn drawn(anchor: &Node) -> Option<&'static str> {
     found
 }
 
+/// Whether it is the name of a cell that there isn't, such as `A2000000`.
+fn is_beyond(name: &str) -> bool {
+    let row = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    row.len() < name.len() && !row.is_empty() && row.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Characters that XML can't hold are written as `_x000D_`.
 pub fn plain(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
     if !text.contains("_x") {
-        return text.replace("\r\n", "\n");
+        return text;
     }
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(at) = rest.find("_x") {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
