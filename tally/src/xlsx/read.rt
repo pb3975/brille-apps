@@ -3,6 +3,7 @@
 
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
+use super::table::Tables;
 use super::{FORMATS, LINES, Opened, from_height, from_points, from_width};
 use crate::axis::{FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
@@ -161,6 +162,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         charts: 0,
         rule_areas: 0,
         ranges: Ranges::default(),
+        tables: Tables::default(),
     };
     let mut paths: Vec<(u32, String)> = Vec::new();
     let mut names: Vec<(String, Option<usize>, String)> = Vec::new();
@@ -241,6 +243,13 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         }
     }
     reader.properties(&file);
+    for (id, path) in &paths {
+        for table in file.links(path).values().filter(|l| l.0 == "table") {
+            if let Some(table) = file.tree(&table.1) {
+                reader.tables.add(&table, *id, &reader.book.by_id(*id).map_or(String::new(), |s| s.name.clone()));
+            }
+        }
+    }
     let mut found: Vec<Name> = Vec::new();
     for (name, sheet, text) in names {
         // Those of Excel itself are about printing and filters.
@@ -261,6 +270,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                 None => continue,
             },
         };
+        let text = reader.tables.resolved(&text, At::default(), HERE).unwrap_or(text);
         let formula = match Formula::read_from_file(&text, At::default(), &reader.book) {
             Ok(formula) => formula,
             // Such as several areas at once.
@@ -348,6 +358,7 @@ struct Reader {
     charts: usize,
     rule_areas: usize,
     ranges: Ranges,
+    tables: Tables,
 }
 
 /// What a sheet says about its rows, which are as good as always in order. Each list has the first of some that are alike
@@ -1053,7 +1064,7 @@ impl Reader {
                     cell.value = Value::string(plain(&text));
                 }
                 Part::Open("f", a, is_empty) => {
-                    let text = if is_empty { String::new() } else { scan.text("f") };
+                    let text = if is_empty { String::new() } else { plain(&scan.text("f")) };
                     let Some(at) = at else {
                         continue;
                     };
@@ -1073,6 +1084,7 @@ impl Reader {
                         continue;
                     }
                     let is_array = raw(a, "t") == Some("array");
+                    let text = self.tables.resolved(&text, at, sheet).unwrap_or(text);
                     let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
@@ -1404,7 +1416,7 @@ fn drawn(anchor: &Node) -> Option<&'static str> {
 }
 
 /// Characters that XML can't hold are written as `_x000D_`.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     if !text.contains("_x") {
         return text.replace("\r\n", "\n");
     }

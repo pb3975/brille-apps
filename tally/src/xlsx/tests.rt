@@ -453,7 +453,7 @@ fn no_old_result_stays_when_what_it_reads_changes() {
     // itself, and names of a table and of several areas. What is around it may not hide that.
     for formula in [
         "SUM(Jan:Gone!B2)", "MEDIAN(Jan:Feb!B2)", "COUNT(Jan:Feb!B2*1)", "IFERROR(MEDIAN('Jan:Mar 1'!B2),0)", "COUNTA(Jan:'Mar 1'!B2)", "SUM(Sales[Amount])",
-        "IFERROR(SUBTOTAL(109,Sales[Amount]),0)", "SUM((Jan!B2,Feb!B2))", "RANK(200,(Jan!B2,Feb!B2))", "COUNT(LARGE((Jan!B2,Feb!B2),1))",
+        "IFERROR(SUBTOTAL(109,Sales[Amount]),0)", "SUM([2024])", "SUM((Jan!B2,Feb!B2))", "RANK(200,(Jan!B2,Feb!B2))", "COUNT(LARGE((Jan!B2,Feb!B2),1))",
         "_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)(Jan!B2)", "Feb!Total*2", "SUM(Sales)", "COUNTA(Sales)", "IFERROR(SUM(both),0)", "SUM(Jan!B2:Total)", "OFFSET(Feb!B2,0,0)+SUM((A2,A2))",
         "IFERROR(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3),0)", "COUNT(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3))",
     ] {
@@ -486,6 +486,26 @@ fn no_old_result_stays_when_what_it_reads_changes() {
         let file = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
         assert_eq!((file.0.contains(&format!("<f>{formula}</f><v>600</v>")), file.0.contains("<v>600</v>"), file.1.contains("[1]")), (is_kept, true, false), "{formula}");
     }
+}
+
+#[test]
+fn formulas_that_use_tables_get_their_cells() {
+    let table = "<table displayName='Sales' ref='A1:B4' totalsRowCount='1'><tableColumns><tableColumn name='Day'/><tableColumn name='Amount'/></tableColumns></table>";
+    let sheet = "<worksheet><sheetData><row><c t='str'><v>Day</v></c><c t='str'><v>Amount</v></c></row><row><c><v>1</v></c><c><v>10</v></c><c><f>Sales[[#This Row],[Amount]]*2</f><v>20</v></c></row>\
+        <row><c><v>2</v></c><c><v>20</v></c><c><f>SUM(days)</f><v>3</v></c></row><row r='4'><c r='B4'><f>SUBTOTAL(109,Sales[Amount])</f><v>30</v></c></row></sheetData>\
+        <tableParts><tablePart r:id='x'/></tableParts></worksheet>";
+    let opened = with_parts(&[
+        ("xl/s.xml", sheet), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='x' Type='x/table' Target='tables/t.xml'/></Relationships>"), ("xl/tables/t.xml", table),
+        ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames><definedName name='days'>Sales[Day]</definedName></definedNames></workbook>"),
+    ]).unwrap();
+    assert_eq!((opened.lost.clone(), opened.has_unknown), (vec!["tables"], false));
+    let mut doc = opened.doc();
+    doc.enter(At::new(1, 1), "15", &[]).unwrap();
+    doc.enter(At::new(1, 0), "5", &[]).unwrap();
+    assert_eq!(["C2", "C3", "B4"].map(|name| doc.now().value(read_at(name).unwrap()).clone()), [30.0, 7.0, 35.0].map(Value::Number));
+    let written = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(written.contains("<f>$B2*2</f><v>30</v>") && written.contains("<f>SUBTOTAL(109,$B$2:$B$3)</f><v>35</v>"), "{written}");
+    assert!(part(&doc, "xl/workbook.xml").contains("<definedName name=\"days\">A!$A$2:$A$3</definedName>"));
 }
 
 /// Excel would compute them with what is in their places now.
@@ -721,6 +741,9 @@ fn text_that_a_cell_cant_have_is_written_so_that_excel_opens_it() {
     let odd = "a\u{1}b\u{fffe}c\u{ffff}_x0041_";
     doc.book.sheet(0).change(At::new(0, 0), |c| c.value = Value::text(odd));
     doc.book.sheet(0).change(At::new(1, 0), |c| c.value = Value::text(&"\u{1f600}".repeat(20_000)));
+    // The names of newer functions begin like an escaped letter.
+    doc.enter(At::new(2, 0), "=CONCAT(\"\u{1}_x0041_\",\"_x\")", &[]).unwrap();
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f>_xlfn.CONCAT(&quot;_x0001__x005F_x0041_&quot;,&quot;_x&quot;)</f><v>_x0001__x005F_x0041__x</v>"));
     let strings = part(&doc, "xl/sharedStrings.xml");
     assert!(strings.contains("<t>a_x0001_b_xFFFE_c_xFFFF__x005F_x0041_</t>"));
     let back = read(&write(&doc, false).unwrap()).unwrap();
@@ -728,6 +751,7 @@ fn text_that_a_cell_cant_have_is_written_so_that_excel_opens_it() {
     assert_eq!(sheet.value(At::new(0, 0)), &Value::text(odd));
     // Excel counts these letters twice, and has room for an uneven number.
     assert_eq!(sheet.value(At::new(1, 0)), &Value::text(&"\u{1f600}".repeat(16_383)));
+    assert_eq!(back.doc().source_of(1, At::new(2, 0)), doc.source_of(1, At::new(2, 0)));
 }
 
 #[test]

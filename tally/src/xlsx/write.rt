@@ -208,13 +208,25 @@ fn relationships(links: &str) -> String {
 fn text(name: &str, text: &str) -> String {
     let short = if is_too_long(text) { shortened(text, LONGEST) } else { text };
     let keeps = short.starts_with(char::is_whitespace) || short.ends_with(char::is_whitespace) || short.contains('\n');
-    // What looks like an escaped character has to be escaped itself.
-    let mut safe = if short.contains("_x") { short.replace("_x", "_x005F_x") } else { short.to_string() };
-    let is_odd = |c: char| (c.is_ascii_control() && c != '\n' && c != '\t') || matches!(c, '\u{fffe}' | '\u{ffff}');
-    if safe.contains(is_odd) {
-        safe = safe.chars().map(|c| if is_odd(c) { format!("_x{:04X}_", c as u32) } else { c.to_string() }).collect();
+    format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, safe(short))
+}
+
+/// Text or a formula, with `_x0001_` for what XML can't hold. What looks like that has to be escaped itself.
+fn safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let is_odd = (c.is_ascii_control() && c != '\n' && c != '\t') || matches!(c, '\u{fffe}' | '\u{ffff}');
+        let is_like = || {
+            let next = text.as_bytes().get(i + 1..i + 7);
+            next.is_some_and(|n| n[0] == b'x' && n[5] == b'_' && n[1..5].iter().all(u8::is_ascii_hexdigit))
+        };
+        if is_odd || (c == '_' && is_like()) {
+            let _ = write!(out, "_x{:04X}_", c as u32);
+        } else {
+            out.push(c);
+        }
     }
-    format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, escape(&safe))
+    escape(&out)
 }
 
 impl<'a> Writer<'a> {
@@ -515,7 +527,7 @@ impl<'a> Writer<'a> {
         out.push('>');
         if let Some(formula) = formula {
             let plain = if is_array { None } else { unsingled(formula, is_range) };
-            let source = escape(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
+            let source = safe(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
             if is_array {
                 let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
                 let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());

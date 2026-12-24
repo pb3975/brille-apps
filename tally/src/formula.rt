@@ -270,7 +270,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 /// The end of a run of characters that a name can have.
-fn name_end(text: &str, from: usize) -> usize {
+pub fn name_end(text: &str, from: usize) -> usize {
     text[from..].find(|c: char| !is_name_char(c)).map_or(text.len(), |n| from + n)
 }
 
@@ -832,10 +832,11 @@ fn unquote(text: &str) -> String {
     text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).replace("\"\"", "\"")
 }
 
-/// Whether a text starts with the number of another file, as `[1]Costs!A1` does. A 0 would be this file.
-fn starts_elsewhere(text: &str) -> bool {
-    let number = text.strip_prefix('[').and_then(|t| t.split_once(']')).map_or("", |t| t.0);
-    number.parse::<u32>().is_ok_and(|n| n > 0)
+/// Whether a text starts with the number of another file, as `[1]Costs!A1` and `[1]!Rate` do. A 0 would be this file.
+pub fn starts_elsewhere(text: &str) -> bool {
+    text.strip_prefix('[').and_then(|t| t.split_once(']')).is_some_and(|(number, rest)| {
+        number.parse::<u32>().is_ok_and(|n| n > 0) && rest.starts_with(|c: char| c == '!' || is_name_char(c))
+    })
 }
 
 /// What files write before the names of newer functions.
