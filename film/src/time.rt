@@ -1,0 +1,32 @@
+//! How things move.
+
+/// Goes evenly from 0 at `from` to 1 at `to`, which may be the smaller one.
+pub fn fade(at: f32, from: f32, to: f32) -> f32 {
+    ((at - from) / (to - from)).max(0.0).min(1.0)
+}
+
+pub fn smooth(u: f32) -> f32 {
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Starts and stops with no jerk.
+pub fn ease(u: f32) -> f32 {
+    u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+}
+
+pub fn moves(at: f32, from: f32, to: f32) -> f32 {
+    ease(fade(at, from, to))
+}
+
+/// Brille's own spring SMOOTH, which doesn't bounce: 0 at first, then 1. `time` is about how long it takes.
+pub fn spring(since: f32, time: f32) -> f32 {
+    if since <= 0.0 {
+        return 0.0;
+    }
+    let w = 6.28318 / time * since;
+    1.0 - (1.0 + w) * (-w).exp()
+}
+
+pub fn between(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}

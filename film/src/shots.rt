@@ -1,0 +1,854 @@
+//! The film: eight levels, each in a round thing of the one before it, and a camera that falls through them and comes back.
+//!
+//! Each level is a scene of 1920x1080 points. A dive enlarges it around its hole until the frame lies in the hole, and
+//! there the next level has been waiting. So there is no cut in the film, and only the order of drawing. The atom has no
+//! hole: `moonrise` shows the next level on it, cut to its outline.
+
+use super::eye::{self, Look};
+use super::places::{Places, Spot};
+use super::stage::{Clips, Stage};
+use super::time::{between, ease, fade, moves, smooth, spring};
+use brille_paint::{Color, Font, Fonts, Point, Rect, rgb, rgba};
+
+const RATE: f32 = 60.0;
+const FRAME: Rect = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+
+const ROOM: u32 = 0x0B0D0C;
+const EDGE: u32 = 0x2A2F2D;
+const INK: u32 = 0xF2F1E9;
+const MUTED: u32 = 0x9DA8A3;
+const FAINT: u32 = 0x5A625E;
+const DARK: u32 = 0x161A18;
+const SLATE: u32 = 0x5B6661;
+const EMERALD: u32 = 0x3FCF8E;
+const GOLD: u32 = 0xEAAE3C;
+
+/// From this zoom on, the round things that the camera falls through are drawn as shapes, which stay sharp. They are
+/// never half clear: a hole in something half clear would show what is under both.
+const SHAPES: f32 = 2.2;
+
+const EYE: usize = 0;
+const NAME: usize = 1;
+const CODE: usize = 2;
+const SHEET: usize = 3;
+const PAGE: usize = 4;
+const MOLECULE: usize = 5;
+const PINBALL: usize = 6;
+const TOOL: usize = 7;
+
+/// When the camera falls from each level to the next, and how large it is then.
+const DIVES: [(f32, f32, f32); 7] = [
+    (5.7, 7.5, 4.2),
+    (12.3, 13.5, 250.0),
+    (20.7, 21.9, 122.0),
+    (26.7, 27.9, 209.0),
+    (37.5, 38.7, 140.0),
+    (44.75, 45.95, 84.0),
+    (49.2, 50.7, 39.5),
+];
+
+/// The way back: at each time, the level that fills the frame. It starts gently, also after the molecule has turned, and
+/// is quicker between two levels than where one fills the frame.
+const RISE: [(f32, f32); 9] =
+    [(64.4, 7.0), (64.8, 6.0), (65.1, 5.0), (65.28, 5.0), (65.7, 4.0), (66.0, 3.0), (66.3, 2.0), (66.6, 1.0), (67.2, 0.0)];
+
+/// When the way back is dimmed: from, fully from, fully until, until, and how much.
+const VEILS: [(f32, f32, f32, f32, f32); 4] =
+    [(64.35, 64.5, 66.7, 67.1, 0.36), (64.35, 64.5, 64.75, 64.95, 0.26), (65.3, 65.45, 66.1, 66.25, 0.25), (66.25, 66.35, 66.45, 66.6, 0.16)];
+
+/// When the edges of the frame are dark in a dive: from, fully from, fully until, until.
+const EDGES: [(f32, f32, f32, f32); 2] = [(37.6, 37.95, 38.4, 38.65), (49.55, 49.8, 50.3, 50.6)];
+
+/// The program of the third shot, which is `film/counter/src/main.rt`.
+const PROGRAM: &'static str = "film/counter/src/main.rt";
+
+/// The part of a bell curve that lies below `x` deviations.
+fn bell(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.33267 * x.abs());
+    let above = 0.39894 * (-x * x / 2.0).exp() * t * (0.43618 + t * (-0.12017 + t * 0.93730));
+    if x < 0.0 { above } else { 1.0 - above }
+}
+
+pub struct Faces {
+    name: u8,
+    text: u8,
+    code: u8,
+}
+
+pub struct Film {
+    places: Places,
+    faces: Faces,
+    program: String,
+    /// The letters of "Not found", and how far from its start Folio's small font puts each, in parts of an em.
+    not_found: Vec<(char, f32)>,
+}
+
+/// When a level is shown: the moment of its recording, and that of its camera.
+#[derive(Clone, Copy)]
+struct At {
+    shown: f32,
+    camera: f32,
+}
+
+/// How the points of a recorded window become points of the film.
+#[derive(Clone, Copy)]
+struct View {
+    k: f32,
+    x: f32,
+    y: f32,
+}
+
+impl View {
+    /// The part of the window that is `wide` points wide, starting at `left` and `top`, fills the frame.
+    fn part(left: f32, top: f32, wide: f32) -> View {
+        let k = 1920.0 / wide;
+        View { k, x: -left * k, y: -top * k }
+    }
+
+    fn rect(self, r: Rect) -> Rect {
+        Rect::new(r.x * self.k + self.x, r.y * self.k + self.y, r.w * self.k, r.h * self.k)
+    }
+
+    fn spot(self, s: Spot) -> Spot {
+        Spot::new(s.x * self.k + self.x, s.y * self.k + self.y, s.r * self.k)
+    }
+
+    fn point(self, p: Point) -> Point {
+        Point { x: p.x * self.k + self.x, y: p.y * self.k + self.y }
+    }
+}
+
+/// From 0 to 1, with these speeds at the start and at the end, where 1 is the mean speed.
+fn curve(u: f32, first: f32, last: f32) -> f32 {
+    u * (1.0 - u) * (1.0 - u) * first + u * u * (3.0 - 2.0 * u) - u * u * (1.0 - u) * last
+}
+
+impl Film {
+    pub fn new(fonts: &mut Fonts, folder: &str, clips: &Clips) -> Film {
+        let mut add = |name: &str| {
+            let face = std::fs::read(&format!("{folder}/{name}.ttf")).ok().and_then(|data| fonts.add(data));
+            if face.is_none() {
+                eprintln!("film: can't read the font {name}");
+            }
+            face
+        };
+        let faces = Faces {
+            name: add("InterDisplay-SemiBold").unwrap_or(Font::SEMIBOLD),
+            text: add("InterDisplay-Medium").unwrap_or(Font::MEDIUM),
+            code: add("JetBrainsMono-Medium").unwrap_or(Font::MONO),
+        };
+        let (small, words) = (Font::new(Font::MEDIUM, 11.5, 16.0).tracked(0.1), "Not found");
+        let not_found = words.char_indices().map(|(i, c)| (c, fonts.x_at(small, words, i) / small.size)).collect();
+        Film { places: Places::read(clips, folder), faces, program: std::fs::read_to_string(PROGRAM).unwrap_or_default(), not_found }
+    }
+
+    fn heavy(&self, size: f32, tracking: f32) -> Font {
+        Font::new(self.faces.name, size, size).tracked(size * tracking)
+    }
+
+    fn medium(&self, size: f32) -> Font {
+        Font::new(self.faces.text, size, size)
+    }
+
+    // ---- The camera
+
+    /// The level around the camera, how far it has fallen out of it, and the time of that level and of the next.
+    fn place(&self, t: f32) -> (usize, f32, At, At) {
+        let plain = |shown: f32| At { shown, camera: shown };
+        if t < 62.4 {
+            for (i, (from, to, _)) in DIVES.iter().enumerate() {
+                if t < *from {
+                    return (i, 0.0, plain(t), plain(t));
+                }
+                if t < *to {
+                    return (i, ease(fade(t, *from, *to)), plain(t), plain(t));
+                }
+            }
+            return (TOOL, 0.0, plain(t), plain(t));
+        }
+        // How far below the first level it is.
+        let mut depth = RISE[0].1;
+        let mut first = 0.0;
+        for (i, pair) in RISE.windows(2).enumerate() {
+            let ((from, a), (to, b)) = (pair[0], pair[1]);
+            if a == b {
+                first = 0.0;
+                continue;
+            }
+            if t >= from {
+                let u = fade(t, from, to);
+                // The last one comes to rest, and so does one that a pause follows.
+                let last = if i + 2 < RISE.len() && RISE[i + 2].1 == b { 0.0 } else { 0.5 };
+                depth = if b == 0.0 { a * (1.0 - u).powf(2.4) } else { between(a, b, curve(u, first, last)) };
+            }
+            first = 0.5;
+        }
+        let level = (depth as usize).min(TOOL);
+        let time = |level: usize| match level {
+            EYE => plain(t),
+            // Everything there goes backwards: a recorded frame for each of the film's, and the camera slowly at first.
+            TOOL => At {
+                shown: 57.6 - ((t - 62.4) * RATE + 0.02).floor().min(144.0) / RATE,
+                camera: 57.6 - 2.4 * fade(t, 62.4, 64.4).powf(1.25),
+            },
+            MOLECULE => plain(between(45.6, 40.8, smooth(fade(t, 64.86, 65.5)))),
+            PINBALL => At { shown: 50.4, camera: between(49.55, 48.3, smooth(fade(t, 64.62, 65.0))) },
+            _ => plain(DIVES[level].1),
+        };
+        (level, depth - level as f32, time(level), time((level + 1).min(TOOL)))
+    }
+
+    /// How much the camera enlarges, as a logarithm.
+    fn depth(&self, t: f32) -> f32 {
+        let (level, gone, _, own) = self.place(t);
+        let above: f32 = DIVES[..level].iter().map(|d| d.2.ln()).sum();
+        let below = if level < 7 { gone * DIVES[level].2.ln() } else { 0.0 };
+        let inside = match level {
+            TOOL => 2.0 * fade(own.camera, 55.2, 57.6),
+            MOLECULE => 1.4 * fade(own.camera, 40.8, 45.0),
+            PINBALL => 1.1 * moves(own.camera, 48.3, 49.5),
+            _ => 0.0,
+        };
+        above + below + inside
+    }
+
+    /// Into how many moments a frame has to be split for a smooth blur.
+    pub fn moments(&self, clips: &Clips, t: f32) -> usize {
+        if t < 0.0 {
+            return 4;
+        }
+        let step = 0.5 / RATE;
+        // How far the camera's zoom moves what is at the edge of the frame, in pixels of the finished film.
+        let zoomed = (self.depth(t + step) - self.depth(t)).abs() * 1920.0;
+        // And how far all of its moves together do that, while they are on one level.
+        let moved = match (self.camera(t), self.camera(t + step)) {
+            (Some((a, from)), Some((b, to))) if a == b => {
+                let far = |x: f32, y: f32| {
+                    let p = to.point(Point { x: (x - from.x) / from.k, y: (y - from.y) / from.k });
+                    ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y)).sqrt() * 2.0
+                };
+                far(0.0, 0.0).max(far(1920.0, 0.0)).max(far(0.0, 1080.0)).max(far(1920.0, 1080.0))
+            }
+            _ => 0.0,
+        };
+        // The pointer may be the only thing that moves.
+        let far = zoomed.max(moved).max(self.pointed(clips, t, step));
+        // Two moments are at most about 5 pixels apart in a fast move, and half of that where one can read.
+        if far > 160.0 { 64 } else if far > 80.0 { 32 } else if far > 24.0 { 16 } else if far > 9.0 { 8 } else { 4 }
+    }
+
+    /// How far the pointer goes in this time, in pixels of the finished film.
+    fn pointed(&self, clips: &Clips, t: f32, step: f32) -> f32 {
+        let (level, _, at, _) = self.place(t);
+        let (name, begin) = match level {
+            NAME => ("gallery", 7.2),
+            CODE => ("counter", 13.2),
+            SHEET => ("tally", 21.6),
+            TOOL => ("iris", 50.4),
+            _ => return 0.0,
+        };
+        let frame = (at.shown - begin) * RATE;
+        match (clips.pointer(name, frame), clips.pointer(name, frame + step * RATE)) {
+            (Some(a), Some(b)) => ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() * self.window(level, at).k * 2.0,
+            _ => 0.0,
+        }
+    }
+
+    /// How the points of the recorded window or scene around the camera become points of the frame. None on the way
+    /// back, where only the zoom counts.
+    fn camera(&self, t: f32) -> Option<(usize, View)> {
+        if t > 62.0 {
+            return None;
+        }
+        let (level, gone, outer, _) = self.place(t);
+        let own = match level {
+            SHEET | PAGE | PINBALL | TOOL => self.window(level, outer),
+            _ => View { k: 1.0, x: 0.0, y: 0.0 },
+        };
+        if gone <= 0.0 || level == MOLECULE || level == TOOL {
+            return Some((level, own));
+        }
+        let hole = self.hole(level, outer);
+        let zoom = (DIVES[level].2.ln() * gone).exp();
+        let (x, y) = (between(hole.x, 960.0, gone) - hole.x * zoom, between(hole.y, 540.0, gone) - hole.y * zoom);
+        Some((level, View { k: own.k * zoom, x: own.x * zoom + x, y: own.y * zoom + y }))
+    }
+
+    /// The hole that the next level is in.
+    fn hole(&self, level: usize, at: At) -> Spot {
+        match level {
+            EYE => Spot::new(eye::X, eye::Y, 1.0),
+            NAME => self.window(level, at).spot(self.places.ring),
+            CODE => {
+                let (text, hole) = (self.places.zero, self.places.hole(2, '0'));
+                self.window(level, at).spot(Spot::new(text.x + hole.x * text.r, text.y + hole.y * text.r, hole.r * text.r))
+            }
+            SHEET => self.window(level, at).spot(self.places.point),
+            PAGE => {
+                let hole = self.places.hole(1, 'o');
+                let text = self.places.found;
+                self.window(level, at).spot(Spot::new(text.x + (self.o() + hole.x) * text.r, text.y + hole.y * text.r, hole.r * text.r))
+            }
+            PINBALL => {
+                let frame = (at.shown - 45.6) * RATE;
+                match self.places.eyes(frame) {
+                    Some(eyes) => self.window(level, at).spot(Spot::new(eyes.pupil[1].x, eyes.pupil[1].y, 6.3)),
+                    None => Spot::new(960.0, 540.0, 1.0),
+                }
+            }
+            _ => Spot::new(960.0, 540.0, 1.0),
+        }
+    }
+
+    /// Where the second o of "Not found" starts, in parts of an em.
+    fn o(&self) -> f32 {
+        self.not_found.iter().filter(|(c, _)| *c == 'o').last().map(|(_, x)| *x).unwrap_or(0.0)
+    }
+
+    /// Where the recorded window is in the film.
+    fn window(&self, level: usize, at: At) -> View {
+        let t = at.camera;
+        match level {
+            NAME => View { k: 1040.0 / 960.0, x: 760.0, y: 248.0 },
+            CODE => View { k: 2.0, x: 1160.0, y: 190.0 },
+            SHEET => {
+                let u = moves(t, 22.3, 23.4);
+                View::part(0.0, between(0.0, 130.0, u), between(1280.0, 1240.0, u))
+            }
+            PAGE => {
+                let u = moves(t, 29.4, 30.2);
+                View::part(0.0, between(33.0, 75.6, u), between(1920.0 / 2.25, 420.0, u))
+            }
+            PINBALL => {
+                let u = moves(t, 48.3, 49.55);
+                // The middle of Pip's face comes to the middle of the frame while all grows evenly.
+                let wide = 1280.0 * (1.0f32 / 3.0).powf(u);
+                let v = (1.0 - wide / 1280.0) / (1.0 - 1.0 / 3.0);
+                View::part(between(-20.0, 617.3 - 1280.0 / 6.0, v), between(0.0, 368.0 - 120.0, v), wide)
+            }
+            TOOL => {
+                let u = moves(t, 55.3, 56.6);
+                let wide = 1280.0 * (793.6f32 / 1280.0).powf(u);
+                let v = (1.0 - wide / 1280.0) / (1.0 - 793.6 / 1280.0);
+                View::part(between(0.0, 485.8, v), between(0.0, 83.4, v), wide)
+            }
+            _ => View::part(0.0, 0.0, 1280.0),
+        }
+    }
+
+    // ---- What there is on each level
+
+    /// A frame of a recording. Where the camera is close, a close picture of a part of it is drawn on top.
+    fn recording(&self, s: &mut Stage, name: &str, begin: f32, t: f32, view: View, radius: f32) {
+        let Some(take) = s.clips.take(name) else {
+            return;
+        };
+        let frame = (((t - begin) * RATE + 0.02).max(0.0) as usize).min(take.end.max(1) - 1);
+        let near = format!("{name}-close");
+        let close = s.clips.take(&near);
+        // How many pixels of the frame there are for each that was recorded.
+        let need = s.density() / if s.is_fine() { 2.0 } else { 1.0 } * view.k / take.scale;
+        let mut strength = 0.0;
+        if let Some(close) = close {
+            let last = ((t - begin) * RATE + 0.02) as usize;
+            if last + 1 >= close.first && close.end > 0 {
+                let is_over = last >= take.end && take.end < close.end;
+                strength = if is_over { 1.0 } else if last >= close.first { smooth(fade(need, 1.15, 1.5)) } else { 0.0 };
+            }
+        }
+        let area = close.map(|c| view.rect(c.area));
+        let hides = strength >= 1.0 && radius == 0.0 && area.map(|a| s.covers(a)).unwrap_or(false);
+        // The whole one may have ended before, and then its last frame is as good.
+        if !hides {
+            s.picture(&format!("{name}/{frame:05}"), view.rect(take.area), radius, 1.0);
+        }
+        if let (Some(close), Some(area)) = (close, area) {
+            if strength > 0.0 {
+                let frame = (((t - begin) * RATE + 0.02).max(0.0) as usize).max(close.first).min(close.end - 1);
+                s.picture(&format!("{near}/{frame:05}"), area, 0.0, strength);
+            }
+        }
+    }
+
+    fn pointer(&self, s: &mut Stage, name: &str, begin: f32, t: f32, view: View, alpha: f32) {
+        let Some((x, y, down)) = s.clips.pointer(name, (t - begin) * RATE) else {
+            return;
+        };
+        let size = 1.2 * if down { 0.92 } else { 1.0 };
+        let tip = view.point(Point { x, y });
+        let at = |dx: f32, dy: f32| Point { x: tip.x + dx * size, y: tip.y + dy * size };
+        let shape = [
+            at(0.0, 0.0), at(0.0, 20.2), at(4.7, 16.0), at(7.9, 23.4), at(11.5, 21.8), at(8.4, 14.6), at(14.6, 14.3), at(0.0, 0.0),
+        ];
+        s.fade(alpha, |s| {
+            s.glow(Rect::new(tip.x + 2.0, tip.y + 5.0, 11.0 * size, 15.0 * size), 5.0, 9.0, rgba(0, 0.45));
+            s.stroke(&shape, 3.2, rgb(0xFFFFFF));
+            s.polygon(&shape[..7], rgb(0x101211));
+        });
+    }
+
+    /// How narrow the pupil is.
+    fn pupil(&self, t: f32) -> f32 {
+        // It breathes: once in 9.6 seconds, so that the first frame and the last are the same.
+        let calm = 0.93 + 0.0075 * (1.0 - (t / 9.6 * 6.28318).cos());
+        if t < 10.0 {
+            return between(calm, 0.80, moves(t, 5.35, 6.55));
+        }
+        let open = spring(t - 70.8, 0.42) * 0.045 * (1.0 - moves(t, 73.8, 76.0));
+        between(0.80, calm, spring(t - 66.95, 0.7)) - open
+    }
+
+    fn eye(&self, s: &mut Stage, at: At) {
+        let t = at.camera;
+        let coarse = if s.is_fine() { 2 } else { 1 };
+        let mut look = Look { narrow: self.pupil(t), light: 0.0, bright: 0.0, clear: 0.0, dark: 0.0, room: 0.0 };
+        let mut push = 1.0;
+        if t < 10.0 {
+            push = 1.0 + 0.03 * smooth(fade(t, 0.0, 6.4));
+            look.light = smooth(fade(t, 1.7, 3.9));
+            look.bright = smooth(fade(t, 1.7, 2.3)) * smooth(fade(t, 4.1, 3.2));
+            look.clear = smooth(fade(t, 2.6, 3.6));
+            look.room = smooth(fade(t, 5.3, 6.2));
+        } else {
+            look.light = smooth(fade(t, 73.1, 75.3));
+            look.bright = 0.55 * smooth(fade(t, 73.1, 73.7)) * smooth(fade(t, 75.5, 74.6));
+            look.clear = 1.0 - smooth(fade(t, 75.4, 76.6));
+            look.room = smooth(fade(t, 67.6, 67.0));
+        }
+        s.group(0.0, 0.0, push, eye::X, eye::Y, 1.0, |s| eye::draw(s, look, coarse));
+        if t < 10.0 {
+            let font = self.heavy(68.0, -0.02);
+            for (i, line) in ["A brille is", "the clear scale", "over a snake’s eye."].iter().enumerate() {
+                s.text(font, line, 120.0, 470.0 + 82.0 * i as f32, rgb(INK));
+            }
+        } else {
+            self.end(s, t);
+        }
+    }
+
+    fn rises<F: FnOnce(&mut Stage)>(&self, s: &mut Stage, since: f32, draw: F) {
+        let e = spring(since, 0.42);
+        s.group(0.0, 14.0 * (1.0 - e), 1.0, 0.0, 0.0, fade(since, 0.0, 0.22), draw);
+    }
+
+    fn end(&self, s: &mut Stage, t: f32) {
+        // It answers the first sentence of the film, in the same place.
+        s.fade(1.0 - fade(t, 70.1, 70.2), |s| self.rises(s, t - 67.2, |s| {
+            for (i, line) in ["Every frame of this film", "was drawn by Brille,", "on a CPU."].iter().enumerate() {
+                s.text(self.heavy(68.0, -0.02), line, 116.0, 470.0 + 82.0 * i as f32, rgb(INK));
+            }
+        }));
+        self.rises(s, t - 68.4, |s| {
+            s.text(self.medium(30.0), "Recorded frame by frame, not in real time.", 120.0, 988.0, rgb(MUTED));
+        });
+        self.rises(s, t - 70.2, |s| s.text(self.heavy(190.0, -0.035), "Brille", 109.0, 430.0, rgb(INK)));
+        self.rises(s, t - 71.4, |s| s.text(self.heavy(52.0, -0.015), "The source is open, too.", 119.0, 532.0, rgb(INK)));
+        self.rises(s, t - 72.6, |s| {
+            s.text(Font::new(self.faces.code, 38.0, 38.0), "github.com/pb3975/brille", 119.0, 644.0, rgb(EMERALD));
+            s.text(self.medium(28.0), "Apache License 2.0. For x86-64 Linux, on X11.", 120.0, 698.0, rgb(MUTED));
+        });
+    }
+
+    fn name(&self, s: &mut Stage, at: At) {
+        let t = at.camera;
+        let ring = self.hole(NAME, at);
+        let lean = 1.0 + 0.04 * moves(t, 11.6, 13.2);
+        s.group(0.0, 0.0, lean, ring.x, ring.y, 1.0, |s| {
+            let window = Rect::new(760.0, 248.0, 1040.0, 585.0);
+            if s.density() < s.base() * 0.999 {
+                // In the pupil, where it must not hide what is around it.
+                s.glow(window.grow(-150.0), 90.0, 250.0, rgb(0x183828));
+            } else {
+                self.shine(s, window.grow(-150.0), 125.0, (24.0, 56.0, 40.0));
+            }
+            s.text(self.heavy(190.0, -0.035), "Brille", 109.0, 520.0, rgb(INK));
+            for (i, line) in ["A native UI library for Rattle,", "a Rust-like language."].iter().enumerate() {
+                s.text(self.medium(46.0), line, 120.0, 610.0 + 58.0 * i as f32, rgb(MUTED));
+            }
+            s.glow(window.offset(0.0, 22.0), 16.0, 56.0, rgba(0, 0.6));
+            let view = self.window(NAME, at);
+            self.recording(s, "gallery", 7.2, at.shown, view, 16.0);
+            s.border(window, 16.0, 1.0, rgb(EDGE));
+            self.pointer(s, "gallery", 7.2, at.shown, view, 1.0);
+            // The ring again as shapes, which stay sharp.
+            if s.density() / s.base() > SHAPES && at.shown > 11.9 {
+                s.circle(ring.x, ring.y, ring.r * 1.12, rgb(0x191C1B));
+                s.circle(ring.x, ring.y, ring.r, rgb(EMERALD));
+                s.circle(ring.x, ring.y, ring.r * 4.0 / 9.0, rgb(0x052819));
+            }
+        });
+    }
+
+    /// A soft light behind a window, in the dark room. `wide` is the deviation of its bell curve.
+    fn shine(&self, s: &mut Stage, from: Rect, wide: f32, color: (f32, f32, f32)) {
+        // How much of a line from `a` to `b` is seen at `x` when it is blurred.
+        let seen = |x: f32, a: f32, b: f32| (bell((b - x) / wide) - bell((a - x) / wide)).max(0.0);
+        let coarse = if s.is_fine() { 2 } else { 1 };
+        s.painted(from.grow(wide * 3.2), coarse, |x, y| {
+            let light = seen(x, from.x, from.right()) * seen(y, from.y, from.bottom());
+            (between(11.0, color.0, light), between(13.0, color.1, light), between(12.0, color.2, light))
+        });
+    }
+
+    fn code(&self, s: &mut Stage, at: At) {
+        let t = at.shown;
+        s.text(self.medium(28.0), "The whole program", 112.0, 104.0, rgb(MUTED));
+        let on = |from: f32| smooth(fade(t, from, from + 0.25));
+        let flash = |at: f32| if t < at { 0.0 } else { (-(t - at) * 5.0).exp() };
+        let presses = flash(18.0).max(flash(18.6)).max(flash(19.2));
+        let font = Font::new(self.faces.code, 24.0, 36.0);
+        for (i, line) in self.program.lines().enumerate() {
+            let number = i + 1;
+            // How much a line is lit, by the part of the sentence that is about it.
+            let mut lit = match number {
+                7..=9 => on(14.4) * (1.0 - on(15.6)),
+                11..=19 => on(15.6) * (1.0 - on(16.8)),
+                _ => 0.0,
+            };
+            if number == 16 {
+                lit = lit.max(on(16.8) * (1.0 - 0.5 * on(17.7)) + 0.5 * flash(20.4)).min(1.0);
+            }
+            if number == 18 {
+                lit = lit.max(on(16.8) * (1.0 - 0.28 * on(17.7) - 0.25 * on(20.3)) + 0.3 * presses).min(1.0);
+            }
+            self.code_line(s, font, line, 112.0, 172.0 + 36.0 * i as f32, lit);
+        }
+        let parts = [(14.4, "An app is a struct,"), (15.6, "a function,"), (16.8, "and closures.")];
+        for (i, (from, words)) in parts.iter().enumerate() {
+            let over = if i < 2 { on(parts[i + 1].0) } else { 0.0 };
+            self.rises(s, t - from, |s| {
+                s.text(self.heavy(64.0, -0.02), words, 1160.0, 726.0 + 82.0 * i as f32, rgb(INK).mix(rgb(MUTED), over * 0.85));
+            });
+        }
+        let window = Rect::new(1160.0, 190.0, 640.0, 400.0);
+        let view = self.window(CODE, at);
+        s.glow(window.offset(0.0, 18.0), 16.0, 50.0, rgba(0, 0.55));
+        self.recording(s, "counter", 13.2, t, view, 16.0);
+        s.border(window, 16.0, 1.5, rgb(EDGE));
+        // It comes in before the camera's fall is over, and nothing hides it.
+        self.pointer(s, "counter", 13.2, t, view, 1.0);
+        if s.density() / s.base() > SHAPES && t > 20.5 {
+            let text = self.places.zero;
+            let size = text.r * view.k;
+            let from = view.spot(text);
+            s.round(Rect::new(from.x - 0.1 * size, from.y - 0.85 * size, 0.86 * size, size), 0.0, rgb(0x111312));
+            self.letter(s, 2, '0', from.x, from.y, size, rgb(0xECF1EE), rgb(0x111312));
+        }
+    }
+
+    /// A line of the program. Its words get their colors as it is lit.
+    fn code_line(&self, s: &mut Stage, font: Font, line: &str, x: f32, y: f32, lit: f32) {
+        let wide = s.width(font, "0");
+        let letters: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < letters.len() {
+            let c = letters[i];
+            let start = i;
+            let color = if c == '"' {
+                i += 1;
+                while i < letters.len() && letters[i] != '"' {
+                    i += 1;
+                }
+                i = (i + 1).min(letters.len());
+                EMERALD
+            } else if c.is_alphabetic() {
+                while i < letters.len() && (letters[i].is_alphanumeric() || letters[i] == '_') {
+                    i += 1;
+                }
+                let word: String = letters[start..i].iter().collect();
+                match word.as_str() {
+                    "use" | "struct" | "fn" | "let" | "mut" => GOLD,
+                    _ => INK,
+                }
+            } else {
+                i += 1;
+                INK
+            };
+            let word: String = letters[start..i].iter().collect();
+            if !word.trim().is_empty() {
+                s.text(font, &word, x + wide * start as f32, y, rgb(FAINT).mix(rgb(color), lit));
+            }
+        }
+    }
+
+    /// A letter as a shape, with the color of what is in its hole.
+    fn letter(&self, s: &mut Stage, face: u8, letter: char, x: f32, y: f32, size: f32, color: Color, within: Color) {
+        for (i, contour) in self.places.letter(face, letter).iter().enumerate() {
+            let points: Vec<Point> = contour.iter().map(|p| Point { x: x + p.x * size, y: y + p.y * size }).collect();
+            s.polygon(&points, if i == 0 { color } else { within });
+        }
+    }
+
+    fn sheet(&self, s: &mut Stage, at: At) {
+        let view = self.window(SHEET, at);
+        self.recording(s, "tally", 21.6, at.shown, view, 0.0);
+        self.pointer(s, "tally", 21.6, at.shown, view, 1.0);
+        if s.density() / s.base() > SHAPES && at.shown > 25.6 {
+            let point = view.spot(self.places.point);
+            s.circle(point.x, point.y, point.r * 5.0 / 3.5, rgb(0xFFFFFF));
+            s.circle(point.x, point.y, point.r, rgb(0x257DE0));
+        }
+    }
+
+    fn page(&self, s: &mut Stage, at: At) {
+        let t = at.shown;
+        let view = self.window(PAGE, at);
+        self.recording(s, "folio", 27.6, t, view, 0.0);
+        if s.density() / s.base() > SHAPES && t > 31.5 {
+            let text = self.places.found;
+            let from = view.spot(text);
+            s.round(Rect::new(from.x - 0.2 * from.r, from.y - 0.95 * from.r, 5.4 * from.r, 1.2 * from.r), 0.0, rgb(0xFFFFFF));
+            for (c, x) in &self.not_found {
+                self.letter(s, 1, *c, from.x + x * from.r, from.y, from.r, rgb(0xC83C36), rgb(0xFFFFFF));
+            }
+        }
+        let since = t - 32.4;
+        s.fade(smooth(fade(since, -0.25, 0.15)), |s| s.glow(Rect::new(-1500.0, 596.0, 5000.0, 2400.0), 0.0, 60.0, rgb(0xFFFFFF)));
+        // The glow is nowhere quite white, and would leave a trace of the outline.
+        s.fade(fade(since, 0.15, 0.25), |s| s.round(Rect::new(-1500.0, 656.0, 5000.0, 2400.0), 0.0, rgb(0xFFFFFF)));
+        self.rises(s, since, |s| {
+            for (i, line) in ["Rattle’s prover checks every crate", "for memory safety."].iter().enumerate() {
+                s.text(self.heavy(68.0, -0.02), line, 92.5, 844.0 + 80.0 * i as f32, rgb(DARK));
+            }
+        });
+        self.rises(s, since - 0.6, |s| {
+            s.text(self.medium(30.0), "In the Bazel build. An app can still panic.", 94.5, 988.0, rgb(SLATE));
+        });
+    }
+
+    fn molecule(&self, s: &mut Stage, at: At) {
+        let view = self.window(MOLECULE, at);
+        s.round(FRAME.grow(3000.0), 0.0, rgb(0x121618));
+        self.recording(s, "helix", 38.4, at.shown, view, 0.0);
+    }
+
+    fn pinball(&self, s: &mut Stage, at: At) {
+        s.round(FRAME.grow(3000.0), 0.0, rgb(0x090E1C));
+        let view = self.window(PINBALL, at);
+        self.recording(s, "sidewinder", 45.6, at.shown, view, 0.0);
+        if s.density() * view.k / s.base() < 5.0 {
+            return;
+        }
+        if let Some(eyes) = self.places.eyes((at.shown - 45.6) * RATE) {
+            // As the game draws them, over those that were recorded.
+            for i in 0..2 {
+                let (white, pupil) = (view.point(eyes.white[i]), view.point(eyes.pupil[i]));
+                let k = view.k * 0.9;
+                s.circle(white.x, white.y, 16.0 * k, rgb(0x0B1020));
+                s.circle(white.x, white.y, 13.0 * k, rgb(0xFFF1C2));
+                s.circle(pupil.x, pupil.y, 7.0 * k, rgb(0x0B1020));
+                s.circle(pupil.x - 2.0 * k, pupil.y - 3.0 * k, 2.6 * k, rgb(0xFFFFFF));
+            }
+        }
+    }
+
+    fn tool(&self, s: &mut Stage, at: At) {
+        let view = self.window(TOOL, at);
+        s.round(FRAME, 0.0, rgb(0x111312));
+        self.recording(s, "iris", 50.4, at.shown.min(57.9), view, 0.0);
+        self.pointer(s, "iris", 50.4, at.shown, view, 1.0 - smooth(fade(at.shown, 55.5, 56.1)));
+    }
+
+    fn level(&self, s: &mut Stage, level: usize, at: At) {
+        match level {
+            EYE => self.eye(s, at),
+            NAME => self.name(s, at),
+            CODE => self.code(s, at),
+            SHEET => self.sheet(s, at),
+            PAGE => self.page(s, at),
+            MOLECULE => self.molecule(s, at),
+            PINBALL => self.pinball(s, at),
+            _ => self.tool(s, at),
+        }
+    }
+
+    // ---- The dives
+
+    /// Level `level` and what is in its hole, when the camera has gone `e` of the way, from 0 to 1.
+    fn dive(&self, s: &mut Stage, level: usize, e: f32, outer: At, inner: At) {
+        if level == MOLECULE {
+            return self.moonrise(s, e, outer, inner);
+        }
+        let hole = self.hole(level, outer);
+        let most = DIVES[level].2;
+        let zoom = (most.ln() * e).exp();
+        let at = Point { x: hole.x + (960.0 - hole.x) * e, y: hole.y + (540.0 - hole.y) * e };
+        s.group(at.x - hole.x, at.y - hole.y, zoom, hole.x, hole.y, 1.0, |s| {
+            self.level(s, level, outer);
+            // What is in the hole turns into the ground of the next level.
+            let turned = match level {
+                CODE | PAGE => smooth(fade(e, 0.16, 0.3)),
+                PINBALL => smooth(fade(e, 0.06, 0.18)),
+                _ => smooth(fade(e, 0.2, 0.5)),
+            };
+            match level {
+                NAME => s.circle(hole.x, hole.y, hole.r * 4.0 / 9.0 * 1.04, rgba(ROOM, turned)),
+                CODE => self.fill_hole(s, 2, '0', self.window(level, outer).spot(self.places.zero), 0.0, rgba(0xFFFFFF, turned)),
+                PAGE => self.fill_hole(s, 1, 'o', self.window(level, outer).spot(self.places.found), self.o(), rgba(0x121618, turned)),
+                PINBALL => s.circle(hole.x, hole.y, hole.r, rgba(ROOM, turned)),
+                _ => {}
+            }
+        });
+        // On the way back the camera leaves Pip's face while the next level is still in his eye.
+        let small = zoom / most * if level == PINBALL { self.window(PINBALL, outer).k / 4.5 } else { 1.0 };
+        // At first the hole is a thing of its own level. The next one shows in it as it turns.
+        let seen = match level {
+            EYE if outer.camera > 60.0 => smooth(fade(self.pupil(outer.camera), 0.824, 0.804)),
+            EYE => smooth(fade(self.pupil(outer.camera), 0.836, 0.814)),
+            NAME => smooth(fade(e, 0.12, 0.4)),
+            PINBALL => smooth(fade(e, 0.16, 0.38)),
+            _ => smooth(fade(e, 0.28, 0.5)),
+        };
+        s.group(at.x - 960.0, at.y - 540.0, small, 960.0, 540.0, seen, |s| match level {
+            // These have a ground of their own, or a window that is higher than the frame.
+            SHEET => s.within(FRAME, 0.0, |s| self.level(s, level + 1, inner)),
+            PAGE => s.within(FRAME, 0.0, |s| self.level(s, level + 1, inner)),
+            PINBALL => s.within(FRAME, 18.0 * (1.0 - e), |s| self.level(s, level + 1, inner)),
+            _ => self.level(s, level + 1, inner),
+        });
+    }
+
+    fn fill_hole(&self, s: &mut Stage, face: u8, letter: char, from: Spot, x: f32, color: Color) {
+        if let Some(contour) = self.places.letter(face, letter).get(1) {
+            let points: Vec<Point> = contour.iter().map(|p| Point { x: from.x + (x + p.x) * from.r, y: from.y + p.y * from.r }).collect();
+            s.polygon(&points, color);
+        }
+    }
+
+    /// The one dive that isn't through a hole: an atom grows until it is the moon behind Pip, and then a window.
+    fn moonrise(&self, s: &mut Stage, e: f32, outer: At, inner: At) {
+        let atom = self.window(MOLECULE, outer).spot(Spot::new(489.1, 635.7, 9.66));
+        let moon = self.window(PINBALL, inner).spot(Spot::new(620.7, 363.5, 62.0));
+        let zoom = (DIVES[MOLECULE].2.ln() * e).exp();
+        let radius = atom.r * zoom;
+        // On the way to its size as a moon, it also gets to the moon's place.
+        let way = smooth(fade(zoom.ln(), 0.0, (moon.r / atom.r).ln()));
+        let at = Point { x: between(atom.x, moon.x, way), y: between(atom.y, moon.y, way) };
+        s.group(at.x - atom.x, at.y - atom.y, zoom, atom.x, atom.y, 1.0, |s| {
+            self.level(s, MOLECULE, outer);
+            self.atom(s, atom, smooth(fade(zoom, 1.4, 2.6)) * fade(outer.shown, 44.95, 45.02));
+        });
+        let seen = smooth(fade(zoom, 2.4, 5.6));
+        if seen > 0.0 {
+            // First as large as the atom, and then it stays as it is in its own scene.
+            let grown = radius / moon.r;
+            let own = grown / (1.0 + grown.powi(6)).powf(1.0 / 6.0);
+            let own = between(grown, own, smooth(fade(grown, 0.75, 1.0)));
+            let round = Rect::new(at.x - radius, at.y - radius, radius * 2.0, radius * 2.0);
+            s.fade(seen, |s| s.within(round, radius, |s| {
+                s.group(at.x - moon.x, at.y - moon.y, own.min(1.0), moon.x, moon.y, 1.0, |s| self.level(s, PINBALL, inner));
+            }));
+        }
+    }
+
+    /// The atom as Helix shades it, without its grain, which would grow with it.
+    fn atom(&self, s: &mut Stage, at: Spot, seen: f32) {
+        if seen <= 0.0 {
+            return;
+        }
+        let round = Rect::new(at.x - at.r, at.y - at.r, at.r * 2.0, at.r * 2.0);
+        let coarse = if s.is_fine() { 2 } else { 1 };
+        s.fade(seen, |s| s.within(round, at.r, |s| s.painted(round, coarse, |x, y| {
+            let (x, y) = ((x - at.x) / at.r, (y - at.y) / at.r);
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            let light = (x * -0.36 + y * -0.42 + z * 0.83).max(0.0);
+            let spark = (x * -0.24 + y * -0.26 + z * 0.935).max(0.0).powi(48);
+            let shade = 0.24 + 0.76 * light * light.sqrt();
+            let one = |full: f32, own: f32| full * shade + spark * own;
+            (one(176.0, 80.0), one(138.0, 78.0), one(60.0, 66.0))
+        })));
+    }
+
+    // ---- What stands on the glass, before the camera
+
+    fn caption(&self, s: &mut Stage, t: f32, from: f32, to: f32, nouns: &[&str], ground: u32, (wide, high, soft): (f32, f32, f32), is_light: bool) {
+        if t < from - 0.05 || t > to + 0.15 {
+            return;
+        }
+        // The words go first and then their ground, so that no words lie on others.
+        let (words, gone) = (1.0 - fade(t, to, to + 0.05), 1.0 - fade(t, to + 0.04, to + 0.12));
+        let count = nouns.len() as f32;
+        let (dark, muted) = if is_light { (DARK, SLATE) } else { (INK, MUTED) };
+        let e = spring(t - from, 0.42);
+        s.group(0.0, 0.0, 1.0, 0.0, 0.0, fade(t, from, from + 0.2) * gone, |s| {
+            let top = 958.0 - 82.0 * count;
+            s.glow(Rect::new(-1400.0, top - high, 1400.0 + wide, 1700.0), 0.0, soft, rgb(ground));
+            s.group(0.0, 14.0 * (1.0 - e), 1.0, 0.0, 0.0, words, |s| {
+                s.text(self.medium(32.0), "Made with Brille", 96.0, 990.0 - 82.0 * count, rgb(muted));
+                for (i, noun) in nouns.iter().enumerate() {
+                    s.text(self.heavy(76.0, -0.02), noun, 97.0, 988.0 - 82.0 * (count - 1.0 - i as f32), rgb(dark));
+                }
+            });
+        });
+    }
+
+    fn glass(&self, s: &mut Stage, t: f32) {
+        // White and dark levels follow each other quickly on the way back. The bright ones are dimmed, so that this is no
+        // flashing which could harm anybody; `film/flashes.py` counts.
+        let mut veil = 0.0;
+        for (from, full, until, over, much) in VEILS {
+            veil += much * smooth(fade(t, from, full)) * smooth(fade(t, over, until));
+        }
+        if veil > 0.0 {
+            s.round(FRAME, 0.0, rgba(0x050403, veil));
+        }
+        // Where much light and dark rushes past the camera, the edges of the frame get darker.
+        for (from, full, until, over) in EDGES {
+            let dark = rgba(0x050403, 0.85 * smooth(fade(t, from, full)) * smooth(fade(t, over, until)));
+            if dark.a > 0 {
+                for side in [Rect::new(-1500.0, -1500.0, 1500.0, 4080.0), Rect::new(1920.0, -1500.0, 1500.0, 4080.0),
+                             Rect::new(-1500.0, -1500.0, 4920.0, 1500.0), Rect::new(-1500.0, 1080.0, 4920.0, 1500.0)] {
+                    s.glow(side, 0.0, 560.0, dark);
+                }
+            }
+        }
+        self.caption(s, t, 22.9, 27.3, &["A spreadsheet"], 0xFFFFFF, (760.0, 8.0, 16.0), true);
+        self.caption(s, t, 27.72, 30.0, &["A word processor"], 0xFFFFFF, (900.0, 112.0, 80.0), true);
+        self.caption(s, t, 38.52, 43.2, &["A molecule viewer"], 0x121618, (840.0, 112.0, 125.0), false);
+        self.caption(s, t, 45.62, 48.3, &["A pinball table"], 0x090E1C, (500.0, 112.0, 125.0), false);
+        self.caption(s, t, 50.55, 55.4, &["And the tool", "that drew the eye"], 0x0E100F, (640.0, 112.0, 125.0), false);
+        if t > 57.0 && t < 64.6 {
+            let dim = smooth(fade(t, 57.3, 57.9)) * smooth(fade(t, 64.0, 62.8));
+            s.round(FRAME, 0.0, rgba(0x050403, 0.25 * dim));
+            s.glow(Rect::new(-900.0, -900.0, 2330.0, 2880.0), 0.0, 700.0, rgba(0x050403, 0.70 * dim));
+            let font = self.heavy(76.0, -0.02);
+            let gone = 1.0 - fade(t, 62.7, 62.8);
+            let mut x = 116.0;
+            for (from, words) in [(57.6, "No C library."), (58.2, "No browser."), (58.8, "No GPU code.")] {
+                s.fade(gone, |s| self.rises(s, t - from, |s| s.text(font, words, x, 520.0, rgb(INK))));
+                x += s.width(font, words) + s.width(font, " ");
+            }
+            s.fade(1.0 - fade(t, 63.5, 63.65), |s| {
+                self.rises(s, t - 59.4, |s| s.text(font, "Written in Rattle, from the pixels up.", 117.0, 622.0, rgb(INK)));
+            });
+        }
+    }
+
+    /// The picture that stands for the film: a window in the eye.
+    fn poster(&self, s: &mut Stage) {
+        let look = Look { narrow: 0.80, light: 1.0, bright: 0.0, clear: 0.0, dark: 190.0, room: 1.0 };
+        let coarse = if s.is_fine() { 2 } else { 1 };
+        s.group(-70.0, 0.0, 1.27, eye::X, eye::Y, 1.0, |s| eye::draw(s, look, coarse));
+        let window = Rect::new(1330.0 - 260.0, 540.0 - 146.0, 520.0, 292.5);
+        s.glow(window.grow(-20.0), 60.0, 110.0, rgb(0x2A6448));
+        let view = View { k: 520.0 / 960.0, x: window.x, y: window.y };
+        self.recording(s, "poster", 0.0, 0.0, view, 9.0);
+        s.border(window, 9.0, 1.0, rgb(0xC9D1CD));
+        s.text(self.heavy(210.0, -0.035), "Brille", 104.0, 612.0, rgb(INK));
+    }
+
+    /// The film at a moment. Before its start there is the poster.
+    pub fn draw(&self, s: &mut Stage, t: f32) {
+        s.set_ground(rgb(ROOM));
+        if t < 0.0 {
+            return self.poster(s);
+        }
+        let (level, gone, outer, inner) = self.place(t);
+        if level == TOOL || gone <= 0.0 {
+            self.level(s, level, outer);
+        } else {
+            self.dive(s, level, gone, outer, inner);
+        }
+        self.glass(s, t);
+    }
+}

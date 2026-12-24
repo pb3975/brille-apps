@@ -1,0 +1,206 @@
+//! Brille's launch film. Every frame is drawn by Brille's renderer, on the CPU.
+//!
+//!     film --from A --to B [--scale S] [--over N] [--blur N]    frames A up to B, 60 a second, as raw RGB on standard output
+//!     film --still T --out FILE.png [--scale S]                 one moment, T in seconds
+#![dialect(Rust)]
+
+mod eye;
+mod places;
+mod shots;
+mod stage;
+mod time;
+
+use brille_paint::{Color, Fonts, Pixmap, Scene, png};
+use shots::Film;
+use stage::{Clips, Stage};
+use std::io::Write;
+
+pub const RATE: f32 = 60.0;
+const WIDTH: usize = 1920;
+const HEIGHT: usize = 1080;
+
+struct Settings {
+    from: usize,
+    to: usize,
+    still: Option<f32>,
+    out: String,
+    scale: usize,
+    over: usize,
+    blur: usize,
+    clips: String,
+    fonts: String,
+}
+
+fn read() -> Settings {
+    let mut s = Settings {
+        from: 0, to: 0, still: None, out: "build/film/still.png".to_string(), scale: 2, over: 2, blur: 4,
+        clips: "build/film/clips".to_string(), fonts: "build/film/fonts".to_string(),
+    };
+    let mut words = std::env::args().skip(1);
+    while let Some(name) = words.next() {
+        let value = words.next().unwrap_or_default();
+        let number = value.parse::<f32>().unwrap_or(0.0);
+        match name.as_str() {
+            "--from" => s.from = number as usize,
+            "--to" => s.to = number as usize,
+            "--still" => s.still = Some(number),
+            "--out" => s.out = value,
+            "--scale" => s.scale = (number as usize).max(1),
+            "--over" => s.over = (number as usize).max(1),
+            "--blur" => s.blur = (number as usize).max(1),
+            "--clips" => s.clips = value,
+            "--fonts" => s.fonts = value,
+            _ => eprintln!("film: what is {name}?"),
+        }
+    }
+    s
+}
+
+/// Adds a picture that is `over` times as large to the sums, `times` over, as the light that falls on each pixel.
+fn gather(picture: &Pixmap, over: usize, width: usize, times: u16, sums: &mut [u16]) {
+    for (y, line) in sums.chunks_mut(width * 3).enumerate() {
+        if over == 2 {
+            let (upper, lower) = (picture.row(y * 2), picture.row(y * 2 + 1));
+            for ((sum, a), b) in line.chunks_exact_mut(3).zip(upper.chunks_exact(2)).zip(lower.chunks_exact(2)) {
+                // Red and blue in one number, and green in another, so that four pixels add up at once.
+                let two = (a[0] & 0xFF00FF) + (a[1] & 0xFF00FF) + (b[0] & 0xFF00FF) + (b[1] & 0xFF00FF);
+                let one = ((a[0] >> 8) & 0xFF) + ((a[1] >> 8) & 0xFF) + ((b[0] >> 8) & 0xFF) + ((b[1] >> 8) & 0xFF);
+                sum[0] += (two >> 16) as u16 * times;
+                sum[1] += one as u16 * times;
+                sum[2] += (two & 0xFFFF) as u16 * times;
+            }
+            continue;
+        }
+        for down in 0..over {
+            let row = picture.row(y * over + down);
+            for (sum, some) in line.chunks_mut(3).zip(row.chunks(over)) {
+                for pixel in some {
+                    sum[0] += (pixel >> 16 & 0xFF) as u16 * times;
+                    sum[1] += (pixel >> 8 & 0xFF) as u16 * times;
+                    sum[2] += (pixel & 0xFF) as u16 * times;
+                }
+            }
+        }
+    }
+}
+
+/// The picture as it was last drawn. Only what changes is drawn again, as in a window.
+struct Kept {
+    pixels: Pixmap,
+    scene: Option<Scene>,
+}
+
+impl Kept {
+    fn draws(&mut self, scene: Scene, fonts: &Fonts) {
+        let all = self.pixels.bounds();
+        match &self.scene {
+            Some(before) if before.ground == scene.ground => {
+                for area in scene.damage(before, all) {
+                    scene.draw(&mut self.pixels, fonts, area);
+                }
+            }
+            _ => scene.draw(&mut self.pixels, fonts, all),
+        }
+        self.scene = Some(scene);
+    }
+
+    fn is_same(&self, scene: &Scene) -> bool {
+        match &self.scene {
+            Some(before) => before.ground == scene.ground && scene.damage(before, self.pixels.bounds()).is_empty(),
+            None => false,
+        }
+    }
+}
+
+/// Rounds the sums to bytes with a little noise, so that a dark gradient shows no steps.
+fn settle(sums: &[u16], samples: u32, frame: usize, grain: f32, out: &mut [u8]) {
+    let mut seed = (frame as u32).wrapping_mul(0x9E37_79B9) | 1;
+    let spread = grain * samples as f32 / 65536.0;
+    for (three, sum) in out.chunks_mut(3).zip(sums.chunks(3)) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        // Two uniform numbers make a triangle, whose noise doesn't change with the light.
+        let noise = (((seed & 0xFFFF) as f32 + (seed >> 16) as f32) - 65535.0) * spread;
+        let middle = samples as f32 / 2.0;
+        for (byte, sum) in three.iter_mut().zip(sum.iter()) {
+            let value = *sum as f32;
+            // Pure black and white stay clean.
+            let own = if value < middle || value > 254.5 * samples as f32 { 0.0 } else { noise };
+            *byte = ((value + own + middle).max(0.0) as u32 / samples).min(255) as u8;
+        }
+    }
+}
+
+/// What draws a frame, and the last picture at each of two sizes: as large as the film, and `over` times as large.
+struct Studio<'a> {
+    settings: &'a Settings,
+    fonts: &'a Fonts,
+    clips: &'a Clips,
+    film: &'a Film,
+    kept: [Option<Kept>; 2],
+}
+
+impl<'a> Studio<'a> {
+    fn frame(&mut self, at: f32, number: usize) -> Vec<u8> {
+        let s = self.settings;
+        let (width, height) = (WIDTH * s.scale, HEIGHT * s.scale);
+        // Where all moves fast there are more moments, which make the edges smooth by themselves.
+        let need = self.film.moments(self.clips, at);
+        let count = if need > 4 { (need * s.blur / 4).max(s.blur) } else { s.blur };
+        let over = if count >= 32 { 1 } else { s.over };
+        let mut kept = match self.kept[(over > 1) as usize].take() {
+            Some(kept) => kept,
+            None => Kept { pixels: Pixmap::new(width * over, height * over, Color::BLACK), scene: None },
+        };
+        let mut sums = vec![0u16; width * height * 3];
+        let mut waiting = 0;
+        for step in 0..count {
+            // The shutter is open for half of the frame.
+            let now = at + (step as f32 / count as f32) * 0.5 / RATE;
+            let mut stage = Stage::new(self.fonts, self.clips, (s.scale * over) as f32, over > 1, (number * 64 + step) as u32);
+            self.film.draw(&mut stage, now);
+            let scene = stage.finish();
+            if !kept.is_same(&scene) {
+                if waiting > 0 {
+                    gather(&kept.pixels, over, width, waiting, &mut sums);
+                }
+                waiting = 0;
+                kept.draws(scene, self.fonts);
+            }
+            waiting += 1;
+        }
+        gather(&kept.pixels, over, width, waiting, &mut sums);
+        self.kept[(over > 1) as usize] = Some(kept);
+        let mut out = vec![0u8; width * height * 3];
+        settle(&sums, (count * over * over) as u32, number, 1.5, &mut out);
+        out
+    }
+}
+
+fn main() -> u8 {
+    let s = read();
+    let mut fonts = Fonts::new();
+    let clips = Clips::new(&s.clips);
+    let film = Film::new(&mut fonts, &s.fonts, &clips);
+    let mut studio = Studio { settings: &s, fonts: &fonts, clips: &clips, film: &film, kept: [None, None] };
+    if let Some(at) = s.still {
+        let bytes = studio.frame(at, 0);
+        let mut picture = Pixmap::new(WIDTH * s.scale, HEIGHT * s.scale, Color::BLACK);
+        for (pixel, three) in picture.data_mut().iter_mut().zip(bytes.chunks(3)) {
+            *pixel = u32::from_le_bytes([three[2], three[1], three[0], 255]);
+        }
+        return match std::fs::write(&s.out, png::encode(&picture)) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+    }
+    let mut out = std::io::stdout();
+    for number in s.from..s.to {
+        let bytes = studio.frame(number as f32 / RATE, number);
+        if out.write_all(&bytes).is_err() {
+            return 1;
+        }
+    }
+    0
+}

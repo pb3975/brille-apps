@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "film",
+    o3 = True,
+    deps = [
+        "@brille//crates/paint:brille_paint",
+        "@brille//crates/kernel:brille_kernel",
+        "@rattle//library/std",
+    ],
+)

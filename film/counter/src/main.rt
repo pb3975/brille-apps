@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+use brille::tok::type_::DISPLAY;
+use brille::{App, Cx, El, col, row, text};
+use brille_kit::{button, primary};
+
+struct Counter {
+    count: i64,
+}
+
+fn view(s: &Counter, cx: &Cx) -> El<Counter> {
+    col().full().center().gap(16.0)
+        .child(text(&s.count.to_string()).font(DISPLAY))
+        .child(row().gap(8.0)
+            .child(button(cx, "Reset")
+                .on_press(|s: &mut Counter| s.count = 0))
+            .child(primary(cx, "Add one")
+                .on_press(|s: &mut Counter| s.count += 1)))
+}
+
+fn main() -> u8 {
+    let start = Counter { count: 0 };
+    App::new("Counter", (320.0, 200.0), start, view).run()
+}

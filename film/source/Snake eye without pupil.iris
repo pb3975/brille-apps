@@ -1,0 +1,77 @@
+iris 1
+node 40 noise 0 0
+  kind ridged
+  scale 14
+  detail 6
+  rough 0.5
+  stretch -4
+  seed 48
+node 12 mirror 200 0
+  image < 40.value
+node 3 polar 400 0
+  image < 12.image
+node 4 noise 200 250
+  scale 3.4
+  detail 6
+  rough 0.55
+  contrast 1.4
+  seed 8
+node 5 warp 600 0
+  amount 0.05
+  angle 35
+  image < 3.image
+  by < 4.value
+node 6 gradient 400 250
+  kind radial
+  length 1.66
+  x -0.02
+  y -0.03
+node 7 blend 800 60
+  mode overlay
+  amount 0.85
+  below < 6.value
+  above < 5.image
+node 8 ramp 1000 60
+  colors 0 #020403, 0.13 #07170f, 0.25 #12402c, 0.37 #2b7350, 0.49 #6f8a3c, 0.62 #b8822b, 0.76 #eaae3c, 0.90 #fbd87c, 1 #fff0c4
+  value < 7.image
+node 9 hue 1200 60
+  image < 8.color
+node 20 time 0 520
+  kind swing
+  from 0.93
+  to 0.8
+  seconds 6
+node 21 math 200 520
+  kind multiply
+  b -1
+  a < 20.number
+node 22 shape 400 520
+  size 2
+  soft 0.012
+  x < 20.number
+node 23 shape 400 780
+  size 2
+  soft 0.012
+  x < 21.number
+node 24 blend 600 620
+  mode darken
+  below < 22.shape
+  above < 23.shape
+node 25 levels 800 620
+  white 0.9
+  image < 24.image
+node 26 invert 1000 420
+  image < 25.image
+node 27 blend 1400 200
+  mode multiply
+  below < 9.image
+  above < 26.image
+node 34 glow 1600 200
+  strength 0.15
+  radius 0.03
+  level 0.7
+  image < 9.image
+node 1 output 1800 200
+  format 16:9
+  image < 34.image
+show 1

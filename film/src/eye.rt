@@ -1,0 +1,133 @@
+//! The eye: the picture that Iris drew, a pupil that moves, and the clear scale over it.
+
+use super::stage::Stage;
+use super::time::{between, fade, smooth};
+use brille_paint::{Pixmap, Rect};
+
+/// Where the pupil's middle is.
+pub const X: f32 = 1400.0;
+pub const Y: f32 = 540.0;
+/// The two circles whose common part is the pupil, as in the file of the eye.
+const R: f32 = 1180.0;
+/// How high the whole picture is, in points of the film.
+const HEIGHT: f32 = 1180.0;
+/// The clear scale is a dome of this radius.
+const DOME: f32 = 496.0;
+
+/// What changes about the eye.
+#[derive(Clone, Copy)]
+pub struct Look {
+    /// How far apart the middles of the pupil's two circles are, each in parts of `R`. At 1 it would be closed.
+    pub narrow: f32,
+    /// How far the light over the scale has come, from 0 to 1, and how bright it is.
+    pub light: f32,
+    pub bright: f32,
+    /// How much of the scale can be seen without that light.
+    pub clear: f32,
+    /// How much further to the right than usual the dark on its left side goes.
+    pub dark: f32,
+    /// How far the pupil's black has turned into the ground of the room behind it, from 0 to 1.
+    pub room: f32,
+}
+
+/// Half of the pupil's width at this height above or below its middle.
+fn opening(narrow: f32, y: f32) -> f32 {
+    (R * R - y * y).max(0.0).sqrt() - narrow * R
+}
+
+struct Rgb(f32, f32, f32);
+
+fn sample(picture: &Pixmap, x: f32, y: f32) -> Rgb {
+    let x = x.max(0.0).min((picture.width() - 2) as f32);
+    let y = y.max(0.0).min((picture.height() - 2) as f32);
+    let (a, b) = (x as usize, y as usize);
+    let (u, v) = (x - a as f32, y - b as f32);
+    let (upper, lower) = (picture.row(b), picture.row(b + 1));
+    let (p, q, r, s) = (upper[a], upper[a + 1], lower[a], lower[a + 1]);
+    let (wp, wq, wr, ws) = ((1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v);
+    let one = |shift: u32| {
+        (p >> shift & 255) as f32 * wp + (q >> shift & 255) as f32 * wq + (r >> shift & 255) as f32 * wr + (s >> shift & 255) as f32 * ws
+    };
+    Rgb(one(16), one(8), one(0))
+}
+
+fn mix(c: &mut Rgb, to: (f32, f32, f32), t: f32) {
+    c.0 += (to.0 - c.0) * t;
+    c.1 += (to.1 - c.1) * t;
+    c.2 += (to.2 - c.2) * t;
+}
+
+/// How far a point is outside a box with round corners. It is less than 0 inside.
+fn outside(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (a, b) = (x.abs() - w + r, y.abs() - h + r);
+    (a.max(0.0) * a.max(0.0) + b.max(0.0) * b.max(0.0)).sqrt() + a.max(b).min(0.0) - r
+}
+
+pub fn draw(s: &mut Stage, look: Look, coarse: usize) {
+    let Some(picture) = s.clips.get("iris-plain", 0) else {
+        return;
+    };
+    let iris = picture.pixels();
+    let texels = iris.height() as f32 / HEIGHT;
+    let (cx, cy) = (iris.width() as f32 / 2.0, iris.height() as f32 / 2.0);
+    let soft = (coarse as f32 / s.density()).max(1.2);
+    // The light goes around the rim from the upper left to the right, and a soft window of light slides over the iris.
+    let turn = -2.75 + look.light * 2.6;
+    let slide = look.light;
+    let window = (-232.0 + 56.0 * slide, -214.0 + 14.0 * slide);
+    let shine = look.bright.max(look.clear);
+    s.painted(Rect::new(0.0, 0.0, 1920.0, 1080.0).grow(400.0), coarse, |px, py| {
+        let (dx, dy) = (px - X, py - Y);
+        let far = (dx * dx + dy * dy).sqrt();
+        // Under the scale all looks a little larger, most in the middle between its rim and the pupil.
+        let within = 1.0 - (far / DOME).min(1.0);
+        let lens = 1.0 - 0.055 * shine * within * (1.0 - within);
+        let (x, y) = (dx * lens, dy * lens);
+        let wide = opening(look.narrow, y);
+        let edge = x.abs() - wide;
+        // The iris moves with the pupil's edge, less and less toward the outside. How far is the same part
+        // of the pupil's width at every height, or all fibres would bend where the narrowest pupil ends.
+        let moved = wide.max(0.0) * (1.0 - 0.055 / (1.0 - look.narrow).max(0.055));
+        let near = edge.max(0.0) / 420.0;
+        let from = x - x.signum() * moved / (1.0 + near * near);
+        let mut c = sample(iris, from * texels + cx - 0.5, y * texels + cy - 0.5);
+        mix(&mut c, (between(3.0, 11.0, look.room), between(4.0, 13.0, look.room), between(4.0, 12.0, look.room)), 1.0 - fade(edge, -soft, soft));
+        // Its left side melts into the dark.
+        let dark = 1.0 - smooth(fade(px - look.dark, 380.0, 900.0));
+        mix(&mut c, (2.0, 4.0, 3.0), dark);
+        if shine > 0.0 {
+            let rim = far - DOME;
+            if rim < 6.0 {
+                // The scale is thicker toward its rim, and it is lit from above.
+                let up = (-(dx * 0.6 + dy * 0.8) / DOME).max(-1.0).min(1.0);
+                let thick = (far / DOME) * (far / DOME) * (far / DOME) * (far / DOME);
+                let over = fade(rim, 3.0, -3.0);
+                mix(&mut c, (214.0, 232.0, 236.0), over * shine * thick * up.max(0.0) * 0.16);
+                mix(&mut c, (0.0, 0.0, 0.0), over * shine * thick * (-up).max(0.0) * 0.22);
+            }
+            let line = 1.0 - (rim.abs() / 3.4).min(1.0);
+            if line > 0.0 {
+                let mut angle = dy.atan2(dx) - turn;
+                if angle > 3.14159 {
+                    angle -= 6.28318;
+                }
+                if angle < -3.14159 {
+                    angle += 6.28318;
+                }
+                let lit = look.bright * (-(angle * angle) / 0.32).exp();
+                let rest = look.clear * 0.12 * (0.55 + 0.45 * (dy.atan2(dx) + 2.2).cos());
+                mix(&mut c, (236.0, 246.0, 246.0), smooth(line) * (lit * 0.85 + rest).min(1.0));
+            }
+            // Turned a little, and bent as on something round.
+            let (wx, wy) = (dx - window.0, dy - window.1);
+            if wx.abs() < 240.0 && wy.abs() < 240.0 {
+                let (a, b) = (wx * 0.94 - wy * 0.34, wx * 0.34 + wy * 0.94);
+                let b = b + a * a * 0.0009;
+                let pane = fade(outside(a, b, 85.0, 65.0, 26.0), 9.0, -9.0);
+                let power = (look.bright * 0.26).max(look.clear * 0.10);
+                mix(&mut c, (240.0, 248.0, 248.0), smooth(pane) * power * fade(look.narrow, 0.84, 0.92));
+            }
+        }
+        (c.0, c.1, c.2)
+    });
+}

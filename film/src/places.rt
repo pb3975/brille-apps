@@ -1,0 +1,112 @@
+//! What `film/fonts.py` and `film/measure.py` found: the outlines of letters, and where the round things are.
+
+use super::stage::Clips;
+use brille_paint::Point;
+use std::collections::HashMap;
+
+/// A round thing, or where a line of text starts and its size.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+}
+
+impl Spot {
+    pub fn new(x: f32, y: f32, r: f32) -> Spot {
+        Spot { x, y, r }
+    }
+}
+
+/// The middles of Pip's eyes and of their pupils, the left one first.
+#[derive(Clone, Copy)]
+pub struct Eyes {
+    pub white: [Point; 2],
+    pub pupil: [Point; 2],
+}
+
+pub struct Places {
+    pub ring: Spot,
+    pub zero: Spot,
+    pub point: Spot,
+    pub found: Spot,
+    first: usize,
+    eyes: Vec<Eyes>,
+    /// By the number of the face and the letter: its contours in parts of an em, the outer one first.
+    letters: HashMap<(u8, char), Vec<Vec<Point>>>,
+}
+
+impl Places {
+    pub fn read(clips: &Clips, fonts: &str) -> Places {
+        let mut spots: HashMap<String, Spot> = HashMap::new();
+        let (mut first, mut eyes) = (usize::MAX, Vec::new());
+        for line in clips.read("places.txt").lines() {
+            let mut words = line.split_whitespace();
+            let name = words.next().unwrap_or("").to_string();
+            let n: Vec<f32> = words.filter_map(|w| w.parse::<f32>().ok()).collect();
+            if name == "pip" && n.len() == 9 {
+                first = first.min(n[0] as usize);
+                let at = |i: usize| Point { x: n[i], y: n[i + 1] };
+                eyes.push(Eyes { white: [at(1), at(5)], pupil: [at(3), at(7)] });
+            } else if n.len() == 3 {
+                spots.insert(name, Spot::new(n[0], n[1], n[2]));
+            }
+        }
+        let mut letters: HashMap<(u8, char), Vec<Vec<Point>>> = HashMap::new();
+        let mut now = (0, ' ');
+        for line in std::fs::read_to_string(&format!("{fonts}/letters.txt")).unwrap_or_default().lines() {
+            let mut words = line.split_whitespace();
+            match words.next() {
+                Some("glyph") => {
+                    let face = if words.next() == Some("semibold") { 2 } else { 1 };
+                    let letter = words.next().and_then(|w| w.parse::<u32>().ok()).and_then(char::from_u32).unwrap_or(' ');
+                    now = (face, letter);
+                    letters.insert(now, Vec::new());
+                }
+                Some("contour") => {
+                    let points = words.filter_map(|w| {
+                        let (x, y) = w.split_once(',')?;
+                        Some(Point { x: x.parse::<f32>().ok()?, y: y.parse::<f32>().ok()? })
+                    }).collect::<Vec<Point>>();
+                    if let Some(list) = letters.get_mut(&now) {
+                        list.push(points);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let spot = |name: &str| spots.get(name).copied().unwrap_or(Spot::new(0.0, 0.0, 1.0));
+        Places { ring: spot("ring"), zero: spot("zero"), point: spot("point"), found: spot("found"), first, eyes, letters }
+    }
+
+    pub fn letter(&self, face: u8, letter: char) -> &[Vec<Point>] {
+        match self.letters.get(&(face, letter)) {
+            Some(list) => list,
+            None => &[],
+        }
+    }
+
+    /// The middle of the letter's hole and half its height, in parts of an em.
+    pub fn hole(&self, face: u8, letter: char) -> Spot {
+        let Some(points) = self.letter(face, letter).get(1) else {
+            return Spot::new(0.0, 0.0, 1.0);
+        };
+        let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in points {
+            (a, b, c, d) = (a.min(p.x), b.min(p.y), c.max(p.x), d.max(p.y));
+        }
+        Spot::new((a + c) / 2.0, (b + d) / 2.0, (d - b) / 2.0)
+    }
+
+    /// Pip's eyes between two frames of the recording. Before the first that was measured, they are as in that.
+    pub fn eyes(&self, frame: f32) -> Option<Eyes> {
+        if self.eyes.is_empty() {
+            return None;
+        }
+        let at = (frame - self.first as f32).max(0.0).min((self.eyes.len() - 1) as f32);
+        let (a, b) = (self.eyes[at as usize], self.eyes[(at as usize + 1).min(self.eyes.len() - 1)]);
+        let t = at - (at as usize) as f32;
+        let mix = |p: Point, q: Point| Point { x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t };
+        Some(Eyes { white: [mix(a.white[0], b.white[0]), mix(a.white[1], b.white[1])], pupil: [mix(a.pupil[0], b.pupil[0]), mix(a.pupil[1], b.pupil[1])] })
+    }
+}

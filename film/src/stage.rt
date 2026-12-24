@@ -1,0 +1,356 @@
+//! What a shot draws on: Brille's scene, with a camera, an opacity, clips with round corners, and the recordings.
+
+use brille_kernel::span::Bounds;
+use brille_paint::{Clip, Color, Fill, Font, Fonts, Item, Picture, Pixmap, Point, Rect, Scene, png, rgb};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A picture and the same at half its size, at a quarter and so on, made when they are first needed.
+struct Sizes {
+    all: Vec<Picture>,
+}
+
+impl Sizes {
+    fn at(&mut self, half: usize) -> Picture {
+        while self.all.len() <= half {
+            let last = self.all[self.all.len() - 1].clone();
+            if last.size().0 < 4 || last.size().1 < 4 {
+                break;
+            }
+            self.all.push(Picture::new(halved(last.pixels())));
+        }
+        self.all[half.min(self.all.len() - 1)].clone()
+    }
+}
+
+fn halved(from: &Pixmap) -> Pixmap {
+    let (width, height) = (from.width() / 2, from.height() / 2);
+    let mut to = Pixmap::new(width, height, Color::BLACK);
+    for y in 0..height {
+        let (upper, lower) = (from.row(y * 2), from.row(y * 2 + 1));
+        for ((pixel, a), b) in to.row_mut(y).iter_mut().zip(upper.chunks_exact(2)).zip(lower.chunks_exact(2)) {
+            let two = (a[0] & 0xFF00FF) + (a[1] & 0xFF00FF) + (b[0] & 0xFF00FF) + (b[1] & 0xFF00FF) + 0x20002;
+            let one = ((a[0] >> 8) & 0xFF) + ((a[1] >> 8) & 0xFF) + ((b[0] >> 8) & 0xFF) + ((b[1] >> 8) & 0xFF) + 2;
+            *pixel = 0xFF000000 | (two >> 2 & 0xFF00FF) | (one >> 2) << 8;
+        }
+    }
+    to
+}
+
+/// What a recording shows: from frame `first` up to `end`, the part of the window at `area`, in its points.
+#[derive(Clone, Copy)]
+pub struct Take {
+    pub first: usize,
+    pub end: usize,
+    pub area: Rect,
+    pub scale: f32,
+}
+
+/// The recorded frames, read when they are first needed.
+pub struct Clips {
+    folder: String,
+    kept: RefCell<HashMap<String, Option<Sizes>>>,
+    pixels: RefCell<usize>,
+    takes: RefCell<HashMap<String, Option<Take>>>,
+    tracks: RefCell<HashMap<String, Rc<Vec<(f32, f32, bool)>>>>,
+}
+
+/// When the pictures that are kept have more pixels than this, all are dropped.
+const MOST_PIXELS: usize = 150_000_000;
+
+impl Clips {
+    pub fn new(folder: &str) -> Clips {
+        Clips {
+            folder: folder.to_string(),
+            kept: RefCell::new(HashMap::new()),
+            pixels: RefCell::new(0),
+            takes: RefCell::new(HashMap::new()),
+            tracks: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A picture at 1/2^`half` of its size.
+    pub fn get(&self, name: &str, half: usize) -> Option<Picture> {
+        let mut kept = self.kept.borrow_mut();
+        if let Some(found) = kept.get_mut(name) {
+            return match found {
+                Some(sizes) => Some(sizes.at(half)),
+                None => None,
+            };
+        }
+        let path = format!("{}/{name}.png", self.folder);
+        let picture = std::fs::read(&path).ok().and_then(|data| png::decode(&data, Color::BLACK)).map(Picture::new);
+        let mut sizes = match picture {
+            Some(picture) => {
+                let count = picture.size().0 * picture.size().1 * 4 / 3;
+                let mut pixels = self.pixels.borrow_mut();
+                if *pixels + count > MOST_PIXELS {
+                    kept.clear();
+                    *pixels = 0;
+                }
+                *pixels += count;
+                Some(Sizes { all: vec![picture] })
+            }
+            None => {
+                eprintln!("film: can't read {path}");
+                None
+            }
+        };
+        let picture = sizes.as_mut().map(|s| s.at(half));
+        kept.insert(name.to_string(), sizes);
+        picture
+    }
+
+    pub fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(&format!("{}/{name}", self.folder)).unwrap_or_default()
+    }
+
+    pub fn take(&self, name: &str) -> Option<Take> {
+        if let Some(found) = self.takes.borrow().get(name) {
+            return *found;
+        }
+        let text = self.read(&format!("{name}/take.txt"));
+        let n: Vec<f32> = text.split_whitespace().skip(1).filter_map(|w| w.parse::<f32>().ok()).collect();
+        let take = if n.len() == 7 {
+            Some(Take { first: n[0] as usize, end: n[1] as usize, area: Rect::new(n[2], n[3], n[4], n[5]), scale: n[6] })
+        } else {
+            None
+        };
+        self.takes.borrow_mut().insert(name.to_string(), take);
+        take
+    }
+
+    /// Where the pointer was at a moment between two frames of a recording, in points, and whether its button was down.
+    pub fn pointer(&self, name: &str, frame: f32) -> Option<(f32, f32, bool)> {
+        let found = self.tracks.borrow().get(name).cloned();
+        let track = match found {
+            Some(track) => track,
+            None => {
+                let text = self.read(&format!("{name}/pointer.txt"));
+                let track = Rc::new(text.lines().filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let x = parts.next()?.parse::<f32>().ok()?;
+                    let y = parts.next()?.parse::<f32>().ok()?;
+                    Some((x, y, parts.next() == Some("1")))
+                }).collect::<Vec<_>>());
+                self.tracks.borrow_mut().insert(name.to_string(), track.clone());
+                track
+            }
+        };
+        if track.is_empty() {
+            return None;
+        }
+        let frame = frame.max(0.0).min((track.len() - 1) as f32);
+        let (a, t) = (frame as usize, frame - (frame as usize) as f32);
+        let (from, to) = (track[a], track[(a + 1).min(track.len() - 1)]);
+        Some((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t, from.2))
+    }
+}
+
+fn snap(r: Rect) -> Rect {
+    let (x, y) = (r.x.round(), r.y.round());
+    Rect::new(x, y, r.right().round() - x, r.bottom().round() - y)
+}
+
+pub struct Stage<'a> {
+    pub fonts: &'a Fonts,
+    pub clips: &'a Clips,
+    fine: bool,
+    scene: Scene,
+    /// Pixels for each point of the film, before the camera.
+    base: f32,
+    scale: f32,
+    x: f32,
+    y: f32,
+    alpha: f32,
+    clip: Clip,
+    /// Another number for each moment, so that the noise of `painted` differs.
+    seed: u32,
+}
+
+impl<'a> Stage<'a> {
+    pub fn new(fonts: &'a Fonts, clips: &'a Clips, base: f32, fine: bool, seed: u32) -> Stage<'a> {
+        let bounds = Bounds::new(0, 0, (1920.0 * base) as i32, (1080.0 * base) as i32);
+        Stage { fonts, clips, fine, scene: Scene::new(rgb(0)), base, scale: base, x: 0.0, y: 0.0, alpha: 1.0, clip: Clip { bounds, round: None }, seed }
+    }
+
+    /// Whether each pixel of the film is made of several, so that a picture needs no more than one color for all of them.
+    pub fn is_fine(&self) -> bool {
+        self.fine
+    }
+
+    pub fn set_ground(&mut self, color: Color) {
+        self.scene.ground = color;
+    }
+
+    pub fn finish(self) -> Scene {
+        self.scene
+    }
+
+    /// Pixels for each point, with the camera.
+    pub fn density(&self) -> f32 {
+        self.scale
+    }
+
+    /// Draws with everything moved, then enlarged around `(cx, cy)`, and at an opacity.
+    pub fn group<F: FnOnce(&mut Stage<'a>)>(&mut self, dx: f32, dy: f32, zoom: f32, cx: f32, cy: f32, alpha: f32, draw: F) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let before = (self.scale, self.x, self.y, self.alpha);
+        // A point p goes to (p - c) * zoom + c + d, in the points around it.
+        self.x += (cx + dx - cx * zoom) * self.scale;
+        self.y += (cy + dy - cy * zoom) * self.scale;
+        self.scale *= zoom;
+        self.alpha *= alpha.min(1.0);
+        draw(self);
+        (self.scale, self.x, self.y, self.alpha) = before;
+    }
+
+    pub fn fade<F: FnOnce(&mut Stage<'a>)>(&mut self, alpha: f32, draw: F) {
+        self.group(0.0, 0.0, 1.0, 0.0, 0.0, alpha, draw);
+    }
+
+    /// Hides what is outside a box with round corners. Only the innermost one rounds.
+    pub fn within<F: FnOnce(&mut Stage<'a>)>(&mut self, rect: Rect, radius: f32, draw: F) {
+        let before = self.clip;
+        let place = self.place(rect);
+        let snapped = snap(place);
+        self.clip.bounds = snapped.bounds().clip(before.bounds);
+        if radius > 0.0 {
+            self.clip.round = Some((snapped, radius * self.scale));
+        }
+        if !self.clip.bounds.is_empty() {
+            draw(self);
+        }
+        self.clip = before;
+    }
+
+    pub fn place(&self, r: Rect) -> Rect {
+        Rect::new(r.x * self.scale + self.x, r.y * self.scale + self.y, r.w * self.scale, r.h * self.scale)
+    }
+
+    fn point(&self, p: Point) -> Point {
+        Point { x: p.x * self.scale + self.x, y: p.y * self.scale + self.y }
+    }
+
+    fn push(&mut self, item: Item) {
+        self.scene.push(item, self.clip);
+    }
+
+    pub fn round(&mut self, rect: Rect, radius: f32, color: Color) {
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0) * self.scale;
+        self.push(Item::Box { rect: self.place(rect), radius, fill: Fill::Solid(color.fade(self.alpha)) });
+    }
+
+    pub fn border(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0) * self.scale;
+        self.push(Item::Border { rect: self.place(rect), radius, width: width * self.scale, color: color.fade(self.alpha) });
+    }
+
+    pub fn glow(&mut self, rect: Rect, radius: f32, blur: f32, color: Color) {
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0) * self.scale;
+        self.push(Item::Shadow { rect: self.place(rect), radius, blur: blur * self.scale, color: color.fade(self.alpha), hide: None });
+    }
+
+    pub fn circle(&mut self, x: f32, y: f32, radius: f32, color: Color) {
+        self.round(Rect::new(x - radius, y - radius, radius * 2.0, radius * 2.0), radius, color);
+    }
+
+    pub fn stroke(&mut self, points: &[Point], width: f32, color: Color) {
+        let points = points.iter().map(|p| self.point(*p)).collect();
+        self.push(Item::Stroke { points, width: width * self.scale, color: color.fade(self.alpha) });
+    }
+
+    pub fn polygon(&mut self, points: &[Point], color: Color) {
+        let points = points.iter().map(|p| self.point(*p)).collect();
+        self.push(Item::Polygon { points, fill: color.fade(self.alpha) });
+    }
+
+    /// The width of a line of text, in the points around it.
+    pub fn width(&self, font: Font, text: &str) -> f32 {
+        self.fonts.width(font, text)
+    }
+
+    /// A line of text whose baseline starts at a point.
+    pub fn text(&mut self, font: Font, text: &str, x: f32, baseline: f32, color: Color) {
+        let color = color.fade(self.alpha);
+        if color.a > 0 {
+            let font = font.scale(self.scale);
+            let at = self.point(Point { x, y: baseline });
+            self.push(Item::Glyphs { font, x: at.x, y: at.y, glyphs: self.fonts.place(font, text), color });
+        }
+    }
+
+    /// One of the recorded pictures. Where it is made smaller, it is made from one of about that size.
+    pub fn picture(&mut self, name: &str, rect: Rect, radius: f32, opacity: f32) {
+        let place = self.place(rect);
+        if opacity * self.alpha <= 0.0 || place.w < 0.5 || place.h < 0.5 || place.bounds().clip(self.clip.bounds).is_empty() {
+            return;
+        }
+        let Some(whole) = self.clips.get(name, 0) else {
+            return;
+        };
+        let (mut half, mut each) = (0, whole.size().0 as f32 / place.w);
+        while each >= 2.0 && half < 12 {
+            half += 1;
+            each /= 2.0;
+        }
+        let Some(picture) = self.clips.get(name, half) else {
+            return;
+        };
+        let snapped = snap(place);
+        let before = self.clip;
+        if radius > 0.0 {
+            self.clip.bounds = snapped.bounds().clip(before.bounds);
+            self.clip.round = Some((snapped, radius * self.scale));
+        }
+        self.push(Item::Image { picture, rect: snapped, opacity: opacity * self.alpha, smooth: true });
+        self.clip = before;
+    }
+
+    /// Fills a box with colors that are computed for each pixel. `color` gets the point in the points around it, and
+    /// each color is for `coarse` times as many pixels in each direction. Its red, green and blue go from 0 to 255 and
+    /// are rounded up or down by chance, so that the mean of a few moments is as fine as they are: a dark glow would
+    /// show its steps otherwise.
+    pub fn painted<F: Fn(f32, f32) -> (f32, f32, f32)>(&mut self, rect: Rect, coarse: usize, color: F) {
+        let area = self.place(rect).bounds().clip(self.clip.bounds);
+        if area.is_empty() || self.alpha <= 0.0 {
+            return;
+        }
+        let step = coarse.max(1) as i32;
+        let (left, top) = (area.x.from / step * step, area.y.from / step * step);
+        let width = ((area.x.to - left + step - 1) / step) as usize;
+        let height = ((area.y.to - top + step - 1) / step) as usize;
+        let mut pixels = Pixmap::new(width, height, Color::BLACK);
+        let middle = step as f32 / 2.0;
+        for y in 0..height {
+            let py = ((top + y as i32 * step) as f32 + middle - self.y) / self.scale;
+            let mut noise = (self.seed ^ (y as u32 + 1).wrapping_mul(0x9E37_79B9)).wrapping_mul(0x85EB_CA6B) | 1;
+            for (x, pixel) in pixels.row_mut(y).iter_mut().enumerate() {
+                let px = ((left + x as i32 * step) as f32 + middle - self.x) / self.scale;
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                let up = (noise >> 8) as f32 / 16777216.0;
+                let (r, g, b) = color(px, py);
+                let whole = |v: f32| (v + up).max(0.0).min(255.0) as u32;
+                *pixel = 0xFF000000 | whole(r) << 16 | whole(g) << 8 | whole(b);
+            }
+        }
+        let rect = Rect::new(left as f32, top as f32, (width as i32 * step) as f32, (height as i32 * step) as f32);
+        self.push(Item::Image { picture: Picture::new(pixels), rect, opacity: self.alpha, smooth: false });
+    }
+
+    /// Whether a box covers all that can be seen.
+    pub fn covers(&self, rect: Rect) -> bool {
+        let (place, seen) = (self.place(rect), self.clip.bounds);
+        place.x <= seen.x.from as f32 && place.y <= seen.y.from as f32 && place.right() >= seen.x.to as f32 && place.bottom() >= seen.y.to as f32
+    }
+
+    /// Pixels of the film for each of its points, without the camera.
+    pub fn base(&self) -> f32 {
+        self.base
+    }
+}
