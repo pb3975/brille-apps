@@ -77,6 +77,9 @@ impl State {
             return;
         }
         if on && k == Key::F(2) {
+            if !self.keep_score() {
+                return;
+            }
             self.g = Game::new();
             // What was held before goes on in the new game.
             self.g.held = [self.holds(Key::Left), self.holds(Key::Right)];
@@ -102,6 +105,13 @@ impl State {
             Key::Char('d') if on => g.choose(1),
             _ => {}
         }
+    }
+    /// Saves a score that has its initials, though nobody pressed Enter. It gives false if that went wrong and the
+    /// player has yet to be told.
+    fn keep_score(&mut self) -> bool {
+        let known = self.scores.trouble.clone();
+        self.scores.save(self.g.score);
+        !self.scores.can_save() || self.scores.saved || self.scores.trouble == known
     }
     fn frame(&mut self, dt: f32) -> bool {
         if self.g.over && self.demo {
@@ -252,6 +262,7 @@ fn main() -> u8 {
     App::new("Sidewinder", (900., 800.), s, view)
         .min_size(450., 400.)
         .on_frame(State::frame)
+        .on_close(|s, _| s.keep_score())
         .scene("start", |_| {})
         .scene("play", State::play)
         .scene("multiball", |s| {

@@ -477,3 +477,56 @@ fn a_plunger_that_is_held_lets_go_before_the_pause() {
     let g = &r.state.g;
     assert!(g.pause.get() && g.balls.len() == 1 && g.balls[0].y == 674. && g.balls[0].v < -1700. && !g.plunger);
 }
+#[test]
+fn a_score_with_initials_is_kept_without_enter() {
+    let (at, file) = folder("kept");
+    let over = |initials: &str| {
+        let mut s = state();
+        s.scores = Scores::load(Some(file.clone()));
+        s.g.over = true;
+        s.g.score = 7;
+        for c in initials.chars() {
+            s.input(Key::Char(c), true);
+            s.input(Key::Char(c), false);
+        }
+        window(s)
+    };
+    let close = |r: &mut Runtime<State>| r.may_close(|s, _| s.keep_score());
+    let mut r = over("new");
+    key(&mut r, Key::F(2));
+    assert!(!r.state.g.over && r.state.scores.initials.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n");
+    let mut r = over("end");
+    assert!(close(&mut r));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n7 END\n");
+    // Two letters aren't a name, and what Enter has saved isn't saved again.
+    assert!(close(&mut over("ab")));
+    key(&mut r, Key::Enter);
+    key(&mut r, Key::F(2));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n7 END\n");
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn a_score_that_cannot_be_kept_is_told_once() {
+    let (at, file) = folder("told");
+    let blocks = at.join(format!(".sidewinder-{}.tmp", std::process::id()));
+    fs::create_dir_all(&blocks).unwrap();
+    for is_closed in [false, true] {
+        let mut s = state();
+        s.scores = Scores::load(Some(file.clone()));
+        s.g.over = true;
+        s.scores.initials.push_str("NEW");
+        let mut r = window(s);
+        let mut leave = |r: &mut Runtime<State>| {
+            if is_closed {
+                return r.may_close(|s, _| s.keep_score());
+            }
+            key(r, Key::F(2));
+            !r.state.g.over
+        };
+        assert!(!leave(&mut r) && r.find_text("Score not saved").is_some());
+        assert!(leave(&mut r));
+    }
+    assert!(!file.exists());
+    fs::remove_dir_all(&at).unwrap();
+}
