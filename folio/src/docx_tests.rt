@@ -321,6 +321,10 @@ fn a_section_has_the_header_of_the_one_before() {
     // Other sizes, and more of a section that all pages have or none.
     let sizes = "<w:pgSz w:w=\"16838\" w:h=\"11906\"/><w:pgMar w:left=\"720\"/><w:cols w:num=\"2\"/><w:pgNumType w:start=\"5\"/>";
     assert_eq!(read(sizes).2, vec!["columns", "how pages are numbered"]);
+    // A frame puts its text elsewhere on the page.
+    let framed = "<w:hdr><w:p><w:pPr><w:framePr w:x=\"900\"/></w:pPr><w:r><w:t>Top</w:t></w:r></w:p></w:hdr>";
+    let all = opened(file("<w:p/><w:sectPr><w:headerReference r:id=\"h1\"/></w:sectPr>", "", &[("@", &relations), ("word/h1.xml", framed)]));
+    assert_eq!((all.doc.setup.header[0].as_str(), all.lost), ("Top", vec!["the look of headers and footers"]));
     let two = format!("<w:p><w:pPr><w:sectPr>{sizes}</w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>");
     let all = opened(file(&two, "", &[]));
     assert_eq!(all.lost, vec!["other sizes and margins of some pages", "columns", "how pages are numbered"]);
@@ -604,9 +608,23 @@ fn lists_of_word() {
     assert!(told(&level(0, 1, "decimal", "%1."), "", 0).is_empty() && told(&level(1, 1, "lowerLetter", "%2."), "", 1).is_empty());
     assert!(told(&level(0, 1, "bullet", "\u{f0b7}"), "", 0).is_empty() && told(&level(1, 1, "upperRoman", "%2)"), "", 0).is_empty());
     assert_eq!(told(&level(0, 3, "decimal", "%1."), "", 0), other);
+    assert_eq!(told("<w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>", "", 0), other);
     assert_eq!(told(&level(0, 1, "upperRoman", "%1."), "", 0), other);
     assert_eq!(told(&level(0, 1, "bullet", "-"), "", 0), other);
     assert_eq!(told(&level(0, 1, "decimal", "%1."), "<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"4\"/></w:lvlOverride>", 0), other);
+
+    // The levels of a list style are in another definition than the one that its items name.
+    let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\"><w:numStyleLink w:val=\"Mine\"/></w:abstractNum><w:abstractNum w:abstractNumId=\"1\">\
+<w:styleLink w:val=\"Mine\"/>{}</w:abstractNum><w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>", level(0, 1, "bullet", "•"));
+    let styled = opened(file(&item(7, 0), STYLED, &[("word/numbering.xml", &numbering), ("@", relation)]));
+    assert_eq!((styled.doc.paras[0].list, styled.lost), (list(1, Marker::Bullet, 0), Vec::new()));
+}
+
+#[test]
+fn text_that_word_would_not_find_is_told() {
+    let line = "<w:p><w:r><w:t>x</w:t></w:r></w:p>";
+    assert!(opened(file(line, STYLED, &[])).lost.is_empty());
+    assert_eq!(opened(file(&format!("{line}</w:body><w:body>{line}"), STYLED, &[])).lost, vec![DAMAGED]);
 }
 
 #[test]

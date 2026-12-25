@@ -562,7 +562,8 @@ struct Lists {
 fn list_level(node: &Node, depth: usize) -> ListLevel {
     let kind = node.child("w:numFmt").and_then(value);
     let text = node.child("w:lvlText").and_then(value);
-    let starts_usual = node.child("w:start").and_then(value).map_or(true, |s| s == "1");
+    // A list that doesn't say where it starts does so at 0.
+    let starts_usual = node.child("w:start").and_then(value) == Some("1");
     match kind {
         // The signs that the fonts Symbol and Wingdings have for a dot and a square, and what others write for them.
         Some("bullet") => ListLevel {
@@ -587,10 +588,16 @@ impl Lists {
         let depth_of = |node: &Node| node.get("w:ilvl").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let usual = vec![ListLevel { marker: Some(Marker::Number), is_usual: true }; DEEPEST_LIST as usize + 1];
         let mut kinds: HashMap<u32, Vec<ListLevel>> = HashMap::new();
+        // One that belongs to a style has its levels where that style is defined.
+        let defined = |node: &Node| {
+            let style = node.child("w:numStyleLink").and_then(value)?;
+            xml.all("w:abstractNum").into_iter().find(|n| n.child("w:styleLink").and_then(value) == Some(style))
+        };
         for node in xml.all("w:abstractNum") {
             let Some(id) = node.get("w:abstractNumId").and_then(|v| v.parse::<u32>().ok()) else {
                 continue;
             };
+            let node = defined(node).unwrap_or(node);
             let mut levels = usual.clone();
             for level in node.all("w:lvl") {
                 let depth = depth_of(level);
@@ -840,6 +847,10 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     }
     if reader.relations.of_kind("vbaProject").is_some() {
         reader.lose("macros");
+    }
+    // Some programs join two documents in a way that Word doesn't know.
+    if xml.all("w:body").len() > 1 {
+        reader.lose(DAMAGED);
     }
     if outer.of_kind("custom-properties").is_some() {
         reader.lose("properties of its own");
@@ -2005,6 +2016,9 @@ fn band(xml: &Node) -> (Band, Vec<&'static str>) {
     let mut lines = 0;
     if has_any_of(xml, &["w:tbl", "w:drawing", "w:pict", "w:object"]) {
         lost.push(BAND_PICTURES);
+    }
+    if has_any_of(xml, &["w:framePr"]) {
+        lost.push(BAND_LOOK);
     }
     let mut paras: Vec<&Node> = Vec::new();
     find_all(xml, "w:p", &mut paras);
