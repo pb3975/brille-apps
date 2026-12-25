@@ -40,7 +40,8 @@ pub fn levels(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     plan.step(count, vec![image], run)
 }
 
-/// A smooth curve through points that never swings past them, as a table of its heights.
+/// A smooth curve through points that never swings past them, as a table of its heights. Its slopes are those of Fritsch
+/// and Butland, 1984.
 pub fn curve_table(points: &[(f32, f32)], count: usize) -> Vec<f32> {
     let n = points.len();
     if n == 0 {
@@ -170,7 +171,11 @@ pub fn hue(set: &Settings, plan: &mut Plan, image: Source) -> Source {
 }
 
 // ---- Colors between others, in OKLab, where a straight line looks even
+//
+// OKLab and its numbers are by Björn Ottosson, who put them into the public domain:
+// https://bottosson.github.io/posts/oklab/
 
+/// From the values that files and screens have to amounts of light, as the standard for sRGB has it, IEC 61966-2-1.
 fn to_linear(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
@@ -247,7 +252,7 @@ pub fn ramp(set: &Settings, plan: &mut Plan, value: Source) -> Source {
     }))
 }
 
-/// How light a color is, as a gray.
+/// How light a color is, as a gray, with the weights of Rec. 709.
 pub fn gray(plan: &mut Plan, image: Source) -> Source {
     if image.count == 1 {
         return image;

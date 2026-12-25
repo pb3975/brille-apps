@@ -1,4 +1,4 @@
-//! Computes pictures: only what changed, and never for longer than a frame has time for.
+//! Computes pictures: only what changed, and only for as long as a frame has time, apart from drafts.
 //!
 //! Every result is kept with a mark, a number that is made of all that it depends on: the node's kind, its settings,
 //! the size, and the marks of what goes in. As long as a mark stays the same, so does the picture.

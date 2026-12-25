@@ -120,8 +120,14 @@ const fn elem(z: u8, symbol: &'static str, name: &'static str, mass: f64, covale
     Element { z, symbol, name, mass, covalent, vdw, color, max_valence }
 }
 
-/// Periodic table: index 0 is unknown, indices 1..=118 are H through Og, with standard
-/// atomic weights, covalent radii and van der Waals radii.
+/// Periodic table: index 0 is unknown, indices 1..=118 are H through Og, with standard atomic weights, covalent radii and
+/// van der Waals radii.
+///
+/// The covalent radii are those of Cordero et al. (2008, doi 10.1039/b801115j), with the smaller ones of manganese, iron
+/// and cobalt, and from berkelium on those of Pyykkö and Atsumi (2009, doi 10.1002/chem.200800987). The van der Waals radii
+/// are Bondi's (1964, doi 10.1021/j100785a001), those of Mantina et al. (2009, doi 10.1021/jp8111556) for the main group
+/// elements that Bondi lacks, and for other metals up to lawrencium those of the CRC Handbook of Chemistry and Physics, 95th
+/// edition. The elements after it have none, and 2.0 stands there.
 pub static ELEMENTS: [Element; 119] = [
     elem(0,  "?",  "Unknown",        0.0,     0.77, 1.70, 0xd46be0, 6),
     elem(1,  "H",  "Hydrogen",       1.008,   0.31, 1.20, 0xe8edf2, 1),
@@ -144,12 +150,12 @@ pub static ELEMENTS: [Element; 119] = [
     elem(18, "Ar", "Argon",         39.948,   1.06, 1.88, 0x78cce8, 0),
     elem(19, "K",  "Potassium",     39.098,   2.03, 2.75, 0x8650d6, 8),
     elem(20, "Ca", "Calcium",       40.078,   1.76, 2.31, 0x45ba7a, 8),
-    elem(21, "Sc", "Scandium",      44.956,   1.70, 2.11, 0xc8ccd0, 8),
-    elem(22, "Ti", "Titanium",      47.867,   1.60, 2.00, 0xa8b2bd, 8),
-    elem(23, "V",  "Vanadium",      50.942,   1.53, 2.00, 0x989ca8, 8),
-    elem(24, "Cr", "Chromium",      51.996,   1.39, 2.00, 0x7b92c2, 8),
-    elem(25, "Mn", "Manganese",     54.938,   1.39, 2.00, 0x9c76c4, 8),
-    elem(26, "Fe", "Iron",          55.845,   1.32, 2.00, 0xdc6b35, 8),
+    elem(21, "Sc", "Scandium",      44.956,   1.70, 2.15, 0xc8ccd0, 8),
+    elem(22, "Ti", "Titanium",      47.867,   1.60, 2.11, 0xa8b2bd, 8),
+    elem(23, "V",  "Vanadium",      50.942,   1.53, 2.07, 0x989ca8, 8),
+    elem(24, "Cr", "Chromium",      51.996,   1.39, 2.06, 0x7b92c2, 8),
+    elem(25, "Mn", "Manganese",     54.938,   1.39, 2.05, 0x9c76c4, 8),
+    elem(26, "Fe", "Iron",          55.845,   1.32, 2.04, 0xdc6b35, 8),
     elem(27, "Co", "Cobalt",        58.933,   1.26, 2.00, 0xda7496, 8),
     elem(28, "Ni", "Nickel",        58.693,   1.24, 1.63, 0x48be6e, 8),
     elem(29, "Cu", "Copper",        63.546,   1.32, 1.40, 0xc87a42, 8),
@@ -162,13 +168,13 @@ pub static ELEMENTS: [Element; 119] = [
     elem(36, "Kr", "Krypton",       83.798,   1.16, 2.02, 0x5ab2d4, 6),
     elem(37, "Rb", "Rubidium",      85.468,   2.20, 3.03, 0x6f38b8, 8),
     elem(38, "Sr", "Strontium",     87.62,    1.95, 2.49, 0x30c94a, 8),
-    elem(39, "Y",  "Yttrium",       88.906,   1.90, 2.19, 0x86e0e0, 8),
-    elem(40, "Zr", "Zirconium",     91.224,   1.75, 2.06, 0x86ccce, 8),
-    elem(41, "Nb", "Niobium",       92.906,   1.64, 2.07, 0x6eb6c8, 8),
-    elem(42, "Mo", "Molybdenum",    95.95,    1.54, 2.09, 0x52a8b4, 8),
-    elem(43, "Tc", "Technetium",    98.0,     1.47, 2.09, 0x3b969c, 8),
-    elem(44, "Ru", "Ruthenium",    101.07,    1.46, 2.07, 0x26888e, 8),
-    elem(45, "Rh", "Rhodium",      102.91,    1.42, 1.95, 0x187a84, 8),
+    elem(39, "Y",  "Yttrium",       88.906,   1.90, 2.32, 0x86e0e0, 8),
+    elem(40, "Zr", "Zirconium",     91.224,   1.75, 2.23, 0x86ccce, 8),
+    elem(41, "Nb", "Niobium",       92.906,   1.64, 2.18, 0x6eb6c8, 8),
+    elem(42, "Mo", "Molybdenum",    95.95,    1.54, 2.17, 0x52a8b4, 8),
+    elem(43, "Tc", "Technetium",    98.0,     1.47, 2.16, 0x3b969c, 8),
+    elem(44, "Ru", "Ruthenium",    101.07,    1.46, 2.13, 0x26888e, 8),
+    elem(45, "Rh", "Rhodium",      102.91,    1.42, 2.10, 0x187a84, 8),
     elem(46, "Pd", "Palladium",    106.42,    1.39, 1.63, 0x1a6884, 8),
     elem(47, "Ag", "Silver",       107.87,    1.45, 1.72, 0xbec4cc, 8),
     elem(48, "Cd", "Cadmium",      112.41,    1.44, 1.58, 0xe8cc7a, 8),
@@ -180,27 +186,27 @@ pub static ELEMENTS: [Element; 119] = [
     elem(54, "Xe", "Xenon",        131.29,    1.40, 2.16, 0x4298b8, 6),
     elem(55, "Cs", "Cesium",       132.91,    2.44, 3.43, 0x5c24a0, 8),
     elem(56, "Ba", "Barium",       137.33,    2.15, 2.68, 0x20bd3c, 8),
-    elem(57, "La", "Lanthanum",    138.91,    2.07, 2.40, 0x6cc8f5, 8),
-    elem(58, "Ce", "Cerium",       140.12,    2.04, 2.35, 0xf2f0b8, 8),
-    elem(59, "Pr", "Praseodymium", 140.91,    2.03, 2.39, 0xcff0b8, 8),
-    elem(60, "Nd", "Neodymium",    144.24,    2.01, 2.29, 0xbef0b8, 8),
-    elem(61, "Pm", "Promethium",   145.0,     1.99, 2.36, 0x9cf0b8, 8),
-    elem(62, "Sm", "Samarium",     150.36,    1.98, 2.29, 0x86f0b8, 8),
-    elem(63, "Eu", "Europium",     151.96,    1.98, 2.33, 0x62f0b8, 8),
-    elem(64, "Gd", "Gadolinium",   157.25,    1.96, 2.37, 0x48e8b8, 8),
-    elem(65, "Tb", "Terbium",      158.93,    1.94, 2.21, 0x32e0b4, 8),
-    elem(66, "Dy", "Dysprosium",   162.50,    1.92, 2.29, 0x24d4a8, 8),
-    elem(67, "Ho", "Holmium",      164.93,    1.92, 2.16, 0x1cc894, 8),
-    elem(68, "Er", "Erbium",       167.26,    1.89, 2.35, 0x1ab87c, 8),
+    elem(57, "La", "Lanthanum",    138.91,    2.07, 2.43, 0x6cc8f5, 8),
+    elem(58, "Ce", "Cerium",       140.12,    2.04, 2.42, 0xf2f0b8, 8),
+    elem(59, "Pr", "Praseodymium", 140.91,    2.03, 2.40, 0xcff0b8, 8),
+    elem(60, "Nd", "Neodymium",    144.24,    2.01, 2.39, 0xbef0b8, 8),
+    elem(61, "Pm", "Promethium",   145.0,     1.99, 2.38, 0x9cf0b8, 8),
+    elem(62, "Sm", "Samarium",     150.36,    1.98, 2.36, 0x86f0b8, 8),
+    elem(63, "Eu", "Europium",     151.96,    1.98, 2.35, 0x62f0b8, 8),
+    elem(64, "Gd", "Gadolinium",   157.25,    1.96, 2.34, 0x48e8b8, 8),
+    elem(65, "Tb", "Terbium",      158.93,    1.94, 2.33, 0x32e0b4, 8),
+    elem(66, "Dy", "Dysprosium",   162.50,    1.92, 2.31, 0x24d4a8, 8),
+    elem(67, "Ho", "Holmium",      164.93,    1.92, 2.30, 0x1cc894, 8),
+    elem(68, "Er", "Erbium",       167.26,    1.89, 2.29, 0x1ab87c, 8),
     elem(69, "Tm", "Thulium",      168.93,    1.90, 2.27, 0x18a668, 8),
-    elem(70, "Yb", "Ytterbium",    173.05,    1.87, 2.42, 0x189652, 8),
-    elem(71, "Lu", "Lutetium",     174.97,    1.87, 2.21, 0x188844, 8),
-    elem(72, "Hf", "Hafnium",      178.49,    1.75, 2.12, 0x4cc0f0, 8),
-    elem(73, "Ta", "Tantalum",     180.95,    1.70, 2.17, 0x4ca6f0, 8),
-    elem(74, "W",  "Tungsten",     183.84,    1.62, 2.10, 0x3290d4, 8),
-    elem(75, "Re", "Rhenium",      186.21,    1.51, 2.05, 0x2a7ec0, 8),
-    elem(76, "Os", "Osmium",       190.23,    1.44, 2.00, 0x266aa4, 8),
-    elem(77, "Ir", "Iridium",      192.22,    1.41, 2.00, 0x225a90, 8),
+    elem(70, "Yb", "Ytterbium",    173.05,    1.87, 2.26, 0x189652, 8),
+    elem(71, "Lu", "Lutetium",     174.97,    1.87, 2.24, 0x188844, 8),
+    elem(72, "Hf", "Hafnium",      178.49,    1.75, 2.23, 0x4cc0f0, 8),
+    elem(73, "Ta", "Tantalum",     180.95,    1.70, 2.22, 0x4ca6f0, 8),
+    elem(74, "W",  "Tungsten",     183.84,    1.62, 2.18, 0x3290d4, 8),
+    elem(75, "Re", "Rhenium",      186.21,    1.51, 2.16, 0x2a7ec0, 8),
+    elem(76, "Os", "Osmium",       190.23,    1.44, 2.16, 0x266aa4, 8),
+    elem(77, "Ir", "Iridium",      192.22,    1.41, 2.13, 0x225a90, 8),
     elem(78, "Pt", "Platinum",     195.08,    1.36, 1.75, 0xc0c4d4, 8),
     elem(79, "Au", "Gold",         196.97,    1.36, 1.66, 0xe8c448, 8),
     elem(80, "Hg", "Mercury",      200.59,    1.32, 1.55, 0xb0b0c8, 8),
@@ -391,7 +397,8 @@ pub struct Atom {
     pub res_seq: i32,
     /// Tells residues of one number apart, as in 52, 52A and 52B. A blank if there is none.
     pub icode: char,
-    pub chain: char,
+    /// Empty if the file gives it none.
+    pub chain: String,
     /// Not part of a chain: a ligand, an ion or water.
     pub is_het: bool,
     pub sec: SecStruct,
@@ -410,7 +417,7 @@ impl Atom {
             res_name: String::new(),
             res_seq: 1,
             icode: ' ',
-            chain: 'A',
+            chain: "A".to_string(),
             is_het: false,
             sec: SecStruct::None,
             chain_t: 0.0,
@@ -432,7 +439,7 @@ impl Atom {
             self.name.clone()
         };
         if !self.res_name.is_empty() {
-            if self.chain != ' ' {
+            if !self.chain.is_empty() {
                 format!("{label} \u{00b7} {} \u{00b7} {} {} \u{00b7} Chain {}", el.name, self.res_name, self.res_number(), self.chain)
             } else {
                 format!("{label} \u{00b7} {} \u{00b7} {} {}", el.name, self.res_name, self.res_number())
@@ -464,7 +471,7 @@ pub struct Bond {
 
 #[derive(Clone, Debug)]
 pub struct ChainInfo {
-    pub id: char,
+    pub id: String,
     pub atom_count: usize,
     pub residue_count: usize,
     pub sequence: String,
@@ -515,6 +522,8 @@ pub struct Molecule {
     pub chains: Vec<ChainInfo>,
     pub ribbons: Vec<RibbonChain>,
     pub rungs: Vec<RibbonRung>,
+    /// How many the file has: models, molecules of an SDF file, or steps of a movement in XYZ. This is the first.
+    pub models: usize,
 }
 
 impl Molecule {
@@ -532,6 +541,7 @@ impl Molecule {
             chains: Vec::new(),
             ribbons: Vec::new(),
             rungs: Vec::new(),
+            models: 1,
         };
         mol.finalize();
         mol
@@ -539,6 +549,12 @@ impl Molecule {
 
     pub fn has_backbone(&self) -> bool {
         !self.ribbons.is_empty()
+    }
+
+    /// Whether there is a protein of which nothing says where its helices and strands are. Its ribbon is a plain tube.
+    pub fn lacks_structure(&self) -> bool {
+        self.chains.iter().any(|c| c.kind == ChainKind::Protein)
+            && !self.atoms.iter().any(|a| matches!(a.sec, SecStruct::Helix | SecStruct::Sheet))
     }
 
     pub fn finalize(&mut self) {
@@ -625,19 +641,19 @@ impl Molecule {
     }
 
     fn compute_chains(&mut self) {
-        let mut order: Vec<char> = Vec::new();
-        let mut by_chain: HashMap<char, Vec<usize>> = HashMap::new();
+        // The atoms of each chain, in the order in which the chains begin.
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut order: HashMap<&str, usize> = HashMap::new();
         for (i, a) in self.atoms.iter().enumerate() {
-            let entry = by_chain.entry(a.chain).or_insert_with(|| {
-                order.push(a.chain);
-                Vec::new()
-            });
-            entry.push(i);
+            let chain_idx = *order.entry(a.chain.as_str()).or_insert(members.len());
+            if chain_idx == members.len() {
+                members.push(Vec::new());
+            }
+            members[chain_idx].push(i);
         }
 
         let mut chains = Vec::new();
-        for (chain_idx, &ch) in order.iter().enumerate() {
-            let indices = &by_chain[&ch];
+        for (chain_idx, indices) in members.iter().enumerate() {
             let mut seen_res: Vec<((i32, char), String)> = Vec::new();
             let mut protein_hits = 0usize;
             let mut nucleic_hits = 0usize;
@@ -693,7 +709,7 @@ impl Molecule {
             }
 
             chains.push(ChainInfo {
-                id: ch,
+                id: self.atoms[indices[0]].chain.clone(),
                 atom_count: indices.len(),
                 residue_count: seen_res.len(),
                 sequence,
@@ -708,25 +724,18 @@ impl Molecule {
         self.rungs.clear();
 
         // Collect residues per chain.
-        let mut chain_order: Vec<char> = Vec::new();
-        let mut chain_atoms: HashMap<char, Vec<usize>> = HashMap::new();
+        let mut chain_atoms: Vec<Vec<usize>> = vec![Vec::new(); self.chains.len()];
         for (i, a) in self.atoms.iter().enumerate() {
-            if a.is_het {
-                continue;
+            if !a.is_het {
+                chain_atoms[a.chain_idx].push(i);
             }
-            let entry = chain_atoms.entry(a.chain).or_insert_with(|| {
-                chain_order.push(a.chain);
-                Vec::new()
-            });
-            entry.push(i);
         }
 
         // Collect nucleic base tips for pairing rungs across strands.
-        let mut nucleic_anchors: Vec<(char, usize, Vec3, usize, Vec3)> = Vec::new();
+        let mut nucleic_anchors: Vec<(usize, usize, Vec3, usize, Vec3)> = Vec::new();
 
-        for ch in chain_order {
-            let indices = &chain_atoms[&ch];
-            let kind = self.chains.iter().find(|c| c.id == ch).map(|c| c.kind).unwrap_or(ChainKind::Small);
+        for (ch, indices) in chain_atoms.iter().enumerate() {
+            let kind = self.chains[ch].kind;
 
             // Group atoms by residue sequence preserving appearance order.
             let mut res_order: Vec<(i32, char)> = Vec::new();
@@ -764,42 +773,6 @@ impl Molecule {
                 if nodes.len() < 3 {
                     continue;
                 }
-                // Infer secondary structure if none was annotated in the file.
-                let has_sec = nodes.iter().any(|n| n.sec == SecStruct::Helix || n.sec == SecStruct::Sheet);
-                if !has_sec {
-                    let n = nodes.len();
-                    let mut inferred = vec![SecStruct::Coil; n];
-                    for i in 0..n {
-                        if i + 3 < n {
-                            let d3 = nodes[i].pos.dist(nodes[i + 3].pos);
-                            if d3 > 4.6 && d3 < 6.4 {
-                                let d1 = nodes[i].pos.dist(nodes[i + 1].pos);
-                                if d1 > 3.2 && d1 < 4.4 {
-                                    for k in i..=i + 3 {
-                                        inferred[k] = SecStruct::Helix;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        if inferred[i] == SecStruct::Coil && i + 2 < n {
-                            let d2 = nodes[i].pos.dist(nodes[i + 2].pos);
-                            if d2 > 6.2 && d2 < 7.6 {
-                                for k in i..=i + 2 {
-                                    if inferred[k] == SecStruct::Coil {
-                                        inferred[k] = SecStruct::Sheet;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        nodes[i].sec = inferred[i];
-                        self.atoms[nodes[i].atom_idx].sec = inferred[i];
-                    }
-                }
-
                 // Split into continuous segments if CA-CA distance jumps (> 5.5 A).
                 let mut seg_start = 0;
                 while seg_start < nodes.len() {

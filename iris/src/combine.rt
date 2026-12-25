@@ -1,4 +1,5 @@
-//! The nodes that make one picture of several.
+//! The nodes that make one picture of several. Apart from adding and subtracting, the ways to blend are those of the W3C's
+//! "Compositing and Blending".
 
 use super::evaluate::Settings;
 use super::image::{Part, Source, View};
@@ -13,7 +14,6 @@ fn hard(a: f32, b: f32) -> f32 {
     if b < 0.5 { 2.0 * a * b } else { screen(a, 2.0 * b - 1.0) }
 }
 
-/// The light that shines through both, as it is usually defined for pictures.
 fn soft(a: f32, b: f32) -> f32 {
     if b < 0.5 {
         a - (1.0 - 2.0 * b) * a * (1.0 - a)

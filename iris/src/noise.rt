@@ -6,7 +6,9 @@
 use super::image::{Part, Size};
 use std::f32::consts::TAU;
 
-/// Bits that look random, and are the same for the same place.
+/// Bits that look random, and are the same for the same place. The second half is `prospector32`, which Chris Wellons
+/// found by a search: https://github.com/skeeto/hash-prospector (public domain). The first three numbers are primes that
+/// many programs hash places with, as Detour does for its tiles.
 #[inline]
 pub fn hash(x: i32, y: i32, z: i32, seed: u32) -> u32 {
     let mut h = (x as u32).wrapping_mul(0x8da6b343)
@@ -38,6 +40,7 @@ fn directions() -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// From one corner of the lattice to the next without a visible seam, as in Perlin's "Improving Noise" of 2002.
 #[inline]
 fn ease(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
@@ -187,6 +190,7 @@ impl Noise {
         corners
     }
 
+    /// Perlin's gradient noise in several sizes. The ridges are Musgrave's idea: lines where the noise goes through zero.
     pub fn draw(&self, to: &mut Part) {
         for y in to.from..to.to {
             to.row(0, y).fill(0.0);
@@ -260,7 +264,8 @@ fn between(lines: &[(f32, f32)], cell: &(u32, f32, f32)) -> f32 {
     left + (right - left) * eased
 }
 
-/// Points of which each cell of a lattice has one. The picture is cut into the areas that are nearest to each.
+/// Points of which each cell of a lattice has one, as in Worley's "A Cellular Texture Basis Function" of 1996. The picture
+/// is cut into the areas that are nearest to each.
 pub struct Cells {
     size: Size,
     scale: f32,

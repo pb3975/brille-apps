@@ -117,13 +117,6 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
                         if ej.max_valence == 0 {
                             continue;
                         }
-                        // Skip non-disulfide cross-chain organic contacts in multi-chain macromolecules.
-                        if ai.chain != aj.chain && !ai.res_name.is_empty() && !aj.res_name.is_empty() {
-                            let is_disulfide = ai.z == 16 && aj.z == 16;
-                            if !is_disulfide && !is_metal(ai.z) && !is_metal(aj.z) {
-                                continue;
-                            }
-                        }
                         let is_h2 = ai.z == 1 && aj.z == 1;
                         let is_metal_carbon = (ai.z == 6 && is_metal(aj.z)) || (aj.z == 6 && is_metal(ai.z));
                         let tolerance = if is_metal_carbon { METAL_CARBON_TOL } else { COVALENT_TOL };
@@ -136,7 +129,13 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
                         let dyp = ai.pos.y - aj.pos.y;
                         let dzp = ai.pos.z - aj.pos.z;
                         let d2 = dxp * dxp + dyp * dyp + dzp * dzp;
-                        if d2 >= min_sq && d2 <= max_d * max_d {
+                        if d2 < min_sq || d2 > max_d * max_d {
+                            continue;
+                        }
+                        // Two chains only touch, unless a disulfide or a metal holds them together.
+                        let can_cross = (ai.z == 16 && aj.z == 16) || is_metal(ai.z) || is_metal(aj.z);
+                        let has_residues = !ai.res_name.is_empty() && !aj.res_name.is_empty();
+                        if can_cross || !has_residues || ai.chain == aj.chain {
                             near.push((is_h2, d2, i, j));
                             if near.len() >= MAX_CANDIDATES * 8 {
                                 keep_nearest(&mut near);

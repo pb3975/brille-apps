@@ -1,0 +1,323 @@
+//! Reads mmCIF, also called PDBx, the format in which the Protein Data Bank keeps its entries.
+//!
+//! Its grammar is CIF 1.1 (<https://www.iucr.org/resources/cif/spec/version1.1/cifsyntax>), and its names are in
+//! <https://mmcif.wwpdb.org/dictionaries/mmcif_pdbx_v50.dic/Index/>. Of these the atoms, the helices, the strands, the
+//! bonds between residues and the title are read. As in `parse`, a damaged file returns a clear error and never panics.
+
+use crate::molecule::{Atom, Bond, Molecule, element_by_symbol};
+use crate::parse::{Entry, MAX_BONDS, Place, valid_coord};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Word<'a> {
+    Loop,
+    /// The start of a block, which holds one structure.
+    Data,
+    /// A name, such as `_atom_site.id`.
+    Tag(&'a str),
+    /// Empty if the file says that it has none, with `.` or `?`.
+    Value(&'a str),
+    End,
+}
+
+struct Words<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Words<'a> {
+    fn is_blank(&self, at: usize) -> bool {
+        matches!(self.text.as_bytes().get(at), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+    }
+
+    fn is_line_end(&self, at: usize) -> bool {
+        matches!(self.text.as_bytes().get(at), None | Some(b'\r' | b'\n'))
+    }
+
+    /// The number of the line that a place is in, for a message.
+    fn line(&self, at: usize) -> usize {
+        self.text.as_bytes()[..at].iter().filter(|b| **b == b'\n').count() + 1
+    }
+
+    fn next(&mut self) -> Result<Word<'a>, String> {
+        let (text, bytes) = (self.text, self.text.as_bytes());
+        while self.at < bytes.len() && (self.is_blank(self.at) || bytes[self.at] == b'#') {
+            if bytes[self.at] == b'#' {
+                while !self.is_line_end(self.at) {
+                    self.at += 1;
+                }
+            } else {
+                self.at += 1;
+            }
+        }
+        let start = self.at;
+        let Some(&first) = bytes.get(start) else {
+            return Ok(Word::End);
+        };
+        // A text of several lines goes from a semicolon at the start of a line to the next such semicolon.
+        if first == b';' && (start == 0 || self.is_line_end(start - 1)) {
+            let Some(len) = text[start..].find("\n;") else {
+                return Err(format!("A text isn't closed; it begins on mmCIF line {}", self.line(start)));
+            };
+            self.at = start + len + 2;
+            return Ok(Word::Value(&text[start + 1..start + len]));
+        }
+        if first == b'\'' || first == b'"' {
+            // Only a quote before a blank closes, so 'O5'' is O5'.
+            let mut end = start + 1;
+            while !self.is_line_end(end) && !(bytes[end] == first && self.is_blank(end + 1)) {
+                end += 1;
+            }
+            if self.is_line_end(end) {
+                return Err(format!("A quote isn't closed on mmCIF line {}", self.line(start)));
+            }
+            self.at = end + 1;
+            return Ok(Word::Value(&text[start + 1..end]));
+        }
+        while !self.is_blank(self.at) {
+            self.at += 1;
+        }
+        let word = &text[start..self.at];
+        let begins = |with: &str| word.get(..with.len()).is_some_and(|w| w.eq_ignore_ascii_case(with));
+        Ok(match word {
+            "." | "?" => Word::Value(""),
+            _ if first == b'_' => Word::Tag(word),
+            _ if word.eq_ignore_ascii_case("loop_") => Word::Loop,
+            _ if begins("data_") => Word::Data,
+            _ => Word::Value(word),
+        })
+    }
+}
+
+/// Rows of values. The name of each column is `category.column` in the file, in capitals or not.
+struct Table<'a> {
+    category: &'a str,
+    columns: Vec<&'a str>,
+    /// The only row of a table that the file writes without a loop, as a name and a value on each line.
+    single: Option<Vec<&'a str>>,
+}
+
+impl Table<'_> {
+    /// Where the first of these columns is that the table has.
+    fn column(&self, names: &[&str]) -> Option<usize> {
+        names.iter().find_map(|name| self.columns.iter().position(|c| c.eq_ignore_ascii_case(name)))
+    }
+}
+
+struct Tables<'a> {
+    words: Words<'a>,
+    /// The word that comes next, and where the one before it ends.
+    word: Word<'a>,
+    past: usize,
+}
+
+impl<'a> Tables<'a> {
+    fn new(text: &'a str) -> Result<Tables<'a>, String> {
+        let mut words = Words { text, at: 0 };
+        let word = words.next()?;
+        Ok(Tables { words, word, past: 0 })
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        self.past = self.words.at;
+        self.word = self.words.next()?;
+        Ok(())
+    }
+
+    /// The next table, past what is left of the one before it. The start of a block is an empty one, called `data_`.
+    fn next_table(&mut self) -> Result<Option<Table<'a>>, String> {
+        while matches!(self.word, Word::Value(_)) {
+            self.step()?;
+        }
+        let split = |tag: &'a str| tag.split_once('.').unwrap_or((tag, ""));
+        let mut table = Table { category: "data_", columns: Vec::new(), single: None };
+        match self.word {
+            Word::Loop => {
+                self.step()?;
+                while let Word::Tag(tag) = self.word {
+                    let (category, column) = split(tag);
+                    table.category = category;
+                    table.columns.push(column);
+                    self.step()?;
+                }
+            }
+            Word::Tag(first) => {
+                table.category = split(first).0;
+                let mut values = Vec::new();
+                while let Word::Tag(tag) = self.word {
+                    let (category, column) = split(tag);
+                    if !category.eq_ignore_ascii_case(table.category) {
+                        break;
+                    }
+                    self.step()?;
+                    if let Word::Value(value) = self.word {
+                        table.columns.push(column);
+                        values.push(value);
+                        self.step()?;
+                    }
+                }
+                table.single = Some(values);
+            }
+            Word::End => return Ok(None),
+            _ => self.step()?,
+        }
+        Ok(Some(table))
+    }
+
+    /// Fills `row` with the next row of `table`. False if there is none left.
+    fn next_row(&mut self, table: &mut Table<'a>, row: &mut Vec<&'a str>) -> Result<bool, String> {
+        if let Some(values) = table.single.take() {
+            *row = values;
+            return Ok(true);
+        }
+        row.clear();
+        while row.len() < table.columns.len() {
+            let Word::Value(value) = self.word else {
+                if row.is_empty() {
+                    return Ok(false);
+                }
+                return Err(format!("A row of {} ends early on mmCIF line {}", table.category, self.words.line(self.past)));
+            };
+            row.push(value);
+            self.step()?;
+        }
+        Ok(!row.is_empty())
+    }
+}
+
+/// A row's value in a column. Empty if the table has no such column.
+fn value<'a>(row: &[&'a str], column: Option<usize>) -> &'a str {
+    column.map_or("", |c| row[c])
+}
+
+/// The columns with a residue's chain, number and insertion code. Most files name residues in two ways: `auth` is that of
+/// the authors, as in papers and in the old format, and `label` is the format's own. `end` is what stands before these.
+fn residue_columns(table: &Table, end: &str) -> [Option<usize>; 3] {
+    let either = |name: &str| table.column(&[&format!("{end}auth_{name}"), &format!("{end}label_{name}")]);
+    [either("asym_id"), either("seq_id"), table.column(&[&format!("pdbx_{end}PDB_ins_code")])]
+}
+
+fn place(row: &[&str], columns: [Option<usize>; 3]) -> Option<Place> {
+    let [chain, number, icode] = columns.map(|column| value(row, column));
+    Some((chain.to_string(), number.parse().ok()?, icode.chars().next().unwrap_or(' ')))
+}
+
+/// Parses mmCIF (`.cif`) files, as the Protein Data Bank and programs that predict structures write them.
+pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
+    let mut entry = Entry::default();
+    let mut title = String::new();
+    let mut is_crystal = false;
+    // Bonds between residues, by the names of their atoms.
+    let mut links: Vec<[(Place, &str); 2]> = Vec::new();
+    let mut tables = Tables::new(text)?;
+    let mut row: Vec<&str> = Vec::new();
+
+    while let Some(mut table) = tables.next_table()? {
+        match table.category.to_ascii_lowercase().as_str() {
+            // Another block is another structure. Only the first is shown.
+            "data_" if !entry.atoms.is_empty() => break,
+            "_struct" => {
+                let column = table.column(&["title"]);
+                while tables.next_row(&mut table, &mut row)? {
+                    title = value(&row, column).split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+            }
+            category @ ("_struct_conf" | "_struct_sheet_range") => {
+                let is_sheet = category == "_struct_sheet_range";
+                let kind = table.column(&["conf_type_id"]);
+                let (first, last) = (residue_columns(&table, "beg_"), residue_columns(&table, "end_"));
+                while tables.next_row(&mut table, &mut row)? {
+                    let (Some(first), Some(last)) = (place(&row, first), place(&row, last)) else {
+                        continue;
+                    };
+                    // Turns and bends can be here too. A helix of polyproline is a stretched strand, and drawn as a tube.
+                    let kind = value(&row, kind);
+                    if is_sheet || kind == "STRN" {
+                        entry.strands.push((first, last));
+                    } else if kind.starts_with("HELX") && !kind.contains("_PP_") {
+                        entry.helices.push((first, last));
+                    }
+                }
+            }
+            "_struct_conn" => {
+                let kind = table.column(&["conn_type_id"]);
+                let ends = ["ptnr1_", "ptnr2_"].map(|end| {
+                    let [name, copy] = ["label_atom_id", "symmetry"].map(|column| table.column(&[&format!("{end}{column}")]));
+                    (residue_columns(&table, end), name, copy)
+                });
+                while tables.next_row(&mut table, &mut row)? {
+                    // Hydrogen bonds are here too, and bonds to a neighbor in the crystal, which isn't shown.
+                    let is_bond = ["covale", "disulf", "metalc"].iter().any(|k| value(&row, kind).starts_with(k));
+                    if is_bond && value(&row, ends[0].2) == value(&row, ends[1].2) && links.len() < MAX_BONDS {
+                        let [a, b] = ends.map(|(residue, name, _)| (place(&row, residue), value(&row, name)));
+                        if let ((Some(a), a_name), (Some(b), b_name)) = (a, b) {
+                            links.push([(a, a_name), (b, b_name)]);
+                        }
+                    }
+                }
+            }
+            "_atom_site" => read_atoms(&mut tables, table, &mut entry)?,
+            // The CIF of small crystals is older, and its names have no dot.
+            "_atom_site_fract_x" | "_atom_site_label" => is_crystal = true,
+            _ => {}
+        }
+    }
+
+    if entry.atoms.is_empty() {
+        return Err(if is_crystal {
+            "This is the CIF of a crystal, with places in its cell; only mmCIF, as for proteins, can be opened".to_string()
+        } else {
+            "No atoms found in the mmCIF file (it needs an _atom_site table)".to_string()
+        });
+    }
+    if !links.is_empty() {
+        let mut at: HashMap<(&str, i32, char, &str), usize> = HashMap::new();
+        for (i, a) in entry.atoms.iter().enumerate() {
+            at.entry((&a.chain, a.res_seq, a.icode, &a.name)).or_insert(i);
+        }
+        let find = |((chain, number, icode), name): &(Place, &str)| at.get(&(chain.as_str(), *number, *icode, *name)).copied();
+        entry.bonds = links.iter().filter_map(|[a, b]| Some(Bond { a: find(a)?, b: find(b)?, order: 1 })).collect();
+    }
+    let name = if fallback_name.is_empty() { "mmCIF Structure" } else { fallback_name };
+    let description = if title.is_empty() { "Loaded from mmCIF" } else { &title };
+    entry.finish(name, description)
+}
+
+fn read_atoms<'a>(tables: &mut Tables<'a>, mut table: Table<'a>, entry: &mut Entry) -> Result<(), String> {
+    let coords = [("X", "Cartn_x"), ("Y", "Cartn_y"), ("Z", "Cartn_z")].map(|(axis, name)| (axis, table.column(&[name])));
+    let name = table.column(&["auth_atom_id", "label_atom_id"]);
+    let res_name = table.column(&["auth_comp_id", "label_comp_id"]);
+    let residue = residue_columns(&table, "");
+    let [group, element, alt, model] =
+        ["group_PDB", "type_symbol", "label_alt_id", "pdbx_PDB_model_num"].map(|name| table.column(&[name]));
+
+    let mut models: HashSet<&str> = HashSet::new();
+    let mut first_model = None;
+    let mut row: Vec<&str> = Vec::new();
+    while tables.next_row(&mut table, &mut row)? {
+        let model = value(&row, model);
+        models.insert(model);
+        if *first_model.get_or_insert(model) != model {
+            continue;
+        }
+        let mut pos = [0.0; 3];
+        for (out, (axis, column)) in pos.iter_mut().zip(coords) {
+            // A number can end with its error, as in 1.234(5).
+            let number = value(&row, column).split('(').next().unwrap_or("");
+            *out = valid_coord(number).ok_or_else(|| format!("Invalid {axis} coordinate on mmCIF line {}", tables.words.line(tables.past)))?;
+        }
+        let [chain, number, icode] = residue.map(|column| value(&row, column));
+        let atom = Atom {
+            name: value(&row, name).to_string(),
+            res_name: value(&row, res_name).to_string(),
+            res_seq: number.parse().unwrap_or(1),
+            icode: icode.chars().next().unwrap_or(' '),
+            chain: chain.to_string(),
+            is_het: value(&row, group) == "HETATM",
+            ..Atom::simple(element_by_symbol(value(&row, element)), pos[0], pos[1], pos[2])
+        };
+        entry.add(atom, value(&row, alt))?;
+    }
+    entry.models = models.len();
+    Ok(())
+}

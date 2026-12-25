@@ -79,6 +79,8 @@ pub fn glimpses(assets: &Assets, scale: f32) -> HashMap<Kind, Picture> {
             Kind::Posterize => set(&mut graph, node, "steps", Value::Number(3.0)),
             Kind::Shape => set(&mut graph, node, "kind", Value::Choice(3)),
             Kind::Relief => set(&mut graph, node, "depth", Value::Number(0.3)),
+            // Its lines are as wide as a pixel at 512, and here they would be faint.
+            Kind::Edges => set(&mut graph, node, "strength", Value::Number(10.0)),
             _ => {}
         }
         // Finer than it is shown, so that thin lines are soft.

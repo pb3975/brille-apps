@@ -4,6 +4,7 @@
 
 mod bonds;
 mod camera;
+mod cif;
 mod crambin;
 mod molecule;
 mod parse;
@@ -23,13 +24,13 @@ use camera::{Camera, DragKind, NavKeys};
 use molecule::{
     ColorMode, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance, measure_torsion,
 };
-use render::{RenderQuality, RenderScratch, RenderSettings, render_molecule};
+use render::{AT_ONCE, Fine, RenderOutput, RenderQuality, RenderScratch, RenderSettings, render_molecule};
 use samples::{DEFAULT_DNA_SEQ, SAMPLES, build_dna, build_sample};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::Rc;
 
-const OPEN_EXTS: &[&str] = &[".pdb", ".ent", ".xyz", ".sdf", ".mol"];
+const OPEN_EXTS: &[&str] = &[".pdb", ".ent", ".cif", ".mmcif", ".xyz", ".sdf", ".mol"];
 const PNG_EXTS: &[&str] = &[".png"];
 const EXPORT_PRESETS: [(&str, usize, usize); 3] = [
     ("1280 x 800", 1280, 800),
@@ -52,6 +53,8 @@ struct RenderCache {
     pick: Vec<i32>,
     pick_w: usize,
     pick_h: usize,
+    /// The same picture with more samples, while it is on its way. It uses `scratch`.
+    fine: Option<Fine>,
     scratch: RenderScratch,
 }
 
@@ -63,7 +66,29 @@ impl RenderCache {
             pick: Vec::new(),
             pick_w: 0,
             pick_h: 0,
+            fine: None,
             scratch: RenderScratch::default(),
+        }
+    }
+
+    fn show(&mut self, out: RenderOutput) {
+        self.pick = out.pick;
+        self.pick_w = out.width;
+        self.pick_h = out.height;
+        self.picture = Pixmap::from_pixels(out.width, out.height, out.pixels).map(Picture::new);
+    }
+
+    /// Goes on with the finer picture for a part of a frame, and shows it once it is done.
+    fn refine(&mut self) {
+        let start = std::time::Instant::now();
+        while let Some(fine) = &mut self.fine {
+            if fine.go_on(&mut self.scratch) {
+                if let Some(fine) = self.fine.take() {
+                    self.show(fine.out);
+                }
+            } else if start.elapsed().as_millis() >= 10 {
+                return;
+            }
         }
     }
 
@@ -124,6 +149,8 @@ struct State {
     /// Draws every frame as finely as an exported picture, however long that takes. Only a scene turns it on.
     is_finest: bool,
     still_time: f32,
+    /// The last step was one that nothing needed. See `step`.
+    is_extra: bool,
     viewport_size: RefCell<(f32, f32)>,
     cache: RefCell<RenderCache>,
 }
@@ -164,6 +191,7 @@ impl State {
             is_sharp: true,
             is_finest: false,
             still_time: 0.0,
+            is_extra: false,
             is_narrow: Cell::new(false),
             viewport_size: RefCell::new((640.0, 640.0)),
             cache: RefCell::new(RenderCache::new()),
@@ -224,9 +252,10 @@ impl State {
             Ok(mol) => {
                 let count = mol.atoms.len();
                 let name = parse::shortened(&mol.name, 32);
+                let which = if mol.models > 1 { format!(", model 1 of {}", mol.models) } else { String::new() };
                 self.source_path = Some(path.to_string());
                 self.set_molecule(mol, "");
-                self.say(Tone::Success, format!("Opened {name} ({count} atoms)"));
+                self.say(Tone::Success, format!("Opened {name} ({count} atoms{which})"));
             }
             Err(err) => {
                 self.say(Tone::Danger, err);
@@ -283,14 +312,15 @@ impl State {
             return cache.picture.clone();
         }
         let settings = self.render_settings(is_dark, quality);
+        let cache = &mut *cache;
+        cache.fine = None;
         let out = render_molecule(&self.mol, &self.cam, &settings, pw, ph, &mut cache.scratch);
-        cache.pick = out.pick;
-        cache.pick_w = out.width;
-        cache.pick_h = out.height;
-        let pic = Pixmap::from_pixels(out.width, out.height, out.pixels).map(Picture::new);
-        cache.picture = pic.clone();
+        cache.show(out);
         cache.key = Some(key);
-        pic
+        if quality == RenderQuality::Sharp && pw * ph > AT_ONCE {
+            cache.fine = Some(Fine::new(&self.mol, &self.cam, &settings, pw, ph, &mut cache.scratch));
+        }
+        cache.picture.clone()
     }
 
     fn toggle_select_atom(&mut self, atom_idx: usize) {
@@ -399,7 +429,15 @@ impl State {
         }
     }
 
+    /// The view may draw a new picture after this, for another size too, and that one may go on. So there is one frame more
+    /// than what moves needs.
     fn step(&mut self, dt: f32) -> bool {
+        let goes_on = self.advance(dt);
+        self.is_extra = !goes_on && !self.is_extra;
+        goes_on || self.is_extra
+    }
+
+    fn advance(&mut self, dt: f32) -> bool {
         let (vw, vh) = *self.viewport_size.borrow();
         let moved = self.cam.step(dt, &self.nav, vw.max(1.0), vh.max(1.0));
         if moved {
@@ -410,11 +448,15 @@ impl State {
             self.still_time += dt;
             if self.still_time >= 0.08 {
                 self.dirty_sharp();
-                return false;
             }
             return true;
         }
-        self.cam.is_moving(&self.nav)
+        let mut cache = self.cache.borrow_mut();
+        // What an event has just changed gets its own picture first.
+        if cache.key.is_some_and(|k| k.version == self.render_version) {
+            cache.refine();
+        }
+        cache.fine.is_some() || self.cam.is_moving(&self.nav)
     }
 
     fn measurement_summary(&self) -> Option<String> {
@@ -569,7 +611,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     let spin_label = if s.cam.auto_spin { "Stop spinning" } else { "Auto-spin" };
 
     let open_btn = if narrow {
-        icon_button(cx, Icon::Folder, "Open a PDB, XYZ, SDF or MOL file (Ctrl+O)")
+        icon_button(cx, Icon::Folder, "Open a PDB, mmCIF, XYZ, SDF or MOL file (Ctrl+O)")
             .key("open")
             .on_press(|s: &mut State| {
                 let start = s.source_path.as_deref().unwrap_or("");
@@ -578,7 +620,7 @@ fn toolbar(s: &State, cx: &Cx) -> El<State> {
     } else {
         button(cx, "Open")
             .key("open")
-            .help("Open a PDB, XYZ, SDF or MOL file (Ctrl+O)")
+            .help("Open a PDB, mmCIF, XYZ, SDF or MOL file (Ctrl+O)")
             .on_press(|s: &mut State| {
                 let start = s.source_path.as_deref().unwrap_or("");
                 s.open_picker = Some(FilePicker::open(start, OPEN_EXTS));
@@ -834,7 +876,13 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
                 .child(stat("Atoms", mol.atoms.len().to_string()))
                 .child(stat("Bonds", mol.bonds.len().to_string()))
                 .child(stat("Chains", mol.chains.len().to_string())),
-        );
+        )
+        .maybe((mol.models > 1).then(|| {
+            text(&format!("Model 1 of {} in this file", mol.models)).font(type_::CAPTION).color(t.muted).wrap()
+        }))
+        .maybe(mol.lacks_structure().then(|| {
+            text("No helices or strands in this file: Ribbon draws a plain tube").font(type_::CAPTION).color(t.muted).wrap()
+        }));
 
     let seq_chains: Vec<&molecule::ChainInfo> = mol.chains.iter().filter(|c| !c.sequence.is_empty()).collect();
     if !seq_chains.is_empty() {
