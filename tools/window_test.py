@@ -35,7 +35,8 @@ def opens(name, folder, other):
     subprocess.run([*command, "--snap", folder / "want.png"], env=env, check=True)
     window = subprocess.Popen(command, env=env)
     try:
-        shown = brille.run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(window.pid)).split()[0]
+        # Each has its name for a title.
+        shown = brille.opened(name.capitalize())
         brille.run("xdotool", "windowfocus", "--sync", shown)
         is_same = brille.same(name, folder, brille.picture(folder / "want.png"))
         other.send_message(int(shown), "WM_DELETE_WINDOW")

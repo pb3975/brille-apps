@@ -30,7 +30,7 @@ All of them run from the root of this repository.
 | `brille/tools/test.sh [FOLDER]...` | Runs the tests of these folders or of all, with no proofs |
 | `tools/window_test.py [NAME]...` | Opens the apps in `build/dev` in a private X11 display, compares each with a run without a window, and closes it |
 | `brille/tools/bazel.sh test //...` | Proves everything and runs the tests. `//adder/...` is one app and what is below it |
-| `brille/tools/package.sh FOLDER...` | Proves and packs the programs of a release |
+| `brille/tools/package.sh` | Proves and packs the programs of a release, which are in `tools/packed.txt` |
 
 Several clones can share a toolchain: link `brille/.toolchain` to that of the first.
 
@@ -44,7 +44,7 @@ Several clones can share a toolchain: link `brille/.toolchain` to that of the fi
 
 ## Releases
 
-Change `version` in `MODULE.bazel`, commit, run `brille/tools/package.sh adder folio helix iris sidewinder tally`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example.
+Change `version` in `MODULE.bazel` and in the download in README.md, commit, run `brille/tools/package.sh`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example.
 
 ## Rules
 
