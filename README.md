@@ -76,7 +76,7 @@ Every app can also run without a window: `--snap FILE.png` makes a picture, `--t
 
 [Adder](adder) is a calculator that keeps fractions exact, so `0.1 + 0.2` is 0.3 and `1 ÷ 3 × 3` is 1. It shows the result while you type, calculates in bits as a processor does, and draws graphs.
 
-**How finished:** what can't be exact, such as `√2`, has 15 digits and says ≈. In bases other than ten there are only whole numbers. A graph has up to six curves, and each is what `y` is, so a line such as `x = 3` isn't one.
+**How finished:** what can't be exact, such as `√2`, has up to 15 digits and says ≈. In bases other than ten there are only whole numbers. A graph has up to six curves, and each is what `y` is, so a line such as `x = 3` isn't one.
 
 ## Iris
 
