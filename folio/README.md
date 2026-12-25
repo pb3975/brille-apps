@@ -51,6 +51,7 @@ They are as in Word, and F1 lists them.
 Folio has [a list](src/known.rt) of what it knows in a Word file, and names whatever isn't in it. So it also names what a later Word adds. These are the things in that list that it neither keeps nor names:
 
 - What Word notes for itself: numbers of editing sessions, marks at spelling mistakes, bookmarks that it made and that no link leads to, tags that older versions gave to names and dates, the control that it puts around a table of contents or the number of a page, who saved the file last and when, how many words and pages it has, and a small picture of it.
+- What SharePoint, LibreOffice, WPS Office and Google Docs note for themselves in a file.
 - How Word's window, its menus, its drawing grid, a web page and a printer are set, where Word should do as an older version did, and how notes and formulas look in a file that has none.
 - Names and locks of pictures, the names of looks of tables, and what was changed in styles of Word's own that no text has. Which style comes after which, and the order of styles in Word's menus.
 - That a color or a font is that of the theme. The text keeps it, but no longer changes with the theme.

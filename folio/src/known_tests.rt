@@ -207,6 +207,8 @@ fn other_parts_are_told() {
     assert_eq!(data("<b:Sources SelectedStyle=\"\"/>"), Vec::<&str>::new());
     assert_eq!(data("<b:Sources><b:Source/></b:Sources>"), vec!["its list of sources"]);
     assert_eq!(data("<invoice><total>3</total></invoice>"), vec![DATA]);
+    let library = |inner: &str| data(&format!("<p:properties><documentManagement><Owner>{inner}</Owner></documentManagement></p:properties>"));
+    assert_eq!((library(""), library("Ada"), data("<FormTemplates><Display>Form</Display></FormTemplates>")), (vec![], vec![DATA], vec![]));
     // The template is told unless it is the one of all new files.
     let from = |target: &str| {
         let link = format!("<Relationships><Relationship Id=\"t\" Type=\"x/attachedTemplate\" TargetMode=\"External\" Target=\"{target}\"/></Relationships>");
@@ -333,7 +335,16 @@ fn who_a_file_is_from_is_kept() {
     }
     let outer = "<Relationships><Relationship Id=\"c\" Type=\"x/core-properties\" Target=\"core.xml\"/></Relationships>";
     let read = |core: &str| opened(file(&line("", "", TEXT), STYLED, &[("_rels/.rels", outer), ("core.xml", &format!("<cp:coreProperties>{core}</cp:coreProperties>"))])).lost;
-    assert_eq!((read("<cp:revision>7</cp:revision>"), read("<cp:hologram>x</cp:hologram>")), (vec![], vec!["properties of its own"]));
+    let own = vec!["properties of its own"];
+    assert_eq!((read("<cp:revision>7</cp:revision>"), read("<cp:hologram>x</cp:hologram>")), (vec![], own.clone()));
+    // Other programs have some properties for themselves.
+    let outer = "<Relationships><Relationship Id=\"c\" Type=\"x/custom-properties\" Target=\"own.xml\"/><Relationship Id=\"b\" Type=\"x/extended-properties\" Target=\"docProps/app.xml\"/></Relationships>";
+    let read = |name: &str, value: &str| {
+        let part = format!("<Properties><property name=\"{name}\"><vt:lpwstr>{value}</vt:lpwstr></property></Properties>");
+        opened(file(&line("", "", TEXT), STYLED, &[("_rels/.rels", outer), ("docProps/app.xml", app), ("own.xml", &part)])).lost
+    };
+    assert_eq!((read("ScaleCrop", "0"), read("ContentTypeId", "0x01"), read("Client", ""), read("Company", "Ada &amp; Co")), (vec![], vec![], vec![], vec![]));
+    assert_eq!((read("Client", "7"), read("Company", "Other"), read("_MarkAsFinal", "true"), read("_MarkAsFinal", "false")), (own.clone(), own, vec![PROTECTION], vec![]));
 }
 
 /// A formula becomes a line of text that still means the same.
@@ -477,7 +488,7 @@ fn signs_of_lists_are_told_where_they_look_different() {
         let all = with_part(&line("<w:numPr><w:numId w:val=\"7\"/></w:numPr>", "", TEXT), "numbering", &numbering);
         (all.doc.paras[0].list, all.lost)
     };
-    assert_eq!((none(""), none("Note:")), ((None, vec![]), (None, other)));
+    assert_eq!((none(""), none("%1"), none("Note %1")), ((None, vec![]), (None, vec![]), (None, other)));
 }
 
 /// Word marks places for its own table of contents. Someone may have set a link to one of these.

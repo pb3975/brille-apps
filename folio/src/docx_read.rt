@@ -890,8 +890,8 @@ fn list_level(node: &Node, depth: usize, known: &Known) -> ListLevel {
             marker: Some(Marker::Bullet),
             is_usual: !has_more && text.map_or(true, |t| ["", "\u{f0b7}", "\u{f0a7}", "o", "•", "·", "●", "◦", "○", "▪", "■"].contains(&t)),
         },
-        // It can still have words of its own, such as `Note:`.
-        Some("none") => ListLevel { marker: None, is_usual: text.map_or(true, |t| t.trim().is_empty()) },
+        // It can still have words of its own, as in `Note %1`, where no number stands for the `%1`.
+        Some("none") => ListLevel { marker: None, is_usual: text.map_or(true, |t| t.chars().all(|c| c == '%' || c == ' ' || c.is_ascii_digit())) },
         kind => ListLevel {
             marker: Some(Marker::Number),
             is_usual: !has_more && starts_usual && kind.map_or(true, |k| k == NUMBERS[depth % 3]) && text.map_or(true, |t| t == format!("%{}.", depth + 1)),
@@ -1119,14 +1119,27 @@ fn told_part(kind: &str) -> Option<&'static str> {
     })
 }
 
-/// What is told of a part for other programs. Word adds a list of books to any file, and most of them are empty. What
-/// it and Google Docs have there for themselves no one sees.
+/// What is told of a part for other programs. Word adds a list of books to any file, and SharePoint a list of what a
+/// library knows of it, and most of them are empty. What these and Google Docs have there for themselves no one sees.
 fn told_data(xml: &Node) -> Option<&'static str> {
     match xml.name.rsplit(':').next().unwrap_or("") {
         "Sources" => (!xml.nodes().is_empty()).then_some("its list of sources"),
-        "CoverPageProperties" => (!xml.text().trim().is_empty()).then_some(DATA),
-        "outSpaceData" | "gDocsCustomXmlDataStorage" => None,
+        "CoverPageProperties" | "properties" | "LongProperties" => (!xml.text().trim().is_empty()).then_some(DATA),
+        "outSpaceData" | "gDocsCustomXmlDataStorage" | "FormTemplates" | "contentTypeSchema" | "customPropertyEditors" => None,
         _ => Some(DATA),
+    }
+}
+
+/// What is told of a property that is none of Word's own. SharePoint, LibreOffice and WPS Office have some for themselves.
+fn told_property(node: &Node, company: &str) -> Option<&'static str> {
+    let text = node.text();
+    match (node.get("name").unwrap_or(""), text.trim()) {
+        (_, "") => None,
+        ("AppVersion" | "DocSecurity" | "HyperlinksChanged" | "LinksUpToDate" | "ScaleCrop" | "ShareDoc", _) => None,
+        ("ContentTypeId" | "KSOProductBuildVer" | "ICV", _) => None,
+        ("Company", text) if text == company => None,
+        ("_MarkAsFinal", text) => (text == "true" || text == "1").then_some(PROTECTION),
+        _ => Some("properties of its own"),
     }
 }
 
@@ -1232,8 +1245,9 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         reader.lose(DAMAGED);
     }
     let own = outer.of_kind("custom-properties").or(outer.of_kind("customProperties")).and_then(|p| part_at(&archive, p, &mut reader.lost));
-    if own.map_or(false, |own| !own.nodes().is_empty()) {
-        reader.lose("properties of its own");
+    let company = extended.as_ref().and_then(|x| x.child("Company")).map_or(String::new(), |c| c.text().trim().to_string());
+    for what in own.iter().flat_map(|own| own.nodes()).filter_map(|p| told_property(p, &company)) {
+        reader.lose(what);
     }
     if let Some(about) = &about {
         known.check(about, |what| reader.lose(what));
