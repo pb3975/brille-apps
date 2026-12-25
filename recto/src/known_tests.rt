@@ -441,9 +441,14 @@ fn what_headers_lose_is_told() {
     for kind in ["first", "even"] {
         let both = format!("{one}<w:headerReference w:type=\"{kind}\" r:id=\"h2\"/>");
         assert_eq!(read(&both, &own, &other), ("Own".to_string(), parked.clone()));
-        // An empty one is no loss.
-        assert_eq!(read(&both, &own, "<w:p/>"), ("Own".to_string(), Vec::new()));
+        // An empty one is no loss, and neither is a copy of the one that shows.
+        assert_eq!((read(&both, &own, "<w:p/>"), read(&both, &own, &own)), (("Own".to_string(), Vec::new()), ("Own".to_string(), Vec::new())));
+        // Without another there is none on any page.
+        assert_eq!(read(&format!("<w:headerReference w:type=\"{kind}\" r:id=\"h2\"/>"), "", &other), (String::new(), parked.clone()));
     }
+    // One that the first page shows is on all pages here.
+    let first = "<w:headerReference w:type=\"first\" r:id=\"h2\"/><w:titlePg/>";
+    assert_eq!(read(first, "", &other), ("Other".to_string(), vec!["another header on the first page"]));
 }
 
 #[test]

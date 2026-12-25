@@ -1605,14 +1605,15 @@ impl Reader<'_> {
         // A section that names none has that of the section before.
         let mut named: [Option<String>; 6] = Default::default();
         let mut used: HashSet<(usize, Option<String>)> = HashSet::new();
-        let mut all: HashSet<String> = HashSet::new();
+        // Whether it is a footer, and its name.
+        let mut unseen: HashSet<(usize, String)> = HashSet::new();
         let mut first = None;
         for (i, section) in sections.iter().enumerate() {
             for (slot, (kind, which)) in SLOTS.iter().enumerate() {
                 let reference = section.all(kind).into_iter().find(|n| n.get("w:type").unwrap_or("default") == *which);
                 if let Some(target) = reference.and_then(|r| r.get("r:id")).and_then(|id| self.relations.target(id)) {
                     named[slot] = Some(target.2.clone());
-                    all.insert(target.2.clone());
+                    unseen.insert((slot % 2, target.2.clone()));
                 }
             }
             let has_own_first = section.child("w:titlePg").map_or(false, is_on);
@@ -1646,9 +1647,10 @@ impl Reader<'_> {
         let mut last = [band_at(&named[0]), band_at(&named[1])];
         let mut lost: Vec<&'static str> = Vec::new();
         // Word keeps those that are switched off, and has them again when someone switches them on.
-        for path in used.iter().filter_map(|u| u.1.as_ref()).chain(first.iter().flat_map(|f| [&f.0, &f.1]).flatten()) {
-            all.remove(path);
-        }
+        unseen.retain(|(side, path)| {
+            let is_first = first.as_ref().map_or(false, |f| [&f.0, &f.1][*side].as_ref() == Some(path));
+            !is_first && !used.contains(&(*side, Some(path.clone())))
+        });
         if let Some((header, footer)) = first {
             let own = [band_at(&header), band_at(&footer)];
             self.setup.is_first_plain = own.iter().all(|b| b.texts.iter().all(|t| t.is_empty()) && b.lost.is_empty());
@@ -1663,12 +1665,13 @@ impl Reader<'_> {
         }
         // One that is only on the first page is better on all than nowhere.
         for side in 0..2 {
-            if named[side].is_none() && named[side + 2].is_some() {
-                last[side] = band_at(&named[side + 2]);
-                all.retain(|path| Some(path) != named[side + 2].as_ref());
+            let own = named[side + 2].clone().filter(|path| named[side].is_none() && !unseen.contains(&(side, path.clone())));
+            if own.is_some() {
+                last[side] = band_at(&own);
             }
         }
-        if all.into_iter().any(|path| band_at(&Some(path)) != ReadBand::default()) {
+        // LibreOffice writes such a one for each that shows, with the same in it.
+        if unseen.into_iter().map(|(side, path)| (side, band_at(&Some(path)))).any(|(side, band)| band != ReadBand::default() && band != last[side]) {
             lost.push("headers and footers that no page shows");
         }
         let margins = [self.setup.page.top, self.setup.page.bottom];
