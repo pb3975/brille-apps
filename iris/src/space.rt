@@ -110,7 +110,9 @@ pub fn tile(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (shift, flip) = (set.number("shift"), set.choice("flip"));
     let size = plan.size;
     let (wide, high) = (size.w as f32 / size.unit(), size.h as f32 / size.unit());
-    moved(plan, image, Beyond::Repeat, (across, down), move |u, v| {
+    // What lies beside a flipped one is the same side of the picture, and not its other end.
+    let beyond = if flip == 0 { Beyond::Repeat } else { Beyond::Mirror };
+    moved(plan, image, beyond, (across, down), move |u, v| {
         let row = (v / high + 0.5) * down;
         let line = row.floor();
         let column = (u / wide + 0.5) * across + (line * shift).rem_euclid(1.0);

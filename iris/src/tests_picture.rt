@@ -321,6 +321,20 @@ fn no_line_is_lost_when_many_tiles_are_beside_each_other() {
     }
 }
 
+/// Beside a flipped tile is the same side of the picture again, and beside a plain one its other end.
+#[test]
+fn a_flipped_tile_has_no_seam() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Tile]);
+    number(&mut graph, ids[1], "across", 4.0);
+    number(&mut graph, ids[1], "down", 1.0);
+    // The middle of pixel 62 lies on a seam, between white and black or white and white.
+    for (flip, seam) in [(0, 0.5), (1, 1.0), (2, 1.0)] {
+        set(&mut graph, ids[1], "flip", Value::Choice(flip));
+        let picture = draw(&graph, ids[1], Size::new(250, 100));
+        assert!(near(level(&picture, 0, 62, 50), seam), "{flip}: {}", level(&picture, 0, 62, 50));
+    }
+}
+
 #[test]
 fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     let mut graph = Graph::new();
