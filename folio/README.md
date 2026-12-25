@@ -36,6 +36,7 @@ They are as in Word, and F1 lists them.
 
 - It can't print or make a PDF, and doesn't check the spelling.
 - Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
+- A formula of a Word file becomes a line of text, such as `x=(-b±√(b^2-4ac))/(2a)`, and Folio says so.
 - A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Folio doesn't open a longer one, and doesn't save one either.
 - Headers and footers stand about halfway into the margins, so those of a Word file can move a little. All text in one has the same size and color.
 - Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Folio says so.

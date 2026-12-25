@@ -466,6 +466,35 @@ fn what_is_lost_is_told() {
     }
 }
 
+/// A formula becomes a line of text that still means the same.
+#[test]
+fn formulas_become_text() {
+    let text = |t: &str| format!("<m:r><m:t>{t}</m:t></m:r>");
+    let e = |inner: &str| format!("<m:e>{inner}</m:e>");
+    let square = |of: &str| format!("<m:sSup>{}<m:sup>{}</m:sup></m:sSup>", e(&text(of)), text("2"));
+    let over = |a: &str, b: &str| format!("<m:f><m:num>{a}</m:num><m:den>{b}</m:den></m:f>");
+    let root = |inner: &str| format!("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/>{}</m:rad>", e(inner));
+    let roots = format!("{}{}", text("x="), over(&format!("{}{}", text("-b±"), root(&format!("{}{}", square("b"), text("-4ac")))), &text("2a")));
+    let sum = format!("<m:nary><m:naryPr><m:chr m:val=\"∑\"/></m:naryPr><m:sub>{}</m:sub><m:sup>{}</m:sup>{}</m:nary>", text("i=1"), text("n"), e(&text("i")));
+    let brackets = |inner: &str| format!("<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/></m:dPr>{}</m:d>", e(inner));
+    for (formula, wanted) in [
+        (roots, "x=(-b±√(b^2-4ac))/(2a)"),
+        (format!("{}{}", over(&text("4"), &text("3")), text("x")), "(4/3)x"),
+        (over(&text("1"), &text("2")), "1/2"),
+        (sum, "∑_(i=1)^n i"),
+        (format!("<m:rad><m:deg>{}</m:deg>{}</m:rad>", text("3"), e(&text("x"))), "√(3&x)"),
+        (format!("<m:sSub>{}<m:sub>{}</m:sub></m:sSub>", e(&text("a")), text("n+1")), "a_(n+1)"),
+        (format!("{}{}", brackets(&text("a+b")), text("c")), "[a+b]c"),
+        (format!("<m:func><m:fName>{}</m:fName>{}</m:func>", text("sin"), e(&text("x"))), "sin(x)"),
+        (format!("<m:m><m:mr>{}{}</m:mr><m:mr>{}{}</m:mr></m:m>", e(&text("1")), e(&text("0")), e(&text("0")), e(&text("1"))), "(1, 0; 0, 1)"),
+        // Something that no one has thought of keeps its letters.
+        (format!("<m:odd>{}</m:odd>", text("q")), "q"),
+    ] {
+        let all = opened(file(&format!("<w:p><m:oMath>{formula}</m:oMath></w:p>"), STYLED, &[]));
+        assert_eq!((texts(&all.doc), all.lost), (vec![wanted], vec!["formulas, but for their text"]));
+    }
+}
+
 /// Heads of tables are often white on a dark color, and that color is lost.
 #[test]
 fn white_text_is_dark_where_the_color_behind_it_is_lost() {
