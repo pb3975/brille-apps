@@ -1,5 +1,6 @@
 //! Files that are written and read again, and files that are damaged.
 
+use super::read::MOST_SMALL;
 use super::*;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
@@ -1095,6 +1096,21 @@ fn bars_of_negative_numbers_go_down() {
 fn a_file_that_may_have_macros_says_so() {
     let kinds = |has_macros: bool| office::zip::Archive::read(write(&Doc::new(), has_macros).unwrap()).unwrap().text("[Content_Types].xml", 1 << 20).unwrap();
     assert!(kinds(true).contains("vnd.ms-excel.sheet.macroEnabled.main+xml") && !kinds(false).contains("macroEnabled"));
+}
+
+/// Whoever is told that a workbook is saved has nothing if no one can open it again.
+#[test]
+fn what_is_too_large_to_open_is_not_saved() {
+    let mut doc = full();
+    doc.show_sheet(0);
+    let mut charts: Vec<Chart> = doc.now().charts.to_vec();
+    charts[0].title = "a".repeat(MOST_SMALL - 10_000);
+    doc.book.sheet(0).charts = Rc::new(charts.clone());
+    let kept = read(&write(&doc, false).unwrap()).unwrap();
+    assert_eq!((kept.lost.len(), kept.book.sheets[0].charts[0].title.len()), (0, MOST_SMALL - 10_000));
+    charts[0].title = "a".repeat(MOST_SMALL);
+    doc.book.sheet(0).charts = Rc::new(charts);
+    assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.

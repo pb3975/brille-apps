@@ -67,7 +67,7 @@ fn is_local(format: u32) -> bool {
 }
 
 /// More characters than these don't fit in a cell of Excel, which counts some of them twice.
-const LONGEST: usize = 32_767;
+pub const LONGEST: usize = 32_767;
 
 /// The names of a theme's colors in the order of their numbers: background, text, both again, six accents, and links.
 const THEME: [&str; 12] = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];

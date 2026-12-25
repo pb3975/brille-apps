@@ -1,5 +1,6 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
+use super::read::{MOST, MOST_CELLS, MOST_IN_ALL, MOST_SMALL};
 use super::single::{Ranges, singled, unsingled};
 use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, to_height, to_points, to_width, units, usual_colors};
 use crate::axis::Axis;
@@ -100,6 +101,7 @@ struct Writer<'a> {
     strings: HashMap<Rc<String>, usize>,
     strings_text: String,
     strings_used: usize,
+    cells: usize,
     has_arrays: bool,
     /// Whether some formulas can't be computed here, so that their results may be out of date.
     has_unknown: bool,
@@ -133,6 +135,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings: HashMap::new(),
         strings_text: String::new(),
         strings_used: 0,
+        cells: 0,
         has_arrays: false,
         has_unknown: false,
         ranges: Ranges::of(book),
@@ -197,19 +200,33 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     }
 
     let mut zip = Builder::new();
-    zip.add("[Content_Types].xml", types.as_bytes());
-    zip.add("_rels/.rels", relationships(&link(1, "officeDocument", "xl/workbook.xml")).as_bytes());
-    zip.add("xl/workbook.xml", w.workbook(shown).as_bytes());
-    zip.add("xl/_rels/workbook.xml.rels", relationships(&links).as_bytes());
-    for (name, contents) in &files {
-        zip.add(name, contents.as_bytes());
+    let mut left = MOST_IN_ALL;
+    // Whoever is told that it is saved wants to open it again.
+    let mut add = |name: &str, text: &str| {
+        let is_large = name.starts_with("xl/worksheets/sheet") || name == "xl/sharedStrings.xml";
+        if text.len() > left.min(if is_large { MOST } else { MOST_SMALL }) {
+            return Err("This workbook is too large for Tally to open it again from a file.".to_string());
+        }
+        left -= text.len();
+        zip.add(name, text.as_bytes());
+        Ok(())
+    };
+    if w.cells > MOST_CELLS {
+        return Err("This workbook has more cells than Tally can open again from a file.".to_string());
     }
-    zip.add("xl/theme/theme1.xml", theme(styles).as_bytes());
-    zip.add("xl/styles.xml", w.style_sheet().as_bytes());
+    add("[Content_Types].xml", &types)?;
+    add("_rels/.rels", &relationships(&link(1, "officeDocument", "xl/workbook.xml")))?;
+    add("xl/workbook.xml", &w.workbook(shown))?;
+    add("xl/_rels/workbook.xml.rels", &relationships(&links))?;
+    for (name, contents) in &files {
+        add(name, contents)?;
+    }
+    add("xl/theme/theme1.xml", &theme(styles))?;
+    add("xl/styles.xml", &w.style_sheet())?;
     let strings = format!(
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
     );
-    zip.add("xl/sharedStrings.xml", strings.as_bytes());
+    add("xl/sharedStrings.xml", &strings)?;
     zip.finish()
 }
 
@@ -504,6 +521,7 @@ impl<'a> Writer<'a> {
             self.row_start(sheet, row, out);
             out.push('>');
             for (col, cell) in cells {
+                self.cells += 1;
                 self.cell(sheet, At::new(row, *col), cell, out);
             }
             out.push_str("</row>");

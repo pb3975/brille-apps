@@ -45,7 +45,8 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 - A chart has the names of its series at the top, or beside a pie. Where another program had them stays in the file, and so do the colors of its theme, while Tally shows its own.
 - References through several sheets, such as `Jan:Mar!B2`, work in `SUM`, `COUNT`, `COUNTA`, `AVERAGE`, `MIN` and `MAX` only.
 - There are no tables with names. Formulas that name one, such as `SUM(Sales[Amount])`, get its cells when a file is opened. New rows below them don't count by themselves then.
-- A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes.
+- A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes. So does opening a file that has such formulas without their results.
+- A file can have up to 1 GB, and 20 million cells. No sheet of an `.xlsx` file may unpack to more than 600 MB, and all of it to no more than 2 GB. Tally doesn't open a larger one, and doesn't save one either. The results of formulas have no limit: 200,000 texts of 32,000 letters, as `REPT` can make them, take 14 GB of memory.
 - `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.

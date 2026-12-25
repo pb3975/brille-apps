@@ -8,10 +8,11 @@ use crate::frame::{BAR, Frame, HEAD, Pane};
 use crate::looks::{self, Applied, ink};
 use crate::mouse::{Drag, Hit, filter_button};
 use crate::plot;
-use crate::sheet::{Cell, Sheet};
+use crate::sheet::{Cell, Sheet, shortened};
 use crate::state::{PAD, State};
 use crate::style::{Across, BOTTOM, Down, Edge, LEFT, Line, RIGHT, Style, TOP};
 use crate::type_;
+use crate::xlsx::LONGEST;
 use brille::tok::{Theme, type_ as ui};
 use brille::{Align, Color, Font, Fonts, Painter, Point, Rect, rgb};
 
@@ -397,6 +398,10 @@ fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied
     } else {
         format.value(&cell.value, ((room + 1.0) / (b.digit * size)).max(0.0) as usize)
     };
+    // Measuring a text of a million letters in every cell of a window would take seconds. No cell shows as many.
+    if shown.text.len() > LONGEST {
+        shown.text = shortened(&shown.text, LONGEST).to_string();
+    }
     let is_source = b.s.shows_formulas && cell.formula.is_some();
     let is_number = matches!(cell.value, Value::Number(_)) && !is_source;
     let mut width = p.width_of(font, &shown.text);

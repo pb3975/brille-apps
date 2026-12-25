@@ -158,6 +158,9 @@ pub fn save(doc: &Doc, path: &str, form: Option<&Form>) -> Result<Option<Stamp>,
         Some(form) => csv::encode(&plain::write(doc, doc.now(), form), form.letters),
         None => xlsx::write(doc, ending(path) == "xlsm")?,
     };
+    if contents.len() as u64 > LARGEST {
+        return Err("This is too large for Tally to open it again from a file.".to_string());
+    }
     put(Path::new(path), &contents).map_err(|e| format!("{path} can't be saved: {e}"))
 }
 
