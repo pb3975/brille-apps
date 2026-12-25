@@ -262,6 +262,65 @@ fn every_node_looks_the_same_at_every_size() {
     }
 }
 
+/// How far a picture is on average from one with four times as many pixels each way, whose blocks of 16 are its pixels.
+fn differs(graph: &Graph, node: u32, size: Size) -> f32 {
+    let (small, large) = (draw(graph, node, size), draw(graph, node, Size::new(size.w * 4, size.h * 4)));
+    let (small, large) = (small.view(), large.view());
+    let mut sum = 0.0;
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let block = (0..16).map(|i| large.row(0, y * 4 + i / 4)[x * 4 + i % 4]).sum::<f32>() / 16.0;
+            sum += (block - small.row(0, y)[x]).abs();
+        }
+    }
+    sum / size.pixels() as f32
+}
+
+/// These sizes can't be halved evenly, so a coarser picture has pixels that aren't whole ones of the large.
+#[test]
+fn what_gets_much_smaller_is_in_the_same_place_at_every_size() {
+    let cases: [(Kind, &[(&str, f32)], &[(&str, usize)]); 4] = [
+        (Kind::Kaleidoscope, &[("zoom", 0.1)], &[]),
+        (Kind::Kaleidoscope, &[("zoom", 0.55)], &[]),
+        (Kind::Transform, &[("scale", 0.12)], &[("edges", 1)]),
+        (Kind::Transform, &[("scale", 0.12)], &[("edges", 2)]),
+    ];
+    for (kind, numbers, choices) in cases {
+        let (mut graph, ids) = chain(&[Kind::Cells, kind]);
+        for (id, value) in numbers {
+            number(&mut graph, ids[1], id, *value);
+        }
+        for (id, choice) in choices {
+            set(&mut graph, ids[1], id, Value::Choice(*choice));
+        }
+        let far = differs(&graph, ids[1], Size::new(371, 213));
+        assert!(far < 0.02, "{kind:?} {numbers:?} {choices:?}: {far}");
+    }
+}
+
+/// A picture that gets smaller only one way is made coarser that way.
+#[test]
+fn no_line_is_lost_when_many_tiles_are_beside_each_other() {
+    for (many, few) in [("across", "down"), ("down", "across")] {
+        let (mut graph, line) = line();
+        let is_across = many == "across";
+        if !is_across {
+            // The same line from left to right.
+            number(&mut graph, line, "stretch", 128.0f32.log2());
+        }
+        let tile = graph.add(Kind::Tile, 0.0, 0.0);
+        let _ = graph.connect(Tap { node: line, out: 0 }, End { node: tile, slot: 0 });
+        number(&mut graph, tile, many, 9.0);
+        number(&mut graph, tile, few, 1.0);
+        let picture = draw(&graph, tile, if is_across { Size::new(379, 200) } else { Size::new(200, 379) });
+        for i in 0..9 {
+            let places = (0..379).filter(|at| at * 9 / 379 == i);
+            let light = places.map(|at| if is_across { level(&picture, 0, at, 100) } else { level(&picture, 0, 100, at) }).sum::<f32>();
+            assert!((light - 0.35).abs() < 0.05, "{many} {i}: {light}");
+        }
+    }
+}
+
 #[test]
 fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     let mut graph = Graph::new();
