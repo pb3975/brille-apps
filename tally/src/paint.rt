@@ -373,6 +373,21 @@ fn funnel(p: &mut Painter, b: &Brush, rect: Rect, ink: Color, is_over: bool, is_
     }
 }
 
+/// As much from the start of a text as is enough to draw it. Measuring all of a long one in every cell of a window would
+/// take seconds, and no cell shows more than fits into it in a file.
+fn enough(text: String, is_enough: impl Fn(&str) -> bool) -> String {
+    for most in [500, 4000] {
+        if text.len() <= most {
+            return text;
+        }
+        let part = shortened(&text, most);
+        if is_enough(part) {
+            return part.to_string();
+        }
+    }
+    shortened(&text, LONGEST).to_string()
+}
+
 /// Writes what is in a cell. `reach` says how far text can go over the cells beside it.
 #[allow(clippy::too_many_arguments)]
 fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied: Option<Applied>, rect: Rect, reach: &dyn Fn(bool) -> f32) {
@@ -398,12 +413,25 @@ fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied
     } else {
         format.value(&cell.value, ((room + 1.0) / (b.digit * size)).max(0.0) as usize)
     };
-    // Measuring a text of a million letters in every cell of a window would take seconds. No cell shows as many.
-    if shown.text.len() > LONGEST {
-        shown.text = shortened(&shown.text, LONGEST).to_string();
-    }
     let is_source = b.s.shows_formulas && cell.formula.is_some();
     let is_number = matches!(cell.value, Value::Number(_)) && !is_source;
+    let across = match style.across {
+        Across::Usual if is_number => Across::Right,
+        Across::Usual if matches!(cell.value, Value::Bool(_) | Value::Error(_)) && !is_source => Across::Center,
+        Across::Usual => Across::Left,
+        other => other,
+    };
+    let wraps = style.wrap && !is_number || shown.text.contains('\n');
+    let (left, right) = (rect.x + pad + if across == Across::Left { indent } else { 0.0 }, rect.right() - pad - button - if across == Across::Right { indent } else { 0.0 });
+    let wide = if style.wrap { (right - left).max(8.0) } else { 100_000.0 };
+    // Where a pattern fills up the room before it, a text shows its end.
+    if !is_number && shown.fill.is_none() {
+        shown.text = enough(shown.text, |part| if wraps {
+            p.fonts().wrap(font, part, wide).len() as f32 * font.line > rect.h + font.line
+        } else {
+            across == Across::Left && p.width_of(font, part) > b.f.w - rect.x
+        });
+    }
     let mut width = p.width_of(font, &shown.text);
     let extra = shown.pad.map_or(0.0, |c| p.width_of(font, &c.to_string()));
     if is_number && (shown.is_too_long || (width + extra > room + 1.5 && !style.wrap)) {
@@ -417,13 +445,6 @@ fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied
         (Value::Error(error), None) => if *error == Error::NA { b.t.muted } else { b.t.danger },
         _ => ink(own, ground, b.t),
     };
-    let across = match style.across {
-        Across::Usual if is_number => Across::Right,
-        Across::Usual if matches!(cell.value, Value::Bool(_) | Value::Error(_)) && !is_source => Across::Center,
-        Across::Usual => Across::Left,
-        other => other,
-    };
-    let (left, right) = (rect.x + pad + if across == Across::Left { indent } else { 0.0 }, rect.right() - pad - button - if across == Across::Right { indent } else { 0.0 });
     let underline = look.underline.unwrap_or(style.underline);
     let strike = look.strike.unwrap_or(style.strike);
     let lines_below = |p: &mut Painter, x: f32, y: f32, width: f32| {
@@ -437,8 +458,8 @@ fn write(p: &mut Painter, b: &Brush, at: At, cell: &Cell, style: &Style, applied
         }
     };
 
-    if style.wrap && !is_number || shown.text.contains('\n') {
-        let lines = p.fonts().wrap(font, &shown.text, if style.wrap { (right - left).max(8.0) } else { 100_000.0 });
+    if wraps {
+        let lines = p.fonts().wrap(font, &shown.text, wide);
         let height = lines.len() as f32 * font.line;
         // Text that is higher than its cell shows from its start.
         let top = if height > rect.h { rect.y + 2.0 * zoom } else { down(style, rect, height, zoom) };
@@ -920,3 +941,24 @@ fn size_note(p: &mut Painter, b: &Brush) {
     p.rect(line, t.accent);
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_start_of_a_long_text_is_measured() {
+        let text = "ab\u{1f600}d".repeat(100_000);
+        let most = |enough_at: usize| {
+            let measured = std::cell::Cell::new(0);
+            let part = enough(text.clone(), |part| {
+                measured.set(measured.get() + part.len());
+                part.len() >= enough_at
+            });
+            assert!(text.starts_with(&part));
+            (part.encode_utf16().count(), measured.get() < 8000)
+        };
+        assert_eq!((most(1), most(2000), most(1_000_000)), ((500, true), (4000, true), (LONGEST, true)));
+        assert_eq!(enough("short".to_string(), |_| panic!()), "short");
+    }
+}

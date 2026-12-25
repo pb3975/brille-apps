@@ -1731,6 +1731,22 @@ fn a_circle_in_a_sheet_with_a_long_name_leaves_the_zoom_in_the_window() {
     }
 }
 
+/// Not all of a long text is measured, and that can't be seen.
+#[test]
+fn a_very_long_text_looks_like_one_that_is_just_longer_than_the_window() {
+    for (across, wrap) in [(Across::Left, false), (Across::Left, true), (Across::Center, true), (Across::Right, true)] {
+        let picture = |count: usize| {
+            let mut app = sheet(&"Tea or milk ".repeat(count));
+            app.state.doc.restyle("", |s| (s.across, s.wrap) = (across, wrap));
+            app.state.doc.select(at("C3"));
+            app.touch();
+            app.render();
+            app.pixels().clone()
+        };
+        assert!(picture(40) == picture(2_000), "{across:?} {wrap}");
+    }
+}
+
 #[test]
 fn the_last_line_of_a_long_menu_can_be_reached_in_a_low_window() {
     let fits = |app: &mut App, line: &str, list: &str| {

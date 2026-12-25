@@ -34,6 +34,10 @@ pub const MOST_IN_ALL: usize = 2 << 30;
 /// How many cells a file may have in all.
 pub const MOST_CELLS: usize = 20_000_000;
 
+/// How long the text of all cells may be in all, as if none had it in common with others. A small file can name a long
+/// text in each of its cells, and whatever goes through these, such as saving, goes through all of it.
+pub const MOST_TEXT: usize = 4 << 30;
+
 const MOST_SHEETS: usize = 1000;
 const MOST_CHARTS: usize = 10_000;
 const MOST_MERGES: usize = 100_000;
@@ -168,6 +172,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         has_old_tables: false,
         has_circles: false,
         count: 0,
+        letters: 0,
         charts: 0,
         rule_areas: 0,
         ranges: Ranges::default(),
@@ -425,6 +430,7 @@ struct Reader {
     /// Whether formulas that depend on themselves have results.
     has_circles: bool,
     count: usize,
+    letters: usize,
     charts: usize,
     rule_areas: usize,
     ranges: Ranges,
@@ -1069,6 +1075,12 @@ impl Reader {
                     self.count += 1;
                     if self.count > MOST_CELLS {
                         return Err("This file has more cells than Tally can open.".to_string());
+                    }
+                    if let Value::Text(text) = &cell.value {
+                        self.letters += text.len();
+                        if self.letters > MOST_TEXT {
+                            return Err("This file has more text in its cells than Tally can open.".to_string());
+                        }
                     }
                     if cell.formula.is_none() && raw(a, "vm").is_some() {
                         self.lose("pictures and linked data in cells");

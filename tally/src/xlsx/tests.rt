@@ -1,6 +1,6 @@
 //! Files that are written and read again, and files that are damaged.
 
-use super::read::MOST_SMALL;
+use super::read::{MOST_SMALL, MOST_TEXT};
 use super::write::write_up_to;
 use super::*;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
@@ -1588,7 +1588,24 @@ fn what_is_too_large_to_open_is_not_saved() {
     assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
     let mut doc = Doc::new();
     doc.enter(At::default(), "=SEQUENCE(4)", &[]).unwrap();
-    assert!(write_up_to(&doc, false, 4).is_ok() && write_up_to(&doc, false, 3).is_err_and(|e| e.contains("more cells")));
+    assert!(write_up_to(&doc, false, 4, 0).is_ok() && write_up_to(&doc, false, 3, 0).is_err_and(|e| e.contains("more cells")));
+    for (at, text) in [("C1", "\u{e9}t\u{e9}"), ("C2", "=C1&C1")] {
+        doc.enter(read_at(at).unwrap(), text, &[]).unwrap();
+    }
+    assert!(write_up_to(&doc, false, 9, 15).is_ok() && write_up_to(&doc, false, 9, 14).is_err_and(|e| e.contains("more text")));
+}
+
+/// Many cells can name one long text. Going through all of them would take hours.
+#[test]
+fn cells_have_only_so_much_text_in_all() {
+    let with_text = |count: usize| {
+        let cells = "<c t='s'><v>0</v></c>".repeat(count);
+        let text = "x".repeat(MOST_TEXT / 1000);
+        with_parts(&[
+            ("xl/s.xml", &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")), ("xl/strings.xml", &format!("<sst><si><t>{text}</t></si></sst>")),
+        ])
+    };
+    assert!(with_text(1000).is_ok() && with_text(1001).is_err_and(|e| e.contains("more text")));
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.
