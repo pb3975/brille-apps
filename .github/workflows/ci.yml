@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 # As long as this repository and Brille are private, the variable CI_RUNS_ON sends the jobs to our own runners, and the
-# secret BRILLE_TOKEN is a token that can read Brille's repository and its releases. Public ones need neither: delete both
-# then, since public repositories have to use GitHub's runners.
+# secret BRILLE_TOKEN is a token that can read the contents of both repositories, since the checkout uses it for each, and
+# Brille's releases. Public ones need neither: delete both then, since public repositories have to use GitHub's runners.
 jobs:
   test:
     name: Build and test
