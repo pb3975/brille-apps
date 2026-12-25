@@ -301,8 +301,8 @@ impl Camera {
         let moved = self.drag_moved;
         if self.drag != Some(DragKind::Rotate) || !moved {
             self.ang_vel = Vec3::ZERO;
-        } else if self.ang_vel == Vec3::ZERO {
-            // So quick that no frame came between.
+        } else if self.ang_vel.len() <= STILL {
+            // So quick that no frame came between, after the press or after a rest.
             self.follow_drag(1.0 / 60.0);
         }
         self.turned = Vec3::ZERO;
