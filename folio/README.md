@@ -36,10 +36,11 @@ They are as in Word, and F1 lists them.
 
 - Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
 - A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Folio doesn't open a longer one, and doesn't save one either.
-- Headers and footers stand about halfway into the margins, so those of a Word file can move a little.
+- Headers and footers stand about halfway into the margins, so those of a Word file can move a little. All text in one has the same size and color.
+- Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Folio says so.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
 - Only pictures in PNG are shown, of up to 67 million pixels each and 268 million in a Word file. Others in a Word file are kept as they are. What a Word file cuts off at the sides of a picture stays hidden and is kept, but can't be changed here.
 - In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.
-- It was checked with python-docx and with 3,000 real Markdown files, but not in Word itself.
+- It wasn't checked in Word itself, but with python-docx, with 3,000 real Markdown files, and with LibreOffice. That read about 1,500 test files of its own and of Apache POI before and after Folio had saved them, and their texts were compared, and for those of which Folio named no loss the pages too.
 
 The text is set in [Literata](../fonts/OFL-Literata.txt), [Inter](../fonts/OFL-Inter.txt) and [JetBrains Mono](../fonts/OFL-JetBrainsMono.txt), all under the SIL Open Font License. Brille's [fonts/build.py](https://github.com/pb3975/brille/blob/main/fonts/build.py) made [faces.rt](src/faces.rt) from their official releases.

@@ -39,14 +39,14 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 
 ## What it doesn't do
 
-- It was checked with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with files made by them, but not in Excel or LibreOffice themselves.
+- It wasn't checked in Excel itself, but with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with LibreOffice. That read 518 test files of its own and of Apache POI before and after Tally had saved them, and their values, formulas and formats were compared.
 - Pivot tables, macros, comments and pictures of an `.xlsx` file can't be kept. Tally names what a file has of these when it opens it. A part that is damaged is named too.
 - Formulas that Tally can't compute, such as those with `LET`, `LAMBDA` or several ranges in parentheses, keep the results that their file has until something that they read changes. With `INDIRECT` or `OFFSET` in the formula that may be any cell. Then they give `#NAME?`, and so does what uses them. Excel computes them again when it opens the file.
 - A chart has the names of its series at the top, or beside a pie. Where another program had them stays in the file, and so do the colors of its theme, while Tally shows its own.
 - References through several sheets, such as `Jan:Mar!B2`, work in `SUM`, `COUNT`, `COUNTA`, `AVERAGE`, `MIN` and `MAX` only.
 - There are no tables with names. Formulas that name one, such as `SUM(Sales[Amount])`, get its cells when a file is opened. New rows below them don't count by themselves then.
 - A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes. So does opening a file that has such formulas without their results.
-- A file can have up to 1 GB, and 20 million cells. No sheet of an `.xlsx` file may unpack to more than 600 MB, and all of it to no more than 2 GB. Tally doesn't open a larger one, and doesn't save one either. The results of formulas have no limit: 200,000 texts of 32,000 letters, as `REPT` can make them, take 14 GB of memory.
+- A file can have up to 1 GB. One of Excel can have up to 20 million cells, and unpack to no more than 600 MB for a sheet and 2 GB in all. Tally doesn't open a larger one, and doesn't save one either. The results of formulas have no limit: 200,000 texts of 32,000 letters, as `REPT` can make them, take 14 GB of memory.
 - `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
