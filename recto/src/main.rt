@@ -28,6 +28,9 @@ use brille::{App, Tx};
 use state::State;
 
 fn main() -> u8 {
+    if std::env::args().any(|a| a == "--help") {
+        println!("recto FILE   opens a file, after any options\n");
+    }
     let fonts = type_::load();
     App::new("Recto", (1240.0, 860.0), State::new(&fonts, doc::Document::new()), view::view)
         .min_size(560.0, 400.0)
