@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A hole in security
+    url: https://github.com/pb3975/brille-apps/security/advisories/new
+    about: Please report it here and not in public.
+  - name: Something about the library
+    url: https://github.com/pb3975/brille/issues
+    about: If a component, the text or the window is wrong in several apps, it is most likely Brille.

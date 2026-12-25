@@ -1,0 +1,26 @@
+name: Something is wrong
+description: An app does something that it shouldn't, a file came back changed, or a claim here isn't right
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Say which app it was, and which steps lead there. If it is about a file, attach it if you may. A picture helps.
+    validations:
+      required: true
+  - type: textarea
+    id: script
+    attributes:
+      label: A script that shows it, or what --tree prints
+      description: The best that you can give us, since it does the same on every computer. Start the app with --help to see how.
+      render: text
+  - type: input
+    id: desktop
+    attributes:
+      label: Your desktop
+      description: If it is about the window itself. For example KDE on Wayland, at a scale of 1.5, with a German keyboard.
+  - type: input
+    id: version
+    attributes:
+      label: Which version?
+      description: The release, or the commit that you built.

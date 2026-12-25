@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# As long as this repository and Brille are private, the variable CI_RUNS_ON sends the jobs to our own runners, and the
+# secret BRILLE_TOKEN is a token that can read Brille's repository and its releases. Public ones need neither: delete both
+# then, since public repositories have to use GitHub's runners.
+jobs:
+  test:
+    name: Build and test
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-26.04"') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          token: ${{ secrets.BRILLE_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Install Xvfb and xdotool, for the test in real windows
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb xdotool shellcheck zstd > /dev/null
+      - name: Check the scripts
+        run: |
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
+          git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+      - name: Get Rattle
+        run: brille/tools/get-rattle.sh
+        env:
+          GH_TOKEN: ${{ secrets.BRILLE_TOKEN }}
+      - name: Build everything, quickly and with the fastest code
+        run: |
+          git ls-files '*BUILD.bazel' | xargs dirname | xargs brille/tools/build.sh
+          git ls-files '*BUILD.bazel' | xargs dirname | xargs brille/tools/build.sh --o3
+      - name: Test
+        run: brille/tools/test.sh
+      - name: Test in real windows
+        run: tools/window_test.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: window-test
+          path: brille/build/window-test
+          if-no-files-found: ignore
+
+  # Proves everything, with what is below it in Brille. Each app has a job of its own, since all at once don't fit on the
+  # disk. A new app needs a line here. The proofs of Rattle's own library were checked once, when we packed the toolchain.
+  proofs:
+    name: Prove ${{ matrix.app }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-26.04"') }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: adder
+          - { app: folio, and: //office/... }
+          - app: helix
+          - app: iris
+          - { app: sidewinder, and: //film/... }
+          - app: tally
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          token: ${{ secrets.BRILLE_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Get Rattle, its source and its library's checked proofs
+        run: |
+          command -v zstd || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd > /dev/null; }
+          brille/tools/get-rattle.sh --proofs
+        env:
+          GH_TOKEN: ${{ secrets.BRILLE_TOKEN }}
+      # The largest proof takes 9 GB of memory if it is there, and Tally's job 17 GB of disk. GitHub's runners have 16 GB
+      # of memory and promise 14 of disk, but hold much that nobody here needs. Ours have 5 GB of memory.
+      - name: Make room in memory and on the disk if there is little
+        run: |
+          [ "$(df --output=avail -BG . | tail -1 | tr -dc 0-9)" -ge 25 ] || sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          if [ "$(awk '/^MemTotal/ { print $2 }' /proc/meminfo)" -lt 12000000 ]; then
+            sudo fallocate -l 5G "$RUNNER_TEMP/swap" && sudo chmod 600 "$RUNNER_TEMP/swap"
+            sudo mkswap "$RUNNER_TEMP/swap" && sudo swapon "$RUNNER_TEMP/swap"
+          fi
+          free -m && df -h .
+      - name: Prove
+        run: brille/tools/bazel.sh test --curses=no --show_progress_rate_limit=30 //${{ matrix.app }}/... ${{ matrix.and }}
+      - name: Show the disk
+        if: always()
+        run: df -h .
