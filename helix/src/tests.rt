@@ -6,7 +6,7 @@ use crate::bonds::perceive_bonds;
 use crate::camera::{Camera, DragKind, NavKeys};
 use crate::cif::parse_cif;
 use crate::molecule::{
-    Atom, Bond, ColorMode, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance,
+    Atom, Bond, ColorMode, ELEMENTS, Element, Molecule, Vec3, ViewMode, element, measure_angle, measure_distance,
     measure_torsion,
 };
 use crate::parse::{load_file, parse_pdb, parse_sdf, parse_str, parse_xyz};
@@ -566,6 +566,15 @@ fn measurements_and_nerf_agree() {
 }
 
 // ---- Bond perception ----
+
+#[test]
+fn radii_are_those_that_were_published() {
+    // Cordero has two for each of these. With the larger ones, a metal would be bonded to what is only near it.
+    assert_eq!([25, 26, 27].map(|z| element(z).covalent), [1.39, 1.32, 1.26]);
+    // The sums of the whole table, in hundredths, as it was when all of it was compared with its sources.
+    let sum = |radius: fn(&Element) -> f32| ELEMENTS[1..].iter().map(|e| (radius(e) * 100.0).round() as u32).sum::<u32>();
+    assert_eq!((sum(|e| e.covalent), sum(|e| e.vdw)), (17931, 24889));
+}
 
 #[test]
 fn bond_perception_recovers_covalent_graphs() {

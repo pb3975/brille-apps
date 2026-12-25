@@ -1731,6 +1731,22 @@ fn a_circle_in_a_sheet_with_a_long_name_leaves_the_zoom_in_the_window() {
     }
 }
 
+/// Not all of a long text is measured, and that can't be seen.
+#[test]
+fn a_very_long_text_looks_like_one_that_is_just_longer_than_the_window() {
+    for (across, wrap) in [(Across::Left, false), (Across::Left, true), (Across::Center, true), (Across::Right, true)] {
+        let picture = |count: usize| {
+            let mut app = sheet(&"Tea or milk ".repeat(count));
+            app.state.doc.restyle("", |s| (s.across, s.wrap) = (across, wrap));
+            app.state.doc.select(at("C3"));
+            app.touch();
+            app.render();
+            app.pixels().clone()
+        };
+        assert!(picture(40) == picture(2_000), "{across:?} {wrap}");
+    }
+}
+
 #[test]
 fn the_last_line_of_a_long_menu_can_be_reached_in_a_low_window() {
     let fits = |app: &mut App, line: &str, list: &str| {
@@ -2020,4 +2036,23 @@ fn the_tab_of_a_sheet_gets_a_color() {
     app.state.doc.undo();
     app.state.doc.undo();
     assert_eq!(app.state.doc.now().color, None);
+}
+
+/// What can't be computed here may be old even after F9, so that says so.
+#[test]
+fn computing_everything_names_what_stays_as_it_was() {
+    let file = |formula: &str| {
+        let mut zip = office::zip::Builder::new();
+        zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets><calcPr/></workbook>");
+        zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/></Relationships>");
+        zip.add("xl/s.xml", format!("<worksheet><sheetData><row><c><v>1</v></c><c><f>{formula}</f><v>98</v></c><c><f>A1+1</f><v>99</v></c></row></sheetData></worksheet>").as_bytes());
+        zip.finish().unwrap()
+    };
+    for (formula, result, says) in [("A1*3", "3", false), ("_xlfn.LET(_xlpm.x,A1,_xlpm.x*3)", "98", true)] {
+        let mut app = with(crate::xlsx::read(&file(formula)).unwrap().doc());
+        assert_eq!((shown(&app, "B1"), shown(&app, "C1")), ("98".to_string(), "99".to_string()));
+        key(&mut app, Key::F(9), Mods::NONE);
+        assert_eq!((shown(&app, "B1"), shown(&app, "C1")), (result.to_string(), "2".to_string()));
+        assert_eq!(app.state.note.as_ref().is_some_and(|note| note.1.contains("can't be computed here")), says, "{formula}");
+    }
 }

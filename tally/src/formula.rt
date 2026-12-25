@@ -214,6 +214,9 @@ pub struct Formula {
     /// How many rows and columns the results of an older array formula take, which was entered into just those cells.
     /// Others take as many as they need.
     pub fills: Option<(u32, u32)>,
+    /// How many the results of one that takes as many as it needs had in its file. Without a result it gives an error in
+    /// all of them, or whatever reads these cells would take them for empty.
+    pub filled: Option<(u32, u32)>,
 }
 
 /// Why a formula can't be read, and the byte where that shows.
@@ -1032,7 +1035,7 @@ impl Formula {
             }
             is_fresh = false;
         }
-        Ok(Formula { ops: r.ops, is_volatile, raw: None, fills: None })
+        Ok(Formula { ops: r.ops, is_volatile, raw: None, fills: None, filled: None })
     }
 
     /// A formula from a file that isn't understood. The same text can have another result in each cell, so each has a
@@ -1082,7 +1085,7 @@ impl Formula {
                 raw.last_mut().expect("it starts with one").push_str(part);
             }
         }
-        Formula { ops: r.ops, is_volatile, raw: Some(Rc::new(raw)), fills: None }
+        Formula { ops: r.ops, is_volatile, raw: Some(Rc::new(raw)), fills: None, filled: None }
     }
 
     /// Whether it has brackets outside its texts, as those of tables and of other files do. Without the table or the
@@ -1303,6 +1306,7 @@ impl Formula {
         };
         let mut new = self.clone();
         new.fills = self.fills.map(|(rows, cols)| (cols, rows));
+        new.filled = self.filled.map(|(rows, cols)| (cols, rows));
         for op in new.ops.iter_mut() {
             let turned = match op {
                 Op::Cell(sheet, spot) => turn(*spot).map(|spot| Op::Cell(*sheet, spot)),

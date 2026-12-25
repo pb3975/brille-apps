@@ -6,7 +6,7 @@ Six apps made with [Brille](https://github.com/pb3975/brille), a native UI libra
 
 What to know first:
 
-- **This is an alpha.** The apps are new, and few people have used them. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks.
+- **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks.
 - **An AI wrote nearly all of it**, the tests and this text too: Claude, by Anthropic, who also make Rattle. A person chose what to build and directed it.
 - **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. Rattle itself is a research preview. [What is proved](#what-is-proved) says more.
 
@@ -50,9 +50,9 @@ If you have Rattle in another clone of Brille already, link it from there instea
 | `tools/window_test.py` | Opens each app from `build/dev` in a real X11 window, compares every pixel with a run without a window, and closes it. Needs Python, Xvfb and xdotool |
 | `brille/tools/bazel.sh test //...` | Proves everything, then builds it and runs the tests. `//helix/...` is one app and what is below it. A proved program is at `bazel-bin/helix/helix` |
 
-Before the last one, `brille/tools/get-rattle.sh --proofs` gets what it needs, 0.5 GB more. It also takes gcc. Proving Helix, and what is below it in Brille, took 74 seconds on a Ryzen 9 9955HX with 32 threads, and 12 GB of disk. All apps take about 25 minutes on 4 of those threads, and 26 GB. That fits into 16 GB of memory. `brille/tools/bazel.sh clean --expunge` gives most of the disk back.
+Before the last one, `brille/tools/get-rattle.sh --proofs` gets what it needs, 0.5 GB more. It also takes gcc. Proving Helix, and what is below it in Brille, took about a minute on a Ryzen 9 9955HX with 32 threads, and 12 GB of disk. All apps take about 25 minutes on 4 of those threads, and 26 GB. That fits into 16 GB of memory. `brille/tools/bazel.sh clean --expunge` gives most of the disk back.
 
-Every app can also run without a window: `--snap FILE.png` makes a picture, `--tree` prints what is shown, `--script FILE` clicks and types, and `--help` lists the rest.
+Every app can also run without a window: `--snap FILE.png` makes a picture, `--tree` prints what is shown, `--script FILE` clicks and types, and `--help` lists the rest. Helix, Recto and Tally open a file that is named after them.
 
 ## Recto
 
@@ -68,7 +68,7 @@ Every app can also run without a window: `--snap FILE.png` makes a picture, `--t
 
 [Tally](tally) is a spreadsheet with 292 functions, arrays that spill, conditional formats, filters and charts. It opens and saves `.xlsx` and `.csv`, and undoes up to 200 steps.
 
-**How finished:** it can't print. Pivot tables, macros, comments and pictures of an `.xlsx` file aren't kept, and Tally names those that a file has. `LET`, `LAMBDA` and tables with names aren't there. A computation can't be stopped, and one over whole columns can take minutes. It was checked with Excel's documentation, with Python's libraries and with LibreOffice, but not in Excel itself.
+**How finished:** it can't print. Pivot tables, macros, comments and pictures of an `.xlsx` file aren't kept, and neither are its fonts, links, drop-down lists, protection and groups of rows. Tally names what a file has of these when it opens it, and asks before it saves over it. `LET`, `LAMBDA` and tables with names aren't there. A computation can't be stopped, and one over whole columns can take minutes. It was checked with Excel's documentation, with Python's libraries and with LibreOffice, but not in Excel itself.
 
 ## Adder
 

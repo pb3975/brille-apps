@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Opens each app in a private X11 window, checks that it looks just as it does with no window, and closes it.
+"""Opens each app in a private X11 window, checks that it looks just as it does with no window, and closes it. It also
+checks what some of them say on the command line that Brille doesn't say for them.
 
 It needs the apps in build/dev, and Xvfb and xdotool. What it calls is in Brille's own test of a window, which also tries
 the pointer, the keyboard and the clipboard, for all apps at once.
@@ -18,6 +19,13 @@ import window_test as brille
 
 # A game never stands still until it is over.
 SCENES = {"sidewinder": ["--scene", "over"]}
+
+# The status, and a part of what is said.
+SAYS = {
+    "helix": [(["--help"], 0, "helix FILE ")],
+    "recto": [(["--help"], 0, "recto FILE ")],
+    "tally": [(["--help"], 0, "tally FILE "), (["--help"], 0, "tally --convert FROM TO "), (["--convert", "a.csv"], 2, "tally --convert FROM TO")],
+}
 
 
 def programs():
@@ -50,6 +58,16 @@ def opens(name, folder, other):
             window.kill()
 
 
+def says(name):
+    is_fine = True
+    for words, status, part in SAYS.get(name, []):
+        ran = subprocess.run([HOME / "build/dev" / name, *words], capture_output=True, text=True)
+        if ran.returncode != status or part not in ran.stdout + ran.stderr:
+            print(f"FAILED  {name} {' '.join(words)}: status {ran.returncode}, and \"{part}\" isn't in what it says")
+            is_fine = False
+    return is_fine
+
+
 def main():
     folder = pathlib.Path(tempfile.mkdtemp(prefix="brille-window-"))
     server = brille.serve(folder, "1600x1200")
@@ -57,7 +75,7 @@ def main():
         other = brille.Other()
         # Out of all windows, since the pointer is in the picture.
         brille.run("xdotool", "mousemove", "1590", "1190")
-        sys.exit(0 if all([opens(name, folder, other) for name in sys.argv[1:] or programs()]) else 1)
+        sys.exit(0 if all([opens(name, folder, other) and says(name) for name in sys.argv[1:] or programs()]) else 1)
     finally:
         server.terminate()
         server.wait()

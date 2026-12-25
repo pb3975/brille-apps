@@ -282,6 +282,8 @@ pub struct Engine {
     known: HashMap<Digest, Option<(Arg, bool)>>,
     /// How many formulas ran the last time.
     pub count: usize,
+    /// How many of them got the result that a file has, since they can't be computed here.
+    pub kept: usize,
     /// A cell that depends on itself, if the last time found one.
     pub circle: Option<Place>,
 }
@@ -474,7 +476,7 @@ impl Engine {
     fn start(&mut self) {
         self.cache.start();
         self.cache.typed = None;
-        self.count = 0;
+        (self.count, self.kept) = (0, 0);
         self.rounds.clear();
         self.retried.clear();
         self.stuck.clear();
@@ -562,6 +564,7 @@ impl Engine {
                     }
                 };
                 let mut machine = Machine::new(book, &mut self.cache, &mut self.seed, now);
+                let mut size = formula.fills;
                 let mut known = None;
                 if !self.known.is_empty() && !book.can_compute(&formula, place.sheet()) {
                     let digests = machine.digest(&formula, place.sheet(), place.at());
@@ -574,9 +577,13 @@ impl Engine {
                     _ if machine.is_blocked() => Arg::Missing,
                     Some((result, is_array)) => {
                         machine.uses_arrays = is_array;
+                        self.kept += 1;
                         result
                     }
-                    None => machine.run(&formula, place.sheet(), place.at()),
+                    None => {
+                        size = size.or(formula.filled.filter(|_| !book.can_compute(&formula, place.sheet())));
+                        machine.run(&formula, place.sheet(), place.at())
+                    }
                 };
                 // Cells that it only names have to be computed too.
                 if !machine.is_blocked() {
@@ -586,7 +593,7 @@ impl Engine {
                         Arg::Value(machine.one(&result))
                     };
                 }
-                if let Some((rows, cols)) = formula.fills {
+                if let Some((rows, cols)) = size {
                     result = fitted(result, rows, cols);
                 }
                 let (waits, uses_arrays) = (std::mem::take(&mut machine.waits), machine.uses_arrays);

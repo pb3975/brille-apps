@@ -38,7 +38,7 @@ They are as in Word, and F1 lists them.
 - Comments, footnotes, columns, text boxes, charts, form controls and marked changes of a Word file aren't kept, and neither is much else that Word can do. Recto names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
 - A formula of a Word file becomes a line of text, such as `x=(-b±√(b^2-4ac))/(2a)`, and Recto says so.
 - Some things of a Word file do nothing here, but are kept for Word: the languages of its text, places where a word may be split, and the settings that split words at the ends of lines, swap the margins on every other page, mark changes, and leave names and times out of the file.
-- A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Recto doesn't open a longer one, and doesn't save one either.
+- A document can have at most 64 MB of text and half a million paragraphs and cells, and a Markdown file two million lines. Recto doesn't open a longer one, and doesn't save one either.
 - Headers and footers stand about halfway into the margins, so those of a Word file can move a little. All text in one has the same size and color.
 - Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Recto says so.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
@@ -58,7 +58,7 @@ Recto has [a list](src/known.rt) of what it knows in a Word file, and names what
 - Signs of the fonts Symbol and Wingdings become the same signs of all fonts, and a pattern behind text becomes one color.
 - Of letters: joined ones and the room between pairs, up to a point more or less room between those of a style, how those of different heights stand on a line, and that the spelling of some text isn't checked.
 - Of paragraphs: that a single line may be left alone on a page, which it never is here, and the finer rules for how words are split and which signs a Chinese or Japanese line can't start with.
-- Of lists: how far each level is indented, and the size and the font of its signs and numbers. All lists look the same here, and Recto names other kinds of signs and numbers.
+- Of lists: how far each level is indented, and of its signs and numbers the size, the font, and a line through them or a color behind them that comes from the end of their paragraph. Recto names other kinds of signs and numbers.
 - Of tables: whether Word may change the widths of the columns, rows that are up to 24 points high, and a few points of difference in where the table stands and in the room within its cells.
 - Of headers and footers: how far they are from the edge of the paper, and the language of their text.
 - Of links: which window they open in.

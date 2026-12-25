@@ -1037,6 +1037,10 @@ impl Editor {
         self.change_paras(&which, |para, k, setup| {
             let context = para.clone();
             para.format(spans[k].1, spans[k].2, |f| change(f, &context, setup));
+            if spans[k].2 - spans[k].1 == para.text.len() {
+                // The number of an item goes along with all of its text.
+                para.shape.sign = None;
+            }
         });
         self.commit(Group::None);
     }
@@ -1226,6 +1230,7 @@ impl Editor {
             }
             para.shape.left = None;
             para.shape.first = None;
+            para.shape.sign = None;
         });
         self.commit(Group::None);
     }
@@ -1768,7 +1773,7 @@ impl Query {
 
 #[cfg(test)]
 mod tests {
-    use super::super::doc::tests::{Dice, some_format};
+    use super::super::doc::{SignLook, tests::{Dice, some_format}};
     use super::*;
 
     fn editor(lines: &[&str]) -> Editor {
@@ -1801,6 +1806,29 @@ mod tests {
         e.select(end, end);
         typed(&mut e, "\nun");
         assert_eq!((own(&e, 1), e.para(1).style), ((french, None), StyleId::Body));
+    }
+
+    /// A file can have a number that is bold before a text that isn't.
+    #[test]
+    fn the_number_of_an_item_goes_along_with_all_of_its_text() {
+        let bold = SignLook { bold: Some(true), ..SignLook::default() };
+        let list = Some(List { id: 1, marker: Marker::Number, depth: 0 });
+        let item = Para { shape: Shape { sign: Some(bold), ..Shape::default() }, list, ..Para::body("one two") };
+        let mut e = Editor::new(Document::from(vec![item], Setup::default()));
+        let is_bold = |e: &Editor| e.doc.paras.iter().map(|p| p.sign_format().bold == Some(true)).collect::<Vec<_>>();
+        e.select(Pos::new(0, 0), Pos::new(0, 3));
+        e.set_italic(true);
+        assert_eq!(is_bold(&e), vec![true]);
+        // The next item has the same.
+        let end = e.end();
+        e.select(end, end);
+        typed(&mut e, "\nthree");
+        assert_eq!(is_bold(&e), vec![true, true]);
+        e.select_all();
+        e.set_bold(false);
+        assert_eq!(is_bold(&e), vec![false, false]);
+        e.set_bold(true);
+        assert_eq!(is_bold(&e), vec![true, true]);
     }
 
     #[test]

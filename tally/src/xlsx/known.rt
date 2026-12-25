@@ -1,0 +1,144 @@
+//! What Tally knows of a chart in a file.
+//!
+//! A chart can have far more in it than Tally keeps. So this isn't a list of what is lost, but of what is kept, and
+//! whatever isn't in it is told as lost.
+
+use crate::chart::Shape;
+use office::xml::Node;
+
+/// What a part of a chart says about something that is on or off.
+pub fn is_on(node: &Node, name: &str) -> Option<bool> {
+    node.child(name).map(|n| !matches!(n.get("val"), Some("0" | "false")))
+}
+
+enum Part {
+    /// `read` sees to it, or it is one of the small things that the README names.
+    Fine,
+    /// The same, but for what is in it.
+    Holds,
+    Lost,
+}
+
+fn part(node: &Node, parent: &str) -> Part {
+    let only = |usual: &[&str]| {
+        let value = match node.get("val") {
+            None | Some("true") => "1",
+            Some("false") => "0",
+            Some(value) => value,
+        };
+        if usual.contains(&value) { Part::Fine } else { Part::Lost }
+    };
+    let if_so = |is_fine: bool| if is_fine { Part::Fine } else { Part::Lost };
+    match node.name.as_str() {
+        // Only that of the whole chart is kept.
+        "title" if parent != "chart" => Part::Lost,
+        "chart" | "plotArea" | "title" | "legend" | "barChart" | "lineChart" | "areaChart" | "pieChart" | "scatterChart" | "catAx" | "valAx" | "dateAx" | "scaling" | "ser" | "dPt"
+        | "AlternateContent" | "Choice" | "Fallback" | "extLst" | "ext" => Part::Holds,
+        "date1904" | "lang" | "printSettings" | "externalData" | "userShapes" => Part::Fine,
+        // Some programs write all of it as off.
+        "protection" => if_so(node.nodes().iter().all(|n| n.get("val") == Some("0"))),
+        "autoTitleDeleted" | "pivotFmts" | "view3D" | "floor" | "sideWall" | "backWall" | "showDLblsOverMax" => Part::Fine,
+        "layout" | "overlay" | "legendPos" | "roundedCorners" | "txPr" | "tx" => Part::Fine,
+        // How series and points look is another question.
+        "spPr" => if_so(matches!(parent, "ser" | "dPt") || !has_background(node)),
+        "barDir" | "grouping" | "scatterStyle" | "varyColors" | "gapWidth" | "overlap" | "axId" => Part::Fine,
+        "idx" | "order" | "cat" | "val" | "xVal" | "yVal" | "bubble3D" | "marker" => Part::Fine,
+        "orientation" | "axPos" | "majorGridlines" | "minorGridlines" | "majorTickMark" | "minorTickMark" | "crossAx" | "crosses" | "crossBetween" | "lblOffset" | "noMultiLvlLbl" => Part::Fine,
+        "delete" | "invertIfNegative" | "smooth" | "explosion" | "firstSliceAng" => only(&["0"]),
+        "auto" | "plotVisOnly" | "tickLblSkip" | "tickMarkSkip" => only(&["1"]),
+        "lblAlgn" => only(&["ctr"]),
+        "tickLblPos" => only(&["nextTo"]),
+        "dispBlanksAs" => only(&["gap"]),
+        "baseTimeUnit" => only(&["days"]),
+        // Newer programs write the same number with 100 more.
+        "style" => only(&["2", "102"]),
+        "numFmt" => if_so(node.get("sourceLinked") != Some("0") || node.get("formatCode") == Some("General")),
+        // Numbers and names at the points. All of them can be off, and then the rest says nothing.
+        "dLbls" => if_so(["showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize", "showLegendKey"].iter().all(|n| is_on(node, n) != Some(true)) && node.child("dLbl").is_none()),
+        // What Excel adds to charts that have nothing special.
+        "uniqueId" | "invertSolidFillFmt" | "dataDisplayOptions16" | "pivotOptions" | "pivotOptions16" => Part::Fine,
+        _ => Part::Lost,
+    }
+}
+
+/// Whether a chart has something that Tally neither keeps nor passes over as a small thing, such as trend lines, numbers
+/// at its points, names of axes, or axes with their own ends and steps.
+pub fn has_more(tree: &Node) -> bool {
+    let mut open = vec![tree];
+    while let Some(node) = open.pop() {
+        for child in node.nodes() {
+            match part(child, &node.name) {
+                Part::Fine => {}
+                Part::Holds => open.push(child),
+                Part::Lost => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Whether somebody chose how a series, one of its points or its signs look. Excel also writes the looks that they have
+/// anyway: the colors of the theme in their order, and white lines around the pieces of a pie.
+pub fn has_own_look(series: &Node, shape: Shape, place: usize, has_signs: bool) -> bool {
+    let place_of = |point: &Node| point.child("idx").and_then(|i| i.get("val")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let is_own = |node: &Node, place: usize| node.child("spPr").is_some_and(|look| is_chosen(look, shape, place));
+    // Excel joins the points with lines if nothing says that there are none.
+    if shape == Shape::Scatter && series.child("spPr").and_then(|look| look.find(&["ln", "noFill"])).is_none() {
+        return true;
+    }
+    if is_own(series, place) || series.all("dPt").iter().any(|point| point.child("marker").is_some() || is_own(point, if shape == Shape::Pie { place_of(point) } else { place })) {
+        return true;
+    }
+    let marker = series.child("marker");
+    let says = |name: &str| marker.and_then(|m| m.child(name)).and_then(|n| n.get("val"));
+    match shape {
+        // Tally's lines have no signs at their points.
+        Shape::Line => says("symbol").map_or(has_signs, |sign| sign != "none"),
+        Shape::Scatter => {
+            let has_look = marker.and_then(|m| m.child("spPr")).is_some_and(|look| is_chosen(look, Shape::Pie, place));
+            has_look || !matches!(says("symbol"), None | Some("circle" | "auto")) || !matches!(says("size"), None | Some("5" | "7"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a look has something that isn't usual for what is at this place among others.
+fn is_chosen(look: &Node, shape: Shape, place: usize) -> bool {
+    let accent = format!("accent{}", place % 6 + 1);
+    let is_usual = |fill: &Node, usual: &[&str]| match fill.nodes()[..] {
+        // After the sixth, the same colors come again in other shades.
+        [color] => color.name == "schemeClr" && color.get("val").is_some_and(|own| usual.contains(&own)) && color.nodes().iter().all(|n| place >= 6 && matches!(n.name.as_str(), "lumMod" | "lumOff")),
+        _ => false,
+    };
+    let is_line_chosen = |line: &Node| {
+        let width = line.get("w").and_then(|w| w.parse::<u32>().ok());
+        // From one and a half to two and a quarter points, as Excel and LibreOffice have them.
+        let is_wide = line.child("solidFill").is_some() && width.is_some_and(|w| w > 28_800 || (shape == Shape::Line && w < 19_050));
+        is_wide || !matches!(line.get("cmpd"), None | Some("sng")) || line.nodes().iter().any(|part| match part.name.as_str() {
+            "solidFill" => !is_usual(part, &[&accent, "lt1", "bg1"]),
+            "noFill" => shape == Shape::Line,
+            "prstDash" => part.get("val") != Some("solid"),
+            "headEnd" | "tailEnd" => !matches!(part.get("type"), None | Some("none")),
+            "round" | "bevel" | "miter" => false,
+            _ => true,
+        })
+    };
+    look.nodes().iter().any(|part| match part.name.as_str() {
+        "solidFill" => !is_usual(part, &[&accent]),
+        "noFill" => !matches!(shape, Shape::Line | Shape::Scatter),
+        "ln" => is_line_chosen(part),
+        // Shadows and the like, which Excel also names where there are none.
+        "effectLst" | "effectDag" | "scene3d" | "sp3d" => !part.nodes().is_empty(),
+        _ => true,
+    })
+}
+
+/// Whether what is behind a part of a chart has another color than white.
+fn has_background(look: &Node) -> bool {
+    let color = look.child("solidFill").and_then(|fill| fill.nodes().into_iter().next());
+    let is_white = color.map_or(true, |color| {
+        let name = color.get("val").or(color.get("lastClr")).unwrap_or("");
+        color.nodes().is_empty() && (["lt1", "bg1", "window"].contains(&name) || name.eq_ignore_ascii_case("ffffff"))
+    });
+    !is_white || ["gradFill", "pattFill", "blipFill"].iter().any(|n| look.child(n).is_some())
+}

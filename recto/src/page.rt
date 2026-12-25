@@ -463,9 +463,7 @@ fn marker(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid) {
     if !sheet.shows(item.y + line.top, line.height) {
         return;
     }
-    // It looks as the style says, unless all of the text looks otherwise.
-    let own = laid.inks[0];
-    let ink = if laid.inks.len() == 1 { own } else { ink(&sheet.s.editor.doc.setup, &laid.para.emptied(Format::default()), 0) };
+    let ink = ink(&sheet.s.editor.doc.setup, &laid.para.emptied(laid.para.sign_format()), 0);
     let (scale, size) = (sheet.scale, ink.font.size);
     // As if the text started at the left, wherever the paragraph is aligned to.
     let left = if laid.frame.align == Lay::Left || laid.frame.align == Lay::Justify { line.x } else { line.pieces.first().map_or(line.x, |f| f.x) };

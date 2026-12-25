@@ -240,11 +240,12 @@ impl Doc {
                 if let Some(formula) = &cell.formula {
                     let from = if id == changed { before(at) } else { at };
                     let mut moved = formula.moved(from, at, own);
-                    if let Some((rows, cols)) = formula.fills {
+                    if let Some((rows, cols)) = formula.fills.or(formula.filled) {
                         // Once lines come or go inside, it takes as many cells as it needs now.
                         let area = Area { bottom: from.row + rows - 1, right: from.col + cols - 1, ..Area::one(from) };
-                        if place(id, area).is_some_and(|(_, new)| (new.rows(), new.cols()) != (rows, cols)) {
-                            moved.get_or_insert_with(|| (**formula).clone()).fills = None;
+                        if let Some(new) = place(id, area).map(|(_, new)| (new.rows(), new.cols())).filter(|new| *new != (rows, cols)) {
+                            let moved = moved.get_or_insert_with(|| (**formula).clone());
+                            (moved.fills, moved.filled) = (None, Some(new));
                         }
                     }
                     if let Some(formula) = moved {

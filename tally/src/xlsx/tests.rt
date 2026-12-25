@@ -1,6 +1,6 @@
 //! Files that are written and read again, and files that are damaged.
 
-use super::read::MOST_SMALL;
+use super::read::{MOST_SMALL, MOST_TEXT};
 use super::write::write_up_to;
 use super::*;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
@@ -327,6 +327,9 @@ fn what_is_lost_is_said() {
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='colorScale'><colorScale><cfvo type='formula' val='A1'/><cfvo type='max'/><color rgb='FF000000'/><color rgb='FFFFFFFF'/></colorScale></cfRule></conditionalFormatting>", "some conditional formats"),
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='aboveAverage' stdDev='1'/></conditionalFormatting>", "some conditional formats"),
         ("<cellWatches><cellWatch r='A1'/></cellWatches>", "watched cells"), ("<sheetPr transitionEvaluation='1'/>", "settings for computing"),
+        ("<headerFooter><oddHeader>&amp;C&amp;\"Times New Roman\"&amp;12Plan &amp;A</oddHeader></headerFooter>", "print settings"),
+        ("<headerFooter><oddFooter>&amp;C&amp;\"Times New Roman\"&amp;12Secret &amp;P</oddFooter></headerFooter>", "print settings"),
+        ("<pageSetup firstPageNumber='7' useFirstPageNumber='1'/>", "print settings"), ("<pageSetup copies='3'/>", "print settings"), ("<pageSetup errors='blank'/>", "print settings"),
         ("<dataConsolidate><dataRefs><dataRef ref='A1:B2' sheet='B'/></dataRefs></dataConsolidate>", "sources that a sheet was put together from"),
     ] {
         assert_eq!(flaws(&with_sheet(sheet)), (vec![lost], vec![]), "{sheet}");
@@ -337,6 +340,24 @@ fn what_is_lost_is_said() {
         <sheetProtection sheet='0' objects='0'/><printOptions headings='false' gridLines='false'/><pageSetup paperSize='9' scale='100' orientation='portrait'/><headerFooter><oddHeader>&amp;C&amp;\"Times New Roman,Regular\"&amp;12&amp;A</oddHeader><oddFooter/></headerFooter>",
     );
     assert_eq!(flaws(&usual), (vec![], vec![]));
+    // LibreOffice has these on every new sheet, in its own language.
+    for (style, page, color) in [("", "Page", ""), (",Regular", "Page", "&amp;K000000"), (",Standard", "Seite", ""), (",Normál", "Oldal", ""), (",Обычный", "Страница", "&amp;Kffffff")] {
+        let font = format!("&amp;C&amp;\"Times New Roman{style}\"&amp;12{color}");
+        let usual = with_sheet(&format!(
+            "<pageSetup firstPageNumber='1' useFirstPageNumber='true' pageOrder='downThenOver' cellComments='none' draft='false' copies='1'/>\
+            <headerFooter><oddHeader>{font}&amp;A</oddHeader><oddFooter>{font}{page} &amp;P</oddFooter></headerFooter>"
+        ));
+        assert_eq!(flaws(&usual), (vec![], vec![]), "{style}");
+    }
+}
+
+/// LibreOffice writes a list of them into files that never had any.
+#[test]
+fn own_properties_of_a_file_are_said_if_there_are_any() {
+    let links = "<Relationships><Relationship Id='a' Type='x/officeDocument' Target='xl/workbook.xml'/><Relationship Id='b' Type='x/custom-properties' Target='docProps/custom.xml'/></Relationships>";
+    let lost = |own: &str| with_parts(&[("_rels/.rels", links), ("docProps/custom.xml", own)]).unwrap().lost;
+    assert_eq!(lost("<Properties/>"), Vec::<&str>::new());
+    assert_eq!(lost("<Properties><property name='Client'><vt:lpwstr>Smith</vt:lpwstr></property></Properties>"), vec!["properties of the file"]);
 }
 
 #[test]
@@ -546,7 +567,7 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
     // Then it isn't known here, but Excel may find out.
     doc.enter(At::new(2, 0), "4", &[]).unwrap();
-    assert_eq!(all(&doc, 2), "Error(Name) Error(Name) Error(Name) Empty Error(Name)");
+    assert_eq!(all(&doc, 2), "Error(Name) Error(Name) Error(Name) Error(Name) Error(Name)");
     doc.enter(At::new(2, 0), "2", &[]).unwrap();
     assert_eq!(all(&doc, 2), wanted);
     doc.define("rate", "5").unwrap();
@@ -555,6 +576,60 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
         doc.undo();
     }
     assert_eq!(all(&doc, 0), "10 11 2 3 8");
+}
+
+/// If the cells that such a formula filled were empty then, a sum of them would be a smaller number and not an error.
+#[test]
+fn a_formula_without_a_result_leaves_none_of_its_cells_empty() {
+    let open = |formula: &str, kind: &str| with_sheet(&format!(
+        "<sheetData><row><c><v>1</v></c><c{kind}><f t='array' ref='B1:B3'>{formula}</f><v>2</v></c><c><f>B3*4</f><v>24</v></c><c><f>SUM(B2:B3)</f><v>10</v></c></row>\
+        <row><c><v>2</v></c><c><v>4</v></c><c><f>IF(B3&gt;3,1,2)</f><v>1</v></c></row><row><c><v>3</v></c><c><v>6</v></c></row></sheetData>"
+    )).doc();
+    let all = |doc: &Doc| {
+        let mut all = String::new();
+        doc.now().each(area("B1:E9"), |at, cell| all.push_str(&format!("{}{} ", at.name(), crate::eval::to_text(&cell.value).map_or_else(|e| e.name().to_string(), |t| t.to_string()))));
+        all
+    };
+    let wanted = |cells: &str| cells.split(' ').map(|cell| format!("{cell}#NAME? ")).collect::<String>();
+    // One that takes as many cells as it needs, and an older one that was entered into just these.
+    for kind in [" cm='1'", ""] {
+        for formula in ["_xlfn.LET(_xlpm.x,A1:A3,_xlpm.x*2)", "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2))"] {
+            let mut doc = open(formula, kind);
+            assert_eq!(all(&doc), "B12 B24 B36 C124 C21 D110 ", "{formula}");
+            doc.enter(At::new(1, 0), "5", &[]).unwrap();
+            assert_eq!(all(&doc), wanted("B1 B2 B3 C1 C2 D1"), "{formula}");
+            // The file says so too, and Excel computes it as what it was.
+            let file = part(&doc, "xl/worksheets/sheet1.xml");
+            assert!(file.contains(&format!("<c r=\"B1\"{} t=\"e\"><f t=\"array\" ref=\"B1:B3\">", kind.replace('\'', "\""))), "{file}");
+            let again = read(&write(&doc, false).unwrap()).unwrap().doc();
+            assert_eq!(all(&again), all(&doc), "{formula}");
+            doc.undo();
+            doc.sort(area("A1:A3"), &[(0, true)]).unwrap();
+            assert_eq!(all(&doc), wanted("B1 B2 B3 C1 C2 D1"), "{formula}");
+            doc.undo();
+            doc.change_lines(true, 1, 1, false).unwrap();
+            assert_eq!(all(&doc), wanted("B1 B2 C1 D1"), "{formula}");
+            doc.undo();
+            doc.change_lines(true, 1, 1, true).unwrap();
+            assert_eq!(all(&doc), wanted("B1 B2 B3 B4 C1 C3 D1"), "{formula}");
+            doc.undo();
+            assert_eq!(all(&doc), "B12 B24 B36 C124 C21 D110 ", "{formula}");
+        }
+        // This one has no result from the start.
+        assert_eq!(all(&open("_xlfn.LET(_xlpm.x,A1:A3,_xlpm.x*TODAY())", kind)), wanted("B1 B2 B3 C1 C2 D1"));
+    }
+}
+
+/// As a plain formula, Excel would only take one cell of each range.
+#[test]
+fn an_array_formula_without_a_result_stays_one() {
+    for kind in [" cm=\"1\"", ""] {
+        let formula = "<f t=\"array\" ref=\"B1\">_xlfn.LET(_xlpm.x,A1:A2,SUM(_xlpm.x*2))</f>";
+        let mut doc = with_sheet(&format!("<sheetData><row><c><v>1</v></c><c{kind}>{formula}<v>6</v></c></row><row><c><v>2</v></c></row></sheetData>")).doc();
+        doc.enter(At::new(0, 0), "5", &[]).unwrap();
+        let file = part(&doc, "xl/worksheets/sheet1.xml");
+        assert!(file.contains(&format!("<c r=\"B1\"{kind} t=\"e\">{formula}<v>#NAME?</v></c>")), "{file}");
+    }
 }
 
 /// Everything in a workbook that can be read, by a formula that can't, in every way that files have.
@@ -1237,9 +1312,12 @@ fn charts_say_what_they_lose() {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
     }
     // Excel writes the usual looks too, so only others count: here for the second series and the third point.
-    let look = |fill: &str, line: &str| format!("<c:spPr>{fill}<a:ln w='9525'>{line}</a:ln></c:spPr>");
+    let look = |fill: &str, line: &str| format!("<c:spPr>{fill}<a:ln w='19050'>{line}</a:ln></c:spPr>");
     let color = |name: &str| format!("<a:solidFill><a:schemeClr val='{name}'/></a:solidFill>");
-    let own = |group: &str, more: &str| format!("<c:{group}>{}{}</c:{group}>", series(""), series(more));
+    let no_line = look("", "<a:noFill/>");
+    let own = |group: &str, more: &str| format!("<c:{group}>{}{}</c:{group}>", series(if group == "scatterChart" { &no_line } else { "" }), series(more));
+    let with_axis = |axis: &str, more: &str| format!("{}<c:{axis}>{more}</c:{axis}>", own("barChart", ""));
+    let around = |more: &str| format!("{}</c:plotArea>{more}<c:plotArea>", own("barChart", ""));
     let point = |look: String| format!("<c:dPt><c:idx val='2'/>{look}</c:dPt>");
     for (inner, is_usual) in [
         (own("barChart", &look(&color("accent2"), "<a:noFill/>")), true), (own("barChart", &look(&color("accent1"), "")), false), (own("barChart", &look(&color("tx1"), "")), false),
@@ -1257,6 +1335,27 @@ fn charts_say_what_they_lose() {
         (format!("{}{}", own("barChart", ""), look(&color("accent4"), "")), false), (format!("{}</c:plotArea><c:dispBlanksAs val='zero'/><c:plotArea>", own("barChart", "")), false),
         (format!("{}</c:plotArea><c:dispBlanksAs val='gap'/><c:plotVisOnly val='1'/><c:plotArea>", own("barChart", "")), true), (format!("{}</c:plotArea><c:plotVisOnly val='0'/><c:plotArea>", own("barChart", "")), false),
         (format!("{}</c:plotArea><c:legend><c:legendEntry/></c:legend><c:plotArea>", own("barChart", "")), false),
+        // Where an axis crosses the other one, and which of its labels show where.
+        (with_axis("catAx", "<c:crosses val='autoZero'/><c:tickLblPos val='nextTo'/><c:tickLblSkip val='1'/><c:majorTickMark val='out'/><c:auto val='1'/><c:lblAlgn val='ctr'/><c:lblOffset val='100'/>"), true),
+        (with_axis("catAx", "<c:crossesAt val='5'/>"), false), (with_axis("catAx", "<c:crosses val='max'/>"), false), (with_axis("catAx", "<c:tickLblPos val='none'/>"), false),
+        (with_axis("catAx", "<c:tickLblPos val='low'/>"), false), (with_axis("catAx", "<c:tickLblSkip val='3'/>"), false), (with_axis("dateAx", "<c:baseTimeUnit val='days'/>"), true),
+        (with_axis("dateAx", "<c:baseTimeUnit val='months'/>"), false),
+        // Other shades, what shows through, shadows and thick lines.
+        (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:lumMod val='40000'/><a:lumOff val='60000'/></a:schemeClr></a:solidFill>", "")), false),
+        (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:alpha val='20000'/></a:schemeClr></a:solidFill>", "")), false),
+        (own("barChart", "<c:spPr><a:effectLst><a:outerShdw/></a:effectLst></c:spPr>"), false), (own("barChart", "<c:spPr><a:effectLst/></c:spPr>"), true),
+        (own("lineChart", &format!("<c:spPr><a:ln w='76200'>{}</a:ln></c:spPr>", color("accent2"))), false), (own("lineChart", &format!("<c:spPr><a:ln w='28575' cap='rnd'>{}</a:ln></c:spPr>", color("accent2"))), true),
+        // The seventh series has the first color again, but darker.
+        (format!("<c:barChart>{}{}</c:barChart>", series("").repeat(6), series(&look("<a:solidFill><a:schemeClr val='accent1'><a:lumMod val='60000'/></a:schemeClr></a:solidFill>", ""))), true),
+        // Excel has lines and signs where the file doesn't say that there are none.
+        (own("scatterChart", ""), false), (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='circle'/><c:size val='5'/>{}</c:marker>", look(&color("accent2"), &color("accent2")))), true),
+        (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='circle'/>{}</c:marker>", look(&color("accent4"), ""))), false), (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='star'/></c:marker>")), false),
+        (format!("<c:lineChart>{}<c:marker val='1'/></c:lineChart>", series("")), false), (format!("<c:lineChart>{}<c:marker val='1'/></c:lineChart>", series("<c:marker><c:symbol val='none'/></c:marker>")), true),
+        (around(&format!("<c:legend>{}</c:legend>", look(&color("bg1"), ""))), true), (around("<c:legend><c:spPr><a:solidFill><a:schemeClr val='bg1'><a:lumMod val='85000'/></a:schemeClr></a:solidFill></c:spPr></c:legend>"), false),
+        // What Excel adds to each chart, and what nobody knows yet.
+        (own("barChart", "<c:extLst><c:ext><c16:uniqueId/></c:ext></c:extLst>"), true), (own("barChart", "<c:extLst><c:ext><c15:fullRef/></c:ext></c:extLst>"), false), (own("barChart", "<c:hologram/>"), false),
+        (around("</c:chart><mc:AlternateContent><mc:Choice><c14:style val='102'/></mc:Choice><mc:Fallback><c:style val='2'/></mc:Fallback></mc:AlternateContent><c:chart>"), true),
+        (around("</c:chart><mc:AlternateContent><mc:Choice><c14:style val='118'/></mc:Choice><mc:Fallback><c:style val='18'/></mc:Fallback></mc:AlternateContent><c:chart>"), false),
     ] {
         assert_eq!(chart(&inner).lost.is_empty(), is_usual, "{inner}");
     }
@@ -1273,6 +1372,25 @@ fn charts_say_what_they_lose() {
             let chart = &doc.now().charts[0];
             assert_eq!((chart.is_upward, chart.has_legend, chart.legend_side), expected);
         }
+    }
+}
+
+#[test]
+fn what_a_chart_has_around_it_is_told() {
+    let told = |frame: &str, about: &str, client: &str, more: &str| {
+        let drawing = format!("<wsDr><oneCellAnchor><graphicFrame{frame}><nvGraphicFramePr><cNvPr id='2' name='Chart 1'{about}</nvGraphicFramePr><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame><clientData{client}/></oneCellAnchor></wsDr>");
+        with_parts(&[
+            ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+            ("xl/d.xml", &drawing), ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"),
+            ("xl/c.xml", &format!("<chartSpace><chart><plotArea><barChart><ser><val><numRef><f>A!A1:A2</f></numRef></val></ser></barChart></plotArea></chart>{more}</chartSpace>")),
+        ]).unwrap().lost
+    };
+    assert_eq!(told(" macro=''", " descr='' hidden='0'/>", "", ""), Vec::<&str>::new());
+    for (frame, about, client, more, what) in [
+        ("", " descr='Sales fall by half'/>", "", "", "details of charts"), ("", " hidden='1'/>", "", "", "details of charts"), ("", "><hlinkClick r:id='x'/></cNvPr>", "", "", "links"),
+        (" macro='[0]!Refresh'", "/>", "", "", "macros"), ("", "/>", " fPrintsWithSheet='0'", "", "print settings"), ("", "/>", "", "<userShapes r:id='x'/>", "drawings"),
+    ] {
+        assert_eq!(told(frame, about, client, more), vec![what], "{what}");
     }
 }
 
@@ -1470,7 +1588,24 @@ fn what_is_too_large_to_open_is_not_saved() {
     assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
     let mut doc = Doc::new();
     doc.enter(At::default(), "=SEQUENCE(4)", &[]).unwrap();
-    assert!(write_up_to(&doc, false, 4).is_ok() && write_up_to(&doc, false, 3).is_err_and(|e| e.contains("more cells")));
+    assert!(write_up_to(&doc, false, 4, 0).is_ok() && write_up_to(&doc, false, 3, 0).is_err_and(|e| e.contains("more cells")));
+    for (at, text) in [("C1", "\u{e9}t\u{e9}"), ("C2", "=C1&C1")] {
+        doc.enter(read_at(at).unwrap(), text, &[]).unwrap();
+    }
+    assert!(write_up_to(&doc, false, 9, 15).is_ok() && write_up_to(&doc, false, 9, 14).is_err_and(|e| e.contains("more text")));
+}
+
+/// Many cells can name one long text. Going through all of them would take hours.
+#[test]
+fn cells_have_only_so_much_text_in_all() {
+    let with_text = |count: usize| {
+        let cells = "<c t='s'><v>0</v></c>".repeat(count);
+        let text = "x".repeat(MOST_TEXT / 1000);
+        with_parts(&[
+            ("xl/s.xml", &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")), ("xl/strings.xml", &format!("<sst><si><t>{text}</t></si></sst>")),
+        ])
+    };
+    assert!(with_text(1000).is_ok() && with_text(1001).is_err_and(|e| e.contains("more text")));
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.

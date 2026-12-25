@@ -1,5 +1,6 @@
 //! Excel's files: a ZIP file with XML for the workbook, its looks, and each sheet.
 
+mod known;
 mod read;
 mod scan;
 mod single;
@@ -87,7 +88,7 @@ fn usual_colors() -> Vec<u32> {
 }
 
 pub fn is_too_long(text: &str) -> bool {
-    text.len() > LONGEST && text.encode_utf16().count() > LONGEST
+    text.len() > LONGEST && text.encode_utf16().nth(LONGEST).is_some()
 }
 
 /// How files call the lines around cells. The first of each is what is written.

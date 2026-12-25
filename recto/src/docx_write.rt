@@ -521,8 +521,11 @@ impl Writer<'_> {
         if let Some(align) = shape.align {
             own.push_str(&format!("<w:jc w:val=\"{}\"/>", align_name(align)));
         }
+        // The end of a paragraph has a look too. It is that of its number, and of what is typed into an empty one.
         if para.text.is_empty() {
             own.push_str(&run_xml(&para.runs[0].format));
+        } else if para.list.is_some() {
+            own.push_str(&run_xml(&para.sign_format()));
         }
         if !own.is_empty() {
             self.out.push_str(&format!("<w:pPr>{own}</w:pPr>"));

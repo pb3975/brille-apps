@@ -78,10 +78,18 @@ fn convert(from: &str, to: &str) -> u8 {
 
 fn main() -> u8 {
     let args: Vec<String> = std::env::args().collect();
-    if let [_, option, from, to] = &args[..] {
-        if option == "--convert" {
-            return convert(from, to);
-        }
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "--convert") {
+        return match &args[1..] {
+            [option, from, to] if option == "--convert" => convert(from, to),
+            _ => {
+                eprintln!("tally: --convert takes two files and nothing else: tally --convert FROM TO");
+                2
+            }
+        };
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("tally FILE                opens a file, after any options");
+        println!("tally --convert FROM TO   makes one file of another without a window. The end of a name says of which kind it is\n");
     }
     let fonts = type_::load();
     let state = State::new(&fonts, doc::Doc::new());

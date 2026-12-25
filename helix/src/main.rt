@@ -1748,6 +1748,9 @@ fn lowered(text: &str) -> String {
 }
 
 fn main() -> u8 {
+    if std::env::args().any(|a| a == "--help") {
+        println!("helix FILE   opens a file, after any options\n");
+    }
     App::new("Helix", (1160.0, 740.0), State::new(), view)
         .min_size(520.0, 400.0)
         .on_frame(State::step)
