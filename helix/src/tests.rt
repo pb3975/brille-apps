@@ -1000,7 +1000,12 @@ fn a_damaged_mmcif_file_says_where() {
     let good = "data_x\n".to_string() + &to_cif(&small_helix(), |_, _| true);
     assert_eq!(parse_cif("good", &good).unwrap().atoms.len(), 64);
     let cut = &good[..good.find("ATOM 9 ").unwrap() + 20];
-    let crystal = "data_x\n_cell_length_a 5.6\nloop_\n_atom_site_label\n_atom_site_fract_x\nNa1 0.5\n";
+    // The columns of an entry of the Crystallography Open Database, and the names of the newest version.
+    let crystal = "data_x\n_cell_length_a 5.6\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n\
+        _atom_site_fract_y\n_atom_site_fract_z\n_atom_site_U_iso_or_equiv\n_atom_site_adp_type\n_atom_site_occupancy\n\
+        _atom_site_calc_flag\n_atom_site_refinement_flags\nNa1 Na 0.5 0.5 0.0 0.017(2) Uani 1 d S\n\
+        loop_\n_atom_type_symbol\n_atom_type_description\nNa Natrium\n";
+    let newest = "data_x\nloop_\n_atom_site.label\n_atom_site.fract_x\n_atom_site.fract_y\n_atom_site.fract_z\nNa1 0.5 0.5 0\n";
     for (text, says) in [
         (cut, "A row of _atom_site ends early on mmCIF line 32"),
         (&good.replace("ATOM 2 C CA", "ATOM 2 C 'CA"), "A quote isn't closed on mmCIF line 25"),
@@ -1058,7 +1063,9 @@ const SMALL_HELIX_SEQUENCE: &str = "DLKAFYDKVAEKLKEA";
 
 #[test]
 fn residues_with_insertion_codes_are_told_apart() {
+        ("data_x\n_atom_sites_solution_primary direct\n", "No atoms found in the mmCIF file"),
     let numbers = [(5, ' '), (5, 'A'), (5, 'B'), (5, 'C')];
+        (newest, "This is the CIF of a crystal"),
     let text = to_pdb(&small_helix(), |res, l| {
         match res {
             5..=8 => (l.number, l.icode) = numbers[(res - 5) as usize],

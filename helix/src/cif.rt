@@ -89,7 +89,8 @@ impl<'a> Words<'a> {
     }
 }
 
-/// Rows of values. The name of each column is `category.column` in the file, in capitals or not.
+/// Rows of values. The name of each column is `category.column` in the file, in capitals or not. Without a dot, as in the
+/// CIF of small crystals, all of it is the column's, and the category is empty.
 struct Table<'a> {
     category: &'a str,
     columns: Vec<&'a str>,
@@ -129,7 +130,7 @@ impl<'a> Tables<'a> {
         while matches!(self.word, Word::Value(_)) {
             self.step()?;
         }
-        let split = |tag: &'a str| tag.split_once('.').unwrap_or((tag, ""));
+        let split = |tag: &'a str| tag.split_once('.').unwrap_or(("", tag));
         let mut table = Table { category: "data_", columns: Vec::new(), single: None };
         match self.word {
             Word::Loop => {
@@ -256,9 +257,10 @@ pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     }
                 }
             }
+            // The CIF of small crystals names its atoms with no dot, and with one only in its newest version.
+            "" => is_crystal |= table.columns.iter().any(|c| c.to_ascii_lowercase().starts_with("_atom_site_")),
+            "_atom_site" if table.column(&["fract_x"]).is_some() && table.column(&["Cartn_x"]).is_none() => is_crystal = true,
             "_atom_site" => read_atoms(&mut tables, table, &mut entry)?,
-            // The CIF of small crystals is older, and its names have no dot.
-            "_atom_site_fract_x" | "_atom_site_label" => is_crystal = true,
             _ => {}
         }
     }
