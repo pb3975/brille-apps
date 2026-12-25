@@ -315,7 +315,8 @@ fn help(cx: &Cx) -> El<State> {
         ("Typing", &[(&["F2"], "Edit the cell"), (&["Alt", "Enter"], "A new line in the cell"), (&["Ctrl", "Enter"], "Fill all selected cells"),
             (&["F4"], "Fix a reference with $"), (&["Alt", "="], "Sum"), (&["Shift", "F3"], "Insert a function"), (&["Ctrl", ";"], "Today")]),
         ("Selecting", &[(&["Ctrl", "Space"], "The column"), (&["Shift", "Space"], "The row"), (&["Ctrl", "A"], "The table, then everything"),
-            (&["Ctrl", "D"], "Fill down"), (&["Ctrl", "R"], "Fill right"), (&["Ctrl", "+"], "Insert cells"), (&["Ctrl", "\u{2212}"], "Delete cells")]),
+            (&["Ctrl", "D"], "Fill down"), (&["Ctrl", "R"], "Fill right"), (&["Ctrl", "+"], "Insert cells"), (&["Ctrl", "\u{2212}"], "Delete cells"),
+            (&["Shift", "F10"], "The menu of what is selected")]),
         ("Looks", &[(&["Ctrl", "1"], "Number format"), (&["Ctrl", "Shift", "1"], "Number"), (&["Ctrl", "Shift", "4"], "Currency"), (&["Ctrl", "Shift", "5"], "Percent"),
             (&["Ctrl", "Shift", "7"], "Border around"), (&["Ctrl", "Shift", "L"], "Filter"), (&["F11"], "Chart")]),
     ];

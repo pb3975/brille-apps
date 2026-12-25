@@ -10,7 +10,7 @@ use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
 use crate::functions;
 use crate::input;
 use crate::recompute::Engine;
-use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, Name, Sheet};
+use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, Name, Sheet, is_same_name};
 use crate::style::{BOTTOM, Edge, LEFT, RIGHT, Style, Styles, TOP};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -419,7 +419,7 @@ impl Doc {
             let pattern = if style.format == 0 { self.likely_pattern(id, at, &formula) } else { None };
             return Ok((Value::Empty, Some(Rc::new(formula)), pattern));
         }
-        let typed = input::read(text);
+        let typed = input::read_for(text, self.book.first_day);
         if let Value::Text(_) = typed.value {
             // `+A1` and `-A1*2` are formulas too.
             if trimmed.starts_with(['+', '-']) && trimmed.len() > 1 {
@@ -517,11 +517,11 @@ impl Doc {
         let format = self.styles.format_of(self.styles.get(cell.style));
         match &cell.value {
             Value::Number(n) => {
-                if format.is_date() && *n >= 0.0 && *n < dates::END {
-                    let pattern = if *n < 1.0 { "h:mm:ss" } else if *n == n.floor() { "yyyy-mm-dd" } else { "yyyy-mm-dd h:mm:ss" };
-                    let text = format::Format::read(pattern).number(*n, 40).text;
+                if format.is_date() && *n >= 0.0 && n + self.book.first_day < dates::END {
+                    let pattern = if format.is_time(*n) { "h:mm:ss" } else if *n == n.floor() { "yyyy-mm-dd" } else { "yyyy-mm-dd h:mm:ss" };
+                    let text = self.styles.read(pattern).number(*n, 40).text;
                     // Only if that is all there is to it.
-                    if input::moment(&text).is_some_and(|m| (m.0 - n).abs() < 1.0e-9) {
+                    if input::to_number(&text, self.book.first_day).is_some_and(|m| (m - n).abs() < 1.0e-9) {
                         return text;
                     }
                 }
@@ -583,7 +583,7 @@ impl Doc {
     /// the end of the sheet.
     fn reach(&self, area: Area) -> Reach {
         let sheet = self.now();
-        let bands = |looks: &Bands, is_rows: bool| -> Vec<Area> {
+        let bands = |looks: &Bands<u32>, is_rows: bool| -> Vec<Area> {
             let band = |from: u32, to: u32| if is_rows { Area { top: from, bottom: to - 1, ..Area::ALL } } else { Area { left: from, right: to - 1, ..Area::ALL } };
             looks.all().iter().filter_map(|b| band(b.0, b.1).common(area)).collect()
         };
@@ -1052,7 +1052,7 @@ impl Doc {
         let formula = Rc::new(Formula::read(text, At::default(), &self.book).map_err(|p| p.what)?);
         self.begin("Naming cells");
         let mut names = self.book.names.to_vec();
-        names.retain(|n| n.sheet != HERE || !n.name.eq_ignore_ascii_case(name));
+        names.retain(|n| n.sheet != HERE || !is_same_name(&n.name, name));
         names.push(Name { name: name.to_string(), sheet: HERE, formula });
         names.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.book.names = Rc::new(names);
@@ -1104,7 +1104,7 @@ impl Reach {
 }
 
 /// Changes each run of columns or rows that look the same. A run is `None` if it has no look.
-fn restyle_bands<F: FnMut(Option<u32>) -> Option<u32>>(bands: &mut Bands, from: u32, to: u32, mut change: F) {
+fn restyle_bands<F: FnMut(Option<u32>) -> Option<u32>>(bands: &mut Bands<u32>, from: u32, to: u32, mut change: F) {
     let old = bands.all().to_vec();
     let mut at = from;
     while at < to {

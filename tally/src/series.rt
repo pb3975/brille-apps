@@ -59,6 +59,7 @@ enum Kind {
 struct Seeds<'a> {
     cells: &'a [Cell],
     is_date: &'a [bool],
+    first_day: f64,
     lists: Vec<Vec<String>>,
 }
 
@@ -70,7 +71,7 @@ impl<'a> Seeds<'a> {
         }
         match &cell.value {
             // Beyond the last day it is a number, whatever its look says.
-            Value::Number(n) if self.is_date[i] && *n < dates::END => if *n < 1.0 { Kind::Time } else { Kind::Date },
+            Value::Number(n) if self.is_date[i] && n + self.first_day < dates::END => if *n < 1.0 { Kind::Time } else { Kind::Date },
             Value::Number(_) => Kind::Number,
             Value::Text(text) => if self.list(i, i + 1).is_some() || numbered(text).is_some() { Kind::Text } else { Kind::Copy },
             _ => Kind::Copy,
@@ -117,7 +118,7 @@ impl<'a> Seeds<'a> {
                 if part.len() == 1 {
                     return Plan::Line(numbers[0], 1.0);
                 }
-                let dates: Vec<(i64, i64, i64)> = numbers.iter().map(|n| dates::date(*n)).collect();
+                let dates: Vec<(i64, i64, i64)> = numbers.iter().map(|n| dates::date(n + self.first_day)).collect();
                 let months = |a: (i64, i64, i64), b: (i64, i64, i64)| (b.0 - a.0) * 12 + b.1 - a.1;
                 let step = months(dates[0], dates[1]);
                 let is_monthly = step != 0
@@ -163,7 +164,7 @@ fn line(numbers: &[f64]) -> Plan {
 }
 
 /// What comes at a place of a series, counted from its first value.
-fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>]) -> Value {
+fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>], first_day: f64) -> Value {
     match plan {
         Plan::Copy => seed.value.clone(),
         // Rounded, so that 0.1, 0.2 goes on with 0.3.
@@ -172,10 +173,10 @@ fn next(plan: &Plan, place: i64, seed: &Cell, lists: &[Vec<String>]) -> Value {
             if n.is_finite() { Value::Number(crate::functions::rounded(n)) } else { Value::Error(Error::Num) }
         }
         Plan::Months(start, step, is_last) => {
-            let date = dates::add_months(*start, step * place).filter(|n| *n >= 0.0).map(|n| {
+            let date = dates::add_months(start + first_day, step * place).filter(|n| *n >= first_day).map(|n| {
                 let (year, month, day) = dates::date(n);
                 // The time of day stays.
-                start.fract() + if *is_last { n + (dates::days_in_month(year, month) - day) as f64 } else { n }
+                start.fract() - first_day + if *is_last { n + (dates::days_in_month(year, month) - day) as f64 } else { n }
             });
             date.map_or(seed.value.clone(), Value::Number)
         }
@@ -224,7 +225,7 @@ impl Doc {
                 is_date.push(self.styles.format_of(self.styles.get(cell.style)).is_date());
                 seeds.push(cell);
             }
-            let found = Seeds { cells: &seeds, is_date: &is_date, lists: lists() };
+            let found = Seeds { cells: &seeds, is_date: &is_date, first_day: self.book.first_day, lists: lists() };
             // For each seed: its series, its place in it, and how many of the seeds the series has.
             let mut plans: Vec<(Plan, i64, i64)> = Vec::new();
             let mut i = 0;
@@ -253,7 +254,7 @@ impl Doc {
                 }
                 let cell = &seeds[seed];
                 let formula = cell.formula.as_ref().map(|f| Formula::copied_to(f, at));
-                let value = if formula.is_some() || cell.is_spilled() { Value::Empty } else { next(plan, block * size + own, cell, &found.lists) };
+                let value = if formula.is_some() || cell.is_spilled() { Value::Empty } else { next(plan, block * size + own, cell, &found.lists, found.first_day) };
                 self.put(id, at, value, formula);
                 self.set_style(id, at, cell.style);
             }

@@ -49,7 +49,7 @@ pub static ALL: &'static [Function] = &[
         let mut count = 0u64;
         for arg in a {
             match arg {
-                Arg::Value(value) => count += to_number(value).is_ok() as u64,
+                Arg::Value(value) => count += m.to_number(value).is_ok() as u64,
                 Arg::Area(sheet, area) => m.each(*sheet, *area, |_, value| count += value.is_number() as u64),
                 Arg::Array(array) => count += array.data.iter().filter(|v| v.is_number()).count() as u64,
                 _ => count += 1,
@@ -273,7 +273,7 @@ fn with_text(m: &mut Machine, args: &[Arg]) -> Result<Vec<f64>, Error> {
             Value::Empty => {}
             Value::Text(_) => found.push(0.0),
             Value::Error(e) => error = error.or(Some(*e)),
-            other => found.push(to_number(other).unwrap_or(0.0)),
+            other => found.push(to_number(other, 0.0).unwrap_or(0.0)),
         };
         match arg {
             Arg::Area(sheet, area) => m.each(*sheet, *area, |_, value| take(value)),
@@ -282,7 +282,7 @@ fn with_text(m: &mut Machine, args: &[Arg]) -> Result<Vec<f64>, Error> {
                     take(value);
                 }
             }
-            Arg::Value(value) => take(&Value::Number(to_number(value)?)),
+            Arg::Value(value) => take(&Value::Number(m.to_number(value)?)),
             _ => take(&Value::Number(0.0)),
         }
     }
@@ -510,7 +510,8 @@ fn trend(m: &mut Machine, args: &[Arg]) -> Answer {
     let (xx, xy) = if is_free { (line.xx, line.xy) } else { (line.xx + line.count * line.x * line.x, line.xy + line.count * line.x * line.y) };
     // If all x are the same they say nothing, and Excel leaves them out.
     let slope = if xx == 0.0 { 0.0 } else { xy / xx };
-    Ok(m.each_value(if is_given(args, 2) { &args[2] } else { &x }, |value| match to_number(value) {
+    let first_day = m.book.first_day;
+    Ok(m.each_value(if is_given(args, 2) { &args[2] } else { &x }, |value| match to_number(value, first_day) {
         Ok(x) => Value::Number(y0 + slope * (x - x0)),
         Err(error) => Value::Error(error),
     }))

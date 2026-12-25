@@ -166,7 +166,7 @@ fn chosen(m: &mut Machine, pairs: &[Arg], numbers: Option<&Arg>, is_loose: bool)
     let mut hits = Hits::new(used_rows, used_cols);
     for (i, (sheet, area)) in ranges.iter().enumerate() {
         let value = m.value(pairs, i * 2 + 1);
-        hits.narrow(m, *sheet, part(*area), &Criterion::read(&value));
+        hits.narrow(m, *sheet, part(*area), &Criterion::read(&value, m.book.first_day));
     }
     let mut found = Found { rows: hits.count(first.1.count()), count: 0, sum: 0.0, least: f64::INFINITY, most: f64::NEG_INFINITY };
     if let Some((sheet, area)) = wanted {

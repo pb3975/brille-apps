@@ -726,6 +726,9 @@ impl<'a> Reader<'a> {
             self.ops.push(op);
             return Ok(());
         }
+        if name == "TABLE" && matches!(self.source, Source::Person) {
+            return problem(start, "Tally can't make what-if tables. It only keeps those of files.");
+        }
         let op = match functions::find(&name) {
             Some(id) => {
                 let function = functions::get(id);
@@ -737,8 +740,8 @@ impl<'a> Reader<'a> {
                 }
                 Op::Call(id, count as u8)
             }
-            // With what files write before it, since it has to be there again.
-            None => Op::Unknown(Rc::new(format!("{}{name}", prefix_of(&self.text[start..]))), count as u8),
+            // As it is written, since the file has to have it like that again. It can also be the name of a `LAMBDA`.
+            None => Op::Unknown(Rc::new(self.text[start..name_end(self.text, start)].to_string()), count as u8),
         };
         self.ops.push(op);
         let end = self.ops.len() as u32;
@@ -850,7 +853,7 @@ fn prefix_of(name: &str) -> &'static str {
     PREFIXES.into_iter().find(|p| has(p)).unwrap_or("")
 }
 
-fn without_prefix(name: &str) -> &str {
+pub fn without_prefix(name: &str) -> &str {
     &name[prefix_of(name).len()..]
 }
 
@@ -1063,11 +1066,9 @@ impl Formula {
                     is_left_out = true;
                 }
                 Kind::Function => {
-                    let upper = part.to_uppercase();
-                    let name = without_prefix(&upper);
-                    let known = functions::find(name);
+                    let known = functions::find(without_prefix(&part.to_uppercase()));
                     is_volatile |= known.is_some_and(|id| functions::get(id).is_volatile);
-                    r.ops.push(known.map_or(Op::Unknown(Rc::new(name.to_string()), 0), |id| Op::Call(id, 0)));
+                    r.ops.push(known.map_or(Op::Unknown(Rc::new(part.to_string()), 0), |id| Op::Call(id, 0)));
                 }
                 Kind::Operator if part == ":" => r.ops.push(Op::Two(Two::Range)),
                 Kind::Operator if part == "@" => r.ops.push(Op::Single),
@@ -1093,6 +1094,47 @@ impl Formula {
 
     pub fn is_unread(&self) -> bool {
         self.raw.is_some()
+    }
+
+    /// The arguments of the call at a step. Those that are more than a reference, a name or the like are `None`. A formula
+    /// that couldn't be read has its steps in another order.
+    pub fn arguments(&self, call: usize, count: usize) -> Vec<Option<&Op>> {
+        let mut found = Vec::with_capacity(count);
+        let mut at = call;
+        for _ in 0..count {
+            let (mut wanted, mut steps) = (1, 0);
+            while wanted > 0 && at > 0 {
+                at -= 1;
+                let takes = match &self.ops[at] {
+                    Op::Unless(_) | Op::IfError(..) | Op::Jump(_) | Op::Else | Op::Paren => continue,
+                    Op::Two(_) => 2,
+                    Op::Negative | Op::Positive | Op::Percent | Op::Single | Op::Spilled => 1,
+                    Op::Call(_, count) | Op::Unknown(_, count) => *count as usize,
+                    _ => 0,
+                };
+                wanted += takes;
+                wanted -= 1;
+                steps += 1;
+            }
+            found.push(self.ops.get(at).filter(|_| steps == 1));
+        }
+        found.reverse();
+        found
+    }
+
+    /// Whether it is that of a what-if table, for which files have other words.
+    pub fn is_what_if(&self) -> bool {
+        matches!(&self.ops[..], [Op::Unread(_), Op::Unknown(name, _), ..] if **name == "TABLE")
+    }
+
+    /// The cells of a what-if table that take the values of its first row and of its first column. `None` if one of them is
+    /// gone or on another sheet, which Excel can't have.
+    pub fn what_if(&self, host: At) -> Option<[Option<At>; 2]> {
+        let raw = self.raw.as_ref().filter(|_| self.is_what_if())?;
+        let mut found = self.ops[2..].iter().map(|op| if let Op::Cell(HERE, spot) = op { spot.at(host) } else { None });
+        let mut next = |is_there: bool| if is_there { found.next().flatten().map(Some) } else { Some(None) };
+        let is_there = [raw[0] == "TABLE(", raw.last()? == ")"];
+        Some([next(is_there[0])?, next(is_there[1])?])
     }
 
     /// Whether it uses a function that isn't there.
@@ -1286,6 +1328,11 @@ impl Formula {
     /// in Excel, and no reference is lost.
     pub fn around(&self, host: At) -> Formula {
         self.with_spots(|spot| spot.around(host))
+    }
+
+    /// The formula of a name as a cell sees it, which goes around the sheet's edges in the same way.
+    pub fn of_name(formula: &Rc<Formula>, host: At) -> Rc<Formula> {
+        if formula.fits(host) { formula.clone() } else { Rc::new(formula.around(host)) }
     }
 
     /// The other way: such a formula after it was read as that of the first of these cells. If it says B1048576 there,

@@ -182,6 +182,8 @@ pub struct State {
     pub context: Option<(f32, f32)>,
     /// What the menu at the pointer is about.
     pub context_on: Hit,
+    /// Where a key opens that menu, from the middle of the sheet, as that is the place that Brille gives then.
+    pub key_place: Option<(f32, f32)>,
     pub dialog: Option<Dialog>,
     /// What is open beside the sheet.
     pub panel: Option<Panel>,
@@ -250,6 +252,7 @@ impl State {
             popup: None,
             context: None,
             context_on: Hit::Nothing,
+            key_place: None,
             dialog: None,
             panel: None,
             filter: None,
@@ -357,7 +360,7 @@ impl State {
         self.frame_at(self.scroll)
     }
 
-    fn frame_at(&self, place: (f64, f64)) -> Frame<'_> {
+    pub fn frame_at(&self, place: (f64, f64)) -> Frame<'_> {
         let (w, h, scale) = self.canvas.get();
         Frame::new(self.doc.now(), (w, h), scale, self.zoom, place)
     }

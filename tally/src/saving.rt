@@ -66,6 +66,9 @@ impl State {
         if !found.lost.is_empty() {
             words.push(format!("Tally can't keep some of this file: {}.", listed(&found.lost)));
         }
+        if found.was_old {
+            words.push("Its results may have been out of date, so they were computed again.".to_string());
+        }
         if found.has_unknown {
             words.push("Some of its formulas can't be computed here.".to_string());
         }

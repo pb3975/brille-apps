@@ -3,7 +3,7 @@
 use super::{Function, f, volatile};
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, column_name};
 use crate::eval::{Answer, Arg, MOST, Machine, compare, down, fits, is_given, number, text};
-use crate::formula::{Array, HERE, Sheets, Written, quoted};
+use crate::formula::{Array, Formula, HERE, Sheets, Written, quoted};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -126,7 +126,7 @@ pub static ALL: &'static [Function] = &[
         let book = m.book;
         if let Some(name) = book.name(written.trim(), m.sheet) {
             // Only one that stands for cells, and not for something that is computed from them.
-            let formula = name.formula.clone();
+            let formula = Formula::of_name(&name.formula, m.host);
             return match (formula.ops.len(), formula.areas(m.host).first()) {
                 (1, Some((sheet, area))) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
                 _ => Err(Error::Ref),

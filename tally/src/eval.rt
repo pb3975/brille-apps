@@ -7,6 +7,7 @@ use crate::cell::{Area, At, Error, Place, Value};
 use crate::format::{self, Format};
 use crate::formula::{Array, Formula, HERE, Op, Two};
 use crate::functions;
+use crate::habits::Habits;
 use crate::input;
 use crate::sheet::{Book, NOTHING};
 use std::collections::HashMap;
@@ -82,10 +83,10 @@ impl Digester {
         what.hash(&mut self.1);
     }
 
-    fn add_value(&mut self, value: &Value) {
+    fn add_value(&mut self, value: &Value, is_result: bool) {
         match value {
             // Other programs may round the last digits of a result in another way. Whole numbers can be long ones that count.
-            Value::Number(n) if *n != n.trunc() => self.add(n.to_bits().saturating_add(128) & !255),
+            Value::Number(n) if is_result && *n != n.trunc() => self.add(n.to_bits().saturating_add(128) & !255),
             Value::Number(n) => self.add((n + 0.0).to_bits()),
             Value::Text(text) => self.add(&**text),
             // Files have only the last for all of these.
@@ -121,10 +122,15 @@ pub struct Cache {
     /// What names are, once they were used in the formula. A name that is still being worked out has no result, and to
     /// use it is a circle.
     names: Vec<(Rc<Formula>, Option<Answer>)>,
-    /// What stands for the values in an area, and maybe for which of its rows are hidden too.
+    /// What stands for the values in an area, and maybe for its formulas and which of its rows are hidden too.
     contents: HashMap<(u32, Area, bool), Digest>,
     /// The same for all that was typed anywhere. No result is in it, so it stays while others are computed.
     pub typed: Option<Digest>,
+    /// The same for what `clocks` say, and for all names of the workbook.
+    ticked: Option<Digest>,
+    all_names: Option<Digest>,
+    /// The cells with formulas that give something else by themselves.
+    pub clocks: Rc<Vec<Place>>,
 }
 
 impl Cache {
@@ -132,6 +138,8 @@ impl Cache {
     pub fn start(&mut self) {
         self.places.clear();
         self.contents.clear();
+        self.ticked = None;
+        self.all_names = None;
         if self.patterns.len() > 1000 {
             self.patterns.clear();
         }
@@ -250,7 +258,7 @@ impl<'a> Machine<'a> {
             }
         };
         if let Some(formula) = self.running {
-            let names = self.book.named(formula, self.sheet);
+            let names = self.book.named_at(formula, self.sheet, self.host);
             for formula in names.iter().map(|n| &**n).chain([formula]) {
                 for (i, op) in formula.ops.iter().enumerate() {
                     let Op::Area(sheet, from, to) = op else {
@@ -365,7 +373,7 @@ impl<'a> Machine<'a> {
             Some(Arg::Value(Value::Number(n))) => Ok(*n),
             Some(arg) => {
                 let value = self.one(arg);
-                to_number(&value)
+                self.to_number(&value)
             }
             None => Ok(0.0),
         }
@@ -433,7 +441,7 @@ impl<'a> Machine<'a> {
                 }
             }
             Arg::Value(Value::Empty) => {}
-            Arg::Value(value) => take(&Value::Number(to_number(value)?)),
+            Arg::Value(value) => take(&Value::Number(self.to_number(value)?)),
             Arg::Missing => take(&Value::Number(0.0)),
             Arg::Sheets(..) => return Err(Error::Value),
             Arg::Decided => {}
@@ -466,11 +474,15 @@ impl<'a> Machine<'a> {
         Ok(found)
     }
 
+    pub fn to_number(&self, value: &Value) -> Result<f64, Error> {
+        to_number(value, self.book.first_day)
+    }
+
     pub fn pattern(&mut self, text: &str) -> Rc<Format> {
         if let Some(known) = self.cache.patterns.get(text) {
             return known.clone();
         }
-        let format = Rc::new(Format::read(text));
+        let format = Rc::new(Format::read_for(text, self.book.first_day));
         self.cache.patterns.insert(text.to_string(), format.clone());
         format
     }
@@ -549,33 +561,30 @@ impl<'a> Machine<'a> {
     }
 
     /// What stands for a formula and all that it reads, first for this cell only, and then for each where it gives the
-    /// same, if there can be others. As with a result, it means nothing if something has to be computed first.
-    pub fn digest(&mut self, formula: &Formula, sheet: u32, host: At) -> (Digest, Option<Digest>) {
+    /// same, if there can be others. As with a result, it means nothing if something has to be computed first. There is
+    /// none for what may be another result by now, though nothing has changed.
+    pub fn digest(&mut self, formula: &Formula, sheet: u32, host: At) -> Option<(Digest, Option<Digest>)> {
         (self.sheet, self.host) = (sheet, host);
         self.waits.clear();
         self.cache.sought.clear();
-        let names = self.book.named(formula, sheet);
+        let book = self.book;
+        let names = book.named_at(formula, sheet, host);
         let formulas: Vec<&Formula> = names.iter().map(|n| &**n).chain([formula]).collect();
-        let calls = |name: &str| formulas.iter().any(|f| f.ops.iter().any(|op| matches!(op, Op::Call(id, _) if functions::get(*id).name == name)));
-        // These don't count hidden rows.
-        let is_total = calls("SUBTOTAL") || calls("AGGREGATE");
-        // What these read is only known once they run, so it may be anything.
-        let mut finds_cells = calls("INDIRECT") || calls("OFFSET");
-        // These give something else in each cell.
-        let mut is_bound = finds_cells || ["ROW", "COLUMN", "SHEET", "FORMULATEXT", "ISFORMULA", "RAND", "RANDBETWEEN", "RANDARRAY"].into_iter().any(calls);
-        // And these something else when a sheet has another name or place.
-        let mut names_sheets = ["INDIRECT", "SHEET", "SHEETS", "FORMULATEXT"].into_iter().any(calls);
+        let habits = Habits::of(book, formula, &names, sheet, host);
+        if habits.is_clock {
+            return None;
+        }
+        let mut finds_cells = habits.finds_cells;
         let mut all = Digester::new();
         let mut areas = vec![(sheet, Area::one(host))];
         for formula in formulas {
-            finds_cells |= (formula.is_unread() && formula.is_volatile) || self.book.lacks_name(formula, sheet);
             let mut last: Option<(u32, Area)> = None;
             for op in &formula.ops {
                 if let Op::Sheets(first, end, from, to) = op {
                     let area = from.at(host).zip(to.at(host)).map(|(a, b)| Area::between(a, b));
-                    for (sheet, area) in self.book.between(*first, *end).iter().zip(area.iter().cycle()) {
+                    for (sheet, area) in book.between(*first, *end).iter().zip(area.iter().cycle()) {
                         areas.push((sheet.id, *area));
-                        all.add((area.rows(), area.cols(), self.contents(sheet.id, *area, is_total)));
+                        all.add((area.rows(), area.cols(), self.contents(sheet.id, *area, habits.looks_closer)));
                     }
                 }
                 let place = |own: u32| if own == HERE { sheet } else { own };
@@ -584,12 +593,9 @@ impl<'a> Machine<'a> {
                     Op::Area(sheet, from, to) => from.at(host).zip(to.at(host)).map(|(a, b)| (place(*sheet), Area::between(a, b))),
                     Op::Spilled => {
                         finds_cells |= last.is_none();
-                        last.and_then(|(sheet, area)| Some((sheet, self.book.by_id(sheet)?.spill(area.first())?)))
+                        last.and_then(|(sheet, area)| Some((sheet, book.by_id(sheet)?.spill(area.first())?)))
                     }
                     other => {
-                        finds_cells |= *other == Op::Two(Two::Range);
-                        names_sheets |= matches!(other, Op::Unknown(name, _) if name.as_str() == "CELL");
-                        is_bound |= *other == Op::Single || names_sheets;
                         all.add_step(other);
                         None
                     }
@@ -598,39 +604,92 @@ impl<'a> Machine<'a> {
                     areas.push(place);
                     // `CELL("filename",A1)` may be in A1 itself, and doesn't wait for it.
                     let (sheet, area) = place;
-                    all.add((area.rows(), area.cols(), if place == areas[0] { None } else { Some(self.contents(sheet, area, is_total)) }));
+                    all.add((area.rows(), area.cols(), if place == areas[0] { None } else { Some(self.contents(sheet, area, habits.looks_closer)) }));
+                    // A cell of an older file can mean the one of a range in its own row or column.
+                    if formula.is_unread() && !area.is_one() {
+                        let part = |own: u32, from: u32, to: u32| if (from..=to).contains(&own) { Some(own - from) } else { None };
+                        all.add((part(host.row, area.top, area.bottom), part(host.col, area.left, area.right)));
+                    }
                 }
             }
+            for (sheet, area) in book.stretched(formula, sheet, host).unwrap_or_default() {
+                areas.push((sheet, area));
+                all.add((area.rows(), area.cols(), self.contents(sheet, area, habits.looks_closer)));
+            }
         }
-        if finds_cells {
+        if habits.sees_looks {
+            for (sheet, area) in &areas {
+                all.add(book.by_id(*sheet).map(|s| (s.style(area.first()), s.cols.size(area.left).to_bits())));
+            }
+        }
+        if habits.is_anywhere || finds_cells {
             all.add(self.typed());
-            for sheet in self.book.sheets.iter().filter(|_| is_total) {
+            for sheet in book.sheets.iter().filter(|_| habits.looks_closer) {
                 all.add((sheet.id, sheet.rows.hidden_runs()));
             }
         }
-        if names_sheets {
-            self.book.sheets.iter().for_each(|sheet| all.add((sheet.id, &sheet.name)));
+        if finds_cells {
+            all.add(self.ticked()?);
         }
-        let any = if is_bound || finds_cells { None } else { Some(all.done()) };
+        if habits.sees_names {
+            all.add(self.names());
+        }
+        if habits.names_sheets {
+            book.sheets.iter().for_each(|sheet| all.add((sheet.id, &sheet.name)));
+        }
+        let any = if habits.is_bound || habits.is_anywhere || finds_cells { None } else { Some(all.done()) };
         all.add(areas);
-        (all.done(), any)
+        Some((all.done(), any))
     }
 
     /// Very many formulas may read the same whole columns.
-    fn contents(&mut self, sheet: u32, area: Area, is_total: bool) -> Digest {
-        if let Some(known) = self.cache.contents.get(&(sheet, area, is_total)) {
+    fn contents(&mut self, sheet: u32, area: Area, looks_closer: bool) -> Digest {
+        if let Some(known) = self.cache.contents.get(&(sheet, area, looks_closer)) {
             return *known;
         }
         let mut all = Digester::new();
-        let rows = self.book.by_id(sheet).filter(|_| is_total).map(|s| &s.rows);
+        let own = self.book.by_id(sheet);
         self.each(sheet, area, |at, value| {
-            all.add((at.row - area.top, at.col - area.left, rows.map_or(0, |r| r.hidden(at.row))));
-            all.add_value(value);
+            let formula = own.and_then(|s| s.formula(at));
+            all.add((at.row - area.top, at.col - area.left));
+            all.add_value(value, formula.is_some() || own.is_some_and(|s| s.cell(at).is_some_and(|c| c.is_spilled())));
+            if looks_closer {
+                all.add(own.map(|s| s.rows.hidden(at.row)));
+                formula.iter().flat_map(|f| &f.ops).for_each(|op| all.add_step(op));
+            }
         });
         if !self.is_blocked() && !area.is_one() {
-            self.cache.contents.insert((sheet, area, is_total), all.done());
+            self.cache.contents.insert((sheet, area, looks_closer), all.done());
         }
         all.done()
+    }
+
+    /// The same for the results of all formulas that change by themselves. None may wait for these, since they could wait
+    /// for it. They are computed first, so mostly they are there.
+    fn ticked(&mut self) -> Option<Digest> {
+        if self.cache.ticked.is_none() {
+            let mut all = Digester::new();
+            for cell in self.cache.clocks.iter().filter_map(|place| self.book.cell(*place)) {
+                if cell.is_dirty() {
+                    return None;
+                }
+                all.add_value(&cell.value, true);
+            }
+            self.cache.ticked = Some(all.done());
+        }
+        self.cache.ticked
+    }
+
+    fn names(&mut self) -> Digest {
+        let book = self.book;
+        *self.cache.all_names.get_or_insert_with(|| {
+            let mut all = Digester::new();
+            for name in book.names.iter() {
+                all.add((&name.name, name.sheet));
+                name.formula.ops.iter().for_each(|op| all.add_step(op));
+            }
+            all.done()
+        })
     }
 
     fn typed(&mut self) -> Digest {
@@ -641,11 +700,12 @@ impl<'a> Machine<'a> {
         for sheet in &self.book.sheets {
             sheet.each(Area::ALL, |at, cell| {
                 if let Some(formula) = &cell.formula {
-                    all.add((sheet.id, at));
+                    // One without a result has none only as long as its file wasn't computed.
+                    all.add((sheet.id, at, cell.value.is_empty()));
                     formula.ops.iter().for_each(|op| all.add_step(op));
                 } else if !cell.is_spilled() && !cell.value.is_empty() {
                     all.add((sheet.id, at));
-                    all.add_value(&cell.value);
+                    all.add_value(&cell.value, false);
                 }
             });
         }
@@ -691,9 +751,10 @@ impl<'a> Machine<'a> {
                 }
                 Op::Negative | Op::Percent | Op::Positive => {
                     let arg = stack.pop().unwrap_or(Arg::Missing);
+                    let first_day = self.book.first_day;
                     self.each_value(&arg, |value| match op {
                         Op::Positive => value.clone(),
-                        _ => match to_number(value) {
+                        _ => match to_number(value, first_day) {
                             Ok(n) => Value::Number(if *op == Op::Percent { n / 100.0 } else { -n }),
                             Err(error) => Value::Error(error),
                         },
@@ -807,7 +868,7 @@ impl<'a> Machine<'a> {
         self.cache.names.push((found.formula.clone(), None));
         let (seed, circles) = (*self.seed, self.circles);
         let mut stack = Vec::new();
-        let result = self.steps(&found.formula, self.host, &mut stack);
+        let result = self.steps(&Formula::of_name(&found.formula, self.host), self.host, &mut stack);
         self.depth -= 1;
         if *self.seed != seed {
             // Each use of a name for a random number is another number.
@@ -998,7 +1059,7 @@ impl<'a> Machine<'a> {
                 }
                 _ => &nothing,
             };
-            return Arg::Value(compute(two, a, b, is_last));
+            return Arg::Value(compute(two, a, b, is_last, self.book.first_day));
         }
         self.uses_arrays = true;
         let (a, b) = match (self.table(left), self.table(right)) {
@@ -1012,7 +1073,7 @@ impl<'a> Machine<'a> {
         let mut data = Vec::with_capacity((rows * cols) as usize);
         for row in 0..rows {
             for col in 0..cols {
-                data.push(compute(two, spread(&a, row, col), spread(&b, row, col), is_last));
+                data.push(compute(two, spread(&a, row, col), spread(&b, row, col), is_last, self.book.first_day));
             }
         }
         Arg::Array(Rc::new(Array { rows, cols, data }))
@@ -1044,12 +1105,12 @@ fn matches(key: &Wanted, value: &Value) -> bool {
 
 // ---- Values as other kinds
 
-pub fn to_number(value: &Value) -> Result<f64, Error> {
+pub fn to_number(value: &Value, first_day: f64) -> Result<f64, Error> {
     match value {
         Value::Number(n) => Ok(*n),
         Value::Empty => Ok(0.0),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::Text(text) => input::to_number(text).ok_or(Error::Value),
+        Value::Text(text) => input::to_number(text, first_day).ok_or(Error::Value),
         Value::Error(error) => Err(*error),
     }
 }
@@ -1082,7 +1143,7 @@ pub fn to_bool(value: &Value) -> Result<bool, Error> {
     }
 }
 
-fn compute(two: Two, a: &Value, b: &Value, is_last: bool) -> Value {
+fn compute(two: Two, a: &Value, b: &Value, is_last: bool, first_day: f64) -> Value {
     if let (Value::Number(x), Value::Number(y)) = (a, b) {
         return arithmetic(two, *x, *y, is_last);
     }
@@ -1105,7 +1166,7 @@ fn compute(two: Two, a: &Value, b: &Value, is_last: bool) -> Value {
         Two::Equal | Two::NotEqual | Two::Less | Two::LessEqual | Two::More | Two::MoreEqual => {
             Value::Bool(holds(two, compare(a, b)))
         }
-        _ => match (to_number(a), to_number(b)) {
+        _ => match (to_number(a, first_day), to_number(b, first_day)) {
             (Ok(x), Ok(y)) => arithmetic(two, x, y, is_last),
             (Err(error), _) | (_, Err(error)) => Value::Error(error),
         },
@@ -1286,13 +1347,15 @@ pub struct Criterion {
     wanted: Value,
     /// The text in small letters, if it has `*` or `?`.
     wild: Option<Vec<char>>,
+    /// That of the workbook, for days in texts.
+    first_day: f64,
 }
 
 impl Criterion {
-    pub fn read(value: &Value) -> Criterion {
+    pub fn read(value: &Value, first_day: f64) -> Criterion {
         let Value::Text(text) = value else {
             let wanted = if value.is_empty() { Value::Number(0.0) } else { value.clone() };
-            return Criterion { two: Two::Equal, wanted, wild: None };
+            return Criterion { two: Two::Equal, wanted, wild: None, first_day };
         };
         let signs = [
             ("<=", Two::LessEqual), (">=", Two::MoreEqual), ("<>", Two::NotEqual), ("<", Two::Less), (">", Two::More), ("=", Two::Equal),
@@ -1310,14 +1373,14 @@ impl Criterion {
             // `=` finds cells that are empty, and `""` also those with an empty text.
             if has_sign { Value::Empty } else { Value::text("") }
         } else {
-            match input::read(rest).value {
+            match input::read_for(rest, first_day).value {
                 Value::Text(_) => Value::text(rest),
                 other => other,
             }
         };
         let is_wild = matches!(two, Two::Equal | Two::NotEqual) && matches!(wanted, Value::Text(_)) && rest.contains(['*', '?', '~']);
         let wild = if is_wild { Some(rest.to_lowercase().chars().collect()) } else { None };
-        Criterion { two, wanted, wild }
+        Criterion { two, wanted, wild, first_day }
     }
 
     /// Whether it finds a cell with nothing in it.
@@ -1340,7 +1403,7 @@ impl Criterion {
             // Errors have no order, but are different.
             (Value::Error(a), Value::Error(b)) => (a == b) != is_not,
             (Value::Number(_), Value::Text(text)) if matches!(self.two, Two::Equal | Two::NotEqual) => {
-                let found = input::to_number(text).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
+                let found = input::to_number(text, self.first_day).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
                 found != is_not
             }
             _ => {

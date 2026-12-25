@@ -486,6 +486,34 @@ fn cells_are_copied_cut_and_pasted() {
     assert_eq!(app.take_copied().unwrap(), "Tea\t4.5\n\"two\nlines\"\t1,200");
 }
 
+/// The older keys for the same, on the sheet and in a cell that is typed.
+#[test]
+fn insert_and_delete_copy_cut_and_paste() {
+    let mut app = sheet("2\t=A1*10");
+    key(&mut app, Key::Delete, SHIFT);
+    assert_eq!((app.take_copied().as_deref(), source(&app, "A1")), (Some("2"), "2".to_string()));
+    click(&mut app, "C5");
+    key(&mut app, Key::Insert, SHIFT);
+    assert!(app.take_pastes());
+    app.paste("2");
+    assert_eq!((source(&app, "A1"), source(&app, "C5"), source(&app, "B1")), (String::new(), "2".to_string(), "=C5*10".to_string()));
+    key(&mut app, Key::Insert, CTRL);
+    assert_eq!(app.take_copied().as_deref(), Some("2"));
+    click(&mut app, "D1");
+    write(&mut app, "green tea");
+    // In place of picking cells, the arrows move the caret.
+    keys(&mut app, &[Key::F(2)]);
+    key(&mut app, Key::Left, BOTH);
+    key(&mut app, Key::Insert, CTRL);
+    assert_eq!(app.take_copied().as_deref(), Some("tea"));
+    key(&mut app, Key::Delete, SHIFT);
+    assert_eq!((app.take_copied().as_deref(), app.state.editor.as_ref().unwrap().text.as_str()), (Some("tea"), "green "));
+    // With nothing selected it only deletes.
+    key(&mut app, Key::Home, Mods::NONE);
+    key(&mut app, Key::Delete, SHIFT);
+    assert_eq!((app.take_copied(), app.state.editor.as_ref().unwrap().text.as_str()), (None, "reen "));
+}
+
 #[test]
 fn everything_is_undone_and_redone() {
     let mut app = sheet(TABLE);
@@ -1517,6 +1545,69 @@ fn a_right_click_beside_the_cells_opens_nothing() {
     let place = app.find("tab/0").unwrap();
     right_click(&mut app, place);
     assert!(app.state.context.is_some() && app.find_text("Duplicate").is_some());
+}
+
+#[test]
+fn a_key_opens_the_menu_of_what_is_selected() {
+    let mut app = sheet(TABLE);
+    let is_near = |a: Option<(f32, f32)>, b: (f32, f32)| a.is_some_and(|a| (a.0 - b.0).abs() < 1.1 && (a.1 - b.1).abs() < 1.1);
+    for (menu, mods) in [(Key::Menu, Mods::NONE), (Key::F(10), SHIFT)] {
+        // What the pointer opened before doesn't matter.
+        let sheet = app.rect(SHEET_KEY).unwrap();
+        right_click(&mut app, (sheet.x + 80.0, sheet.y + 5.0));
+        assert!(app.find_text("Column width\u{2026}").is_some());
+        keys(&mut app, &[Key::Escape]);
+        click(&mut app, "B2");
+        let corner = place(&mut app, "B2", 0.0, 1.0);
+        key(&mut app, menu, mods);
+        assert!(is_near(app.state.context, corner), "{:?} {corner:?}", app.state.context);
+        assert!(app.find_text("Number format\u{2026}").is_some() && app.find_text("Column width\u{2026}").is_none());
+        // Its first line, and then the sheet has the keys again.
+        keys(&mut app, &[Key::Enter, Key::Right]);
+        assert_eq!((app.take_copied().as_deref(), app.state.context, cursor(&app).as_str()), (Some(source(&app, "B2").as_str()), None, "C2"));
+    }
+    keys(&mut app, &[Key::F(10)]);
+    assert_eq!(app.state.context, None);
+    let mut opens = |app: &mut App, words: &str| {
+        keys(app, &[Key::Menu]);
+        let shows = app.find_text(words).is_some();
+        let (place, sheet) = (app.state.context.unwrap(), app.rect(SHEET_KEY).unwrap());
+        keys(app, &[Key::Escape]);
+        shows && app.state.context.is_none() && place.0 >= sheet.x && place.0 <= sheet.right() && place.1 >= sheet.y && place.1 <= sheet.bottom()
+    };
+    // Also after a click on a tool, which keeps the focus.
+    app.click("tool/bold");
+    assert!(opens(&mut app, "Conditional formats\u{2026}"));
+    // Among the menus and tools it is still about the sheet.
+    keys(&mut app, &[Key::F(6), Key::Right]);
+    assert!(app.focused().is_some_and(|key| key != SHEET_KEY) && opens(&mut app, "Conditional formats\u{2026}"));
+    key(&mut app, Key::Char(' '), CTRL);
+    assert!(opens(&mut app, "Column width\u{2026}"));
+    app.state.scroll_to(9_000.0, 0.0);
+    app.state.scroll = app.state.to;
+    assert!(opens(&mut app, "Column width\u{2026}") && app.state.to.0 > 8_000.0);
+    app.state.scroll_to(0.0, 0.0);
+    app.state.scroll = app.state.to;
+    key(&mut app, Key::Char(' '), SHIFT);
+    assert!(opens(&mut app, "Insert\u{2026}"));
+    click(&mut app, "B2");
+    key(&mut app, Key::Char(' '), SHIFT);
+    assert!(opens(&mut app, "Row height\u{2026}"));
+    // A cell that was scrolled away comes into view.
+    click(&mut app, "B2");
+    app.state.scroll_to(0.0, 90_000.0);
+    app.state.scroll = app.state.to;
+    assert!(opens(&mut app, "Conditional formats\u{2026}") && app.state.to.1 < 100.0);
+    keys(&mut app, &[Key::F(11)]);
+    assert!(app.state.chart.is_some() && opens(&mut app, "Edit chart\u{2026}"));
+    // A right click goes on having its own place, and what is typed has no menu.
+    let own = place(&mut app, "A3", 0.5, 0.5);
+    right_click(&mut app, own);
+    assert_eq!(app.state.context, Some(own));
+    keys(&mut app, &[Key::Escape]);
+    write(&mut app, "x");
+    keys(&mut app, &[Key::Menu]);
+    assert_eq!((app.state.context, app.state.editor.is_some()), (None, true));
 }
 
 #[test]

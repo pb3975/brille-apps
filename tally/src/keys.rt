@@ -5,6 +5,7 @@ use crate::cell::{Area, At};
 use crate::doc::Selection;
 use crate::editor::Step;
 use crate::functions;
+use crate::mouse::Hit;
 use crate::state::{Do, Edges, SHEET_KEY, State};
 use brille::{Key, KeyPress, Mods, Tx};
 
@@ -153,6 +154,8 @@ impl State {
                 }
             }
             Key::F(2) => self.edit(None, false),
+            Key::Menu => return self.menu_by_key(tx),
+            Key::F(10) if press.mods == Mods::SHIFT => return self.menu_by_key(tx),
             Key::Char(' ') if ctrl || shift => {
                 let cursor = self.doc.cursor();
                 let mut areas: Vec<Area> = if ctrl && shift { vec![Area::ALL] } else {
@@ -171,6 +174,34 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// Lets Brille open the menu of what is selected, and so the key isn't used up.
+    fn menu_by_key(&mut self, tx: &mut Tx) -> bool {
+        let Selection { areas, cursor, .. } = self.doc.selection.clone();
+        let are_all = |is_whole: fn(Area) -> bool| areas.iter().all(|a| is_whole(*a) && *a != Area::ALL);
+        let on = match self.chart {
+            Some(i) => Hit::Chart(i),
+            None if are_all(Area::is_whole_columns) => Hit::Col(cursor.col),
+            None if are_all(Area::is_whole_rows) => Hit::Row(cursor.row),
+            None => {
+                self.reveal(cursor);
+                Hit::Cell(cursor)
+            }
+        };
+        let f = self.frame_at(self.to);
+        let body = f.body();
+        let (x, y) = match on {
+            Hit::Chart(i) => self.chart_rect(&f, i).map_or((0.0, 0.0), |rect| (rect.center().x, rect.center().y)),
+            Hit::Col(col) => (f.left(col), body.y),
+            Hit::Row(row) => (body.x, f.bottom(row)),
+            _ => (f.left(cursor.col), f.bottom(self.doc.now().merge_at(cursor).map_or(cursor.row, |area| area.bottom))),
+        };
+        let place = (x.min(body.right()).max(body.x) - f.w / 2.0, y.min(body.bottom()).max(body.y) - f.h / 2.0);
+        self.context_on = on;
+        self.key_place = Some(place);
+        tx.focus(SHEET_KEY);
+        false
     }
 
     fn next_sheet(&mut self, by: i64) {
@@ -347,6 +378,7 @@ impl State {
             return false;
         };
         let has_offers = offers > 0;
+        let is_cut = press.key == Key::Delete && press.mods == Mods::SHIFT && !editor.selected().is_empty();
         match press.key {
             // The list goes first, and then what was typed.
             Key::Escape if has_offers => editor.hides_list = true,
@@ -392,6 +424,15 @@ impl State {
             Key::Home => editor.go(Step::Start, shift),
             Key::End => editor.go(Step::End, shift),
             Key::Backspace => editor.delete(if ctrl { Step::WordLeft } else { Step::Left }),
+            Key::Delete if is_cut => {
+                tx.copy(editor.selected());
+                editor.insert("");
+            }
+            Key::Insert if ctrl => {
+                if !editor.selected().is_empty() {
+                    tx.copy(editor.selected());
+                }
+            }
             Key::Delete => editor.delete(if ctrl { Step::WordRight } else { Step::Right }),
             Key::PageUp | Key::PageDown => {
                 // A formula can pick cells of other sheets.
@@ -482,6 +523,7 @@ fn window_command(press: KeyPress) -> Option<Do> {
 fn command(press: KeyPress) -> Option<Do> {
     let Mods { shift, ctrl, alt } = press.mods;
     match press.key {
+        Key::Delete if press.mods == Mods::SHIFT => return Some(Do::Cut),
         Key::Delete => return Some(Do::Clear),
         Key::F(3) if shift => return Some(Do::Function),
         Key::F(5) => return Some(Do::GoTo),

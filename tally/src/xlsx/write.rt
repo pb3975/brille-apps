@@ -2,7 +2,7 @@
 
 use super::read::{MOST, MOST_CELLS, MOST_IN_ALL, MOST_SMALL};
 use super::single::{Ranges, singled, unsingled};
-use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, to_height, to_points, to_width, units, usual_colors};
+use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, mark, to_height, to_points, to_width, units, usual_colors};
 use crate::axis::Axis;
 use crate::cell::{Area, At, Error, ROWS, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
@@ -103,8 +103,8 @@ struct Writer<'a> {
     strings_used: usize,
     cells: usize,
     has_arrays: bool,
-    /// Whether some formulas can't be computed here, so that their results may be out of date.
-    has_unknown: bool,
+    /// Whether some results aren't what Excel would give, or may not be.
+    is_unsure: bool,
     ranges: Ranges,
 }
 
@@ -119,6 +119,11 @@ fn number(n: f64) -> String {
 
 /// The file of a workbook. Excel wants one that may have macros to say so, and opens it only if its name agrees.
 pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
+    write_up_to(doc, has_macros, MOST_CELLS)
+}
+
+/// The same with a limit for its cells.
+pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize) -> Result<Vec<u8>, String> {
     let main = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml".to_string() } else { format!("{KIND}.spreadsheetml.sheet.main+xml") };
     let (book, styles, shown) = (&doc.book, &doc.styles, doc.sheet);
     let mut w = Writer {
@@ -137,7 +142,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings_used: 0,
         cells: 0,
         has_arrays: false,
-        has_unknown: false,
+        is_unsure: false,
         ranges: Ranges::of(book),
     };
     // The first two fills are the same in every file.
@@ -202,7 +207,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     let mut zip = Builder::new();
     let mut left = MOST_IN_ALL;
     // Whoever is told that it is saved wants to open it again.
-    let mut add = |name: &str, text: &str| {
+    let mut add = |zip: &mut Builder, name: &str, text: &str| {
         let is_large = name.starts_with("xl/worksheets/sheet") || name == "xl/sharedStrings.xml";
         if text.len() > left.min(if is_large { MOST } else { MOST_SMALL }) {
             return Err("This workbook is too large for Tally to open it again from a file.".to_string());
@@ -211,22 +216,26 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         zip.add(name, text.as_bytes());
         Ok(())
     };
-    if w.cells > MOST_CELLS {
+    if w.cells > most_cells {
         return Err("This workbook has more cells than Tally can open again from a file.".to_string());
     }
-    add("[Content_Types].xml", &types)?;
-    add("_rels/.rels", &relationships(&link(1, "officeDocument", "xl/workbook.xml")))?;
-    add("xl/workbook.xml", &w.workbook(shown))?;
-    add("xl/_rels/workbook.xml.rels", &relationships(&links))?;
+    add(&mut zip, "[Content_Types].xml", &types)?;
+    add(&mut zip, "_rels/.rels", &relationships(&link(1, "officeDocument", "xl/workbook.xml")))?;
+    add(&mut zip, "xl/_rels/workbook.xml.rels", &relationships(&links))?;
     for (name, contents) in &files {
-        add(name, contents)?;
+        add(&mut zip, name, contents)?;
     }
-    add("xl/theme/theme1.xml", &theme(styles))?;
-    add("xl/styles.xml", &w.style_sheet())?;
+    add(&mut zip, "xl/theme/theme1.xml", &theme(styles))?;
+    add(&mut zip, "xl/styles.xml", &w.style_sheet())?;
     let strings = format!(
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
     );
-    add("xl/sharedStrings.xml", &strings)?;
+    add(&mut zip, "xl/sharedStrings.xml", &strings)?;
+    let mut workbook = w.workbook(shown);
+    if w.is_unsure {
+        workbook.push_str(&mark(zip.sum(), &workbook));
+    }
+    add(&mut zip, "xl/workbook.xml", &workbook)?;
     zip.finish()
 }
 
@@ -279,8 +288,9 @@ fn safe(text: &str) -> String {
 impl<'a> Writer<'a> {
     fn workbook(&self, shown: usize) -> String {
         let mut out = format!(
-            "{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\"><workbookPr/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" \
-            windowWidth=\"24000\" windowHeight=\"14000\" activeTab=\"{shown}\"/></bookViews><sheets>"
+            "{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\"><workbookPr{}/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" \
+            windowWidth=\"24000\" windowHeight=\"14000\" activeTab=\"{shown}\"/></bookViews><sheets>",
+            if self.book.first_day == 0.0 { "" } else { " date1904=\"1\"" }
         );
         for (i, sheet) in self.book.sheets.iter().enumerate() {
             let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };
@@ -304,7 +314,7 @@ impl<'a> Writer<'a> {
             let _ = write!(out, "<definedNames>{names}</definedNames>");
         }
         // Excel may know what Tally doesn't, but it computes a file again only if it is told to.
-        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.has_unknown { " fullCalcOnLoad=\"1\"" } else { "" });
+        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.is_unsure { " fullCalcOnLoad=\"1\"" } else { "" });
         out
     }
 
@@ -557,7 +567,7 @@ impl<'a> Writer<'a> {
             out.push_str("/>");
             return;
         }
-        let formula = cell.formula.as_ref().filter(|f| !self.book.is_linked(f, sheet.id));
+        let formula = self.book.kept_formula(cell, sheet.id, at);
         // What could fill several cells is an array for Excel, even if it gives only one value now.
         let is_range = |name: &Rc<String>| self.ranges.has(name, sheet.id);
         let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || singled(f, is_range).is_some());
@@ -565,13 +575,13 @@ impl<'a> Writer<'a> {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
         }
-        self.has_unknown |= formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
+        let is_circle = cell.value == Value::Error(Error::Circle);
+        self.is_unsure |= formula.is_some_and(|f| is_circle || !self.book.can_compute(f, sheet.id));
         let kind = match &cell.value {
             Value::Text(_) if formula.is_some() => " t=\"str\"",
             Value::Text(_) => " t=\"s\"",
             Value::Bool(_) => " t=\"b\"",
-            // Excel shows a circle as 0.
-            Value::Error(Error::Circle) => "",
+            Value::Error(Error::Circle) if formula.is_some() => "",
             Value::Error(_) => " t=\"e\"",
             _ => "",
         };
@@ -580,7 +590,13 @@ impl<'a> Writer<'a> {
         if let Some(formula) = formula {
             let plain = if is_array { None } else { unsingled(formula, is_range) };
             let source = safe(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
-            if is_array {
+            if let (Some(cells), Some((rows, cols))) = (formula.what_if(at), formula.fills) {
+                let _ = write!(out, "<f t=\"dataTable\" ref=\"{}\"{}/>", Area::between(at, at.step(rows as i64 - 1, cols as i64 - 1)).name(), match cells {
+                    [Some(row), Some(col)] => format!(" dt2D=\"1\" dtr=\"1\" r1=\"{}\" r2=\"{}\"", row.name(), col.name()),
+                    [Some(row), None] => format!(" dtr=\"1\" r1=\"{}\"", row.name()),
+                    [None, col] => format!(" r1=\"{}\"", col.unwrap_or(at).name()),
+                });
+            } else if is_array {
                 let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
                 let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());
             } else {
@@ -597,7 +613,9 @@ impl<'a> Writer<'a> {
                 let _ = write!(out, "<v>{i}</v>");
             }
             Value::Bool(value) => out.push_str(if *value { "<v>1</v>" } else { "<v>0</v>" }),
-            Value::Error(Error::Circle) => out.push_str("<v>0</v>"),
+            // It has no result, which files have no word for.
+            Value::Error(Error::Circle) if formula.is_some() => {}
+            Value::Error(Error::Circle) => out.push_str("<v>#VALUE!</v>"),
             // Newer errors would make older programs say that the file is damaged.
             Value::Error(Error::Spill | Error::Calc) => out.push_str("<v>#VALUE!</v>"),
             Value::Error(error) => {
@@ -777,9 +795,10 @@ impl<'a> Writer<'a> {
         };
         let legend = if chart.has_legend { format!("<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>", chart.legend_side) } else { String::new() };
         format!(
-            "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\"><c:roundedCorners val=\"0\"/><c:chart>{title}\
+            "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\">{}<c:roundedCorners val=\"0\"/><c:chart>{title}\
             <c:plotArea><c:layout/><c:{group}>{before}{series}{after}{ids}</c:{group}>{axes}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/>\
-            <c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>"
+            <c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>",
+            if self.book.first_day == 0.0 { "" } else { "<c:date1904 val=\"1\"/>" }
         )
     }
 

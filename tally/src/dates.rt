@@ -2,6 +2,10 @@
 //!
 //! Excel has a 29th of February in 1900, which there wasn't, and gives it the number 60. So do we.
 
+/// How many days later the numbers start in workbooks that count from 1904, as those of Excel for Macs did. What such a
+/// workbook has to add to its numbers, and others nothing, is called its first day.
+pub const LATER: f64 = 1462.0;
+
 /// The first day after what can be shown, which is in the year 10000.
 pub const END: f64 = 2_958_466.0;
 

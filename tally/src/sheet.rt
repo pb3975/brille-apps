@@ -4,10 +4,12 @@
 //! costs almost nothing, and that is what the history keeps.
 
 use crate::axis::Axis;
-use crate::cell::{Area, At, COLUMNS, Place, ROWS, Value};
+use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
 use crate::chart::Chart;
+use crate::csv::Line;
 use crate::filter::Filter;
-use crate::formula::{Formula, Op, Sheets};
+use crate::formula::{Formula, HERE, Op, Sheets, without_prefix};
+use crate::functions;
 use crate::rules::Rule;
 use std::rc::Rc;
 
@@ -246,25 +248,29 @@ impl Column {
     }
 }
 
-/// Looks of whole rows or columns, as runs from the first up to the one after the last.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct Bands(Vec<(u32, u32, u32)>);
+/// What whole rows or columns have, as runs from the first up to the one after the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bands<T>(Vec<(u32, u32, T)>);
 
-impl Bands {
-    pub fn get(&self, i: u32) -> Option<u32> {
+impl<T: Copy + PartialEq> Bands<T> {
+    pub fn new() -> Bands<T> {
+        Bands(Vec::new())
+    }
+
+    pub fn get(&self, i: u32) -> Option<T> {
         let at = self.0.partition_point(|b| b.0 <= i);
         if at == 0 { None } else { self.0.get(at - 1).filter(|b| i < b.1).map(|b| b.2) }
     }
 
-    pub fn set(&mut self, from: u32, to: u32, style: Option<u32>) {
+    pub fn set(&mut self, from: u32, to: u32, own: Option<T>) {
         let mut bands = Vec::with_capacity(self.0.len() + 2);
         for band in &self.0 {
             if band.0 < from {
                 bands.push((band.0, band.1.min(from), band.2));
             }
         }
-        if let Some(style) = style {
-            bands.push((from, to, style));
+        if let Some(own) = own {
+            bands.push((from, to, own));
         }
         for band in &self.0 {
             if band.1 > to {
@@ -276,13 +282,13 @@ impl Bands {
     }
 
     /// All at once, in order.
-    pub fn set_all(&mut self, bands: Vec<(u32, u32, u32)>) {
+    pub fn set_all(&mut self, bands: Vec<(u32, u32, T)>) {
         self.0 = bands;
         self.join();
     }
 
     fn join(&mut self) {
-        let mut kept: Vec<(u32, u32, u32)> = Vec::with_capacity(self.0.len());
+        let mut kept: Vec<(u32, u32, T)> = Vec::with_capacity(self.0.len());
         for band in &self.0 {
             if band.0 >= band.1 {
                 continue;
@@ -295,7 +301,7 @@ impl Bands {
         self.0 = kept;
     }
 
-    pub fn all(&self) -> &[(u32, u32, u32)] {
+    pub fn all(&self) -> &[(u32, u32, T)] {
         &self.0
     }
 
@@ -328,8 +334,10 @@ pub struct Sheet {
     columns: Vec<Rc<Column>>,
     pub rows: Axis,
     pub cols: Axis,
-    pub row_styles: Bands,
-    pub col_styles: Bands,
+    pub row_styles: Bands<u32>,
+    pub col_styles: Bands<u32>,
+    /// What a text file has for the rows besides the texts of their cells.
+    pub lines: Rc<Bands<Line>>,
     pub merges: Rc<Vec<Area>>,
     /// How many rows and columns stay in place.
     pub frozen: (u32, u32),
@@ -369,8 +377,9 @@ impl Sheet {
             columns: Vec::new(),
             rows: Axis::new(ROWS, ROW),
             cols: Axis::new(COLUMNS, COLUMN),
-            row_styles: Bands::default(),
-            col_styles: Bands::default(),
+            row_styles: Bands::new(),
+            col_styles: Bands::new(),
+            lines: Rc::new(Bands::new()),
             merges: Rc::new(Vec::new()),
             frozen: (0, 0),
             filter: None,
@@ -688,6 +697,9 @@ impl Sheet {
         }
         self.rows.insert(at, count);
         self.row_styles.insert(at, count, ROWS);
+        if !self.lines.0.is_empty() {
+            Rc::make_mut(&mut self.lines).insert(at, count, ROWS);
+        }
         self.fill_new(Area { top: at, bottom: (at + count).min(ROWS) - 1, left: 0, right: COLUMNS - 1 });
     }
 
@@ -715,6 +727,9 @@ impl Sheet {
         }
         self.rows.remove(at, count);
         self.row_styles.remove(at, count);
+        if !self.lines.0.is_empty() {
+            Rc::make_mut(&mut self.lines).remove(at, count);
+        }
     }
 
     pub fn insert_cols(&mut self, at: u32, count: u32) {
@@ -726,6 +741,7 @@ impl Sheet {
         }
         self.cols.insert(at, count);
         self.col_styles.insert(at, count, COLUMNS);
+        self.change_lines(|cells| if cells > at { cells + count } else { cells });
         self.fill_new(Area { left: at, right: (at + count).min(COLUMNS) - 1, top: 0, bottom: ROWS - 1 });
     }
 
@@ -736,6 +752,16 @@ impl Sheet {
         }
         self.cols.remove(at, count);
         self.col_styles.remove(at, count);
+        self.change_lines(|cells| cells - (cells.min(at + count) - cells.min(at)));
+    }
+
+    /// Lines get more or fewer cells. A line with only one is no part of a table, or it is empty.
+    fn change_lines<F: Fn(u32) -> u32>(&mut self, change: F) {
+        if !self.lines.0.is_empty() {
+            for (_, _, line) in Rc::make_mut(&mut self.lines).0.iter_mut().filter(|band| band.2.cells > 1) {
+                line.cells = change(line.cells).max(1);
+            }
+        }
     }
 
     /// New cells look like those above or to the left of them.
@@ -882,18 +908,25 @@ pub struct Name {
     pub formula: Rc<Formula>,
 }
 
+/// Names are the same with capital and small letters.
+pub fn is_same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase() == b.to_lowercase())
+}
+
 #[derive(Clone, Debug)]
 pub struct Book {
     pub sheets: Vec<Rc<Sheet>>,
     pub names: Rc<Vec<Name>>,
     /// The number that the next sheet gets.
     pub next_id: u32,
+    /// What its numbers of days lack to those that count from 1900: 0, or `dates::LATER`.
+    pub first_day: f64,
 }
 
 impl Book {
     /// With one empty sheet.
     pub fn new() -> Book {
-        Book { sheets: vec![Rc::new(Sheet::new(1, "Sheet1"))], names: Rc::new(Vec::new()), next_id: 2 }
+        Book { sheets: vec![Rc::new(Sheet::new(1, "Sheet1"))], names: Rc::new(Vec::new()), next_id: 2, first_day: 0.0 }
     }
 
     pub fn position(&self, id: u32) -> Option<usize> {
@@ -954,10 +987,58 @@ impl Book {
         formula.ops.iter().all(is_there) && self.named(formula, sheet).iter().all(|f| f.ops.iter().all(is_there))
     }
 
-    /// Whether a formula has a name that isn't there, such as that of a table. Then nobody knows what it reads. Those of
-    /// the values in a `LET` or a `LAMBDA` have a sign in files.
-    pub fn lacks_name(&self, formula: &Formula, sheet: u32) -> bool {
-        formula.ops.iter().any(|op| matches!(op, Op::Name(name) if !name.starts_with("_xlpm.") && self.name(name, sheet).is_none()))
+    /// The cells that a formula reads beyond those that it names, since `SUMIF` and its like make the last range as large
+    /// as the first. `None` if nobody knows them before it runs.
+    pub fn stretched(&self, formula: &Formula, sheet: u32, host: At) -> Option<Vec<(u32, Area)>> {
+        let mut found = Vec::new();
+        for (i, op) in formula.ops.iter().enumerate() {
+            let Op::Call(id, count) = op else {
+                continue;
+            };
+            let first = match functions::get(*id).name {
+                "SUMIF" | "AVERAGEIF" => 0,
+                "LOOKUP" => 1,
+                _ => continue,
+            };
+            if formula.is_unread() {
+                return None;
+            }
+            if *count < 3 {
+                continue;
+            }
+            let arguments = formula.arguments(i, 3);
+            let (_, like) = self.cells_of(arguments[first], sheet, host)?;
+            let (own, last) = self.cells_of(arguments[2], sheet, host)?;
+            if last.rows() < like.rows() || last.cols() < like.cols() {
+                let end = last.first().step(like.rows().max(last.rows()) as i64 - 1, like.cols().max(last.cols()) as i64 - 1);
+                found.push((own, Area::between(last.first(), end)));
+            }
+        }
+        Some(found)
+    }
+
+    /// What a step stands for if that is only cells, also by a name.
+    fn cells_of(&self, op: Option<&Op>, sheet: u32, host: At) -> Option<(u32, Area)> {
+        let named;
+        let op = match op? {
+            Op::Name(name) => {
+                named = Formula::of_name(&self.name(name, sheet)?.formula, host);
+                Some(&named.ops[..]).filter(|ops| ops.len() == 1)?.first()?
+            }
+            other => other,
+        };
+        let (own, area) = match op {
+            Op::Cell(own, spot) => (*own, Area::one(spot.at(host)?)),
+            Op::Area(own, from, to) => (*own, Area::between(from.at(host)?, to.at(host)?)),
+            _ => return None,
+        };
+        Some((if own == HERE { sheet } else { own }, area))
+    }
+
+    /// The formula of a cell, if files have a place for it. Excel would put a what-if table over what is in its way.
+    pub fn kept_formula<'a>(&self, cell: &'a Cell, sheet: u32, at: At) -> Option<&'a Rc<Formula>> {
+        let is_whole = |f: &Formula| f.what_if(at).is_some() && cell.value != Value::Error(Error::Spill);
+        cell.formula.as_ref().filter(|f| if f.is_what_if() { is_whole(f) } else { !self.is_linked(f, sheet) })
     }
 
     /// Whether a formula needs a table or another file, itself or by one of its names. No file has room for one.
@@ -977,7 +1058,7 @@ impl Book {
     pub fn name(&self, name: &str, sheet: u32) -> Option<&Name> {
         let mut found: Option<&Name> = None;
         for known in self.names.iter() {
-            if (known.sheet == sheet || known.sheet == 0) && known.name.eq_ignore_ascii_case(name) {
+            if (known.sheet == sheet || known.sheet == HERE) && is_same_name(&known.name, name) {
                 if known.sheet == sheet {
                     return Some(known);
                 }
@@ -987,15 +1068,22 @@ impl Book {
         found
     }
 
-    /// The formulas of all names that a formula uses, and of those that these use.
+    /// The same as they are for a cell.
+    pub fn named_at(&self, formula: &Formula, sheet: u32, host: At) -> Vec<Rc<Formula>> {
+        self.named(formula, sheet).iter().map(|own| Formula::of_name(own, host)).collect()
+    }
+
+    /// The formulas of all names that a formula uses or calls, and of those that these use.
     pub fn named(&self, formula: &Formula, sheet: u32) -> Vec<Rc<Formula>> {
         let mut all: Vec<Rc<Formula>> = Vec::new();
         let mut next: Option<Rc<Formula>> = None;
         let mut i = 0;
         loop {
             for op in &next.as_deref().unwrap_or(formula).ops {
-                let Op::Name(name) = op else {
-                    continue;
+                let name = match op {
+                    Op::Name(name) => name.as_str(),
+                    Op::Unknown(name, _) => without_prefix(name),
+                    _ => continue,
                 };
                 if let Some(found) = self.name(name, sheet).filter(|n| !all.iter().any(|a| Rc::ptr_eq(a, &n.formula))) {
                     all.push(found.formula.clone());
@@ -1133,7 +1221,7 @@ mod tests {
 
     #[test]
     fn looks_of_whole_columns() {
-        let mut bands = Bands::default();
+        let mut bands = Bands::new();
         bands.set(2, 5, Some(7));
         bands.set(4, 8, Some(9));
         assert_eq!((bands.get(1), bands.get(3), bands.get(4), bands.get(8)), (None, Some(7), Some(9), None));

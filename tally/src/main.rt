@@ -19,6 +19,7 @@ mod forms;
 mod formula;
 mod frame;
 mod functions;
+mod habits;
 mod icons;
 mod input;
 mod keys;
@@ -54,6 +55,9 @@ fn convert(from: &str, to: &str) -> u8 {
         }
         for what in found.missing {
             eprintln!("tally: {what} couldn't be opened");
+        }
+        if found.was_old {
+            eprintln!("tally: the results may have been out of date, so they were computed again");
         }
         if found.has_unknown {
             eprintln!("tally: some formulas can't be computed");

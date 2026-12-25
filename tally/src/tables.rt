@@ -264,7 +264,7 @@ impl Doc {
                     });
                 }
                 Pick::Tests { tests, all } => {
-                    let tests: Vec<Criterion> = tests.iter().map(|t| Criterion::read(&Value::text(t))).collect();
+                    let tests: Vec<Criterion> = tests.iter().map(|t| Criterion::read(&Value::text(t), self.book.first_day)).collect();
                     let finds = |value: &Value| if *all { tests.iter().all(|t| t.finds(value)) } else { tests.iter().any(|t| t.finds(value)) };
                     shows.fill(finds(&Value::Empty));
                     sheet.each(column, |at, cell| shows[(at.row - area.top) as usize] = finds(&cell.value));

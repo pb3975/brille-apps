@@ -61,6 +61,8 @@ pub struct Opened {
     pub missing: Vec<&'static str>,
     /// Whether some of its formulas can't be computed here.
     pub has_unknown: bool,
+    /// Whether the results in the file may have been out of date, so that they were computed again.
+    pub was_old: bool,
     /// How it is written, if it is text.
     pub form: Option<Form>,
     pub stamp: Option<Stamp>,
@@ -78,8 +80,8 @@ pub fn open(path: &str) -> Result<Opened, String> {
     if is_zip || matches!(ending(path).as_str(), "xlsx" | "xlsm" | "xls") {
         let mut found = xlsx::read(&bytes)?;
         let (lost, missing) = (std::mem::take(&mut found.lost), std::mem::take(&mut found.damaged));
-        let has_unknown = found.has_unknown;
-        return Ok(Opened { doc: found.doc(), lost, missing, has_unknown, form: None, stamp });
+        let (has_unknown, was_old) = (found.has_unknown, found.was_old);
+        return Ok(Opened { doc: found.doc(), lost, missing, has_unknown, was_old, form: None, stamp });
     }
     if bytes.contains(&0) && !bytes.starts_with(&[0xff, 0xfe]) && !bytes.starts_with(&[0xfe, 0xff]) {
         return Err("This isn't a file with a table in it.".to_string());
@@ -92,12 +94,12 @@ pub fn open(path: &str) -> Result<Opened, String> {
         None if ending(path) == "tsv" => (usual, text.as_str()),
         None => (csv::sign(&text).unwrap_or(usual), text.as_str()),
     };
-    let mut form = Form { names_sign: named.is_some(), ..Form::of(&text, between, letters) };
+    let mut form = Form { head: text[..text.len() - cells.len()].to_string(), ..Form::of(&text, between, letters) };
     let (doc, mut missing) = plain::read(cells, &mut form, stem(path));
     if is_damaged {
         missing.push("some characters that are damaged");
     }
-    Ok(Opened { doc, lost: Vec::new(), missing, has_unknown: false, form: Some(form), stamp })
+    Ok(Opened { doc, lost: Vec::new(), missing, has_unknown: false, was_old: false, form: Some(form), stamp })
 }
 
 /// The sign between cells in a new text file. `None` if the ending isn't one of those.
@@ -122,12 +124,18 @@ pub fn form_for(path: &str, old: Option<(&str, Form)>) -> Option<Form> {
 pub fn no_place_for(doc: &Doc, is_text: bool) -> Vec<&'static str> {
     let mut lost = Vec::new();
     if !is_text {
-        let mut is_long = false;
+        let (mut is_long, mut is_broken) = (false, false);
         for sheet in &doc.book.sheets {
-            sheet.each(Area::ALL, |_, cell| is_long |= matches!(&cell.value, Value::Text(text) if xlsx::is_too_long(text)));
+            sheet.each(Area::ALL, |at, cell| {
+                is_long |= matches!(&cell.value, Value::Text(text) if xlsx::is_too_long(text));
+                is_broken |= cell.formula.as_ref().is_some_and(|f| f.is_what_if()) && doc.book.kept_formula(cell, sheet.id, at).is_none();
+            });
         }
         if is_long {
             lost.push("what is after the first 32,767 characters of a cell");
+        }
+        if is_broken {
+            lost.push("what-if tables that miss one of their cells");
         }
         return lost;
     }

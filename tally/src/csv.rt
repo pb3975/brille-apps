@@ -26,15 +26,23 @@ pub struct Form {
     pub fills_empty: bool,
     /// Whether all rows have as many cells. Those of a list, or under a title, don't.
     pub is_even: bool,
-    /// How many signs are after the last cell of every row, as some programs write one there.
-    pub extra: u32,
-    /// Whether the first line only says what the sign is, as in `sep=;`.
-    pub names_sign: bool,
+    /// The first line if it only says what the sign is, as in `sep=;`.
+    pub head: String,
+    /// The sign that the text itself speaks for, which is another one in a few files.
+    pub guess: Option<char>,
     /// What stands for yes and for no.
     pub bools: [&'static str; 2],
     /// Which kinds of cells are mostly in quotes: those with text, with a day or a time, with another value, and empty ones.
     pub quotes: [bool; 4],
     pub spelled: Rc<Spelled>,
+}
+
+/// What a line of a file has besides the texts of its cells.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Line {
+    pub cells: u32,
+    pub is_empty: bool,
+    pub ending: &'static str,
 }
 
 /// Cells that a file has in another spelling than Tally's, such as `2e-3` for 2E-03, or with other quotes.
@@ -102,8 +110,8 @@ impl Form {
             has_last_ending: true,
             fills_empty: false,
             is_even: true,
-            extra: 0,
-            names_sign: false,
+            head: String::new(),
+            guess: Some(between),
             bools: BOOLS[0],
             quotes: [false; 4],
             spelled: Rc::default(),
@@ -129,7 +137,7 @@ impl Form {
             last = c;
         }
         let ending = ends.iter().fold(ends[0], |best, end| if end.1 > best.1 { *end } else { best }).0;
-        Form { letters, ending, has_last_ending: text.is_empty() || text.ends_with(['\n', '\r']), ..Form::new(between) }
+        Form { letters, ending, has_last_ending: text.is_empty() || text.ends_with(['\n', '\r']), guess: sign(text), ..Form::new(between) }
     }
 
     /// Looks at the cells for what they have in common.
@@ -138,7 +146,6 @@ impl Form {
         let first = rows.iter().map(|row| row.len()).find(|n| *n > 1).unwrap_or(1);
         // An empty line is as good as one of any length.
         self.is_even = rows.iter().all(|row| row.len() == first || (row.len() == 1 && row[0].is_empty()));
-        self.extra = if self.is_even { (first - rows.iter().map(filled).max().unwrap_or(0).max(1)) as u32 } else { 0 };
         let empty: Vec<usize> = rows.iter().filter(|row| filled(row) == 0).map(|row| row.len()).collect();
         self.fills_empty = !empty.is_empty() && !empty.contains(&1);
         let mut bools = rows.iter().flatten().filter(|cell| matches!(cell.len(), 4 | 5)).filter_map(|cell| BOOLS.iter().find(|both| both.contains(&cell.as_str())));
@@ -156,24 +163,34 @@ pub fn named_sign(text: &str) -> Option<(char, &str)> {
     Some((sign, rest.strip_prefix("\r\n").or(rest.strip_prefix(['\n', '\r']))?))
 }
 
-/// Reads rows of cells. A cell in quotes may hold the sign between cells, new lines, and quotes that are doubled.
-pub fn read(text: &str, between: char) -> Vec<Vec<String>> {
-    read_marked(text, between, &mut |_, _| {})
+/// Text as rows of cells.
+#[derive(Default)]
+pub struct Table<'a> {
+    pub rows: Vec<Vec<String>>,
+    /// The cells that start with quotes: their rows and columns, and all that the text has for them.
+    pub quoted: Vec<(usize, usize, &'a str)>,
+    /// Whether the last quotes never close.
+    pub is_open: bool,
+    /// What ends each line. The last one may have none.
+    pub endings: Vec<&'static str>,
 }
 
-/// The same. `mark` gets the row and the column of each cell in quotes.
-pub fn read_marked(text: &str, between: char, mark: &mut dyn FnMut(usize, usize)) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
+/// Reads rows of cells. A cell in quotes may hold the sign between cells, new lines, and quotes that are doubled.
+pub fn read(text: &str, between: char) -> Table<'_> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut table = Table::default();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
+    // Where the quotes of this cell start.
+    let mut start = None;
     let mut is_quoted = false;
     let mut is_fresh = true;
-    let mut chars = text.strip_prefix('\u{feff}').unwrap_or(text).chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if is_quoted {
             if c != '"' {
                 cell.push(c);
-            } else if chars.peek() == Some(&'"') {
+            } else if chars.peek().is_some_and(|next| next.1 == '"') {
                 chars.next();
                 cell.push('"');
             } else {
@@ -181,25 +198,31 @@ pub fn read_marked(text: &str, between: char, mark: &mut dyn FnMut(usize, usize)
             }
             continue;
         }
+        let is_end = c == between || c == '\n' || c == '\r';
+        if let Some(from) = start.take_if(|_| is_end) {
+            table.quoted.push((table.rows.len(), row.len(), &text[from..i]));
+        }
         if c == between {
             row.push(std::mem::take(&mut cell));
             is_fresh = true;
-        } else if c == '\n' || c == '\r' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
+        } else if is_end {
+            let is_pair = c == '\r' && chars.peek().is_some_and(|next| next.1 == '\n');
+            if is_pair {
                 chars.next();
             }
+            table.endings.push(if is_pair { "\r\n" } else if c == '\r' { "\r" } else { "\n" });
             row.push(std::mem::take(&mut cell));
             let done = std::mem::take(&mut row);
             is_fresh = true;
-            if rows.len() < ROWS as usize {
-                rows.push(done);
+            if table.rows.len() < ROWS as usize {
+                table.rows.push(done);
             } else if done.iter().any(|cell| !cell.is_empty()) {
                 // A sheet has no room for more, and one of them is enough to say so.
-                rows.push(done);
-                return rows;
+                table.rows.push(done);
+                return table;
             }
         } else if c == '"' && is_fresh {
-            mark(rows.len(), row.len());
+            start = Some(i);
             is_quoted = true;
             is_fresh = false;
         } else {
@@ -208,11 +231,15 @@ pub fn read_marked(text: &str, between: char, mark: &mut dyn FnMut(usize, usize)
         }
     }
     // The last line may have no end.
+    table.is_open = is_quoted;
+    if let Some(from) = start {
+        table.quoted.push((table.rows.len(), row.len(), &text[from..]));
+    }
     if !cell.is_empty() || !row.is_empty() || !is_fresh {
         row.push(cell);
-        rows.push(row);
+        table.rows.push(row);
     }
-    rows
+    table
 }
 
 /// The sign between the cells of a file: the one that most lines have equally often. `None` if there is none.
@@ -272,9 +299,21 @@ pub fn in_quotes(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-/// The text of a cell that may be in quotes.
+/// The text of a cell that may be in quotes. In `"5" pipe` it goes on after them.
 pub fn out_of_quotes(own: &str) -> String {
-    own.strip_prefix('"').and_then(|t| t.strip_suffix('"')).map_or(own.to_string(), |inner| inner.replace("\"\"", "\""))
+    let Some(inner) = own.strip_prefix('"') else {
+        return own.to_string();
+    };
+    // Two of them stand for one, so the first that is alone is the last that counts.
+    let mut from = 0;
+    while let Some(at) = inner[from..].find('"') {
+        let end = from + at;
+        if !inner[end + 1..].starts_with('"') {
+            return inner[..end].replace("\"\"", "\"") + &inner[end + 1..];
+        }
+        from = end + 2;
+    }
+    inner.replace("\"\"", "\"")
 }
 
 /// Bytes as text: UTF-8 or UTF-16 if they say so, and otherwise as Windows writes it. It also says whether some of them
@@ -337,6 +376,10 @@ pub fn encode(text: &str, letters: Letters) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(text: &str, between: char) -> Vec<Vec<String>> {
+        super::read(text, between).rows
+    }
 
     #[test]
     fn cells_and_quotes() {
@@ -407,11 +450,11 @@ mod tests {
         let fitted = |text: &str| {
             let mut form = Form::new(',');
             form.fit(&read(text, ','));
-            (form.is_even, form.extra, form.fills_empty)
+            (form.is_even, form.fills_empty)
         };
-        assert_eq!((fitted("a,b\n,\n"), fitted("a,b\n\n1,2\n"), fitted("")), ((true, 0, true), (true, 0, false), (true, 0, false)));
-        assert_eq!((fitted("a,b\n,\n\n"), fitted("\n")), ((true, 0, false), (true, 0, false)));
-        assert_eq!((fitted("a,b,\n1,2,\n"), fitted("a\n1,2\n"), fitted("a\nb\n")), ((true, 1, false), (false, 0, false), (true, 0, false)));
+        assert_eq!((fitted("a,b\n,\n"), fitted("a,b\n\n1,2\n"), fitted("")), ((true, true), (true, false), (true, false)));
+        assert_eq!((fitted("a,b\n,\n\n"), fitted("\n")), ((true, false), (true, false)));
+        assert_eq!((fitted("a,b,\n1,2,\n"), fitted("a\n1,2\n"), fitted("a\nb\n")), ((true, false), (false, false), (true, false)));
     }
 
     #[test]

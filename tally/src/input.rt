@@ -10,6 +10,17 @@ pub struct Typed {
     pub pattern: Option<&'static str>,
 }
 
+impl Typed {
+    /// The same in a workbook with another first day. There is none for a day before that.
+    fn counted(self, first_day: f64) -> Option<Typed> {
+        let has_day = self.pattern.is_some_and(|p| p.contains(['d', 'y']));
+        match self.value {
+            Value::Number(n) if has_day => Some(Typed { value: Value::Number(n - first_day), ..self }).filter(|_| n >= first_day),
+            _ => Some(self),
+        }
+    }
+}
+
 fn plain(value: Value) -> Typed {
     Typed { value, pattern: None }
 }
@@ -17,6 +28,11 @@ fn plain(value: Value) -> Typed {
 /// Reads what was typed in a cell, but for formulas. An apostrophe in front makes anything text.
 pub fn read(text: &str) -> Typed {
     read_as(text, Source::Person)
+}
+
+/// The same for a workbook with this first day.
+pub fn read_for(text: &str, first_day: f64) -> Typed {
+    read(text).counted(first_day).unwrap_or(plain(Value::text(text)))
 }
 
 /// The same for a cell of a file.
@@ -66,18 +82,18 @@ fn number_as(text: &str, source: Source) -> Option<Typed> {
 }
 
 /// The same as only a number, for a formula that needs one and has text.
-pub fn to_number(text: &str) -> Option<f64> {
-    to_number_as(text, Source::Person)
+pub fn to_number(text: &str, first_day: f64) -> Option<f64> {
+    to_number_as(text, Source::Person, first_day)
 }
 
 /// The same with all digits that a number can have.
 pub fn to_whole_number(text: &str) -> Option<f64> {
-    to_number_as(text, Source::File)
+    to_number_as(text, Source::File, 0.0)
 }
 
-fn to_number_as(text: &str, source: Source) -> Option<f64> {
+fn to_number_as(text: &str, source: Source, first_day: f64) -> Option<f64> {
     // Most text isn't a number, and this says so quickly.
-    match number_as(text, source)?.value {
+    match number_as(text, source)?.counted(first_day)?.value {
         Value::Number(value) => Some(value),
         _ => None,
     }
