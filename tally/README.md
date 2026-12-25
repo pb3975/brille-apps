@@ -45,6 +45,7 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 - A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes.
 - `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
+- It can't print or make a PDF.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
 
 Cells are set in [Inter](../fonts/OFL-Inter.txt), under the SIL Open Font License, with digits that are all as wide. `fonts.py` made [faces.rt](src/faces.rt) from its official release.

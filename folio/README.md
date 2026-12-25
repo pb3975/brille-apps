@@ -34,6 +34,7 @@ They are as in Word, and F1 lists them.
 
 ## What it doesn't do
 
+- It can't print or make a PDF, and doesn't check the spelling.
 - Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
 - A Word file can have at most half a million paragraphs and cells here. Folio doesn't open a longer one, and doesn't save one either.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.

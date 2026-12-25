@@ -1,0 +1,6 @@
+folio a word processor, for .docx and Markdown
+tally a spreadsheet, for .xlsx and .csv
+adder a calculator that keeps fractions exact
+iris pictures made of nodes and wires
+helix a viewer for molecules, for .pdb, .cif, .sdf and .xyz
+sidewinder a pinball table
