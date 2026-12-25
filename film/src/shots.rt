@@ -726,8 +726,9 @@ impl Film {
         let moon = self.window(PINBALL, inner).spot(Spot::new(620.7, 363.5, 62.0));
         let zoom = (DIVES[MOLECULE].2.ln() * e).exp();
         let radius = atom.r * zoom;
-        // On the way to its size as a moon, it also gets to the moon's place.
-        let way = smooth(fade(zoom.ln(), 0.0, (moon.r / atom.r).ln()));
+        // On the way to its size as a moon, it also gets to the moon's place. It sets out a little after it starts to grow, or
+        // else the lower end of the recording would come into the frame.
+        let way = smooth(fade(zoom.ln(), 0.15, (moon.r / atom.r).ln()));
         let at = Point { x: between(atom.x, moon.x, way), y: between(atom.y, moon.y, way) };
         s.group(at.x - atom.x, at.y - atom.y, zoom, atom.x, atom.y, 1.0, |s| {
             self.level(s, MOLECULE, outer);
