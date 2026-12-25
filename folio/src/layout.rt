@@ -871,7 +871,7 @@ impl Flow<'_> {
         if is_heading && !self.has_only_headings() {
             let need = laid.height + self.start_height(i + 1, 3);
             // A table that is too tall for the rest of a page starts below its heading all the same.
-            let next = self.laid[i + 1..].iter().find(|l| l.para.cell.is_some() || l.para.style.heading() == 0);
+            let next = self.laid[i + 1..].iter().take(4).find(|l| l.para.cell.is_some() || l.para.style.heading() == 0);
             let has_table = next.map_or(false, |l| l.para.cell.is_some());
             if self.y + need > self.bottom && (has_table || need < self.bottom - self.top) {
                 self.next_sheet();
