@@ -5,7 +5,8 @@
 //! lays out only the paragraphs that it made. Pages are filled anew each time, which only adds up heights.
 
 use super::doc::{
-    Align, Document, Frame, LINE_BREAK, Level, List, Marker, OBJECT, Object, Para, Setup, StyleId, Table, TableLook, DEEPEST_LIST,
+    Align, Document, Frame, LINE_BREAK, Level, List, Marker, OBJECT, Object, Para, SOFT_HYPHEN, Setup, StyleId, Table, TableLook, WHOLE_HYPHEN,
+    DEEPEST_LIST,
 };
 use super::type_;
 use brille::{Color, Font, Fonts, rgb};
@@ -14,9 +15,6 @@ use std::rc::Rc;
 /// The color of text that has none of its own.
 pub const INK: Color = rgb(0x1b1d20);
 pub const LINK: Color = rgb(0x1f6fb5);
-
-/// Where a tab goes to if nothing says otherwise.
-const TAB: f32 = 36.0;
 
 /// Room inside a cell, at its sides and at its ends.
 /// Below a table.
@@ -125,6 +123,11 @@ struct Glyph {
     advance: f32,
 }
 
+/// Whether a character is drawn by itself, and not with the text around it.
+fn is_alone(c: char) -> bool {
+    c == '\t' || c == OBJECT || c == WHOLE_HYPHEN
+}
+
 /// Whether a line may end after this character, when another comes next.
 fn may_break(c: char, before: char, next: char) -> bool {
     match c {
@@ -144,7 +147,11 @@ fn measure(fonts: &Fonts, para: &Para, inks: &[Ink]) -> Vec<Glyph> {
         let face = fonts.face(ink.font);
         let mut before: Option<u16> = None;
         for (offset, c) in para.text[start..end].char_indices() {
-            let mut glyph = face.glyph(c);
+            if c == SOFT_HYPHEN {
+                glyphs.push(Glyph { at: start + offset, c, run, advance: 0.0 });
+                continue;
+            }
+            let mut glyph = face.glyph(if c == WHOLE_HYPHEN { '-' } else { c });
             if glyph == 0 && !c.is_control() {
                 glyph = face.glyph('\u{fffd}');
             }
@@ -192,9 +199,11 @@ pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>, limit: f32) -> Laid {
     };
     let width = width.max(12.0);
     let mut frame = setup.frame(para);
-    // Indents that leave no room are cut, as in a narrow column.
-    frame.left = frame.left.max(0.0).min(width - 12.0);
-    frame.right = frame.right.max(0.0).min(width - 12.0 - frame.left);
+    // Text may go into the margins, but not off the page or into another cell. Indents that leave no room are cut, as in
+    // a narrow column.
+    let (out_left, out_right) = if para.cell.is_some() { (0.0, 0.0) } else { ((4.0 - setup.page.left).min(0.0), (4.0 - setup.page.right).min(0.0)) };
+    frame.left = frame.left.max(out_left).min(width - 12.0);
+    frame.right = frame.right.max(out_right).min(width - 12.0 - frame.left);
     let inks: Vec<Ink> = (0..para.runs.len()).map(|i| ink(setup, para, i)).collect();
     // A picture stands on the baseline, so there is room for letters below it.
     let below = inks.iter().fold(0.0f32, |most, i| most.max(i.descent + (i.ascent + i.descent) * (frame.line - 1.0) / 2.0));
@@ -205,9 +214,9 @@ pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>, limit: f32) -> Laid {
     let mut from = 0;
     let mut top = 0.0;
     loop {
-        let left = if lines.is_empty() { (frame.left + frame.first).max(0.0).min(width - 12.0) } else { frame.left };
+        let left = if lines.is_empty() { (frame.left + frame.first).max(out_left).min(width - 12.0) } else { frame.left };
         let room = width - frame.right - left;
-        let (to, is_hard) = fill(&mut glyphs, para, from, room, tallest);
+        let (to, is_hard) = fill(&mut glyphs, para, from, room, tallest, setup.tab);
         let line = build(para, &inks, &glyphs[from..to], &frame, left, room, top, tallest, is_hard || to == count);
         top += line.height;
         lines.push(line);
@@ -223,7 +232,7 @@ pub fn lay(fonts: &Fonts, setup: &Setup, para: &Rc<Para>, limit: f32) -> Laid {
 }
 
 /// Finds where a line that starts at a glyph ends, and whether a break ended it. It also gives tabs their widths.
-fn fill(glyphs: &mut Vec<Glyph>, para: &Para, from: usize, room: f32, tallest: f32) -> (usize, bool) {
+fn fill(glyphs: &mut Vec<Glyph>, para: &Para, from: usize, room: f32, tallest: f32, tab: f32) -> (usize, bool) {
     let count = glyphs.len();
     let mut x = 0.0;
     let mut rest: Option<usize> = None;
@@ -234,7 +243,7 @@ fn fill(glyphs: &mut Vec<Glyph>, para: &Para, from: usize, room: f32, tallest: f
             return (i + 1, true);
         }
         if c == '\t' {
-            glyphs[i].advance = ((x + 1.0) / TAB).floor() * TAB + TAB - x;
+            glyphs[i].advance = ((x + 1.0) / tab).floor() * tab + tab - x;
         } else if c == OBJECT {
             if let Some(object) = &para.runs[glyphs[i].run].format.object {
                 glyphs[i].advance = object_size(object, room, tallest).0;
@@ -292,7 +301,13 @@ fn build(
         if g.c == LINE_BREAK {
             break;
         }
-        let is_alone = g.c == '\t' || g.c == OBJECT;
+        if g.c == SOFT_HYPHEN {
+            // Nothing shows for it. Its advance is the room between the letters around it.
+            at += g.advance;
+            is_open = false;
+            continue;
+        }
+        let is_alone = is_alone(g.c);
         let is_new = !is_open || is_alone || pieces.last().map_or(true, |p| p.run != g.run);
         if is_new {
             pieces.push(Piece { start: g.at, end: g.at, run: g.run, x: at, width: 0.0, height: 0.0 });
@@ -386,7 +401,7 @@ impl Laid {
                 continue;
             }
             let text = &self.para.text[piece.start..piece.end];
-            let offset = if text.starts_with('\t') || text.starts_with(OBJECT) {
+            let offset = if text.starts_with(is_alone) {
                 if x < piece.x + piece.width / 2.0 { 0 } else { text.len() }
             } else {
                 fonts.index_at(self.inks[piece.run].font, text, x - piece.x)
@@ -1221,6 +1236,38 @@ mod tests {
         let fonts = type_::load();
         let count = |text: &str| lay(&fonts, &setup(200.0), &Rc::new(Para::body(text)), 600.0).lines.len();
         assert_eq!((count(""), count("a"), count("a\n"), count("\n\n"), count("a\nb")), (1, 1, 2, 3, 2));
+    }
+
+    /// A place where a word may be split doesn't show, and no line ends there.
+    #[test]
+    fn a_soft_hyphen_takes_no_room() {
+        let fonts = type_::load();
+        let (plain, soft) = ("AVAVA Type well", "AV\u{ad}AVA Ty\u{ad}pe\u{ad} we\u{ad}ll");
+        let end = |text: &str| lay(&fonts, &setup(300.0), &Rc::new(Para::body(text)), 600.0).x_at(&fonts, 0, text.len());
+        assert!((end(plain) - end(soft)).abs() < 0.01 && end(plain) > 40.0, "{} {}", end(plain), end(soft));
+        let starts = |text: &str| -> Vec<String> {
+            let laid = lay(&fonts, &setup(end("Type wel")), &Rc::new(Para::body(text)), 600.0);
+            laid.lines.iter().map(|l| text[l.start..l.end].replace(SOFT_HYPHEN, "")).collect()
+        };
+        assert_eq!((starts(soft), starts(plain).len()), (starts(plain), 3));
+        let para = Rc::new(Para::body(soft));
+        let laid = lay(&fonts, &setup(300.0), &para, 600.0);
+        assert!(laid.lines[0].pieces.iter().all(|p| !soft[p.start..p.end].contains(SOFT_HYPHEN)));
+        // Each place in it is somewhere, and a click there gives it or the place beside the sign.
+        for (at, _) in soft.char_indices() {
+            let (found, _) = laid.place_at(&fonts, 0, laid.x_at(&fonts, 0, at) + 0.01);
+            assert!(found.abs_diff(at) <= SOFT_HYPHEN.len_utf8(), "{at} {found}");
+        }
+    }
+
+    #[test]
+    fn tabs_go_where_the_file_says() {
+        let fonts = type_::load();
+        let mut setup = setup(300.0);
+        let end = |setup: &Setup| lay(&fonts, setup, &Rc::new(Para::body("a\t\t")), 600.0).x_at(&fonts, 0, 3);
+        assert_eq!(end(&setup), 72.0);
+        setup.tab = 50.0;
+        assert_eq!(end(&setup), 100.0);
     }
 
     /// Everything that pages promise, checked the slow way.

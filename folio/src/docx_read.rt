@@ -9,9 +9,10 @@
 
 use super::doc::{
     Align, Band, BandLook, Cell, DEEPEST_LIST, Document, Format, Image, LETTER, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name,
-    OBJECT, Object, Page, Para, Run, STYLES, Setup, StyleId, Table, TableLook, look, name,
+    OBJECT, Object, Page, Para, Run, SOFT_HYPHEN, STYLES, Setup, StyleId, Table, TableLook, WHOLE_HYPHEN, look, name,
 };
-use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, LINE_INKS, LINE_THICK, NUMBERS};
+use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, LINE_INKS, LINE_THICK, NUMBERS, SWITCHES};
+use super::known::{ASIAN, BINDING, CELLS, CHANGES, DATA, FIELDS, FRAMES, Known, OUTLINE, PROTECTION, chosen};
 use super::layout::INK;
 use super::type_;
 use brille::{Color, Picture, rgb};
@@ -44,12 +45,18 @@ fn pixels_of(png: &[u8]) -> usize {
 }
 
 /// What is told when several places can lose the same.
-const CHANGES: &str = "changes that were marked";
-const FIELDS: &str = "fields, but for their text";
 const PLACED: &str = "how pictures are placed and turned";
-const CELLS: &str = "the look of cells";
+const CONTROLS: &str = "form controls, but for their text";
+const FORMULAS: &str = "formulas, but for their text";
+const SYMBOLS: &str = "some symbols";
+const HIDDEN: &str = "hidden text";
+const LINK_NOTES: &str = "notes that show at links";
+const PAGE_NUMBERS: &str = "how pages are numbered";
+const HEIGHTS: &str = "heights of lines in points";
+const COUNTED: &str = "room that is counted in letters and lines";
 const BAND_PICTURES: &str = "pictures and tables in headers and footers";
 const BAND_LOOK: &str = "the look of headers and footers";
+const BAND_LINKS: &str = "links in headers and footers";
 
 /// A document, and what was in its file that a save would lose.
 pub struct Opened {
@@ -66,24 +73,52 @@ enum Height {
     /// As many times as high as the font says.
     Times(f32),
     Points(f32),
+    /// The same, if the font doesn't say more.
+    AtLeast(f32),
 }
 
 /// What Folio can't show, and how that is told. Each of these may be asked for by a style, and taken back later.
 const TABS: usize = 0;
-const TOGETHER: usize = 1;
-const FROM_RIGHT: usize = 2;
-const BORDERS: usize = 3;
-const FILL: usize = 4;
-const FRAME: usize = 5;
-const CAPITALS: usize = 6;
-const UNDERLINE: usize = 7;
-const STRIKE: usize = 8;
-const ASKS: [&str; 9] = [
-    "tab stops", "what keeps paragraphs on one page", "writing from right to left", "borders and colors of paragraphs",
-    "borders and colors of paragraphs", "frames around text", "the look of capitals", "other kinds of underline and strikethrough",
-    "other kinds of underline and strikethrough",
+const KEEP_NEXT: usize = 1;
+const KEEP_LINES: usize = 2;
+const FROM_RIGHT: usize = 3;
+const BORDERS: usize = 4;
+const FILL: usize = 5;
+const FRAME: usize = 6;
+const CAPITALS: usize = 7;
+const SMALL_CAPITALS: usize = 8;
+const UNDERLINE: usize = 9;
+const STRIKE: usize = 10;
+const ASKS: [&str; 11] = [
+    "tab stops", "what keeps paragraphs on one page", "what keeps paragraphs on one page", "writing from right to left",
+    "borders and colors of paragraphs", "borders and colors of paragraphs", "frames around text", "the look of capitals",
+    "the look of capitals", "other kinds of underline and strikethrough", "other kinds of underline and strikethrough",
 ];
 type Asks = [Option<bool>; ASKS.len()];
+
+/// What else is asked for in vain, by the property that asks, as `Known` has it. One that comes later with the same name
+/// can take that back.
+#[derive(Clone, Default, Debug)]
+struct Vain(Vec<(&'static str, Option<&'static str>)>);
+
+impl Vain {
+    fn set(&mut self, by: &'static str, what: Option<&'static str>) {
+        match self.0.iter_mut().find(|v| v.0 == by) {
+            Some(found) => found.1 = what,
+            None => self.0.push((by, what)),
+        }
+    }
+
+    fn merge(&mut self, from: &Vain) {
+        for (by, what) in &from.0 {
+            self.set(*by, *what);
+        }
+    }
+
+    fn all(&self) -> Vec<&'static str> {
+        self.0.iter().filter_map(|v| v.1).collect()
+    }
+}
 
 fn merge_sides<T: Copy, const N: usize>(own: &mut [Option<T>; N], from: &[Option<T>; N]) {
     for (own, from) in own.iter_mut().zip(from) {
@@ -107,7 +142,10 @@ struct ParaSays {
     has_line: Option<bool>,
     /// Whether there is a line at the left and at no other side, as beside a quote.
     has_side: Option<bool>,
+    /// Whether no word of it is split where a file asks for that.
+    is_unsplit: Option<bool>,
     asks: Asks,
+    vain: Vain,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -123,7 +161,22 @@ struct RunSays {
     color: Option<Option<Color>>,
     highlight: Option<Option<Color>>,
     level: Option<Level>,
+    language: Option<Name>,
+    /// What holds only for some letters, and is lost if it differs.
+    others: Others,
     asks: Asks,
+    vain: Vain,
+}
+
+/// The languages and the fonts of East Asian letters and of those written from right to left. The first font is for
+/// letters with accents, and such. One of these that has no name is another than all that have one.
+#[derive(Clone, Default, Debug)]
+struct Others {
+    languages: [Option<Name>; 2],
+    fonts: [Option<Name>; 3],
+    size: Option<u16>,
+    bold: Option<bool>,
+    italic: Option<bool>,
 }
 
 fn value(node: &Node) -> Option<&str> {
@@ -348,10 +401,43 @@ fn color_of(text: Option<&str>) -> Option<Option<Color>> {
     if hex.len() != 6 { None } else { u32::from_str_radix(hex, 16).ok().map(|c| Some(rgb(c))) }
 }
 
+/// The name of a language, as in `de-DE`.
+fn language_of(text: Option<&str>) -> Option<Name> {
+    text.filter(|t| (2..36).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).map(name)
+}
+
+/// The font that a place in the theme stands for.
+fn themed(place: &str, theme: &(Name, Name)) -> Name {
+    if place.ends_with("EastAsia") || place.ends_with("Bidi") {
+        return Name::default();
+    }
+    if place.starts_with("major") { theme.0.clone() } else { theme.1.clone() }
+}
+
+/// Whether a text has East Asian letters, others that Word has fonts of their own for, and any beyond those of English.
+fn letters_of(text: &str) -> [bool; 3] {
+    let mut has = [false; 3];
+    if text.is_ascii() {
+        return has;
+    }
+    for c in text.chars() {
+        match c as u32 {
+            0x1100..=0x11ff | 0x2e80..=0x9fff | 0xa960..=0xa97f | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xffef | 0x20000..=0x3ffff => has[0] = true,
+            0x590..=0xfff | 0x1780..=0x17ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefe => has[1] = true,
+            0xa1..=0x58f | 0x1e00..=0x1fff => has[2] = true,
+            _ => {}
+        }
+    }
+    has
+}
+
 impl ParaSays {
     /// Takes over what a `w:pPr` says.
-    fn add(&mut self, node: &Node) {
+    fn add(&mut self, node: &Node, known: &Known) {
         for part in node.nodes() {
+            if let Some((by, what)) = known.asks("w:pPr", part) {
+                self.vain.set(by, what);
+            }
             match part.name.as_str() {
                 "w:jc" => {
                     self.align = match value(part) {
@@ -372,19 +458,33 @@ impl ParaSays {
                     self.after = room(part.get("w:after"), part.get("w:afterAutospacing")).or(self.after);
                     if let Some(line) = part.get("w:line").and_then(|l| l.parse::<f32>().ok()).filter(|l| l.is_finite() && *l > 0.0) {
                         self.line = Some(match part.get("w:lineRule") {
-                            Some("exact") | Some("atLeast") => Height::Points(within(line / 20.0, 1.0, 800.0)),
+                            Some("exact") => Height::Points(within(line / 20.0, 1.0, 800.0)),
+                            Some("atLeast") => Height::AtLeast(within(line / 20.0, 1.0, 800.0)),
                             _ => Height::Times(within(line / 240.0, 0.4, 8.0)),
                         });
                     }
+                    let is_lost = |counted: &str, own: &str| part.get(own).is_none() && part.get(counted).map_or(false, |v| v != "0");
+                    if is_lost("w:beforeLines", "w:before") || is_lost("w:afterLines", "w:after") {
+                        self.vain.set("w:spacing", Some(COUNTED));
+                    }
                 }
                 "w:ind" => {
-                    let side = |a: &str, b: &str| length(part.get(a).or(part.get(b))).map(|v| within(v, 0.0, 1000.0));
+                    let side = |a: &str, b: &str| length(part.get(a).or(part.get(b))).map(|v| within(v, -1000.0, 1000.0));
                     self.left = side("w:left", "w:start").or(self.left);
                     self.right = side("w:right", "w:end").or(self.right);
                     if let Some(out) = length(part.get("w:hanging")) {
                         self.first = Some(-within(out, 0.0, 1000.0));
                     } else if let Some(first) = length(part.get("w:firstLine")) {
                         self.first = Some(within(first, 0.0, 1000.0));
+                    }
+                    let is_lost = |counted: &[&str], own: &[&str]| {
+                        own.iter().all(|o| part.get(o).is_none()) && counted.iter().any(|c| part.get(c).map_or(false, |v| v != "0"))
+                    };
+                    let first = ["w:hanging", "w:firstLine"];
+                    if is_lost(&["w:leftChars", "w:startChars"], &["w:left", "w:start"]) || is_lost(&["w:rightChars", "w:endChars"], &["w:right", "w:end"])
+                        || is_lost(&["w:hangingChars", "w:firstLineChars"], &first)
+                    {
+                        self.vain.set("w:ind", Some(COUNTED));
                     }
                 }
                 "w:numPr" => {
@@ -403,7 +503,9 @@ impl ParaSays {
                 }
                 "w:shd" => self.asks[FILL] = Some(has_fill(node)),
                 "w:tabs" => self.asks[TABS] = Some(part.nodes().iter().any(|t| value(t) != Some("clear"))),
-                "w:keepNext" | "w:keepLines" => self.asks[TOGETHER] = Some(is_on(part)),
+                "w:keepNext" => self.asks[KEEP_NEXT] = Some(is_on(part)),
+                "w:keepLines" => self.asks[KEEP_LINES] = Some(is_on(part)),
+                "w:suppressAutoHyphens" => self.is_unsplit = Some(is_on(part)),
                 "w:bidi" => self.asks[FROM_RIGHT] = Some(is_on(part)),
                 "w:framePr" => self.asks[FRAME] = Some(true),
                 _ => {}
@@ -427,7 +529,9 @@ impl ParaSays {
         self.is_close = from.is_close.or(self.is_close);
         self.has_line = from.has_line.or(self.has_line);
         self.has_side = from.has_side.or(self.has_side);
+        self.is_unsplit = from.is_unsplit.or(self.is_unsplit);
         merge_sides(&mut self.asks, &from.asks);
+        self.vain.merge(&from.vain);
     }
 }
 
@@ -443,14 +547,45 @@ impl RunSays {
         self.color = from.color.or(self.color);
         self.highlight = from.highlight.or(self.highlight);
         self.level = from.level.or(self.level);
+        self.language = from.language.clone().or(self.language.take());
+        let (own, new) = (&mut self.others, &from.others);
+        own.size = new.size.or(own.size);
+        own.bold = new.bold.or(own.bold);
+        own.italic = new.italic.or(own.italic);
+        for (own, new) in own.fonts.iter_mut().chain(&mut own.languages).zip(new.fonts.iter().chain(&new.languages)) {
+            if new.is_some() {
+                *own = new.clone();
+            }
+        }
         merge_sides(&mut self.asks, &from.asks);
+        self.vain.merge(&from.vain);
+    }
+
+    /// Whether some of a text looks another way, or is in another language, than all of it does here.
+    fn has_others(&self, text: &str, languages: &[Option<Name>; 3]) -> bool {
+        let [is_asian, is_complex, is_high] = letters_of(text);
+        let differs = |i: usize| self.others.fonts[i].is_some() && self.others.fonts[i] != self.font;
+        let is_foreign = |i: usize| self.others.languages[i].is_some() && self.others.languages[i] != languages[i + 1];
+        let is_other = |own: Option<bool>, usual: Option<bool>| own.map_or(false, |o| o != usual.unwrap_or(false));
+        (is_high && differs(0)) || (is_asian && (differs(1) || is_foreign(0)))
+            || (is_complex && (differs(2) || is_foreign(1) || is_other(self.others.bold, self.bold) || is_other(self.others.italic, self.italic)
+                || self.others.size.map_or(false, |s| Some(s) != self.size)))
     }
 
     /// Takes over what a `w:rPr` says.
-    fn add(&mut self, node: &Node, theme: &(Name, Name)) {
+    fn add(&mut self, node: &Node, theme: &(Name, Name), known: &Known) {
+        let size = |part: &Node| value(part).and_then(|v| v.parse::<f32>().ok()).filter(|s| *s >= 1.0).map(|s| within(s.round(), 2.0, 1000.0) as u16);
         for part in node.nodes() {
+            if let Some((by, what)) = known.asks("w:rPr", part) {
+                self.vain.set(by, what);
+            }
             match part.name.as_str() {
                 "w:rFonts" => {
+                    let kinds = [("w:hAnsiTheme", "w:hAnsi"), ("w:eastAsiaTheme", "w:eastAsia"), ("w:cstheme", "w:cs")];
+                    for (font, (by_theme, own)) in self.others.fonts.iter_mut().zip(kinds) {
+                        let own = part.get(own).filter(|o| !o.trim().is_empty()).map(name);
+                        *font = part.get(by_theme).map(|place| themed(place, theme)).or(own).or(font.take());
+                    }
                     let by_theme = part.get("w:asciiTheme").or(part.get("w:hAnsiTheme"));
                     let own = part.get("w:ascii").or(part.get("w:hAnsi"));
                     if let Some(which) = by_theme {
@@ -459,13 +594,18 @@ impl RunSays {
                         self.font = Some(name(own));
                     }
                 }
-                "w:sz" => {
-                    if let Some(size) = value(part).and_then(|v| v.parse::<f32>().ok()).filter(|s| *s >= 1.0) {
-                        self.size = Some(within(size.round(), 2.0, 1000.0) as u16);
+                "w:sz" => self.size = size(part).or(self.size),
+                "w:szCs" => self.others.size = size(part).or(self.others.size),
+                "w:b" => self.bold = Some(is_on(part)),
+                "w:bCs" => self.others.bold = Some(is_on(part)),
+                "w:i" => self.italic = Some(is_on(part)),
+                "w:iCs" => self.others.italic = Some(is_on(part)),
+                "w:lang" => {
+                    self.language = language_of(value(part)).or(self.language.take());
+                    for (language, kind) in self.others.languages.iter_mut().zip(["w:eastAsia", "w:bidi"]) {
+                        *language = language_of(part.get(kind)).or(language.take());
                     }
                 }
-                "w:b" => self.bold = Some(is_on(part)),
-                "w:i" => self.italic = Some(is_on(part)),
                 "w:u" => {
                     let is_there = is_on(part) && value(part).is_some();
                     let has_color = part.get("w:color").map_or(false, |c| !c.eq_ignore_ascii_case("auto"));
@@ -477,7 +617,9 @@ impl RunSays {
                     self.strike = Some(is_on(part));
                     self.asks[STRIKE] = Some(is_on(part));
                 }
-                "w:caps" | "w:smallCaps" => self.asks[CAPITALS] = Some(is_on(part)),
+                "w:caps" => self.asks[CAPITALS] = Some(is_on(part)),
+                "w:smallCaps" => self.asks[SMALL_CAPITALS] = Some(is_on(part)),
+                "w14:textOutline" => self.vain.set("w14:textOutline", if part.child("w14:noFill").is_some() { None } else { Some("wide letters and other effects") }),
                 "w:rtl" => self.asks[FROM_RIGHT] = Some(is_on(part)),
                 "w:vanish" => self.is_hidden = Some(is_on(part)),
                 "w:color" => self.color = color_of(value(part)).or(self.color),
@@ -503,19 +645,6 @@ impl RunSays {
     }
 }
 
-/// Whether a `w:rPr` asks for what only Word draws, such as wide letters or a shadow.
-fn has_effects(node: &Node) -> bool {
-    node.nodes().iter().any(|part| match part.name.as_str() {
-        "w:outline" | "w:shadow" | "w:emboss" | "w:imprint" => is_on(part),
-        "w:spacing" | "w:position" => length(value(part)).map_or(false, |v| v != 0.0),
-        "w:w" => value(part).map_or(false, |v| v.trim_end_matches('%') != "100"),
-        "w:em" | "w:effect" | "w:bdr" => !matches!(value(part), None | Some("none") | Some("nil")),
-        "w14:glow" | "w14:shadow" | "w14:reflection" | "w14:props3d" => true,
-        "w14:textOutline" => part.child("w14:noFill").is_none(),
-        _ => false,
-    })
-}
-
 // ---- Styles
 
 struct StyleEntry {
@@ -524,6 +653,8 @@ struct StyleEntry {
     name: String,
     kind: String,
     based: String,
+    /// Whether it isn't one that Word has anyway.
+    is_custom: bool,
     node: usize,
 }
 
@@ -579,7 +710,7 @@ fn style_id(name: &str) -> Option<StyleId> {
 }
 
 impl Styles {
-    fn read(xml: Option<&Node>, theme: (Name, Name)) -> Styles {
+    fn read(xml: Option<&Node>, theme: (Name, Name), known: &Known) -> Styles {
         let mut styles = Styles {
             // What Word takes if a file says nothing.
             run: RunSays { font: Some(name("Times New Roman")), size: Some(20), ..RunSays::default() },
@@ -597,10 +728,10 @@ impl Styles {
             return styles;
         };
         if let Some(run) = xml.find(&["w:docDefaults", "w:rPrDefault", "w:rPr"]) {
-            styles.run.add(run, &styles.theme.clone());
+            styles.run.add(run, &styles.theme.clone(), known);
         }
         if let Some(para) = xml.find(&["w:docDefaults", "w:pPrDefault", "w:pPr"]) {
-            styles.para.add(para);
+            styles.para.add(para, known);
         }
         let nodes = xml.all("w:style");
         for (i, node) in nodes.iter().enumerate() {
@@ -612,25 +743,34 @@ impl Styles {
                 name: text("w:name").to_lowercase(),
                 kind: node.get("w:type").unwrap_or("paragraph").to_string(),
                 based: text("w:basedOn"),
+                is_custom: matches!(node.get("w:customStyle"), Some("1") | Some("true") | Some("on")),
                 node: i,
             });
         }
         styles.usual = styles.entries.iter().position(|e| e.kind == "paragraph" && e.name == "normal");
         for i in 0..styles.entries.len() {
             let chain = styles.chain(i);
-            let known = chain.iter().rev().find_map(|at| style_id(&styles.entries[*at].name).map(|id| (id, styles.entries[*at].name.clone())));
-            styles.kinds.push(known.unwrap_or((StyleId::Body, String::new())));
+            let kind = chain.iter().rev().find_map(|at| style_id(&styles.entries[*at].name).map(|id| (id, styles.entries[*at].name.clone())));
+            styles.kinds.push(kind.unwrap_or((StyleId::Body, String::new())));
             let (mut para, mut run) = (ParaSays::default(), RunSays::default());
             let (mut edges, mut room, mut head) = (Edges::default(), [None; 4], RunSays::default());
             let (mut has_head, mut has_ground, mut has_look, mut parts) = (false, false, false, 0);
             for at in chain {
                 let node = nodes[styles.entries[at].node];
                 if let Some(says) = node.child("w:pPr") {
-                    para.add(says);
+                    para.add(says, known);
                 }
                 if let Some(says) = node.child("w:rPr") {
-                    run.add(says, &styles.theme);
+                    run.add(says, &styles.theme, known);
+                    // Word's own title is a little narrower than other text, and its subtitle a little wider.
+                    if says.child("w:spacing").and_then(|s| length(value(s))).map_or(false, |v| v.abs() <= 1.0) {
+                        run.vain.set("w:spacing", None);
+                    }
                 }
+                for says in ["w:tblPr", "w:trPr", "w:tcPr"].iter().filter_map(|n| node.child(n)) {
+                    known.check(says, |_| has_look = true);
+                }
+                has_look |= node.find(&["w:tblPr", "w:jc"]).and_then(value).map_or(false, |v| v != "left" && v != "start");
                 if let Some(borders) = node.find(&["w:tblPr", "w:tblBorders"]) {
                     merge_sides(&mut edges, &edges_of(borders));
                 }
@@ -654,7 +794,7 @@ impl Styles {
                     has_head = true;
                     has_ground = is_own;
                     if let Some(says) = part.child("w:rPr") {
-                        head.add(says, &styles.theme);
+                        head.add(says, &styles.theme, known);
                     }
                 }
             }
@@ -697,12 +837,14 @@ impl Styles {
 
 /// How many times its font's height a line is.
 fn times(height: Option<Height>, size: u16, font: &str) -> f32 {
+    let share = |points: f32| {
+        let (up, down) = type_::reach(type_::family(font));
+        within(points / (size as f32 / 2.0 * (up + down)), 0.4, 8.0)
+    };
     match height {
         Some(Height::Times(times)) => (times * 1000.0).round() / 1000.0,
-        Some(Height::Points(points)) => {
-            let (up, down) = type_::reach(type_::family(font));
-            within(points / (size as f32 / 2.0 * (up + down)), 0.4, 8.0)
-        }
+        Some(Height::Points(points)) => share(points),
+        Some(Height::AtLeast(points)) => share(points).max(1.0),
         None => 1.0,
     }
 }
@@ -721,8 +863,23 @@ struct Lists {
     all: HashMap<u32, (u32, Vec<ListLevel>)>,
 }
 
+/// Whether the numbers or signs of a level are in a color, or bold, or something of that kind.
+fn has_mark_look(node: &Node) -> bool {
+    node.nodes().iter().any(|part| match part.name.as_str() {
+        "w:b" | "w:i" | "w:strike" | "w:dstrike" | "w:caps" | "w:smallCaps" | "w:vanish" => is_on(part),
+        "w:u" => !matches!(value(part), None | Some("none")),
+        "w:color" => color_of(value(part)).flatten().map_or(false, |c| c != Color::BLACK),
+        "w:highlight" => value(part) != Some("none"),
+        "w:shd" => shade_of(part).flatten().map_or(false, |c| c != Color::WHITE),
+        "w:vertAlign" => value(part) != Some("baseline"),
+        _ => false,
+    })
+}
+
 /// What a `w:lvl` says of the level at a depth.
-fn list_level(node: &Node, depth: usize) -> ListLevel {
+fn list_level(node: &Node, depth: usize, known: &Known) -> ListLevel {
+    let mut has_more = node.child("w:rPr").map_or(false, has_mark_look);
+    known.check(node, |_| has_more = true);
     let kind = node.child("w:numFmt").and_then(value);
     let text = node.child("w:lvlText").and_then(value);
     // A list that doesn't say where it starts does so at 0.
@@ -731,18 +888,19 @@ fn list_level(node: &Node, depth: usize) -> ListLevel {
         // The signs that the fonts Symbol and Wingdings have for a dot and a square, and what others write for them.
         Some("bullet") => ListLevel {
             marker: Some(Marker::Bullet),
-            is_usual: text.map_or(true, |t| ["", "\u{f0b7}", "\u{f0a7}", "o", "•", "·", "●", "◦", "○", "▪", "■"].contains(&t)),
+            is_usual: !has_more && text.map_or(true, |t| ["", "\u{f0b7}", "\u{f0a7}", "o", "•", "·", "●", "◦", "○", "▪", "■"].contains(&t)),
         },
-        Some("none") => ListLevel { marker: None, is_usual: true },
+        // It can still have words of its own, such as `Note:`.
+        Some("none") => ListLevel { marker: None, is_usual: text.map_or(true, |t| t.trim().is_empty()) },
         kind => ListLevel {
             marker: Some(Marker::Number),
-            is_usual: starts_usual && kind.map_or(true, |k| k == NUMBERS[depth % 3]) && text.map_or(true, |t| t == format!("%{}.", depth + 1)),
+            is_usual: !has_more && starts_usual && kind.map_or(true, |k| k == NUMBERS[depth % 3]) && text.map_or(true, |t| t == format!("%{}.", depth + 1)),
         },
     }
 }
 
 impl Lists {
-    fn read(xml: Option<&Node>) -> Lists {
+    fn read(xml: Option<&Node>, known: &Known) -> Lists {
         let mut lists = Lists { all: HashMap::new() };
         let Some(xml) = xml else {
             return lists;
@@ -765,7 +923,7 @@ impl Lists {
             for level in node.all("w:lvl") {
                 let depth = depth_of(level);
                 if let Some(place) = levels.get_mut(depth) {
-                    *place = list_level(level, depth);
+                    *place = list_level(level, depth, known);
                 }
             }
             kinds.entry(id).or_insert(levels);
@@ -786,7 +944,7 @@ impl Lists {
                     continue;
                 };
                 if let Some(level) = change.child("w:lvl") {
-                    *place = list_level(level, depth);
+                    *place = list_level(level, depth, known);
                 }
                 if place.marker == Some(Marker::Number) && number(change.child("w:startOverride")).map_or(false, |s| s != 1) {
                     place.is_usual = false;
@@ -797,11 +955,11 @@ impl Lists {
         lists
     }
 
-    /// The list that a paragraph names, and whether its marker looks as it does here.
-    fn list(&self, number: u32, level: u8) -> Option<(List, bool)> {
+    /// The list that a paragraph names, unless it shows no marker, and whether that is so here.
+    fn list(&self, number: u32, level: u8) -> Option<(Option<List>, bool)> {
         let (id, levels) = self.all.get(&number)?;
         let level_says = levels.get(level as usize)?;
-        Some((List { id: *id, marker: level_says.marker?, depth: level }, level_says.is_usual))
+        Some((level_says.marker.map(|marker| List { id: *id, marker, depth: level }), level_says.is_usual))
     }
 }
 
@@ -908,6 +1066,7 @@ struct Draft {
 
 struct Reader<'a> {
     archive: &'a Archive,
+    known: &'a Known,
     relations: Relations,
     styles: Styles,
     lists: Lists,
@@ -934,6 +1093,41 @@ struct Reader<'a> {
     had_ground: bool,
     /// Paragraphs of text boxes, which go after the one that they are fixed to.
     boxed: Vec<Para>,
+    /// The names of bookmarks. Whether one is missed depends on the links.
+    bookmarks: Vec<String>,
+    /// The keys of the styles that some text or table names.
+    used: HashSet<String>,
+    /// Whether some text lets its words be split where the file asks for that, and whether some doesn't.
+    is_split: [bool; 2],
+}
+
+/// What a part of the file is told as that isn't read, by the last word of its kind. The first ones no one misses, or
+/// what refers to them tells of them.
+fn told_part(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "styles" | "stylesWithEffects" | "settings" | "webSettings" | "fontTable" | "theme" | "numbering" | "header" | "footer" | "image"
+        | "hyperlink" | "footnotes" | "endnotes" | "comments" | "commentsExtended" | "commentsIds" | "commentsExtensible" | "people"
+        | "aFChunk" | "oleObject" | "package" | "chart" | "chartEx" | "diagramData" | "diagramLayout" | "diagramQuickStyle"
+        | "diagramColors" | "diagramDrawing" | "customXml" | "printerSettings" | "officeDocument" | "core-properties" | "extended-properties"
+        | "custom-properties" | "extendedProperties" | "customProperties" | "thumbnail" | "hdphoto" | "intelligence" => return None,
+        "glossaryDocument" | "control" => CONTROLS,
+        "vbaProject" | "wordVbaData" => "macros",
+        "origin" | "signature" => "digital signatures",
+        "keyMapCustomizations" | "attachedToolbars" | "extensibility" | "webextensiontaskpanes" => "menus and keys of its own",
+        "classificationlabels" => "labels that say who may see it",
+        _ => "other parts of the file",
+    })
+}
+
+/// What is told of a part for other programs. Word adds a list of books to any file, and most of them are empty. What
+/// it and Google Docs have there for themselves no one sees.
+fn told_data(xml: &Node) -> Option<&'static str> {
+    match xml.name.rsplit(':').next().unwrap_or("") {
+        "Sources" => (!xml.nodes().is_empty()).then_some("its list of sources"),
+        "CoverPageProperties" => (!xml.text().trim().is_empty()).then_some(DATA),
+        "outSpaceData" | "gDocsCustomXmlDataStorage" => None,
+        _ => Some(DATA),
+    }
 }
 
 pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
@@ -953,19 +1147,32 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     drop(text);
     let body = xml.child("w:body").ok_or("it has no text in it")?;
 
+    let known = Known::new();
     let relations = Relations::read(&archive, &main, &mut lost);
     let mut part = |kind: &str| relations.of_kind(kind).and_then(|p| part_at(&archive, p, &mut lost));
     let theme = part("theme");
-    let styles = Styles::read(part("styles").as_ref(), theme_fonts(theme.as_ref()));
-    let lists = Lists::read(part("numbering").as_ref());
+    let styles = Styles::read(part("styles").as_ref(), theme_fonts(theme.as_ref()), &known);
+    let lists = Lists::read(part("numbering").as_ref(), &known);
     let settings = part("settings");
+    let has_fonts = part("fontTable").map_or(false, |x| x.all("w:font").iter().any(|f| f.nodes().iter().any(|n| n.name.starts_with("w:embed"))));
+    let extended = outer.of_kind("extended-properties").or(outer.of_kind("extendedProperties")).and_then(|p| part_at(&archive, p, &mut lost));
+    for file in relations.all.iter().filter(|r| r.1 == "customXml" && !r.3) {
+        if let Some(what) = part_at(&archive, &file.2, &mut lost).and_then(|xml| told_data(&xml)) {
+            note(&mut lost, what);
+        }
+    }
     let asks = |name: &str| settings.as_ref().and_then(|s| s.child(name)).map_or(false, is_on);
+    let mut setup = Setup::default();
+    let language = styles.usual.and_then(|i| styles.sums[i].1.language.clone()).or(styles.run.language.clone());
+    let [asian, complex] = styles.run.others.languages.clone();
+    setup.languages = [language, asian, complex];
     let mut reader = Reader {
         archive: &archive,
+        known: &known,
         relations,
         styles,
         lists,
-        setup: Setup::default(),
+        setup,
         images: HashMap::new(),
         lost,
         has_unshown: false,
@@ -981,7 +1188,16 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         table_says: None,
         had_ground: false,
         boxed: Vec::new(),
+        bookmarks: Vec::new(),
+        used: HashSet::new(),
+        is_split: [false; 2],
     };
+    if has_fonts {
+        reader.lose("fonts that it brings along");
+    }
+    for kind in outer.all.iter().chain(&reader.relations.all).filter_map(|r| told_part(&r.1)).collect::<Vec<_>>() {
+        reader.lose(kind);
+    }
     reader.set_styles();
     let mut sections: Vec<&Node> = Vec::new();
     find_sections(body, &mut sections);
@@ -992,6 +1208,12 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     if reader.made > MOST_PARAS {
         return Err("it has more paragraphs and cells than Folio can hold".to_string());
     }
+    known.check(&xml, |what| reader.lose(what));
+    if let Some(settings) = &settings {
+        reader.settings(settings);
+    }
+    reader.tell_bookmarks();
+    reader.tell_styles();
     // A break that nothing comes after makes an empty page, but the end of the last section doesn't.
     if reader.breaks && (sections.is_empty() || reader.ended < sections.len()) {
         let mut last = Para::body("");
@@ -1005,32 +1227,29 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
             Err(_) => reader.lose(DAMAGED),
         }
     }
-    if xml.child("w:background").is_some() && asks("w:displayBackgroundShape") {
-        reader.lose("the color of pages");
-    }
-    if reader.relations.of_kind("vbaProject").is_some() {
-        reader.lose("macros");
-    }
     // Some programs join two documents in a way that Word doesn't know.
     if xml.all("w:body").len() > 1 {
         reader.lose(DAMAGED);
     }
-    if outer.of_kind("custom-properties").is_some() {
+    let own = outer.of_kind("custom-properties").or(outer.of_kind("customProperties")).and_then(|p| part_at(&archive, p, &mut reader.lost));
+    if own.map_or(false, |own| !own.nodes().is_empty()) {
         reader.lose("properties of its own");
+    }
+    if let Some(about) = &about {
+        known.check(about, |what| reader.lose(what));
     }
     let Reader { paras, setup, lost, has_unshown, .. } = reader;
     let mut doc = Document::from(paras, setup);
-    if let Some(about) = about {
-        set_about(&mut doc, &about);
-    }
+    let known: Vec<&Node> = about.iter().chain(&extended).flat_map(|x| x.nodes()).collect();
+    set_about(&mut doc, &known);
     Ok(Opened { doc, lost, has_unshown })
 }
 
 /// Keeps what a file says about itself: who wrote it, what it is about, and its title if that isn't the text's own.
-fn set_about(doc: &mut Document, about: &Node) {
+fn set_about(doc: &mut Document, about: &[&Node]) {
     let mut known: Vec<(&'static str, String)> = Vec::new();
     let mut title = None;
-    for node in about.nodes() {
+    for node in about {
         let name = node.name.rsplit(':').next().unwrap_or("");
         let text = tidy(node.text().trim());
         if text.is_empty() {
@@ -1076,7 +1295,7 @@ fn find_sections<'a>(node: &'a Node, all: &mut Vec<&'a Node>) {
             }
             "w:ins" | "w:moveTo" | "w:customXml" | "w:smartTag" => find_sections(part, all),
             "mc:AlternateContent" => {
-                if let Some(choice) = part.child("mc:Choice").or(part.child("mc:Fallback")) {
+                if let Some(choice) = chosen(part) {
                     find_sections(choice, all);
                 }
             }
@@ -1114,6 +1333,66 @@ fn page_of(node: &Node, usual: Page) -> Page {
 impl Reader<'_> {
     fn lose(&mut self, what: &'static str) {
         note(&mut self.lost, what);
+    }
+
+    /// Keeps what can be kept of the settings, and tells of the rest.
+    fn settings(&mut self, settings: &Node) {
+        let known = self.known;
+        known.check(settings, |what| self.lose(what));
+        let is_so = |name: &str| settings.child(name).map_or(false, is_on);
+        self.setup.switches = SWITCHES.iter().copied().filter(|s| is_so(s)).collect();
+        if is_so("w:autoHyphenation") && self.is_split[1] {
+            if self.is_split[0] {
+                self.lose("which words aren't split at the ends of lines");
+            } else {
+                self.setup.switches.retain(|s| *s != "w:autoHyphenation");
+            }
+        }
+        if is_so("w:trackRevisions") {
+            self.lose("marks on the changes that are made in Folio");
+        }
+        let is_enforced = |node: &Node| matches!(node.get("w:enforcement"), Some("1") | Some("true") | Some("on"));
+        if settings.child("w:documentProtection").map_or(false, is_enforced) {
+            self.lose(PROTECTION);
+        }
+        if let Some(tab) = settings.child("w:defaultTabStop").and_then(|t| length(value(t))).filter(|t| *t >= 5.0) {
+            self.setup.tab = tab.min(1000.0);
+        }
+        if let Some(id) = settings.child("w:attachedTemplate").and_then(|t| t.get("r:id")) {
+            let path = self.relations.of_kind("settings").unwrap_or("").to_string();
+            let all = Relations::read(self.archive, &path, &mut self.lost);
+            // All new files are made from the one with this name.
+            let is_usual = |target: &str| target.rsplit(['/', '\\']).next().map_or(true, |file| file.to_lowercase().starts_with("normal.dot"));
+            if all.target(id).map_or(false, |t| !is_usual(&t.2)) {
+                self.lose("the template that it is made from");
+            }
+        }
+    }
+
+    /// Someone may have made a style for later.
+    fn tell_styles(&mut self) {
+        let styles = &self.styles;
+        let used: HashSet<usize> = self.used.iter().filter_map(|key| styles.position(key)).flat_map(|i| styles.chain(i)).collect();
+        // LibreOffice adds these to any file, and text from elsewhere brings some along.
+        let is_spare = |name: &str| {
+            ["heading", "text body", "index", "header and footer", "contents heading", "frame contents", "table contents", "table heading", "standard", "default"]
+                .contains(&name) || ["normal", "table normal", "msonormal"].iter().any(|start| name.starts_with(start))
+        };
+        let is_missed = |(i, e): (usize, &StyleEntry)| {
+            e.is_custom && (e.kind == "paragraph" || e.kind == "table") && !used.contains(&i) && style_id(&e.name).is_none() && !is_spare(&e.name)
+        };
+        if styles.entries.iter().enumerate().any(is_missed) {
+            self.lose("styles that no text has");
+        }
+    }
+
+    /// Word and Google Docs make bookmarks for themselves, and no one misses those that nothing refers to.
+    fn tell_bookmarks(&mut self) {
+        let targets: HashSet<&str> = self.paras.iter().flat_map(|p| &p.runs).filter_map(|r| r.format.link.as_ref()?.strip_prefix('#')).collect();
+        let is_words = |n: &str| ["_", "OLE_LINK", "docs-internal-guid-"].iter().any(|start| n.starts_with(start));
+        if self.bookmarks.iter().any(|name| !is_words(name) || targets.contains(name.as_str())) {
+            self.lose("bookmarks");
+        }
     }
 
     /// All that a paragraph of a style starts from: what holds for the file, for the table that it is in, and the style.
@@ -1184,7 +1463,7 @@ impl Reader<'_> {
         };
         let page = page_of(last, Page::new(LETTER));
         self.setup.page = page;
-        for section in sections {
+        for (i, section) in sections.iter().enumerate() {
             let own = page_of(section, page);
             let sides = [own.width - page.width, own.height - page.height, own.left - page.left, own.right - page.right, own.top - page.top, own.bottom - page.bottom];
             if sides.iter().any(|d| d.abs() > 1.0) {
@@ -1196,8 +1475,12 @@ impl Reader<'_> {
                     "w:cols" if number("w:num").unwrap_or(1) > 1 || part.all("w:col").len() > 1 => self.lose("columns"),
                     "w:pgBorders" if !part.nodes().is_empty() => self.lose("borders around pages"),
                     "w:lnNumType" => self.lose("the numbers of lines"),
-                    "w:pgNumType" if number("w:start").unwrap_or(1) != 1 || part.get("w:fmt").map_or(false, |f| f != "decimal") => {
-                        self.lose("how pages are numbered");
+                    // Here the numbers go on from section to section.
+                    "w:pgNumType" if part.get("w:start").map_or(false, |s| i > 0 || s != "1") || part.get("w:fmt").map_or(false, |f| f != "decimal") => {
+                        self.lose(PAGE_NUMBERS);
+                    }
+                    "w:pgMar" if ["w:top", "w:bottom"].iter().any(|side| length(part.get(side)).map_or(false, |v| v < 0.0)) => {
+                        self.lose("text that lies over the header or the footer");
                     }
                     "w:textDirection" if !matches!(value(part), None | Some("lrTb")) => self.lose("text from top to bottom"),
                     "w:docGrid" if !matches!(part.get("w:type"), None | Some("default")) => self.lose("the grid that lines stand on"),
@@ -1218,12 +1501,14 @@ impl Reader<'_> {
         // A section that names none has that of the section before.
         let mut named: [Option<String>; 6] = Default::default();
         let mut used: HashSet<(usize, Option<String>)> = HashSet::new();
+        let mut all: HashSet<String> = HashSet::new();
         let mut first = None;
         for (i, section) in sections.iter().enumerate() {
             for (slot, (kind, which)) in SLOTS.iter().enumerate() {
                 let reference = section.all(kind).into_iter().find(|n| n.get("w:type").unwrap_or("default") == *which);
                 if let Some(target) = reference.and_then(|r| r.get("r:id")).and_then(|id| self.relations.target(id)) {
                     named[slot] = Some(target.2.clone());
+                    all.insert(target.2.clone());
                 }
             }
             let has_own_first = section.child("w:titlePg").map_or(false, is_on);
@@ -1243,13 +1528,23 @@ impl Reader<'_> {
         let mut read: HashMap<String, ReadBand> = HashMap::new();
         let mut band_at = |path: &Option<String>| match path {
             Some(path) => {
-                let found = || part_at(self.archive, path, &mut self.lost).map(|xml| band(&xml, &self.styles)).unwrap_or_default();
+                let found = || {
+                    let xml = part_at(self.archive, path, &mut self.lost);
+                    if let Some(xml) = &xml {
+                        find_styles(xml, &mut self.used);
+                    }
+                    xml.map_or(ReadBand::default(), |xml| band(&xml, &self.styles, self.known))
+                };
                 read.entry(path.clone()).or_insert_with(found).clone()
             }
             None => ReadBand::default(),
         };
         let mut last = [band_at(&named[0]), band_at(&named[1])];
         let mut lost: Vec<&'static str> = Vec::new();
+        // Word keeps those that are switched off, and has them again when someone switches them on.
+        for path in used.iter().filter_map(|u| u.1.as_ref()).chain(first.iter().flat_map(|f| [&f.0, &f.1]).flatten()) {
+            all.remove(path);
+        }
         if let Some((header, footer)) = first {
             let own = [band_at(&header), band_at(&footer)];
             self.setup.is_first_plain = own.iter().all(|b| b.texts.iter().all(|t| t.is_empty()) && b.lost.is_empty());
@@ -1266,7 +1561,11 @@ impl Reader<'_> {
         for side in 0..2 {
             if named[side].is_none() && named[side + 2].is_some() {
                 last[side] = band_at(&named[side + 2]);
+                all.retain(|path| Some(path) != named[side + 2].as_ref());
             }
+        }
+        if all.into_iter().any(|path| band_at(&Some(path)) != ReadBand::default()) {
+            lost.push("headers and footers that no page shows");
         }
         let margins = [self.setup.page.top, self.setup.page.bottom];
         for (side, band) in last.into_iter().enumerate() {
@@ -1303,9 +1602,9 @@ impl Reader<'_> {
                     self.blocks(part);
                 }
                 "w:customXml" | "w:smartTag" => self.blocks(part),
-                "w:bookmarkStart" => self.tell_bookmark(part),
+                "w:bookmarkStart" => self.bookmarks.extend(part.get("w:name").map(|n| n.to_string())),
                 "mc:AlternateContent" => {
-                    if let Some(choice) = part.child("mc:Choice").or(part.child("mc:Fallback")) {
+                    if let Some(choice) = chosen(part) {
                         self.blocks(choice);
                     }
                 }
@@ -1315,26 +1614,25 @@ impl Reader<'_> {
         }
     }
 
-    /// A field to fill in keeps what it holds, and is no field any more.
-    fn tell_control(&mut self, node: &Node) {
-        let kinds = ["w:dropDownList", "w:comboBox", "w:date", "w:text", "w:picture", "w14:checkbox", "w15:repeatingSection"];
-        if node.child("w:sdtPr").map_or(false, |p| p.nodes().iter().any(|n| kinds.contains(&n.name.as_str()))) {
-            self.lose("form controls, but for their text");
+    fn use_style(&mut self, key: Option<&str>) {
+        if let Some(key) = key.filter(|k| !self.used.contains(*k)) {
+            self.used.insert(key.to_string());
         }
     }
 
-    fn tell_bookmark(&mut self, node: &Node) {
-        // Word makes some for itself, and no one misses them.
-        let is_words = |n: &str| n.starts_with("_GoBack") || n.starts_with("_Hlk");
-        if !node.get("w:name").map_or(true, is_words) {
-            self.lose("bookmarks");
+    /// A field to fill in keeps what it holds, and is no field any more.
+    fn tell_control(&mut self, node: &Node) {
+        if is_control(node) {
+            self.lose(CONTROLS);
         }
     }
 
     /// Links stay what they are. All other fields become the text that they had.
     fn tell_field(&mut self, says: &str) {
-        if says.split_whitespace().next().map_or(false, |kind| kind != "HYPERLINK") {
-            self.lose(FIELDS);
+        match says.split_whitespace().next() {
+            Some("HYPERLINK") if says.contains("\\o") => self.lose(LINK_NOTES),
+            Some("HYPERLINK") | None => {}
+            Some(_) => self.lose(FIELDS),
         }
     }
 
@@ -1379,7 +1677,19 @@ impl Reader<'_> {
             self.tell_asks(&para.asks, &[FROM_RIGHT]);
             // A title or a heading stays with what comes after it here too.
             if !id.leads() {
-                self.tell_asks(&para.asks, &[TOGETHER]);
+                self.tell_asks(&para.asks, &[KEEP_NEXT, KEEP_LINES]);
+            }
+            self.is_split[para.is_unsplit.unwrap_or(false) as usize] = true;
+            let has_asian = letters_of(text)[..2].contains(&true);
+            for what in para.vain.all() {
+                let is_missed = match what {
+                    ASIAN => has_asian,
+                    OUTLINE => id.heading() == 0,
+                    _ => true,
+                };
+                if is_missed {
+                    self.lose(what);
+                }
             }
         }
     }
@@ -1387,7 +1697,9 @@ impl Reader<'_> {
     fn paragraph(&mut self, node: &Node) {
         self.made += 1;
         let own = node.child("w:pPr");
-        let named = own.and_then(|o| o.child("w:pStyle")).and_then(value).and_then(|key| self.styles.position(key));
+        let key = own.and_then(|o| o.child("w:pStyle")).and_then(value);
+        self.use_style(key);
+        let named = key.and_then(|key| self.styles.position(key));
         let at = named.or(self.styles.usual);
         let id = at.map_or(StyleId::Body, |i| self.styles.nearest(i));
         let (mut para, run) = self.sum(at);
@@ -1397,7 +1709,7 @@ impl Reader<'_> {
         para.left = None;
         let style_first = para.first.take();
         if let Some(own) = own {
-            para.add(own);
+            para.add(own, self.known);
         }
         let found = para.list.filter(|l| l.0 > 0).and_then(|(number, level)| {
             let mut level = level;
@@ -1405,18 +1717,18 @@ impl Reader<'_> {
             let digit = at.and_then(|i| self.styles.entries[i].name.strip_prefix("list ").and_then(|n| n.chars().next_back())).and_then(|c| c.to_digit(10));
             if let (Some(digit), 0) = (digit, level) {
                 level = (digit as u8).max(1) - 1;
-                return self.lists.list(number, 0).map(|(l, is_usual)| (List { depth: level, ..l }, is_usual));
+                return self.lists.list(number, 0).map(|(l, is_usual)| (l.map(|l| List { depth: level, ..l }), is_usual));
             }
             self.lists.list(number, level)
         });
-        let list = if id.heading() > 0 && found.is_some() {
+        let list = if id.heading() > 0 && found.map_or(false, |f| f.0.is_some() || !f.1) {
             self.lose("the numbers of headings");
             None
         } else {
             if found.map_or(false, |f| !f.1) {
                 self.lose("other numbers and signs of lists");
             }
-            found.map(|f| f.0)
+            found.and_then(|f| f.0)
         };
 
         let had_ground = self.had_ground;
@@ -1434,7 +1746,7 @@ impl Reader<'_> {
             if is_empty {
                 let mut says = run.clone();
                 if let Some(mark) = mark {
-                    says.add(mark, &reader.styles.theme);
+                    says.add(mark, &reader.styles.theme, reader.known);
                 }
                 done.runs[0].format = reader.format(&says, id, None);
             } else {
@@ -1473,6 +1785,15 @@ impl Reader<'_> {
         // What was before a break has been put away, and it had text.
         let text = if self.paras.len() > start && is_empty { "-" } else { draft.text.as_str() };
         self.tell_paragraph(own, named, &para, id, list.is_some(), text);
+        // A height in points is only kept as how many times the font's own it is.
+        let is_in_points = match para.line {
+            Some(Height::Points(_)) => true,
+            Some(Height::AtLeast(_)) => times(para.line, run.size.unwrap_or(20), &self.setup.style(id).font) > 1.0,
+            _ => false,
+        };
+        if is_in_points && !text.is_empty() {
+            self.lose(HEIGHTS);
+        }
         if is_empty && has_line {
             // A paragraph with nothing in it but a line below is that line.
             let format = Format { object: Some(Object::Rule), ..Format::default() };
@@ -1537,6 +1858,7 @@ impl Reader<'_> {
             color: if color == style.color { None } else { Some(color.unwrap_or(INK)) },
             highlight: says.highlight.unwrap_or(None),
             link: link.cloned(),
+            language: says.language.clone().filter(|l| Some(l) != self.setup.languages[0].as_ref()),
             object: None,
             is_raw: false,
         }
@@ -1557,7 +1879,7 @@ impl Reader<'_> {
                 "w:r" => self.run(part, base, id, link, draft, finish),
                 "w:hyperlink" => {
                     let outside = part.get("r:id").and_then(|i| self.relations.target(i)).map(|r| r.2.clone());
-                    let target = match (outside, part.get("w:anchor")) {
+                    let target = match (outside, part.get("w:anchor").or(part.get("w:docLocation"))) {
                         (Some(address), Some(anchor)) if !anchor.is_empty() => Some(format!("{address}#{anchor}")),
                         (Some(address), _) => Some(address),
                         (None, Some(anchor)) => Some(format!("#{anchor}")),
@@ -1580,7 +1902,7 @@ impl Reader<'_> {
                     self.lose(ASKS[FROM_RIGHT]);
                     self.runs(part, base, id, link, draft, finish);
                 }
-                "w:bookmarkStart" => self.tell_bookmark(part),
+                "w:bookmarkStart" => self.bookmarks.extend(part.get("w:name").map(|n| n.to_string())),
                 "w:sdt" => {
                     self.tell_control(part);
                     if let Some(content) = part.child("w:sdtContent") {
@@ -1589,7 +1911,7 @@ impl Reader<'_> {
                 }
                 "w:del" | "w:moveFrom" => self.lose(CHANGES),
                 "m:oMath" | "m:oMathPara" => {
-                    self.lose("formulas, but for their text");
+                    self.lose(FORMULAS);
                     let format = self.format(base, id, link);
                     push(draft, &math_text(part), format);
                 }
@@ -1621,23 +1943,30 @@ impl Reader<'_> {
                     self.lose("other styles, but for their look");
                 }
             }
-            says.add(own, &self.styles.theme);
+            says.add(own, &self.styles.theme, self.known);
             if own.child("w:rPrChange").is_some() {
                 self.lose(CHANGES);
             }
-            if has_effects(own) {
-                self.lose("wide letters and other effects");
-            }
         }
         if says.is_hidden == Some(true) {
-            self.lose("hidden text");
+            self.lose(HIDDEN);
             return;
         }
         let by_field = self.fields.iter().rev().filter(|f| f.is_result).find_map(|f| link_of(&f.says));
         let link = link.cloned().or(by_field);
         let format = self.format(&says, id, link.as_ref());
-        if node.nodes().iter().any(|n| n.name != "w:rPr") {
-            self.tell_asks(&says.asks, &[CAPITALS, UNDERLINE, STRIKE, FROM_RIGHT]);
+        let shows = ["w:t", "w:tab", "w:ptab", "w:sym", "w:softHyphen", "w:noBreakHyphen", "w:ruby"];
+        if node.nodes().iter().any(|n| shows.contains(&n.name.as_str())) {
+            self.tell_asks(&says.asks, &[CAPITALS, SMALL_CAPITALS, UNDERLINE, STRIKE, FROM_RIGHT]);
+            let text: String = node.all("w:t").iter().map(|t| t.text()).collect();
+            for what in says.vain.all() {
+                if what != ASIAN || letters_of(&text)[0] {
+                    self.lose(what);
+                }
+            }
+            if !text.is_ascii() && says.has_others(&text, &self.setup.languages) {
+                self.lose(ASIAN);
+            }
         }
         for part in node.nodes() {
             match part.name.as_str() {
@@ -1647,9 +1976,14 @@ impl Reader<'_> {
                     let text = if keeps { text.as_str() } else { trim(&text) };
                     push(draft, &tidy(text), format.clone());
                 }
-                "w:tab" | "w:ptab" => push(draft, "\t", format.clone()),
+                "w:tab" => push(draft, "\t", format.clone()),
+                "w:ptab" => {
+                    self.lose(ASKS[TABS]);
+                    push(draft, "\t", format.clone());
+                }
                 "w:cr" => push(draft, "\n", format.clone()),
-                "w:noBreakHyphen" => push(draft, "-", format.clone()),
+                "w:softHyphen" => push(draft, &SOFT_HYPHEN.to_string(), format.clone()),
+                "w:noBreakHyphen" => push(draft, &WHOLE_HYPHEN.to_string(), format.clone()),
                 "w:br" if part.get("w:type") == Some("page") => {
                     self.made += 1;
                     if self.made > MOST_PARAS {
@@ -1671,11 +2005,15 @@ impl Reader<'_> {
                     }
                 }
                 "w:br" => push(draft, "\n", format.clone()),
-                "w:sym" => {
-                    let c = part.get("w:char").and_then(|c| u32::from_str_radix(c, 16).ok());
-                    match c.and_then(|c| symbol(part.get("w:font").unwrap_or(""), c)) {
-                        Some(c) => push(draft, &c.to_string(), format.clone()),
-                        None => self.lose("some symbols"),
+                "w:sym" => match symbol_of(part) {
+                    Some(c) => push(draft, &c.to_string(), format.clone()),
+                    None => self.lose(SYMBOLS),
+                },
+                // Newer files have little pictures such as faces like this.
+                "w16se:symEx" => self.sign(part, draft, &format),
+                "mc:AlternateContent" if chosen(part).map_or(false, |c| c.child("w16se:symEx").is_some()) => {
+                    if let Some(sign) = chosen(part).and_then(|c| c.child("w16se:symEx")) {
+                        self.sign(sign, draft, &format);
                     }
                 }
                 "w:ruby" => {
@@ -1690,7 +2028,12 @@ impl Reader<'_> {
                 }
                 "w:drawing" | "w:pict" | "mc:AlternateContent" => self.drawing(part, draft, link.as_ref()),
                 "w:fldChar" => match part.get("w:fldCharType") {
-                    Some("begin") => self.fields.push(Field { says: String::new(), is_result: false }),
+                    Some("begin") => {
+                        if part.child("w:ffData").is_some() {
+                            self.lose(CONTROLS);
+                        }
+                        self.fields.push(Field { says: String::new(), is_result: false });
+                    }
                     Some("separate") => {
                         let says = self.fields.last_mut().map(|field| {
                             field.is_result = true;
@@ -1716,6 +2059,13 @@ impl Reader<'_> {
                 "w:endnoteReference" => self.lose("endnotes"),
                 _ => {}
             }
+        }
+    }
+
+    fn sign(&mut self, node: &Node, draft: &mut Draft, format: &Format) {
+        match node.get("w16se:char").and_then(|c| u32::from_str_radix(c, 16).ok()).and_then(char::from_u32) {
+            Some(c) => push(draft, &tidy(&c.to_string()), format.clone()),
+            None => self.lose(SYMBOLS),
         }
     }
 
@@ -1747,18 +2097,28 @@ impl Reader<'_> {
                     size = get("width").and_then(points).zip(get("height").and_then(points)).or(size);
                 }
                 if let Some(alt) = part.get("alt").filter(|a| !a.is_empty()) {
-                    about = alt.chars().take(400).collect();
+                    about = alt.to_string();
                 }
                 if let Some(address) = part.get("href").filter(|a| !a.is_empty()) {
                     own_link = Some(name(address));
                 }
+                if part.child("v:imagedata").is_some() && matches!(part.get("stroked"), Some("t") | Some("true") | Some("1")) {
+                    self.lose(FRAMES);
+                }
             }
             match part.name.as_str() {
                 "wp:extent" => size = extent(part),
-                "wp:docPr" => {
-                    about = part.get("descr").filter(|d| !d.is_empty()).or(part.get("title")).unwrap_or("").chars().take(400).collect();
+                "wp:docPr" | "pic:cNvPr" => {
+                    let is_outer = part.name == "wp:docPr";
+                    let (says, title) = (part.get("descr").unwrap_or(""), part.get("title").unwrap_or(""));
+                    if is_outer {
+                        about = if says.is_empty() { title.to_string() } else { says.to_string() };
+                    }
+                    if is_outer && !says.is_empty() && !title.is_empty() && says != title {
+                        self.lose("titles of pictures");
+                    }
                     let target = part.child("a:hlinkClick").and_then(|n| n.get("r:id")).and_then(|i| self.relations.target(i));
-                    own_link = target.filter(|t| t.3 && !t.2.is_empty()).map(|t| name(&t.2));
+                    own_link = target.filter(|t| t.3 && !t.2.is_empty()).map(|t| name(&t.2)).or(own_link);
                 }
                 "a:blip" | "v:imagedata" => {
                     if part.name == "v:imagedata" {
@@ -1799,10 +2159,8 @@ impl Reader<'_> {
                         p
                     }));
                 }
-                "mc:AlternateContent" => {
-                    // Both say the same, one of them for older programs.
-                    open.extend(part.child("mc:Choice").or(part.child("mc:Fallback")));
-                }
+                // Both say the same, one of them for older programs.
+                "mc:AlternateContent" => open.extend(chosen(part)),
                 "c:chart" => {
                     has_any = true;
                     self.lose("charts");
@@ -1822,7 +2180,7 @@ impl Reader<'_> {
                             size = part.find(&["pic:spPr", "a:xfrm", "a:ext"]).and_then(extent).map(|(w, h)| (w * unit, h * unit)).or(size);
                         }
                         if part.child("pic:spPr").map_or(false, has_frame) {
-                            self.lose("frames and shadows of pictures");
+                            self.lose(FRAMES);
                         }
                     }
                     if part.name.ends_with(":blipFill") {
@@ -1880,6 +2238,7 @@ impl Reader<'_> {
     fn table(&mut self, node: &Node) {
         let own = node.child("w:tblPr");
         let style = own.and_then(|o| o.child("w:tblStyle")).and_then(value);
+        self.use_style(style);
         let known = style.or(self.styles.usual_table.as_deref()).and_then(|key| self.styles.tables.get(key));
         let says = known.map_or(Default::default(), |t| (t.para.clone(), t.run.clone(), t.head.clone()));
         let (mut edges, mut room) = known.map_or((Edges::default(), [None; 4]), |t| (t.edges, t.room));
@@ -1906,7 +2265,7 @@ impl Reader<'_> {
         if is_placed {
             self.lose("where tables stand");
         }
-        if has_look || is_uneven || own.map_or(false, |o| o.child("w:tblCellSpacing").is_some()) {
+        if has_look || is_uneven || own.map_or(false, has_fill) {
             self.lose(CELLS);
         }
 
@@ -1919,6 +2278,16 @@ impl Reader<'_> {
         }
         if rows.iter().any(|r| r.child("w:trPr").and_then(|p| p.child("w:trHeight")).map_or(false, is_high)) {
             self.lose("the heights of rows");
+        }
+        // A row can say that it is an exception to its table.
+        let is_exception = |says: &Node| {
+            let (borders, margins) = (says.child("w:tblBorders").map(edges_of), says.child("w:tblCellMar").map(room_of));
+            borders.map_or(false, |own| own.iter().zip(&edges).any(|(own, usual)| own.is_some() && own.filter(|e| e.is_there) != usual.filter(|e| e.is_there)))
+                || margins.map_or(false, |own| own.iter().zip(&room).any(|(own, usual)| own.map_or(false, |v| (v - usual).abs() > 2.0)))
+                || has_fill(says)
+        };
+        if rows.iter().filter_map(|r| r.child("w:tblPrEx")).any(is_exception) {
+            self.lose(CELLS);
         }
         let mut widths: Vec<f32> = node.child("w:tblGrid").map_or(Vec::new(), |g| {
             g.all("w:gridCol").iter().map(|c| length(c.get("w:w")).map_or(0.0, |w| within(w, 0.0, 4000.0))).collect()
@@ -1989,8 +2358,16 @@ impl Reader<'_> {
             *width = ((*width * 100.0).round() / 100.0).max((room / across as f32).min(16.0));
         }
         let named_head = rows[0].child("w:trPr").and_then(|p| p.child("w:tblHeader")).map_or(false, is_on);
-        let keeps_rows = rows.iter().all(|r| r.child("w:trPr").and_then(|p| p.child("w:cantSplit")).map_or(false, is_on));
+        let is_whole = |row: &Node| row.child("w:trPr").and_then(|p| p.child("w:cantSplit")).map_or(false, is_on);
+        let keeps_rows = rows.iter().all(|r| is_whole(r));
         let has_head = named_head || style_has_head;
+        // A head is a row or two that no page ends in, whatever they say.
+        if !keeps_rows && rows.iter().skip(has_head as usize).any(|r| is_whole(r)) {
+            self.lose("what keeps rows on one page");
+        }
+        if named_head && rows.get(1).and_then(|r| r.child("w:trPr")).and_then(|p| p.child("w:tblHeader")).map_or(false, is_on) {
+            self.lose("heads of tables with several rows");
+        }
         has_ground &= cells[0].iter().all(|c| c.2.find(&["w:tcPr", "w:shd"]).is_none());
         let look = TableLook { ink, pad, has_ground: has_ground || !has_head };
         let table = Rc::new(Table { id: self.tables + 1, widths, has_head, keeps_rows, lines, look });
@@ -2104,7 +2481,8 @@ fn is_high(node: &Node) -> bool {
 /// Whether a cell has a color, or says where in it its text is.
 fn has_cell_look(node: &Node) -> bool {
     let differs = |name: &str, usual: &str| node.child(name).and_then(value).map_or(false, |v| v != usual);
-    has_fill(node) || differs("w:vAlign", "top") || differs("w:textDirection", "lrTb")
+    let is_crossed = |name: &str| node.find(&["w:tcBorders", name]).and_then(value).map_or(false, |v| v != "none" && v != "nil");
+    is_crossed("w:tl2br") || is_crossed("w:tr2bl") || has_fill(node) || differs("w:vAlign", "top") || differs("w:textDirection", "lrTb")
 }
 
 /// Text with nothing in it that means something else here.
@@ -2199,6 +2577,23 @@ fn is_bracketed(text: &str) -> bool {
     text.starts_with('(') && depth == 0
 }
 
+/// Whether a control for forms goes. Menus of Word put something like it around a table of contents or the number of a
+/// page, and Google Docs around some of its text, which no one sees.
+fn is_control(node: &Node) -> bool {
+    let Some(says) = node.child("w:sdtPr") else {
+        return false;
+    };
+    let has = |names: &[&str]| says.nodes().iter().any(|n| names.contains(&n.name.as_str()));
+    let is_googles = says.child("w:tag").and_then(value).map_or(false, |t| t.starts_with("goog_rdk"));
+    let is_group = has(&["w:docPartObj", "w:docPartList", "w:citation", "w:bibliography", "w:equation"]) || is_googles;
+    !is_group || has(&["w:dropDownList", "w:comboBox", "w:date", "w:text", "w:picture", "w14:checkbox", "w15:repeatingSection", "w:lock", "w:dataBinding"])
+}
+
+/// What a `w:sym` shows.
+fn symbol_of(node: &Node) -> Option<char> {
+    symbol(node.get("w:font").unwrap_or(""), node.get("w:char").and_then(|c| u32::from_str_radix(c, 16).ok())?)
+}
+
 /// What the font Symbol has instead of the characters from `!` to `~`, and then from 0xa0 on.
 const SYMBOL_LOW: &str = "!∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_‾αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼";
 const SYMBOL_HIGH: &str = "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…⏐⎯↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊〈®©™∑";
@@ -2234,11 +2629,19 @@ fn link_of(says: &str) -> Option<Name> {
         Some(rest) => (true, rest.trim()),
         None => (false, rest),
     };
-    let address = match rest.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => rest.split_whitespace().next()?,
+    let first = |text: &str| match text.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().map(|t| t.to_string()),
+        None => text.split_whitespace().next().map(|t| t.to_string()),
     };
-    if address.is_empty() { None } else { Some(name(&if is_inside { format!("#{address}") } else { address.to_string() })) }
+    let address = first(rest)?;
+    // A place in what is at the address.
+    let place = if is_inside { None } else { rest.split_once(" \\l ").and_then(|(_, place)| first(place.trim())) };
+    match place.filter(|p| !p.is_empty()) {
+        _ if address.is_empty() => None,
+        _ if is_inside => Some(name(&format!("#{address}"))),
+        Some(place) => Some(name(&format!("{address}#{place}"))),
+        None => Some(name(&address)),
+    }
 }
 
 /// Every element with a name, but not those within one of them. It looks into what only groups.
@@ -2252,6 +2655,17 @@ fn find_all<'a>(node: &'a Node, wanted: &str, all: &mut Vec<&'a Node>) {
         } else if ["w:sdt", "w:sdtContent", "w:ins", "w:customXml", "w:moveTo", "w:smartTag"].contains(&part.name.as_str()) {
             find_all(part, wanted, all);
         }
+    }
+}
+
+/// The keys of all styles that are named in a part.
+fn find_styles(node: &Node, all: &mut HashSet<String>) {
+    let mut open: Vec<&Node> = vec![node];
+    while let Some(part) = open.pop() {
+        if part.name == "w:pStyle" || part.name == "w:tblStyle" {
+            all.extend(value(part).map(|v| v.to_string()));
+        }
+        open.extend(part.nodes());
     }
 }
 
@@ -2278,14 +2692,15 @@ struct ReadBand {
 /// How a run in a header looks, and whether that is all that there is to it.
 fn band_look(says: &RunSays, body: &RunSays) -> (BandLook, bool) {
     let family = |says: &RunSays| type_::family(says.font.as_ref().map_or(type_::SERIF, |f| f));
-    let has_more = [says.bold, says.italic, says.underline, says.strike, says.asks[CAPITALS]].contains(&Some(true))
-        || says.highlight.flatten().is_some() || says.level.map_or(false, |l| l != Level::Base) || family(says) != family(body);
+    let has_more = [says.bold, says.italic, says.underline, says.strike, says.asks[CAPITALS], says.asks[SMALL_CAPITALS]].contains(&Some(true))
+        || says.vain.all().iter().any(|what| *what != ASIAN) || says.highlight.flatten().is_some() || says.level.map_or(false, |l| l != Level::Base) || family(says) != family(body);
     (BandLook { size: says.size.unwrap_or(20), ink: says.color.flatten().unwrap_or(INK) }, !has_more)
 }
 
-fn band(xml: &Node, styles: &Styles) -> ReadBand {
+fn band(xml: &Node, styles: &Styles, known: &Known) -> ReadBand {
     let mut band = ReadBand::default();
     let mut lost: Vec<&'static str> = Vec::new();
+    known.check(xml, |what| note(&mut lost, what));
     let sum = |style: Option<usize>| {
         let (mut para, mut run) = (styles.para.clone(), styles.run.clone());
         if let Some((own_para, own_run)) = style.and_then(|i| styles.sums.get(i)) {
@@ -2309,36 +2724,69 @@ fn band(xml: &Node, styles: &Styles) -> ReadBand {
         let named = own.and_then(|o| o.child("w:pStyle")).and_then(value).and_then(|key| styles.position(key));
         let (mut para, base) = sum(named.or(styles.usual));
         if let Some(own) = own {
-            para.add(own);
+            para.add(own, known);
         }
-        let mut has_look = para.asks[BORDERS] == Some(true) || para.asks[FILL] == Some(true);
+        let mut has_look = para.asks[BORDERS] == Some(true) || para.asks[FILL] == Some(true)
+            || para.vain.all().iter().any(|what| ![ASIAN, OUTLINE].contains(what));
+        if para.asks[FROM_RIGHT] == Some(true) {
+            note(&mut lost, ASKS[FROM_RIGHT]);
+        }
         let mut runs: Vec<&Node> = Vec::new();
         let mut text = String::new();
         let mut says: Option<String> = None;
         let mut hides = false;
         let mut open: Vec<&Node> = node.nodes();
         open.reverse();
-        let field = |says: &str| -> Option<&'static str> {
-            Some(match says.split_whitespace().next()?.to_uppercase().as_str() {
-                "PAGE" => "{page}",
-                "NUMPAGES" | "SECTIONPAGES" => "{pages}",
-                "TITLE" => "{title}",
+        // What stands for a field, and whether that is all that there is to it.
+        let field = |says: &str| -> Option<(&'static str, bool)> {
+            let words: Vec<&str> = says.split_whitespace().collect();
+            // These ask for what is so anyway.
+            let is_plain = words[1.min(words.len())..].iter().all(|w| ["\\*", "mergeformat", "charformat", "arabic"].contains(&w.to_lowercase().as_str()));
+            Some(match words.first()?.to_uppercase().as_str() {
+                "PAGE" => ("{page}", is_plain),
+                "NUMPAGES" => ("{pages}", is_plain),
+                "SECTIONPAGES" => ("{pages}", false),
+                "TITLE" => ("{title}", is_plain),
                 _ => return None,
             })
         };
         while let Some(part) = open.pop() {
             if part.name == "w:r" {
+                if part.find(&["w:rPr", "w:vanish"]).map_or(false, is_on) {
+                    note(&mut lost, HIDDEN);
+                    continue;
+                }
                 runs.push(part);
             }
             match part.name.as_str() {
                 "w:t" if !hides => text.push_str(&tidy(&part.text())),
                 "w:tab" if part.get("w:pos").is_none() => text.push('\t'),
                 "w:ptab" => text.push('\t'),
-                "w:pPr" | "w:rPr" | "w:del" | "mc:Fallback" => {}
+                "w:softHyphen" => text.push(SOFT_HYPHEN),
+                "w:noBreakHyphen" => text.push(WHOLE_HYPHEN),
+                "w:br" | "w:cr" => {
+                    has_look = true;
+                    text.push(' ');
+                }
+                "w:sym" => match symbol_of(part) {
+                    Some(c) => text.push(c),
+                    None => note(&mut lost, SYMBOLS),
+                },
+                "m:oMath" | "m:oMathPara" => {
+                    note(&mut lost, FORMULAS);
+                    text.push_str(&math_text(part));
+                }
+                "w:pPr" | "w:rPr" | "mc:Fallback" => {}
+                "w:del" | "w:moveFrom" => note(&mut lost, CHANGES),
                 "w:fldSimple" => {
                     find_all(part, "w:r", &mut runs);
                     match field(part.get("w:instr").unwrap_or("")) {
-                        Some(sign) => text.push_str(sign),
+                        Some((sign, is_all)) => {
+                            text.push_str(sign);
+                            if !is_all {
+                                note(&mut lost, PAGE_NUMBERS);
+                            }
+                        }
                         None => {
                             lost.push(FIELDS);
                             text.push_str(&tidy(&part.text()));
@@ -2355,8 +2803,11 @@ fn band(xml: &Node, styles: &Styles) -> ReadBand {
                     Some("separate") | Some("end") => {
                         match says.take() {
                             Some(says) => match field(&says) {
-                                Some(sign) => {
+                                Some((sign, is_all)) => {
                                     text.push_str(sign);
+                                    if !is_all {
+                                        note(&mut lost, PAGE_NUMBERS);
+                                    }
                                     // What was there when it was saved is left out.
                                     hides = true;
                                 }
@@ -2370,13 +2821,21 @@ fn band(xml: &Node, styles: &Styles) -> ReadBand {
                     }
                     _ => {}
                 },
-                _ => {
+                name => {
+                    match name {
+                        "w:hyperlink" => note(&mut lost, BAND_LINKS),
+                        "w:ins" | "w:moveTo" => note(&mut lost, CHANGES),
+                        "w:sdt" if is_control(part) => note(&mut lost, CONTROLS),
+                        "w:bookmarkStart" if !part.get("w:name").map_or(true, |n| n.starts_with('_')) => note(&mut lost, "bookmarks"),
+                        _ => {}
+                    }
                     let mut inner = part.nodes();
                     inner.reverse();
                     open.extend(inner);
                 }
             }
             if text.len() > 2000 {
+                note(&mut lost, "the ends of long headers and footers");
                 break;
             }
         }
@@ -2389,7 +2848,10 @@ fn band(xml: &Node, styles: &Styles) -> ReadBand {
                 if let Some(i) = own.child("w:rStyle").and_then(value).and_then(|key| styles.position(key)) {
                     says.merge(&styles.sums[i].1);
                 }
-                says.add(own, &styles.theme);
+                says.add(own, &styles.theme, known);
+            }
+            if says.is_hidden == Some(true) {
+                note(&mut lost, HIDDEN);
             }
             let (look, is_all) = band_look(&says, &body);
             has_look |= look != *band.look.get_or_insert(look) || !is_all;

@@ -1527,6 +1527,7 @@ struct Writer<'a> {
 }
 
 pub fn write(doc: &Document, name_of: NameOf) -> String {
+    let doc = &doc.without_languages();
     let mut writer = Writer {
         doc,
         name_of,

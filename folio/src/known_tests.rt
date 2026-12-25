@@ -1,0 +1,520 @@
+//! Tests of what Folio says that a save would lose, and of what it keeps or says nothing about.
+
+use super::doc::*;
+use super::docx_read::Opened;
+use super::docx_tests::{STYLED, file, line, opened, part_of, same, texts, with_picture, write};
+use super::known::{BINDING, CELLS, DATA, PROTECTION};
+use office::zip::Archive;
+
+const TEXT: &str = "<w:t>text</w:t>";
+const CONTROLS: &str = "form controls, but for their text";
+const FROM_RIGHT: &str = "writing from right to left";
+const EFFECTS: &str = "wide letters and other effects";
+const STANDS: &str = "sections that start on an odd or an even page";
+const KEEPS: &str = "what keeps paragraphs on one page";
+
+fn relation(kind: &str) -> String {
+    format!("<Relationship Id=\"{kind}\" Type=\"x/{kind}\" Target=\"{kind}.xml\"/>")
+}
+
+/// A file with one more part, which the text of it refers to.
+fn with_part(body: &str, kind: &str, part: &str) -> Opened {
+    opened(file(body, STYLED, &[("@", &relation(kind)), (&format!("word/{kind}.xml"), part)]))
+}
+
+fn with_settings(says: &str) -> Opened {
+    with_part(&line("", "", TEXT), "settings", &format!("<w:settings>{says}</w:settings>"))
+}
+
+fn told(body: &str) -> Vec<&'static str> {
+    opened(file(body, STYLED, &[])).lost
+}
+
+fn table(own: &str, rows: &[(&str, &str)]) -> String {
+    let rows: String = rows.iter().map(|(row, cell)| format!("<w:tr>{row}<w:tc><w:tcPr>{cell}</w:tcPr>{}</w:tc></w:tr>", line("", "", TEXT))).collect();
+    format!("<w:tbl><w:tblPr>{own}</w:tblPr>{rows}</w:tbl>")
+}
+
+/// What no list of losses would have in it. Each is told by one name, and nothing else is.
+#[test]
+fn what_folio_does_not_keep_is_told() {
+    let control = |says: &str| format!("<w:p><w:sdt><w:sdtPr>{says}</w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>");
+    let section = |says: &str| format!("{}<w:sectPr>{says}</w:sectPr>", line("", "", TEXT));
+    let row = |says: &str| format!("<w:trPr>{says}</w:trPr>");
+    for (body, words) in [
+        // Something that no one has thought of, wherever it is.
+        (line("", "<w:hologram/>", TEXT), EFFECTS),
+        (line("<w:hologram/>", "", TEXT), "other settings of paragraphs"),
+        (line("", "", &format!("{TEXT}<w:hologram/>")), "parts that Folio doesn't know"),
+        (section("<w:hologram/>"), "other settings of pages"),
+        (table("<w:hologram/>", &[("", "")]), "other settings of tables"),
+        (table("", &[("", "<w:hologram/>")]), CELLS),
+        // Protection, and what someone fills in.
+        (format!("<w:permStart w:id=\"1\"/>{}<w:permEnd w:id=\"1\"/>", line("", "", TEXT)), PROTECTION),
+        (control("<w:tag w:val=\"name\"/><w:lock w:val=\"sdtContentLocked\"/>"), CONTROLS),
+        (control("<w14:checkbox/>"), CONTROLS),
+        (control("<w:docPartObj/><w:date/>"), CONTROLS),
+        (line("", "", "<w:fldChar w:fldCharType=\"begin\"><w:ffData><w:checkBox/></w:ffData></w:fldChar><w:fldChar w:fldCharType=\"end\"/>"), CONTROLS),
+        (format!("<w:p><w:customXml w:element=\"price\"><w:r>{TEXT}</w:r></w:customXml></w:p>"), DATA),
+        ("<w:p/><w:altChunk r:id=\"x\"/>".to_string(), "parts of other files"),
+        ("<w:p><w:subDoc r:id=\"x\"/></w:p>".to_string(), "parts of other files"),
+        (format!("<w:p><w:hyperlink w:anchor=\"_x\" w:tooltip=\"Go\"><w:r>{TEXT}</w:r></w:hyperlink></w:p>"), "notes that show at links"),
+        // How a paragraph looks.
+        (line("<w:jc w:val=\"distribute\"/>", "", TEXT), "text that is spread over whole lines"),
+        (line("<w:spacing w:line=\"240\" w:lineRule=\"exact\"/>", "", TEXT), "heights of lines in points"),
+        (line("<w:spacing w:line=\"900\" w:lineRule=\"atLeast\"/>", "", TEXT), "heights of lines in points"),
+        (line("<w:ind w:firstLineChars=\"200\"/>", "", TEXT), "room that is counted in letters and lines"),
+        (line("<w:spacing w:beforeLines=\"50\"/>", "", TEXT), "room that is counted in letters and lines"),
+        (line("<w:outlineLvl w:val=\"1\"/>", "", TEXT), "outline levels of paragraphs"),
+        (line("<w:mirrorIndents/>", "", TEXT), BINDING),
+        (line("", "", &format!("{TEXT}<w:ptab w:alignment=\"right\"/>{TEXT}")), "tab stops"),
+        // How letters look.
+        (line("", "<w:bdr w:val=\"single\"/>", TEXT), EFFECTS),
+        (line("", "<w:position w:val=\"6\"/>", TEXT), EFFECTS),
+        (line("", "<w:em w:val=\"dot\"/>", TEXT), EFFECTS),
+        (line("", "<w14:glow w14:rad=\"63500\"/>", TEXT), EFFECTS),
+        (line("", "<w:u w:val=\"single\" w:color=\"FF0000\"/>", TEXT), "other kinds of underline and strikethrough"),
+        // Pages.
+        (section("<w:pgMar w:gutter=\"720\"/>"), BINDING),
+        (section("<w:type w:val=\"oddPage\"/>"), STANDS),
+        (section("<w:type w:val=\"evenPage\"/>"), STANDS),
+        (section("<w:lnNumType w:countBy=\"1\"/>"), "the numbers of lines"),
+        (section("<w:paperSrc w:first=\"15\"/>"), "where a printer takes its paper from"),
+        (section("<w:pgBorders><w:top w:val=\"single\"/></w:pgBorders>"), "borders around pages"),
+        (section("<w:vAlign w:val=\"center\"/>"), "text in the middle of a page"),
+        (section("<w:pgNumType w:chapStyle=\"1\"/>"), "how pages are numbered"),
+        (format!("<w:p><w:pPr><w:sectPr/></w:pPr></w:p>{}", section("<w:pgNumType w:start=\"1\"/>")), "how pages are numbered"),
+        // Tables.
+        (table("<w:bidiVisual/>", &[("", "")]), FROM_RIGHT),
+        (table("<w:tblCaption w:val=\"Prices\"/>", &[("", "")]), "descriptions of tables"),
+        (table("<w:tblCellSpacing w:w=\"40\" w:type=\"dxa\"/>", &[("", "")]), CELLS),
+        (table("<w:shd w:val=\"clear\" w:fill=\"DDEEFF\"/>", &[("", "")]), CELLS),
+        (table("", &[("", "<w:hMerge w:val=\"restart\"/>")]), "cells that are joined"),
+        (table("", &[("", "<w:tcBorders><w:tl2br w:val=\"single\"/></w:tcBorders>")]), CELLS),
+        (table("", &[("", ""), ("<w:tblPrEx><w:tblCellMar><w:left w:w=\"500\" w:type=\"dxa\"/></w:tblCellMar></w:tblPrEx>", "")]), CELLS),
+        (table("", &[("", ""), (&row("<w:cantSplit/>"), ""), ("", "")]), "what keeps rows on one page"),
+        (table("", &[(&row("<w:tblHeader/>"), ""), (&row("<w:tblHeader/>"), ""), ("", "")]), "heads of tables with several rows"),
+        (table("", &[(&row("<w:hidden/>"), "")]), "hidden text"),
+    ] {
+        assert_eq!(told(&body), vec![words], "{body}");
+    }
+}
+
+/// What a style asks for counts where it is used, until something later takes it back.
+#[test]
+fn what_is_taken_back_is_not_told() {
+    let styles = format!(
+        "{STYLED}<w:style w:type=\"paragraph\" w:styleId=\"dots\"><w:name w:val=\"List Dots\"/><w:pPr><w:keepNext/><w:keepLines/><w:jc w:val=\"distribute\"/></w:pPr>\
+<w:rPr><w:em w:val=\"dot\"/></w:rPr></w:style>"
+    );
+    let told = |para: &str, run: &str| opened(file(&line(&format!("<w:pStyle w:val=\"dots\"/>{para}"), run, TEXT), &styles, &[])).lost;
+    let (spread, other) = ("text that is spread over whole lines", "other styles, but for their look");
+    let without = |all: Vec<&'static str>| all.into_iter().filter(|what| *what != other).collect::<Vec<_>>();
+    assert_eq!(without(told("", "")), vec![EFFECTS, KEEPS, spread]);
+    // One of two that keep it on a page is still there.
+    assert_eq!(without(told("<w:keepNext w:val=\"0\"/><w:jc w:val=\"left\"/>", "<w:em w:val=\"none\"/>")), vec![KEEPS]);
+    assert!(without(told("<w:keepNext w:val=\"0\"/><w:keepLines w:val=\"0\"/><w:jc w:val=\"left\"/>", "<w:em w:val=\"none\"/>")).is_empty());
+}
+
+/// How high a line is at least counts only where its letters are lower.
+#[test]
+fn a_line_is_never_lower_than_its_letters() {
+    let read = |rule: &str, points: u32| {
+        let all = opened(file(&line(&format!("<w:spacing w:line=\"{}\" w:lineRule=\"{rule}\"/>", points * 20), "", TEXT), STYLED, &[]));
+        (all.doc.paras[0].shape.line, all.lost.is_empty())
+    };
+    assert_eq!(read("atLeast", 6), (Some(1.0), true));
+    let ((higher, _), (exact, _)) = (read("atLeast", 40), read("exact", 40));
+    assert!(higher == exact && higher.unwrap() > 2.0);
+    assert!(read("exact", 6).0.unwrap() < 0.6);
+}
+
+/// A title and headings stay with what comes after them here, so it is no loss where a file asks for that. Google Docs
+/// does of its titles.
+#[test]
+fn a_title_stays_with_what_comes_after_it() {
+    let styles = format!(
+        "{STYLED}{}",
+        ["Title", "Subtitle"].iter().map(|n| format!("<w:style w:type=\"paragraph\" w:styleId=\"{n}\"><w:name w:val=\"{n}\"/><w:pPr><w:keepNext/><w:keepLines/></w:pPr></w:style>")).collect::<String>()
+    );
+    for style in ["Title", "Subtitle", "h1"] {
+        let all = opened(file(&line(&format!("<w:pStyle w:val=\"{style}\"/><w:keepNext/>"), "", TEXT), &styles, &[]));
+        assert!(all.lost.is_empty(), "{style}: {:?}", all.lost);
+        assert!(all.doc.paras[0].style.leads());
+    }
+    assert_eq!(told(&line("<w:keepNext/>", "", TEXT)), vec![KEEPS]);
+    let styles = Archive::read(write(&Document::new())).unwrap().text("word/styles.xml", 1 << 20).unwrap();
+    assert_eq!(styles.matches("<w:keepNext/><w:keepLines/>").count(), 5);
+}
+
+#[test]
+fn what_the_settings_ask_for_is_kept_or_told() {
+    for (says, words) in [
+        ("<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\"/>", PROTECTION),
+        ("<w:writeProtection w:recommended=\"1\"/>", PROTECTION),
+        ("<w:mailMerge/>", "what makes it a letter to many people"),
+        ("<w:bookFoldPrinting/>", BINDING),
+        ("<w:docVars><w:docVar w:name=\"Client\" w:val=\"1\"/></w:docVars>", DATA),
+        ("<w:trackRevisions/>", "marks on the changes that are made in Folio"),
+        ("<w:hologram/>", "other settings of the file"),
+    ] {
+        assert_eq!(with_settings(says).lost, vec![words], "{says}");
+    }
+    // What is switched off says nothing.
+    let off = "<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"0\"/><w:trackRevisions w:val=\"false\"/><w:mirrorMargins w:val=\"0\"/><w:embedTrueTypeFonts w:val=\"0\"/>";
+    let all = with_settings(off);
+    assert!(all.lost.is_empty() && all.doc.setup.switches.is_empty(), "{:?}", all.lost);
+
+    let kept = "<w:removePersonalInformation/><w:removeDateAndTime/><w:mirrorMargins/><w:defaultTabStop w:val=\"567\"/><w:autoHyphenation/>";
+    let all = with_settings(kept);
+    let again = opened(write(&all.doc));
+    for all in [&all, &again] {
+        assert_eq!((all.lost.len(), all.doc.setup.tab, all.doc.setup.switches.len()), (0, 28.35, 4));
+    }
+    let text = Archive::read(write(&all.doc)).unwrap().text("word/settings.xml", 1 << 20).unwrap();
+    // In the order that Word insists on.
+    let places: Vec<Option<usize>> = ["w:zoom", "w:removePersonal", "w:removeDate", "w:mirrorMargins", "w:defaultTabStop", "w:autoHyphenation"].iter().map(|n| text.find(n)).collect();
+    assert!(places.iter().all(|p| p.is_some()) && places.windows(2).all(|p| p[0] < p[1]), "{text}");
+    assert_eq!(with_settings("<w:trackRevisions/>").doc.setup.switches, vec!["w:trackRevisions"]);
+}
+
+/// Folio splits no words. A file that asks for that still does so in Word, unless some paragraphs are left out.
+#[test]
+fn paragraphs_without_split_words() {
+    let read = |body: &str| with_part(body, "settings", "<w:settings><w:autoHyphenation/></w:settings>");
+    let (split, whole) = (line("", "", TEXT), line("<w:suppressAutoHyphens/>", "", TEXT));
+    let says = |all: Opened| (all.doc.setup.switches.len(), all.lost);
+    assert_eq!(says(read(&split)), (1, vec![]));
+    assert_eq!(says(read(&whole)), (0, vec![]));
+    assert_eq!(says(read(&format!("{split}{whole}"))), (1, vec!["which words aren't split at the ends of lines"]));
+}
+
+/// Each part that a file has and Folio doesn't read, by what refers to it.
+#[test]
+fn other_parts_are_told() {
+    let body = line("", "", TEXT);
+    for (kind, words) in [
+        ("vbaProject", "macros"), ("glossaryDocument", CONTROLS), ("keyMapCustomizations", "menus and keys of its own"), ("hologram", "other parts of the file"),
+    ] {
+        assert_eq!(with_part(&body, kind, "<x/>").lost, vec![words], "{kind}");
+    }
+    let outer = "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"b\" Type=\"x/digital-signature/origin\" Target=\"o.sigs\"/></Relationships>";
+    assert_eq!(opened(file(&body, STYLED, &[("_rels/.rels", outer)])).lost, vec!["digital signatures"]);
+    let fonts = |inner: &str| with_part(&body, "fontTable", &format!("<w:fonts><w:font w:name=\"Mine\">{inner}</w:font></w:fonts>")).lost;
+    assert_eq!((fonts("<w:embedRegular r:id=\"f\"/>"), fonts("<w:panose1/>")), (vec!["fonts that it brings along"], vec![]));
+    // Word gives any file a list of books, and most of them are empty.
+    let data = |part: &str| with_part(&body, "customXml", part).lost;
+    assert_eq!(data("<b:Sources SelectedStyle=\"\"/>"), Vec::<&str>::new());
+    assert_eq!(data("<b:Sources><b:Source/></b:Sources>"), vec!["its list of sources"]);
+    assert_eq!(data("<invoice><total>3</total></invoice>"), vec![DATA]);
+    // The template is told unless it is the one of all new files.
+    let from = |target: &str| {
+        let link = format!("<Relationships><Relationship Id=\"t\" Type=\"x/attachedTemplate\" TargetMode=\"External\" Target=\"{target}\"/></Relationships>");
+        let settings = "<w:settings><w:attachedTemplate r:id=\"t\"/></w:settings>";
+        opened(file(&body, STYLED, &[("@", &relation("settings")), ("word/settings.xml", settings), ("word/_rels/settings.xml.rels", &link)])).lost
+    };
+    assert_eq!((from("file:///C:\\x\\Normal.dotm"), from("Letter%20head.dotx")), (vec![], vec!["the template that it is made from"]));
+}
+
+/// What Word writes into any file, and what Google Docs does. A note about each of these would be a note about nothing.
+#[test]
+fn an_ordinary_file_gets_no_note() {
+    let settings = "<w:settings xmlns:w=\"w\" mc:Ignorable=\"w14\"><w:zoom w:percent=\"100\"/><w:proofState w:spelling=\"clean\" w:grammar=\"clean\"/><w:defaultTabStop w:val=\"720\"/>\
+<w:characterSpacingControl w:val=\"doNotCompress\"/><w:footnotePr><w:footnote w:id=\"-1\"/></w:footnotePr><w:compat><w:useFELayout/><w:compatSetting w:name=\"compatibilityMode\" w:val=\"15\"/></w:compat>\
+<w:rsids><w:rsidRoot w:val=\"00A1\"/><w:rsid w:val=\"00A1\"/></w:rsids><m:mathPr><m:mathFont m:val=\"Cambria Math\"/></m:mathPr><w:themeFontLang w:val=\"en-US\"/>\
+<w:clrSchemeMapping w:bg1=\"light1\"/><w:shapeDefaults/><w:decimalSymbol w:val=\".\"/><w:listSeparator w:val=\",\"/><w14:docId w14:val=\"1\"/><w15:chartTrackingRefBased/><w15:docId w15:val=\"{1}\"/></w:settings>";
+    let styles = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme=\"minorHAnsi\" w:eastAsiaTheme=\"minorEastAsia\" w:hAnsiTheme=\"minorHAnsi\" w:cstheme=\"minorBidi\"/>\
+<w:kern w:val=\"2\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/><w:lang w:val=\"en-US\" w:eastAsia=\"en-US\" w:bidi=\"ar-SA\"/><w14:ligatures w14:val=\"standardContextual\"/></w:rPr></w:rPrDefault>\
+<w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"278\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:latentStyles><w:lsdException w:name=\"Normal\"/></w:latentStyles>\
+<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:link w:val=\"Heading1Char\"/><w:uiPriority w:val=\"9\"/><w:rsid w:val=\"00A1\"/>\
+<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before=\"360\" w:after=\"80\"/><w:outlineLvl w:val=\"0\"/></w:pPr><w:rPr><w:rFonts w:asciiTheme=\"majorHAnsi\" w:eastAsiaTheme=\"majorEastAsia\" w:hAnsiTheme=\"majorHAnsi\" w:cstheme=\"majorBidi\"/>\
+<w:color w:val=\"0F4761\" w:themeColor=\"accent1\" w:themeShade=\"BF\"/><w:sz w:val=\"40\"/><w:szCs w:val=\"40\"/></w:rPr></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:spacing w:after=\"80\" w:line=\"240\" w:lineRule=\"auto\"/><w:contextualSpacing/></w:pPr>\
+<w:rPr><w:spacing w:val=\"-10\"/><w:kern w:val=\"28\"/><w:sz w:val=\"56\"/><w:szCs w:val=\"56\"/></w:rPr></w:style>\
+<w:style w:type=\"character\" w:customStyle=\"1\" w:styleId=\"Heading1Char\"><w:name w:val=\"Heading 1 Char\"/><w:link w:val=\"Heading1\"/></w:style>\
+<w:style w:type=\"table\" w:default=\"1\" w:styleId=\"TableNormal\"><w:name w:val=\"Normal Table\"/><w:tblPr><w:tblInd w:w=\"0\" w:type=\"dxa\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr></w:style>\
+<w:style w:type=\"numbering\" w:default=\"1\" w:styleId=\"NoList\"><w:name w:val=\"No List\"/></w:style>";
+    let body = "<w:p w14:paraId=\"1A\" w14:textId=\"77\" w:rsidR=\"00A1\" w:rsidRDefault=\"00A1\" w:rsidP=\"00A2\"><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/><w:rPr><w:noProof/><w:lang w:val=\"de-DE\"/></w:rPr></w:pPr><w:bookmarkStart w:id=\"0\" w:name=\"_Toc1\"/><w:r><w:t>Head</w:t></w:r><w:bookmarkEnd w:id=\"0\"/></w:p>\
+<w:p><w:proofErr w:type=\"spellStart\"/><w:r w:rsidRPr=\"00A3\"><w:rPr><w:rFonts w:cstheme=\"minorHAnsi\"/><w:bCs/><w:noProof/><w:szCs w:val=\"20\"/><w:lang w:val=\"fr-FR\"/></w:rPr><w:lastRenderedPageBreak/><w:t>Déjà vu</w:t></w:r><w:proofErr w:type=\"spellEnd\"/>\
+<w:smartTag w:uri=\"u\" w:element=\"place\"><w:smartTagPr/><w:r><w:t xml:space=\"preserve\"> Paris</w:t></w:r></w:smartTag></w:p>\
+<w:bookmarkStart w:id=\"1\" w:name=\"_GoBack\"/><w:bookmarkEnd w:id=\"1\"/>\
+<w:sectPr w:rsidR=\"00A1\"><w:footerReference w:type=\"default\" r:id=\"f1\"/><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>\
+<w:cols w:space=\"720\"/><w:docGrid w:linePitch=\"360\"/></w:sectPr>";
+    // The number of a page from the menu is within a control that no one sees.
+    let footer = "<w:ftr><w:sdt><w:sdtPr><w:id w:val=\"1\"/><w:docPartObj><w:docPartGallery w:val=\"Page Numbers (Bottom of Page)\"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtEndPr/><w:sdtContent>\
+<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> PAGE   \\* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>\
+<w:r><w:rPr><w:noProof/></w:rPr><w:t>2</w:t></w:r><w:r><w:rPr><w:noProof/></w:rPr><w:fldChar w:fldCharType=\"end\"/></w:r></w:p></w:sdtContent></w:sdt></w:ftr>";
+    let relations = [relation("settings"), relation("customXml"), relation("theme"), relation("webSettings"), relation("fontTable"), part_of("f1")].concat();
+    let outer = "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"b\" Type=\"x/extended-properties\" Target=\"docProps/app.xml\"/>\
+<Relationship Id=\"c\" Type=\"x/core-properties\" Target=\"docProps/core.xml\"/></Relationships>";
+    let core = "<cp:coreProperties><dc:title/><dc:creator>Ada</dc:creator><cp:lastModifiedBy>Ada</cp:lastModifiedBy><cp:revision>2</cp:revision><dcterms:modified>2024-01-01T00:00:00Z</dcterms:modified></cp:coreProperties>";
+    let all = opened(file(body, styles, &[
+        ("@", &relations), ("word/settings.xml", settings), ("word/f1.xml", footer), ("_rels/.rels", outer), ("docProps/core.xml", core),
+        ("word/customXml.xml", "<b:Sources SelectedStyle=\"\\APA.XSL\"/>"), ("word/webSettings.xml", "<w:webSettings/>"), ("word/theme.xml", "<a:theme/>"),
+        ("word/fontTable.xml", "<w:fonts><w:font w:name=\"Aptos\"><w:panose1/></w:font></w:fonts>"),
+        ("docProps/app.xml", "<Properties><Template>Normal.dotm</Template><Pages>1</Pages><Application>Microsoft Office Word</Application></Properties>"),
+    ]));
+    assert_eq!(all.lost, Vec::<&str>::new());
+    assert_eq!((texts(&all.doc), all.doc.setup.footer[1].as_str()), (vec!["Title", "Head", "Déjà vu Paris"], "{page}"));
+
+    let styles = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Arial\" w:cs=\"Arial\" w:eastAsia=\"Arial\" w:hAnsi=\"Arial\"/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/><w:lang w:val=\"en\"/></w:rPr></w:rPrDefault>\
+<w:pPrDefault><w:pPr><w:spacing w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"normal\"/></w:style>\
+<w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:keepNext w:val=\"1\"/><w:keepLines w:val=\"1\"/><w:pageBreakBefore w:val=\"0\"/><w:spacing w:after=\"60\"/></w:pPr></w:style>\
+<w:style w:type=\"table\" w:styleId=\"Table1\"><w:basedOn w:val=\"TableNormal\"/><w:tblPr><w:tblStyleRowBandSize w:val=\"1\"/><w:tblStyleColBandSize w:val=\"1\"/></w:tblPr></w:style>";
+    let body = "<w:sdt><w:sdtPr><w:id w:val=\"1\"/><w:tag w:val=\"goog_rdk_0\"/></w:sdtPr><w:sdtContent><w:p w:rsidR=\"00000000\"><w:pPr><w:pStyle w:val=\"Title\"/><w:keepNext w:val=\"1\"/><w:rPr/></w:pPr><w:r w:rsidRPr=\"00000000\"><w:rPr><w:rtl w:val=\"0\"/></w:rPr><w:t>Title</w:t></w:r></w:p></w:sdtContent></w:sdt>\
+<w:p><w:pPr><w:pageBreakBefore w:val=\"0\"/><w:pBdr><w:top w:val=\"nil\" w:space=\"0\"/><w:between w:val=\"nil\"/></w:pBdr><w:shd w:fill=\"auto\" w:val=\"clear\"/><w:ind w:left=\"0\" w:firstLine=\"0\"/></w:pPr><w:bookmarkStart w:colFirst=\"0\" w:colLast=\"0\" w:name=\"_heading=h.1\" w:id=\"0\"/><w:bookmarkEnd w:id=\"0\"/>\
+<w:r><w:rPr><w:b w:val=\"0\"/><w:smallCaps w:val=\"0\"/><w:strike w:val=\"0\"/><w:color w:val=\"000000\"/><w:u w:val=\"none\"/><w:shd w:fill=\"auto\" w:val=\"clear\"/><w:vertAlign w:val=\"baseline\"/><w:rtl w:val=\"0\"/></w:rPr><w:t>words</w:t></w:r></w:p>\
+<w:sectPr><w:pgSz w:h=\"15840\" w:w=\"12240\" w:orient=\"portrait\"/><w:pgMar w:bottom=\"1440\" w:top=\"1440\" w:left=\"1440\" w:right=\"1440\" w:header=\"720\" w:footer=\"720\"/><w:pgNumType w:start=\"1\"/></w:sectPr>";
+    let all = opened(file(body, styles, &[("@", &relation("customXml")), ("word/customXml.xml", "<go:gDocsCustomXmlDataStorage><go:docsCustomData/></go:gDocsCustomXmlDataStorage>")]));
+    assert_eq!((all.lost, texts(&all.doc)), (Vec::new(), vec!["Title", "words"]));
+}
+
+/// Places to split a word at, and hyphens to never split at, stay what they are in the text and in headers.
+#[test]
+fn hyphens_are_kept() {
+    let inner = "<w:t>auto</w:t><w:softHyphen/><w:t>matic e</w:t><w:noBreakHyphen/><w:t>mail</w:t>";
+    let relation = part_of("h1");
+    let header = format!("<w:hdr>{}</w:hdr>", line("", "", inner));
+    let body = format!("{}<w:sectPr><w:headerReference r:id=\"h1\"/></w:sectPr>", line("", "", inner));
+    let all = opened(file(&body, STYLED, &[("@", &relation), ("word/h1.xml", &header)]));
+    let again = opened(write(&all.doc));
+    for all in [&all, &again] {
+        let text = "auto\u{ad}matic e\u{2011}mail";
+        assert_eq!((texts(&all.doc), all.doc.setup.header[0].as_str(), all.lost.len()), (vec![text], text, 0));
+    }
+    let bytes = Archive::read(write(&all.doc)).unwrap();
+    for part in ["word/document.xml", "word/header1.xml"] {
+        let text = bytes.text(part, 1 << 20).unwrap();
+        assert!(text.contains("<w:softHyphen/>") && text.contains("<w:noBreakHyphen/>") && !text.contains(['\u{ad}', '\u{2011}']), "{text}");
+    }
+}
+
+/// The language says what Word checks the spelling with.
+#[test]
+fn languages_are_kept() {
+    let styles = "<w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val=\"de-DE\" w:eastAsia=\"ja-JP\" w:bidi=\"he-IL\"/></w:rPr></w:rPrDefault></w:docDefaults>";
+    let run = |language: &str, text: &str| format!("<w:r><w:rPr><w:lang w:val=\"{language}\"/></w:rPr><w:t>{text}</w:t></w:r>");
+    let body = format!("<w:p>{}{}{}</w:p>", run("de-DE", "eins"), run("fr-FR", "deux"), run("a b", "x"));
+    let all = opened(file(&body, styles, &[]));
+    same(&opened(write(&all.doc)).doc, &all.doc, "languages");
+    for doc in [&all.doc, &opened(write(&all.doc)).doc] {
+        let own: Vec<Option<&str>> = doc.paras[0].runs.iter().map(|r| r.format.language.as_ref().map(|l| l.as_str())).collect();
+        assert_eq!(own, vec![None, Some("fr-FR"), None]);
+        assert_eq!(doc.setup.languages, [Some(name("de-DE")), Some(name("ja-JP")), Some(name("he-IL"))]);
+    }
+    assert!(all.lost.is_empty());
+    // Markdown can't say it, so it splits no words there.
+    assert_eq!(all.doc.without_languages().paras[0].runs.len(), 1);
+    assert_eq!(super::markdown::write(&all.doc, &mut |_: &std::rc::Rc<Image>| String::new()), "einsdeuxx\n");
+}
+
+/// Text may start left of the margin, as a heading does in many files.
+#[test]
+fn text_in_the_margins_is_kept() {
+    let all = opened(file(&line("<w:ind w:left=\"-567\" w:right=\"-284\"/>", "", TEXT), STYLED, &[]));
+    for all in [&all, &opened(write(&all.doc))] {
+        let shape = &all.doc.paras[0].shape;
+        assert_eq!((shape.left, shape.right, all.lost.len()), (Some(-28.35), Some(-14.2), 0));
+    }
+    let layout = super::layout::Layout::new(&super::type_::load_once(), &all.doc);
+    let page = all.doc.setup.page;
+    assert_eq!(layout.sheets[0].items[0].x + layout.laid[0].lines[0].pieces[0].x, page.left - 28.35);
+}
+
+#[test]
+fn who_a_file_is_from_is_kept() {
+    let outer = "<Relationships><Relationship Id=\"b\" Type=\"x/extended-properties\" Target=\"docProps/app.xml\"/></Relationships>";
+    let app = "<Properties><Company>Ada &amp; Co</Company><Manager>Bob</Manager><Application>Word</Application></Properties>";
+    let all = opened(file(&line("", "", TEXT), STYLED, &[("_rels/.rels", outer), ("docProps/app.xml", app)]));
+    for doc in [&all.doc, &opened(write(&all.doc)).doc] {
+        assert_eq!(doc.setup.about, vec![("Company", "Ada & Co".to_string()), ("Manager", "Bob".to_string())]);
+    }
+    let outer = "<Relationships><Relationship Id=\"c\" Type=\"x/core-properties\" Target=\"core.xml\"/></Relationships>";
+    let read = |core: &str| opened(file(&line("", "", TEXT), STYLED, &[("_rels/.rels", outer), ("core.xml", &format!("<cp:coreProperties>{core}</cp:coreProperties>"))])).lost;
+    assert_eq!((read("<cp:revision>7</cp:revision>"), read("<cp:hologram>x</cp:hologram>")), (vec![], vec!["properties of its own"]));
+}
+
+/// A formula becomes a line of text that still means the same.
+#[test]
+fn formulas_become_text() {
+    let text = |t: &str| format!("<m:r><m:t>{t}</m:t></m:r>");
+    let e = |inner: &str| format!("<m:e>{inner}</m:e>");
+    let square = |of: &str| format!("<m:sSup>{}<m:sup>{}</m:sup></m:sSup>", e(&text(of)), text("2"));
+    let over = |a: &str, b: &str| format!("<m:f><m:num>{a}</m:num><m:den>{b}</m:den></m:f>");
+    let root = |inner: &str| format!("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/>{}</m:rad>", e(inner));
+    let roots = format!("{}{}", text("x="), over(&format!("{}{}", text("-b±"), root(&format!("{}{}", square("b"), text("-4ac")))), &text("2a")));
+    let sum = format!("<m:nary><m:naryPr><m:chr m:val=\"∑\"/></m:naryPr><m:sub>{}</m:sub><m:sup>{}</m:sup>{}</m:nary>", text("i=1"), text("n"), e(&text("i")));
+    let brackets = |inner: &str| format!("<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/></m:dPr>{}</m:d>", e(inner));
+    for (formula, wanted) in [
+        (roots, "x=(-b±√(b^2-4ac))/(2a)"),
+        (format!("{}{}", over(&text("4"), &text("3")), text("x")), "(4/3)x"),
+        (over(&text("1"), &text("2")), "1/2"),
+        (sum, "∑_(i=1)^n i"),
+        (format!("<m:rad><m:deg>{}</m:deg>{}</m:rad>", text("3"), e(&text("x"))), "√(3&x)"),
+        (format!("<m:sSub>{}<m:sub>{}</m:sub></m:sSub>", e(&text("a")), text("n+1")), "a_(n+1)"),
+        (format!("{}{}", brackets(&text("a+b")), text("c")), "[a+b]c"),
+        (format!("<m:func><m:fName>{}</m:fName>{}</m:func>", text("sin"), e(&text("x"))), "sin(x)"),
+        (format!("<m:m><m:mr>{}{}</m:mr><m:mr>{}{}</m:mr></m:m>", e(&text("1")), e(&text("0")), e(&text("0")), e(&text("1"))), "(1, 0; 0, 1)"),
+        // Something that no one has thought of keeps its letters.
+        (format!("<m:odd>{}</m:odd>", text("q")), "q"),
+    ] {
+        let all = opened(file(&format!("<w:p><m:oMath>{formula}</m:oMath></w:p>"), STYLED, &[]));
+        assert_eq!((texts(&all.doc), all.lost), (vec![wanted], vec!["formulas, but for their text"]));
+    }
+}
+
+/// Headers and footers can hold less than the text.
+#[test]
+fn what_headers_lose_is_told() {
+    let relations = part_of("h1") + &part_of("h2");
+    let read = |section: &str, one: &str, two: &str| {
+        let parts = [("@", relations.as_str()), ("word/h1.xml", &format!("<w:hdr>{one}</w:hdr>")), ("word/h2.xml", &format!("<w:hdr>{two}</w:hdr>"))];
+        let all = opened(file(&format!("<w:p/><w:sectPr>{section}</w:sectPr>"), STYLED, &parts));
+        (all.doc.setup.header.concat(), all.lost)
+    };
+    let one = "<w:headerReference r:id=\"h1\"/>";
+    let field = |says: &str| format!("<w:p><w:fldSimple w:instr=\"{says}\"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>");
+    let told = |inner: &str| read(one, inner, "");
+    let (numbers, look) = ("how pages are numbered", "the look of headers and footers");
+    for (inner, text, lost) in [
+        (field(" PAGE "), "{page}", vec![]),
+        (field(" PAGE \\* MERGEFORMAT "), "{page}", vec![]),
+        (field(" PAGE \\* ROMAN "), "{page}", vec![numbers]),
+        (field(" SECTIONPAGES "), "{pages}", vec![numbers]),
+        (line("", "", "<w:sym w:font=\"Symbol\" w:char=\"F061\"/>"), "α", vec![]),
+        (line("", "", "<w:t>a</w:t><w:br/><w:t>b</w:t>"), "a b", vec![look]),
+        (line("", "<w:vanish/>", TEXT), "", vec!["hidden text"]),
+        (line("", "<w:hologram/>", TEXT), "text", vec![look]),
+        (format!("<w:p><w:hyperlink r:id=\"x\"><w:r>{TEXT}</w:r></w:hyperlink></w:p>"), "text", vec!["links in headers and footers"]),
+        (format!("<w:p><w:ins><w:r>{TEXT}</w:r></w:ins><w:del><w:r><w:delText>old</w:delText></w:r></w:del></w:p>"), "text", vec!["changes that were marked"]),
+        (format!("<w:p><w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>"), "text", vec![CONTROLS]),
+        (format!("<w:p><m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p>"), "1/2", vec!["formulas, but for their text"]),
+        (line("", "", &format!("<w:t>{}</w:t><w:t>end</w:t>", "a".repeat(2001))), &"a".repeat(2001), vec!["the ends of long headers and footers"]),
+    ] {
+        assert_eq!(told(&inner), (text.to_string(), lost), "{inner}");
+    }
+    // Word keeps the header of the first page, or of even pages, after someone switched it off.
+    let (own, other) = (line("", "", "<w:t>Own</w:t>"), line("", "", "<w:t>Other</w:t>"));
+    let parked = vec!["headers and footers that no page shows"];
+    for kind in ["first", "even"] {
+        let both = format!("{one}<w:headerReference w:type=\"{kind}\" r:id=\"h2\"/>");
+        assert_eq!(read(&both, &own, &other), ("Own".to_string(), parked.clone()));
+        // An empty one is no loss.
+        assert_eq!(read(&both, &own, "<w:p/>"), ("Own".to_string(), Vec::new()));
+    }
+}
+
+#[test]
+fn what_pictures_lose_is_told() {
+    let picture = |outer: &str, blip: &str, own: &str| {
+        format!("<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"127000\" cy=\"127000\"/><wp:docPr id=\"1\" name=\"P\" {outer}<a:graphic><a:graphicData uri=\"p\"><pic:pic>\
+<pic:nvPicPr><pic:cNvPr id=\"0\" name=\"P\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"one\">{blip}</a:blip><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>{own}</pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>")
+    };
+    let extra = |inner: &str| format!("<a:extLst><a:ext uri=\"u\">{inner}</a:ext></a:extLst>");
+    let effects = "effects on pictures";
+    for (outer, blip, words) in [
+        ("/>", "<a:grayscl/>".to_string(), effects),
+        ("/>", "<a:lum bright=\"70000\" contrast=\"-70000\"/>".to_string(), effects),
+        ("/>", "<a:alphaModFix amt=\"20000\"/>".to_string(), effects),
+        ("/>", extra("<a14:imgProps/>"), effects),
+        ("/>", extra("<asvg:svgBlip r:embed=\"two\"/>"), "pictures in SVG, but for their copies in pixels"),
+        ("/>", extra("<x:hologram/>"), "other settings of pictures"),
+        ("hidden=\"1\"/>", String::new(), "hidden pictures and shapes"),
+        ("title=\"Lake\" descr=\"A lake at noon\"/>", String::new(), "titles of pictures"),
+    ] {
+        assert_eq!(with_picture(&picture(outer, &blip, "")).lost, vec![words], "{outer} {blip}");
+    }
+    let fine = with_picture(&picture("descr=\"A lake\"/>", &format!("<a:lum/><a:alphaModFix amt=\"100000\"/>{}", extra("<a14:useLocalDpi val=\"0\"/>")), "<a:prstGeom prst=\"rect\"/>"));
+    assert!(fine.lost.is_empty(), "{:?}", fine.lost);
+    // A long description is kept whole.
+    let long = "word ".repeat(200) + "end";
+    let all = with_picture(&picture(&format!("descr=\"{long}\"/>"), "", ""));
+    for doc in [&all.doc, &opened(write(&all.doc)).doc] {
+        assert!(matches!(&doc.paras[0].runs[0].format.object, Some(Object::Picture { about, .. }) if about.as_str() == long));
+    }
+}
+
+/// Another font for Chinese is in most files, and matters where there is some Chinese.
+#[test]
+fn what_only_some_letters_have_is_told_where_they_are() {
+    let asian = "fonts and settings for Asian, Arabic or Hebrew letters";
+    let read = |run: &str, text: &str| told(&line("", run, &format!("<w:t>{text}</w:t>")));
+    let (chinese, hebrew) = ("<w:rFonts w:ascii=\"Arial\" w:hAnsi=\"Arial\" w:eastAsia=\"SimSun\" w:cs=\"David\"/>", "<w:bCs/>");
+    assert_eq!((read(chinese, "word"), read(chinese, "漢字"), read(chinese, "שלום")), (vec![], vec![asian], vec![asian]));
+    assert_eq!((read(hebrew, "word"), read(hebrew, "漢字"), read(hebrew, "שלום")), (vec![], vec![], vec![asian]));
+    let other = "<w:rFonts w:ascii=\"Arial\" w:hAnsi=\"Georgia\"/>";
+    assert_eq!((read(other, "word"), read(other, "déjà")), (vec![], vec![asian]));
+}
+
+#[test]
+fn signs_of_lists_are_told_where_they_look_different() {
+    let read = |level: &str| {
+        let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/>{level}<w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/></w:lvl></w:abstractNum>\
+<w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>");
+        with_part(&line("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"7\"/></w:numPr>", "", TEXT), "numbering", &numbering).lost
+    };
+    let other = vec!["other numbers and signs of lists"];
+    assert_eq!(read("<w:rPr><w:rFonts w:hint=\"default\"/><w:b w:val=\"0\"/><w:color w:val=\"000000\"/></w:rPr><w:pPr><w:ind w:left=\"720\"/></w:pPr>"), Vec::<&str>::new());
+    for level in ["<w:rPr><w:b/></w:rPr>", "<w:rPr><w:color w:val=\"FF0000\"/></w:rPr>", "<w:suff w:val=\"nothing\"/>", "<w:isLgl/>", "<w:lvlRestart w:val=\"0\"/>", "<w:lvlPicBulletId w:val=\"0\"/>"] {
+        assert_eq!(read(level), other, "{level}");
+    }
+    // A level without numbers may have words.
+    let none = |words: &str| {
+        let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"none\"/><w:lvlText w:val=\"{words}\"/></w:lvl></w:abstractNum><w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>");
+        let all = with_part(&line("<w:numPr><w:numId w:val=\"7\"/></w:numPr>", "", TEXT), "numbering", &numbering);
+        (all.doc.paras[0].list, all.lost)
+    };
+    assert_eq!((none(""), none("Note:")), ((None, vec![]), (None, other)));
+}
+
+/// Word marks places for its own table of contents. Someone may have set a link to one of these.
+#[test]
+fn a_bookmark_is_missed_if_something_refers_to_it() {
+    let read = |mark: &str, link: &str| {
+        told(&format!("<w:p><w:bookmarkStart w:id=\"1\" w:name=\"{mark}\"/><w:hyperlink w:anchor=\"{link}\"><w:r>{TEXT}</w:r></w:hyperlink></w:p>"))
+    };
+    let marks = vec!["bookmarks"];
+    assert_eq!((read("_Toc1", "x"), read("_Toc1", "_Toc1"), read("OLE_LINK1", "x"), read("Prices", "x")), (vec![], marks.clone(), vec![], marks));
+}
+
+#[test]
+fn addresses_keep_their_place() {
+    let link = |body: &str, relation: &str| {
+        let doc = opened(file(body, STYLED, &[("@", relation)])).doc;
+        doc.paras[0].runs[0].format.link.as_ref().map(|l| l.to_string())
+    };
+    let outside = "<Relationship Id=\"a\" Type=\"x/hyperlink\" TargetMode=\"External\" Target=\"https://a.org/x\"/>";
+    let wanted = Some("https://a.org/x#top".to_string());
+    assert_eq!(link(&format!("<w:p><w:hyperlink r:id=\"a\" w:anchor=\"top\"><w:r>{TEXT}</w:r></w:hyperlink></w:p>"), outside), wanted);
+    let field = |says: &str| format!("<w:p><w:fldSimple w:instr=\"{}\"><w:r>{TEXT}</w:r></w:fldSimple></w:p>", says.replace('"', "&quot;"));
+    assert_eq!(link(&field("HYPERLINK \"https://a.org/x\" \\l \"top\""), ""), wanted);
+    assert_eq!(link(&field("HYPERLINK \\l \"top\""), ""), Some("#top".to_string()));
+    assert_eq!(told(&field("HYPERLINK \"https://a.org/x\" \\o \"Go there\"")), vec!["notes that show at links"]);
+}
+
+/// Someone may have made a style for later. One that a program adds to all files isn't such.
+#[test]
+fn a_style_that_no_text_has_is_told() {
+    let style = |name: &str, key: &str, based: &str| {
+        format!("<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"{key}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"{based}\"/></w:style>")
+    };
+    let read = |styles: &str, body: &str| opened(file(body, &format!("{STYLED}{styles}"), &[])).lost;
+    let text = line("", "", TEXT);
+    let unused = "styles that no text has";
+    assert_eq!(read(&style("Warning", "w", "a"), &text), vec![unused]);
+    assert!(read(&style("Text Body", "w", "a"), &text).is_empty());
+    let (used, other) = (line("<w:pStyle w:val=\"w\"/>", "", TEXT), "other styles, but for their look");
+    assert_eq!(read(&style("Warning", "w", "a"), &used), vec![other]);
+    // One that another is based on is used with it.
+    let both = style("Note", "n", "a") + &style("Warning", "w", "n");
+    assert_eq!((read(&both, &used), read(&both, &line("<w:pStyle w:val=\"n\"/>", "", TEXT))), (vec![other], vec![other, unused]));
+}
+
+#[test]
+fn faces_that_word_has_as_symbols_are_read() {
+    let sign = "<mc:AlternateContent><mc:Choice Requires=\"w16se\"><w16se:symEx w16se:font=\"Segoe UI Emoji\" w16se:char=\"1F60A\"/></mc:Choice><mc:Fallback><w:t>x</w:t></mc:Fallback></mc:AlternateContent>";
+    let all = opened(file(&line("", "", &format!("<w:t>a</w:t>{sign}")), STYLED, &[]));
+    assert_eq!((texts(&all.doc), all.lost), (vec!["a😊"], Vec::new()));
+}

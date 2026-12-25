@@ -370,6 +370,7 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
     if kind == Kind::Word {
         return false;
     }
+    let doc = &doc.without_languages();
     let (setup, usual) = (&*doc.setup, Setup::default());
     let is_text = kind == Kind::Text;
     if (setup.page, &setup.styles, &setup.header, &setup.footer) != (usual.page, &usual.styles, &usual.header, &usual.footer) {

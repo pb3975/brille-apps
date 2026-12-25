@@ -11,6 +11,9 @@ mod edit;
 mod faces;
 mod files;
 mod icons;
+mod known;
+#[cfg(test)]
+mod known_tests;
 mod layout;
 mod markdown;
 mod page;

@@ -510,6 +510,24 @@ fn a_cut_picture_fills_its_place() {
     assert_ne!(color(frame.x - 6.0), red);
 }
 
+/// Where a word may be split nothing shows, and a hyphen that keeps its word whole looks like any other.
+#[test]
+fn hyphens_look_alike() {
+    let shot = |text: &str| {
+        let mut doc = Document::from(vec![Para::new(StyleId::Heading1, text), Para::body(text)], Default::default());
+        Rc::make_mut(&mut doc.setup).header[0] = format!("{text} {{title}}");
+        let mut d = Desk::new(doc);
+        d.r.render();
+        let canvas = d.r.rect("page").unwrap();
+        let (across, down) = (canvas.x as usize..(canvas.x + canvas.w) as usize, canvas.y as usize..(canvas.y + canvas.h) as usize);
+        let outline: Vec<_> = (100..160).flat_map(|y| (20..220).map(move |x| (x, y))).collect();
+        let places = down.flat_map(|y| across.clone().map(move |x| (x, y))).chain(outline);
+        places.map(|(x, y)| d.r.pixels().at(x, y)).collect::<Vec<_>>()
+    };
+    let (usual, other) = (shot("My e-mail softly"), shot("My e\u{2011}mail so\u{ad}ft\u{ad}ly"));
+    assert!(usual.iter().zip(&other).filter(|(a, b)| a != b).count() == 0 && usual != shot("My e mail softly"));
+}
+
 /// Undo takes away what the pointer holds, and then letting go of it changes nothing.
 #[test]
 fn what_is_held_may_be_undone() {

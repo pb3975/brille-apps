@@ -23,6 +23,8 @@ fn told(doc: &Document) -> Vec<String> {
         }
     };
     let mut lines = vec![format!("{:?} {:?} {:?} {:?}", doc.setup.page, doc.setup.header, doc.setup.footer, (doc.setup.band_looks, doc.setup.is_first_plain))];
+    let setup = &doc.setup;
+    lines.push(format!("{:?} {:?} {:?} {:?}", setup.languages, setup.tab, setup.switches, setup.about));
     lines.extend(doc.setup.styles.iter().map(|s| format!("{s:?}")));
     for p in &doc.paras {
         let mut line = format!("{:?} {:?}", p.style, p.shape);
@@ -46,18 +48,18 @@ fn told(doc: &Document) -> Vec<String> {
     lines
 }
 
-fn same(a: &Document, b: &Document, what: &str) {
+pub fn same(a: &Document, b: &Document, what: &str) {
     let (a, b) = (told(a), told(b));
     for i in 0..a.len().max(b.len()) {
         assert_eq!(a.get(i), b.get(i), "{what}, line {i}");
     }
 }
 
-fn write(doc: &Document) -> Vec<u8> {
+pub fn write(doc: &Document) -> Vec<u8> {
     docx_write::write(doc).unwrap()
 }
 
-fn opened(bytes: Vec<u8>) -> Opened {
+pub fn opened(bytes: Vec<u8>) -> Opened {
     let opened = read(bytes).unwrap();
     opened.doc.check();
     opened
@@ -75,7 +77,7 @@ fn length(dice: &mut Dice, most: usize) -> f32 {
 
 fn some_look(dice: &mut Dice) -> Format {
     let mut f = Format::default();
-    match dice.below(14) {
+    match dice.below(15) {
         0 => f.bold = Some(true),
         1 => f.italic = Some(true),
         2 => f.underline = true,
@@ -86,6 +88,7 @@ fn some_look(dice: &mut Dice) -> Format {
         7 => f.color = Some(rgb(dice.below(0xffffff) as u32)),
         8 => f.highlight = Some(rgb([0xffff00, 0xfff2a8, 0x00ff00][dice.below(3)])),
         9 => f.link = Some(name(["https://example.org/?a=1&b=\"2\"", "#here", "mailto:a@b.org"][dice.below(3)])),
+        11 => f.language = Some(name(["fr-FR", "sr-Latn-RS"][dice.below(2)])),
         10 => f = Format { bold: Some(true), italic: Some(true), underline: true, size: Some(31), color: Some(rgb(0x102030)), ..f },
         _ => {}
     }
@@ -96,7 +99,7 @@ fn some_para(dice: &mut Dice, images: &[Rc<Image>], cell: Option<Cell>) -> Para 
     let style = STYLES[[0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7][dice.below(11)]];
     let mut para = Para::new(style, "");
     for _ in 0..dice.below(5) {
-        let text = ["word ", "<tag> & \"more\"", " two  spaces ", "tab\tand\nbreak", "ünïcode 漢字 🙂", "x"][dice.below(6)];
+        let text = ["word ", "<tag> & \"more\"", " two  spaces ", "tab\tand\nbreak", "ünïcode 漢字 🙂", "x", "so\u{ad}ft e\u{2011}mail"][dice.below(7)];
         let format = some_look(dice);
         para.push(text, format);
         if dice.below(8) == 0 {
@@ -142,6 +145,8 @@ fn some_para(dice: &mut Dice, images: &[Rc<Image>], cell: Option<Cell>) -> Para 
         para.shape.first = Some(length(dice, 20) + 1.0);
     } else if dice.below(6) == 0 {
         para.shape.right = Some(length(dice, 40) + 51.0);
+    } else if dice.below(8) == 0 {
+        para.shape.left = Some(-length(dice, 40) - 1.0);
     }
     para
 }
@@ -200,6 +205,12 @@ fn some_document(seed: u32) -> Document {
             setup.band_looks[1] = BandLook { size: 23, ink: rgb(0x804000) };
         }
     }
+    if dice.below(2) == 0 {
+        setup.languages = [Some(name("de-CH")), None, Some(name("ar-SA"))];
+        setup.tab = length(&mut dice, 60) + 5.0;
+        setup.switches = vec!["w:mirrorMargins", "w:autoHyphenation"];
+        setup.about = vec![("dc:creator", "Ada & <Bob>".to_string()), ("Company", "\"Us\"".to_string())];
+    }
     Document::from(paras, setup)
 }
 
@@ -226,7 +237,7 @@ fn the_samples_read_the_same() {
 }
 
 /// A file with this body and these styles, as short as Word would still open it.
-fn file(body: &str, styles: &str, others: &[(&str, &str)]) -> Vec<u8> {
+pub fn file(body: &str, styles: &str, others: &[(&str, &str)]) -> Vec<u8> {
     let mut zip = Builder::new();
     let relations: String = others.iter().filter(|o| o.0.starts_with('@')).map(|o| o.1).collect();
     zip.add("word/document.xml", format!("<?xml version=\"1.0\"?><w:document><w:body>{body}</w:body></w:document>").as_bytes());
@@ -238,11 +249,11 @@ fn file(body: &str, styles: &str, others: &[(&str, &str)]) -> Vec<u8> {
     zip.finish().unwrap()
 }
 
-fn texts(doc: &Document) -> Vec<&str> {
+pub fn texts(doc: &Document) -> Vec<&str> {
     doc.paras.iter().map(|p| p.text.as_str()).collect()
 }
 
-const STYLED: &str = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme=\"minorHAnsi\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault>\
+pub const STYLED: &str = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme=\"minorHAnsi\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault>\
 <w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"259\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>\
 <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\"><w:name w:val=\"Normal\"/></w:style>\
 <w:style w:type=\"paragraph\" w:styleId=\"h1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"a\"/><w:pPr><w:spacing w:before=\"240\" w:after=\"0\"/></w:pPr><w:rPr><w:b/><w:color w:val=\"2F5496\"/><w:sz w:val=\"32\"/></w:rPr></w:style>\
@@ -293,18 +304,19 @@ fn breaks_fields_and_changes() {
     let link = |i: usize, r: usize| doc.paras[i].runs[r].format.link.as_ref().map(|l| l.to_string());
     assert_eq!((link(4, 0), link(4, 1), link(6, 0)), (Some("https://a.org".to_string()), None, Some("#x".to_string())));
     assert!(doc.paras[7].is_rule());
-    assert_eq!(all.lost, vec!["changes that were marked", "hidden text", "the look of capitals", "footnotes"]);
+    let over = "text that lies over the header or the footer";
+    assert_eq!(all.lost, vec![over, "changes that were marked", "hidden text", "the look of capitals", "footnotes"]);
     let page = &doc.setup.page;
     assert!(page.width == 792.0 && page.top == 72.0 && page.left <= 378.0 && page.inner_width() > 30.0);
 }
 
 /// A line of text, with what its paragraph and its run say.
-fn line(para: &str, run: &str, inner: &str) -> String {
+pub fn line(para: &str, run: &str, inner: &str) -> String {
     format!("<w:p><w:pPr>{para}</w:pPr><w:r><w:rPr>{run}</w:rPr>{inner}</w:r></w:p>")
 }
 
 /// A part such as a header, by the id that sections name it with.
-fn part_of(id: &str) -> String {
+pub fn part_of(id: &str) -> String {
     format!("<Relationship Id=\"{id}\" Type=\"x/header\" Target=\"{id}.xml\"/>")
 }
 
@@ -466,35 +478,6 @@ fn what_is_lost_is_told() {
     }
 }
 
-/// A formula becomes a line of text that still means the same.
-#[test]
-fn formulas_become_text() {
-    let text = |t: &str| format!("<m:r><m:t>{t}</m:t></m:r>");
-    let e = |inner: &str| format!("<m:e>{inner}</m:e>");
-    let square = |of: &str| format!("<m:sSup>{}<m:sup>{}</m:sup></m:sSup>", e(&text(of)), text("2"));
-    let over = |a: &str, b: &str| format!("<m:f><m:num>{a}</m:num><m:den>{b}</m:den></m:f>");
-    let root = |inner: &str| format!("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/>{}</m:rad>", e(inner));
-    let roots = format!("{}{}", text("x="), over(&format!("{}{}", text("-b±"), root(&format!("{}{}", square("b"), text("-4ac")))), &text("2a")));
-    let sum = format!("<m:nary><m:naryPr><m:chr m:val=\"∑\"/></m:naryPr><m:sub>{}</m:sub><m:sup>{}</m:sup>{}</m:nary>", text("i=1"), text("n"), e(&text("i")));
-    let brackets = |inner: &str| format!("<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/></m:dPr>{}</m:d>", e(inner));
-    for (formula, wanted) in [
-        (roots, "x=(-b±√(b^2-4ac))/(2a)"),
-        (format!("{}{}", over(&text("4"), &text("3")), text("x")), "(4/3)x"),
-        (over(&text("1"), &text("2")), "1/2"),
-        (sum, "∑_(i=1)^n i"),
-        (format!("<m:rad><m:deg>{}</m:deg>{}</m:rad>", text("3"), e(&text("x"))), "√(3&x)"),
-        (format!("<m:sSub>{}<m:sub>{}</m:sub></m:sSub>", e(&text("a")), text("n+1")), "a_(n+1)"),
-        (format!("{}{}", brackets(&text("a+b")), text("c")), "[a+b]c"),
-        (format!("<m:func><m:fName>{}</m:fName>{}</m:func>", text("sin"), e(&text("x"))), "sin(x)"),
-        (format!("<m:m><m:mr>{}{}</m:mr><m:mr>{}{}</m:mr></m:m>", e(&text("1")), e(&text("0")), e(&text("0")), e(&text("1"))), "(1, 0; 0, 1)"),
-        // Something that no one has thought of keeps its letters.
-        (format!("<m:odd>{}</m:odd>", text("q")), "q"),
-    ] {
-        let all = opened(file(&format!("<w:p><m:oMath>{formula}</m:oMath></w:p>"), STYLED, &[]));
-        assert_eq!((texts(&all.doc), all.lost), (vec![wanted], vec!["formulas, but for their text"]));
-    }
-}
-
 /// Heads of tables are often white on a dark color, and that color is lost.
 #[test]
 fn white_text_is_dark_where_the_color_behind_it_is_lost() {
@@ -525,7 +508,7 @@ fn a_picture_that_was_not_found_becomes_a_link() {
 }
 
 /// A file with a picture that `one` stands for.
-fn with_picture(body: &str) -> Opened {
+pub fn with_picture(body: &str) -> Opened {
     let relation = "<Relationship Id=\"one\" Type=\"x/image\" Target=\"one.png\"/>";
     // `file` only takes text, so the picture is added to what it gives.
     let mut zip = Builder::new();
@@ -858,7 +841,8 @@ fn a_part_that_is_damaged_is_told() {
     let relations: String = parts.iter().map(|p| format!("<Relationship Id=\"{}\" Type=\"x/{}\" Target=\"{}\"/>", p.1, p.1, &p.0[5..])).collect();
     let mut others: Vec<(&str, &str)> = parts.iter().map(|p| (p.0, p.2)).collect();
     others.push(("@", &relations));
-    let body = "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:drawing><a:blip r:embed=\"image\"/></w:drawing></w:r></w:p>\
+    let body = "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic>\
+<pic:blipFill><a:blip r:embed=\"image\"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>\
         <w:sectPr><w:headerReference w:type=\"default\" r:id=\"header\"/></w:sectPr>";
     let whole = file(body, STYLED, &others);
     let all = opened(whole.clone());
