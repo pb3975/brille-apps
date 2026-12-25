@@ -1244,7 +1244,7 @@ mod tests {
         for i in 0..count {
             if dice.below(12) == 0 {
                 let rows = 1 + dice.below(40);
-                let table = Table { id: i as u32 + 1, widths: vec![100.0, 80.0, 200.0], has_head: dice.below(2) == 0, lines: Lines::All };
+                let table = Table { id: i as u32 + 1, widths: vec![100.0, 80.0, 200.0], has_head: dice.below(2) == 0, keeps_rows: true, lines: Lines::All };
                 let mut grid = Grid::new(table, rows);
                 for _ in 0..rows {
                     let (row, col) = (dice.below(rows), dice.below(3));
@@ -1284,7 +1284,7 @@ mod tests {
         for seed in 0..40 {
             let mut dice = Dice::new(seed + 500);
             let rows = 2 + dice.below(8);
-            let mut grid = Grid::new(Table { id: 1, widths: vec![200.0, 251.0], has_head: true, lines: Lines::All }, rows);
+            let mut grid = Grid::new(Table { id: 1, widths: vec![200.0, 251.0], has_head: true, keeps_rows: true, lines: Lines::All }, rows);
             for (i, row) in grid.rows.iter_mut().enumerate() {
                 for cell in row.iter_mut() {
                     let size = if i == 0 { 1 + dice.below(6) } else if dice.below(4) == 0 { 900 } else { dice.below(90) };

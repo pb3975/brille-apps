@@ -928,6 +928,7 @@ impl<'a> Reader<'a> {
             id: self.next_table,
             widths: share_widths(&rows, columns.len(), width),
             has_head,
+            keeps_rows: true,
             lines: Lines::Rows,
         });
         self.next_table += 1;

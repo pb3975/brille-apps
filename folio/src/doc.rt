@@ -216,6 +216,8 @@ pub struct Table {
     pub widths: Vec<f32>,
     /// Whether the first row names the columns.
     pub has_head: bool,
+    /// Whether no row of it may be split at the end of a page in other programs. Here only one that fills a page is.
+    pub keeps_rows: bool,
     pub lines: Lines,
 }
 
@@ -993,7 +995,7 @@ pub mod tests {
 
     #[test]
     fn a_table_comes_apart_and_together() {
-        let table = Table { id: 3, widths: vec![50.0, 60.0], has_head: true, lines: Lines::All };
+        let table = Table { id: 3, widths: vec![50.0, 60.0], has_head: true, keeps_rows: true, lines: Lines::All };
         let mut grid = Grid::new(table, 2);
         grid.rows[1][0] = vec![Para::body("one"), Para::body("two")];
         let doc = Document::from(grid.paras(), Setup::default());

@@ -1772,7 +1772,8 @@ impl Reader<'_> {
             *width = ((*width * 100.0).round() / 100.0).max((room / across as f32).min(16.0));
         }
         let named_head = rows[0].child("w:trPr").and_then(|p| p.child("w:tblHeader")).map_or(false, is_on);
-        let table = Rc::new(Table { id: self.tables + 1, widths, has_head: named_head || (style_has_head && asks_head), lines });
+        let keeps_rows = rows.iter().all(|r| r.child("w:trPr").and_then(|p| p.child("w:cantSplit")).map_or(false, is_on));
+        let table = Rc::new(Table { id: self.tables + 1, widths, has_head: named_head || (style_has_head && asks_head), keeps_rows, lines });
         self.tables += 1;
 
         let outer = std::mem::take(&mut self.paras);

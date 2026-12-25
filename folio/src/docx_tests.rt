@@ -161,7 +161,7 @@ fn some_document(seed: u32) -> Document {
                 let (rows, cols) = (dice.below(4) + 1, dice.below(4) + 1);
                 let widths = (0..cols).map(|_| length(&mut dice, 60) + 30.0).collect();
                 let lines = [Lines::All, Lines::Rows, Lines::None][dice.below(3)];
-                let table = Rc::new(Table { id: part as u32 + 70, widths, has_head: dice.below(2) == 0, lines });
+                let table = Rc::new(Table { id: part as u32 + 70, widths, has_head: dice.below(2) == 0, keeps_rows: dice.below(2) == 0, lines });
                 for row in 0..rows {
                     for col in 0..cols {
                         for _ in 0..dice.below(2) + 1 {
@@ -612,6 +612,20 @@ fn tables_of_word() {
     assert!(table.lines == Lines::All && !table.has_head && table.widths.iter().sum::<f32>() <= doc.setup.page.inner_width() + 0.1);
     // The style of the table takes the room between lines away that the whole file asks for.
     assert_eq!(doc.paras[0].shape, Shape { line: Some(1.0), ..Shape::default() });
+}
+
+/// A table that is made here has whole rows on every page, in Word too. One of a file stays as it was there.
+#[test]
+fn rows_stay_whole() {
+    let part = |doc: &Document| Archive::read(write(doc)).unwrap().text("word/document.xml", 1 << 24).unwrap();
+    let text = part(&super::markdown::read("| a | b |\n| - | - |\n| c | d |\n", &|_: &str| None));
+    assert!(text.contains("<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>") && text.contains("<w:tr><w:trPr><w:cantSplit/></w:trPr>"), "{text}");
+    let row = |says: &str| format!("<w:tr><w:trPr>{says}</w:trPr><w:tc><w:p/></w:tc></w:tr>");
+    for (body, keeps) in [(row("") + &row(""), false), (row("<w:cantSplit/>").repeat(2), true), (row("<w:cantSplit w:val=\"0\"/>"), false)] {
+        let doc = opened(file(&format!("<w:tbl>{body}</w:tbl>"), "", &[])).doc;
+        assert_eq!(doc.paras[0].cell.as_ref().unwrap().table.keeps_rows, keeps, "{body}");
+        assert_eq!(part(&doc).contains("<w:cantSplit/>"), keeps);
+    }
 }
 
 /// A file with some bytes that aren't what they were. Whatever comes of it, nothing may break.

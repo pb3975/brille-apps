@@ -1336,6 +1336,7 @@ impl Editor {
             id: self.doc.new_table_id(),
             widths: vec![width / cols as f32; cols],
             has_head: rows > 1,
+            keeps_rows: true,
             lines: Lines::Rows,
         };
         self.begin();
@@ -1847,7 +1848,7 @@ mod tests {
         let mut paras = Vec::new();
         for i in 0..14 {
             if dice.below(4) == 0 {
-                let table = Table { id: 100 + i, widths: vec![80.0; 1 + dice.below(3)], has_head: dice.below(2) == 0, lines: Lines::All };
+                let table = Table { id: 100 + i, widths: vec![80.0; 1 + dice.below(3)], has_head: dice.below(2) == 0, keeps_rows: true, lines: Lines::All };
                 let mut grid = Grid::new(table, 1 + dice.below(4));
                 grid.rows[0][0] = vec![Para::body("cell"), Para::body("more")];
                 paras.extend(grid.paras());

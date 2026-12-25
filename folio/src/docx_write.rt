@@ -584,8 +584,12 @@ impl Writer<'_> {
                     if place.is_some() {
                         self.out.push_str("</w:tr>");
                     }
-                    let head = if table.has_head && cell.row == 0 { "<w:trPr><w:tblHeader/></w:trPr>" } else { "" };
-                    self.out.push_str(&format!("<w:tr>{head}"));
+                    self.out.push_str("<w:tr>");
+                    let is_head = table.has_head && cell.row == 0;
+                    if table.keeps_rows || is_head {
+                        let (whole, head) = (if table.keeps_rows { "<w:cantSplit/>" } else { "" }, if is_head { "<w:tblHeader/>" } else { "" });
+                        self.out.push_str(&format!("<w:trPr>{whole}{head}</w:trPr>"));
+                    }
                 }
                 self.out.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/></w:tcPr>", twips(table.widths[cell.col])));
                 place = Some(here);
