@@ -1,6 +1,7 @@
 //! Reads Excel's files. They may be damaged or made to do harm, so everything has a limit, and what makes no sense is
 //! left out.
 
+use super::known::{has_more, has_own_look, is_on};
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
 use super::table::Tables;
@@ -365,8 +366,21 @@ fn what_if(a: &str) -> Option<String> {
     })
 }
 
-/// What LibreOffice writes into every file, though nobody asked for it.
-const USUAL_HEADERS: [&str; 2] = ["&C&\"Times New Roman,Regular\"&12&A", "&C&\"Times New Roman,Regular\"&12Page &P"];
+/// What LibreOffice calls a page in the languages that Tally's fonts know, and some others.
+const PAGES: &str = "Page Seite Página Pagina Pàgina Páxina Sida Side Sivu Lehekülg Leht Lapa Puslapis Strona Stránka Strana Stranica Stran Oldal Pagină Sayfa Faqja Síða \
+    Orrialdea Pajenn Tudalen Leathanach Paĝo Halaman Trang Страница Сторінка Старонка Страна Σελίδα ページ 페이지 页 頁 עמוד صفحة";
+
+/// Whether it is the header with the sheet's name or the footer with the page's number that LibreOffice gives to every
+/// sheet, though nobody asked for them. Its language says what the font's style and a page are called.
+fn is_usual_header(words: &str) -> bool {
+    let Some((style, rest)) = words.strip_prefix("&C&\"Times New Roman").and_then(|rest| rest.split_once("\"&12")) else {
+        return false;
+    };
+    // A color can be named too, such as `&K000000`.
+    let rest = rest.strip_prefix("&K").and_then(|rest| rest.get(6..)).unwrap_or(rest);
+    let is_page = || rest.strip_suffix(" &P").is_some_and(|word| PAGES.split_whitespace().any(|page| page == word));
+    (style.is_empty() || style.starts_with(',')) && (rest == "&A" || is_page())
+}
 
 /// What goes last when all that is lost is said, as it is the least that somebody would miss.
 const MINOR: [&str; 7] = [
@@ -513,8 +527,10 @@ impl Reader {
             self.lose("signatures");
         }
         let core = file.linked(&links, "core-properties").and_then(|p| file.tree(&p));
+        // LibreOffice writes this one with nothing in it.
+        let own = file.linked(&links, "custom-properties").and_then(|p| file.tree(&p));
         let is_said = |name: &str| core.as_ref().and_then(|c| c.child(name)).is_some_and(|n| !n.text().trim().is_empty());
-        if ["title", "subject", "keywords", "description", "category"].iter().any(|name| is_said(name)) || links.values().any(|l| l.0 == "custom-properties") {
+        if ["title", "subject", "keywords", "description", "category"].iter().any(|name| is_said(name)) || own.is_some_and(|own| own.child("property").is_some()) {
             self.lose("properties of the file");
         }
     }
@@ -877,13 +893,15 @@ impl Reader {
                 "brk" => self.lose("print settings"),
                 "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader" | "firstFooter" if !is_empty => {
                     let words = scan.text(name);
-                    if !words.trim().is_empty() && !USUAL_HEADERS.contains(&words.as_str()) {
+                    if !words.trim().is_empty() && !is_usual_header(&words) {
                         self.lose("print settings");
                     }
                 }
                 "printOptions" | "pageSetUpPr" | "pageSetup" => {
-                    let is_set = ["headings", "gridLines", "horizontalCentered", "verticalCentered", "fitToPage", "blackAndWhite"].iter().any(|n| flag(a, n, false));
-                    if is_set || raw(a, "orientation") == Some("landscape") || whole(a, "scale").is_some_and(|s| s != 100) {
+                    let is_set = ["headings", "gridLines", "horizontalCentered", "verticalCentered", "fitToPage", "blackAndWhite", "draft"].iter().any(|n| flag(a, n, false));
+                    let has_words = [("orientation", "portrait"), ("errors", "displayed"), ("pageOrder", "downThenOver"), ("cellComments", "none")].iter().any(|(name, usual)| raw(a, name).is_some_and(|own| own != *usual && own != "default"));
+                    let first = whole(a, "firstPageNumber").filter(|_| flag(a, "useFirstPageNumber", false)).unwrap_or(1);
+                    if is_set || has_words || first != 1 || whole(a, "scale").is_some_and(|s| s != 100) || whole(a, "copies").is_some_and(|n| n > 1) {
                         self.lose("print settings");
                     }
                 }
@@ -1401,6 +1419,18 @@ impl Reader {
                 }
                 continue;
             };
+            let about = anchor.find(&["graphicFrame", "nvGraphicFramePr", "cNvPr"]);
+            let says = |name: &str| about.and_then(|a| a.get(name)).filter(|text| !matches!(text.trim(), "" | "0" | "false"));
+            for (is_there, what) in [
+                (["descr", "title", "hidden"].iter().any(|name| says(name).is_some()), "details of charts"),
+                (about.is_some_and(|a| a.nodes().iter().any(|n| n.name.starts_with("hlink"))), "links"),
+                (anchor.child("graphicFrame").and_then(|f| f.get("macro")).is_some_and(|name| !name.is_empty()), "macros"),
+                (anchor.child("clientData").is_some_and(|n| matches!(n.get("fPrintsWithSheet"), Some("0" | "false"))), "print settings"),
+            ] {
+                if is_there {
+                    self.lose(what);
+                }
+            }
             let found = if self.charts < MOST_CHARTS { file.tree(path).and_then(|tree| self.read_chart(&tree, id)) } else { None };
             match found {
                 Some(chart) => {
@@ -1420,10 +1450,7 @@ impl Reader {
         let legend = chart.child("legend");
         let own_side = legend.and_then(|l| l.child("legendPos")).and_then(|p| p.get("val"));
         // Whether there is more to it than Tally keeps.
-        let mut has_more = has_details(plot) || tree.child("style").is_some_and(|s| s.get("val") != Some("2"));
-        let says = |name: &str, usual: &str| chart.child(name).is_some_and(|n| n.get("val") != Some(usual));
-        has_more |= says("dispBlanksAs", "gap") || is_on(chart, "plotVisOnly") == Some(false) || legend.is_some_and(|l| l.child("legendEntry").is_some());
-        has_more |= [plot, tree].iter().any(|n| n.child("spPr").is_some_and(has_background));
+        let mut has_more = has_more(tree);
         for group in plot.nodes() {
             let value = |name: &str| group.child(name).and_then(|n| n.get("val")).unwrap_or("");
             let shape = match group.name.as_str() {
@@ -1432,14 +1459,10 @@ impl Reader {
                 "areaChart" | "area3DChart" => Shape::Area,
                 "pieChart" | "pie3DChart" | "doughnutChart" | "ofPieChart" => Shape::Pie,
                 "scatterChart" | "bubbleChart" => Shape::Scatter,
-                other => {
-                    has_more |= other.ends_with("Chart");
-                    continue;
-                }
+                _ => continue,
             };
             let is_stacked = value("grouping").contains("tacked");
             has_more |= found.is_some() || value("grouping") == "percentStacked" || (is_stacked && shape == Shape::Line);
-            has_more |= !matches!(group.name.as_str(), "barChart" | "lineChart" | "areaChart" | "pieChart" | "scatterChart");
             has_more |= shape != Shape::Pie && is_on(group, "varyColors") == Some(true) && group.all("ser").len() == 1;
             let own = found.get_or_insert(Chart {
                 shape,
@@ -1466,7 +1489,7 @@ impl Reader {
                     has_more = true;
                     continue;
                 };
-                has_more |= has_own_look(series, shape, own.series.len());
+                has_more |= has_own_look(series, shape, own.series.len(), is_on(group, "marker") == Some(true));
                 let name = source(["tx", "tx"]);
                 let labels = source(["cat", "xVal"]);
                 // Names and labels can be there as text, without cells that have them.
@@ -1476,13 +1499,20 @@ impl Reader {
                 own.labels = own.labels.or(labels);
             }
         }
-        for axis in plot.nodes().into_iter().filter(|n| n.name.ends_with("Ax")) {
+        let axes: Vec<&Node> = plot.nodes().into_iter().filter(|n| n.name.ends_with("Ax")).collect();
+        has_more |= axes.len() > 2;
+        for axis in &axes {
             let is_turned = axis.find(&["scaling", "orientation"]).is_some_and(|o| o.get("val") == Some("maxMin"));
             match &mut found {
                 Some(bars) if bars.shape == Shape::Bar && axis.name != "valAx" => bars.is_upward = !is_turned,
                 _ => has_more |= is_turned,
             }
         }
+        // Below bars that start from the top, the numbers are where the last one is.
+        let is_downward = found.as_ref().is_some_and(|c| c.shape == Shape::Bar && !c.is_upward);
+        has_more |= axes.iter().any(|axis| {
+            axis.child("crosses").and_then(|n| n.get("val")).is_some_and(|at| at != "autoZero" && !(at == "max" && is_downward && axis.name == "valAx"))
+        });
         // Without any series it is a chart whose cells were deleted. It stays, as an empty one.
         let is_empty = plot.nodes().into_iter().all(|group| group.child("ser").is_none());
         let mut found = found.filter(|c| is_empty || !c.series.is_empty())?;
@@ -1499,6 +1529,9 @@ impl Reader {
         if has_more {
             self.lose("details of charts");
         }
+        if tree.child("userShapes").is_some() {
+            self.lose("drawings");
+        }
         Some(found)
     }
 }
@@ -1507,80 +1540,6 @@ impl Reader {
 fn words_of(paragraph: &Node) -> String {
     let runs = paragraph.nodes().into_iter().filter(|n| matches!(n.name.as_str(), "r" | "fld" | "br"));
     runs.map(|run| if run.name == "br" { " ".to_string() } else { run.child("t").map_or(String::new(), |t| t.text()) }).collect()
-}
-
-/// What a part of a chart says about something that is on or off.
-fn is_on(node: &Node, name: &str) -> Option<bool> {
-    node.child(name).map(|n| !matches!(n.get("val"), Some("0" | "false")))
-}
-
-/// Whether a chart has something that people add to it: trend lines, numbers at its points, names of axes, or axes that are
-/// hidden or have their own ends, steps and number formats.
-fn has_details(plot: &Node) -> bool {
-    let mut open = vec![plot];
-    let mut axes = 0;
-    while let Some(node) = open.pop() {
-        let has = |name: &str| is_on(node, name) == Some(true);
-        match node.name.as_str() {
-            "trendline" | "errBars" | "upDownBars" | "hiLowLines" | "dropLines" | "dTable" => return true,
-            // Series that a filter of the chart leaves out.
-            name if name.starts_with("filtered") => return true,
-            "dLbls" if ["showVal", "showCatName", "showSerName", "showPercent"].iter().any(|n| has(n)) => return true,
-            "scaling" if ["min", "max", "logBase"].iter().any(|n| node.child(n).is_some()) => return true,
-            "catAx" | "valAx" | "dateAx" | "serAx" => {
-                axes += 1;
-                let has_format = node.child("numFmt").is_some_and(|n| n.get("sourceLinked") == Some("0") && n.get("formatCode") != Some("General"));
-                if has_format || ["title", "majorUnit", "minorUnit", "dispUnits"].iter().any(|n| node.child(n).is_some()) || has("delete") || axes > 2 {
-                    return true;
-                }
-            }
-            "ser" if has("invertIfNegative") || has("smooth") || has("explosion") => return true,
-            "pieChart" if has("firstSliceAng") => return true,
-            _ => {}
-        }
-        open.extend(node.nodes());
-    }
-    false
-}
-
-/// Whether somebody chose how a series or one of its points looks. Excel also writes the looks that they have anyway: the
-/// colors of the theme in their order, and white lines around the pieces of a pie.
-fn has_own_look(series: &Node, shape: Shape, place: usize) -> bool {
-    let is_own = |node: &Node, place: usize| {
-        let Some(look) = node.child("spPr") else {
-            return false;
-        };
-        let has_color = |node: &Node, usual: &[&str]| {
-            let color = node.child("solidFill").and_then(|fill| fill.nodes().into_iter().next());
-            color.is_some_and(|color| color.name != "schemeClr" || !usual.iter().any(|own| color.get("val") == Some(own)))
-        };
-        let accent = format!("accent{}", place % 6 + 1);
-        let line = look.child("ln");
-        let has_line = |name: &str| line.is_some_and(|l| l.child(name).is_some());
-        ["gradFill", "pattFill", "blipFill"].iter().any(|n| look.child(n).is_some())
-            || has_color(look, &[&accent])
-            || line.is_some_and(|l| has_color(l, &[&accent, "lt1", "bg1"]))
-            || line.and_then(|l| l.child("prstDash")).is_some_and(|dash| dash.get("val") != Some("solid"))
-            || match shape {
-                Shape::Line => has_line("noFill"),
-                // Tally draws points without a line, and the others filled.
-                Shape::Scatter => has_line("solidFill"),
-                _ => look.child("noFill").is_some(),
-            }
-    };
-    let place_of = |point: &Node| point.child("idx").and_then(|i| i.get("val")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let sign = series.child("marker").and_then(|m| m.child("symbol")).and_then(|s| s.get("val"));
-    is_own(series, place)
-        || series.all("dPt").iter().any(|point| is_own(point, if shape == Shape::Pie { place_of(point) } else { place }))
-        || (shape == Shape::Line && sign.is_some_and(|sign| sign != "none"))
-        || (shape == Shape::Scatter && sign == Some("none"))
-}
-
-/// Whether what is behind a chart has another color than white.
-fn has_background(look: &Node) -> bool {
-    let color = look.child("solidFill").and_then(|fill| fill.nodes().into_iter().next()).and_then(|color| color.get("val").or(color.get("lastClr")));
-    let is_white = color.map_or(true, |color| ["lt1", "bg1", "window"].contains(&color) || color.eq_ignore_ascii_case("ffffff"));
-    !is_white || ["gradFill", "pattFill", "blipFill"].iter().any(|n| look.child(n).is_some())
 }
 
 /// What something on a sheet is that isn't a chart Tally knows.

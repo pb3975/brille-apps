@@ -1,5 +1,6 @@
 //! Excel's files: a ZIP file with XML for the workbook, its looks, and each sheet.
 
+mod known;
 mod read;
 mod scan;
 mod single;

@@ -327,6 +327,9 @@ fn what_is_lost_is_said() {
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='colorScale'><colorScale><cfvo type='formula' val='A1'/><cfvo type='max'/><color rgb='FF000000'/><color rgb='FFFFFFFF'/></colorScale></cfRule></conditionalFormatting>", "some conditional formats"),
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='aboveAverage' stdDev='1'/></conditionalFormatting>", "some conditional formats"),
         ("<cellWatches><cellWatch r='A1'/></cellWatches>", "watched cells"), ("<sheetPr transitionEvaluation='1'/>", "settings for computing"),
+        ("<headerFooter><oddHeader>&amp;C&amp;\"Times New Roman\"&amp;12Plan &amp;A</oddHeader></headerFooter>", "print settings"),
+        ("<headerFooter><oddFooter>&amp;C&amp;\"Times New Roman\"&amp;12Secret &amp;P</oddFooter></headerFooter>", "print settings"),
+        ("<pageSetup firstPageNumber='7' useFirstPageNumber='1'/>", "print settings"), ("<pageSetup copies='3'/>", "print settings"), ("<pageSetup errors='blank'/>", "print settings"),
         ("<dataConsolidate><dataRefs><dataRef ref='A1:B2' sheet='B'/></dataRefs></dataConsolidate>", "sources that a sheet was put together from"),
     ] {
         assert_eq!(flaws(&with_sheet(sheet)), (vec![lost], vec![]), "{sheet}");
@@ -337,6 +340,24 @@ fn what_is_lost_is_said() {
         <sheetProtection sheet='0' objects='0'/><printOptions headings='false' gridLines='false'/><pageSetup paperSize='9' scale='100' orientation='portrait'/><headerFooter><oddHeader>&amp;C&amp;\"Times New Roman,Regular\"&amp;12&amp;A</oddHeader><oddFooter/></headerFooter>",
     );
     assert_eq!(flaws(&usual), (vec![], vec![]));
+    // LibreOffice has these on every new sheet, in its own language.
+    for (style, page, color) in [("", "Page", ""), (",Regular", "Page", "&amp;K000000"), (",Standard", "Seite", ""), (",Normál", "Oldal", ""), (",Обычный", "Страница", "&amp;Kffffff")] {
+        let font = format!("&amp;C&amp;\"Times New Roman{style}\"&amp;12{color}");
+        let usual = with_sheet(&format!(
+            "<pageSetup firstPageNumber='1' useFirstPageNumber='true' pageOrder='downThenOver' cellComments='none' draft='false' copies='1'/>\
+            <headerFooter><oddHeader>{font}&amp;A</oddHeader><oddFooter>{font}{page} &amp;P</oddFooter></headerFooter>"
+        ));
+        assert_eq!(flaws(&usual), (vec![], vec![]), "{style}");
+    }
+}
+
+/// LibreOffice writes a list of them into files that never had any.
+#[test]
+fn own_properties_of_a_file_are_said_if_there_are_any() {
+    let links = "<Relationships><Relationship Id='a' Type='x/officeDocument' Target='xl/workbook.xml'/><Relationship Id='b' Type='x/custom-properties' Target='docProps/custom.xml'/></Relationships>";
+    let lost = |own: &str| with_parts(&[("_rels/.rels", links), ("docProps/custom.xml", own)]).unwrap().lost;
+    assert_eq!(lost("<Properties/>"), Vec::<&str>::new());
+    assert_eq!(lost("<Properties><property name='Client'><vt:lpwstr>Smith</vt:lpwstr></property></Properties>"), vec!["properties of the file"]);
 }
 
 #[test]
@@ -1291,9 +1312,12 @@ fn charts_say_what_they_lose() {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
     }
     // Excel writes the usual looks too, so only others count: here for the second series and the third point.
-    let look = |fill: &str, line: &str| format!("<c:spPr>{fill}<a:ln w='9525'>{line}</a:ln></c:spPr>");
+    let look = |fill: &str, line: &str| format!("<c:spPr>{fill}<a:ln w='19050'>{line}</a:ln></c:spPr>");
     let color = |name: &str| format!("<a:solidFill><a:schemeClr val='{name}'/></a:solidFill>");
-    let own = |group: &str, more: &str| format!("<c:{group}>{}{}</c:{group}>", series(""), series(more));
+    let no_line = look("", "<a:noFill/>");
+    let own = |group: &str, more: &str| format!("<c:{group}>{}{}</c:{group}>", series(if group == "scatterChart" { &no_line } else { "" }), series(more));
+    let with_axis = |axis: &str, more: &str| format!("{}<c:{axis}>{more}</c:{axis}>", own("barChart", ""));
+    let around = |more: &str| format!("{}</c:plotArea>{more}<c:plotArea>", own("barChart", ""));
     let point = |look: String| format!("<c:dPt><c:idx val='2'/>{look}</c:dPt>");
     for (inner, is_usual) in [
         (own("barChart", &look(&color("accent2"), "<a:noFill/>")), true), (own("barChart", &look(&color("accent1"), "")), false), (own("barChart", &look(&color("tx1"), "")), false),
@@ -1311,6 +1335,27 @@ fn charts_say_what_they_lose() {
         (format!("{}{}", own("barChart", ""), look(&color("accent4"), "")), false), (format!("{}</c:plotArea><c:dispBlanksAs val='zero'/><c:plotArea>", own("barChart", "")), false),
         (format!("{}</c:plotArea><c:dispBlanksAs val='gap'/><c:plotVisOnly val='1'/><c:plotArea>", own("barChart", "")), true), (format!("{}</c:plotArea><c:plotVisOnly val='0'/><c:plotArea>", own("barChart", "")), false),
         (format!("{}</c:plotArea><c:legend><c:legendEntry/></c:legend><c:plotArea>", own("barChart", "")), false),
+        // Where an axis crosses the other one, and which of its labels show where.
+        (with_axis("catAx", "<c:crosses val='autoZero'/><c:tickLblPos val='nextTo'/><c:tickLblSkip val='1'/><c:majorTickMark val='out'/><c:auto val='1'/><c:lblAlgn val='ctr'/><c:lblOffset val='100'/>"), true),
+        (with_axis("catAx", "<c:crossesAt val='5'/>"), false), (with_axis("catAx", "<c:crosses val='max'/>"), false), (with_axis("catAx", "<c:tickLblPos val='none'/>"), false),
+        (with_axis("catAx", "<c:tickLblPos val='low'/>"), false), (with_axis("catAx", "<c:tickLblSkip val='3'/>"), false), (with_axis("dateAx", "<c:baseTimeUnit val='days'/>"), true),
+        (with_axis("dateAx", "<c:baseTimeUnit val='months'/>"), false),
+        // Other shades, what shows through, shadows and thick lines.
+        (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:lumMod val='40000'/><a:lumOff val='60000'/></a:schemeClr></a:solidFill>", "")), false),
+        (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:alpha val='20000'/></a:schemeClr></a:solidFill>", "")), false),
+        (own("barChart", "<c:spPr><a:effectLst><a:outerShdw/></a:effectLst></c:spPr>"), false), (own("barChart", "<c:spPr><a:effectLst/></c:spPr>"), true),
+        (own("lineChart", &format!("<c:spPr><a:ln w='76200'>{}</a:ln></c:spPr>", color("accent2"))), false), (own("lineChart", &format!("<c:spPr><a:ln w='28575' cap='rnd'>{}</a:ln></c:spPr>", color("accent2"))), true),
+        // The seventh series has the first color again, but darker.
+        (format!("<c:barChart>{}{}</c:barChart>", series("").repeat(6), series(&look("<a:solidFill><a:schemeClr val='accent1'><a:lumMod val='60000'/></a:schemeClr></a:solidFill>", ""))), true),
+        // Excel has lines and signs where the file doesn't say that there are none.
+        (own("scatterChart", ""), false), (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='circle'/><c:size val='5'/>{}</c:marker>", look(&color("accent2"), &color("accent2")))), true),
+        (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='circle'/>{}</c:marker>", look(&color("accent4"), ""))), false), (own("scatterChart", &format!("{no_line}<c:marker><c:symbol val='star'/></c:marker>")), false),
+        (format!("<c:lineChart>{}<c:marker val='1'/></c:lineChart>", series("")), false), (format!("<c:lineChart>{}<c:marker val='1'/></c:lineChart>", series("<c:marker><c:symbol val='none'/></c:marker>")), true),
+        (around(&format!("<c:legend>{}</c:legend>", look(&color("bg1"), ""))), true), (around("<c:legend><c:spPr><a:solidFill><a:schemeClr val='bg1'><a:lumMod val='85000'/></a:schemeClr></a:solidFill></c:spPr></c:legend>"), false),
+        // What Excel adds to each chart, and what nobody knows yet.
+        (own("barChart", "<c:extLst><c:ext><c16:uniqueId/></c:ext></c:extLst>"), true), (own("barChart", "<c:extLst><c:ext><c15:fullRef/></c:ext></c:extLst>"), false), (own("barChart", "<c:hologram/>"), false),
+        (around("</c:chart><mc:AlternateContent><mc:Choice><c14:style val='102'/></mc:Choice><mc:Fallback><c:style val='2'/></mc:Fallback></mc:AlternateContent><c:chart>"), true),
+        (around("</c:chart><mc:AlternateContent><mc:Choice><c14:style val='118'/></mc:Choice><mc:Fallback><c:style val='18'/></mc:Fallback></mc:AlternateContent><c:chart>"), false),
     ] {
         assert_eq!(chart(&inner).lost.is_empty(), is_usual, "{inner}");
     }
@@ -1327,6 +1372,25 @@ fn charts_say_what_they_lose() {
             let chart = &doc.now().charts[0];
             assert_eq!((chart.is_upward, chart.has_legend, chart.legend_side), expected);
         }
+    }
+}
+
+#[test]
+fn what_a_chart_has_around_it_is_told() {
+    let told = |frame: &str, about: &str, client: &str, more: &str| {
+        let drawing = format!("<wsDr><oneCellAnchor><graphicFrame{frame}><nvGraphicFramePr><cNvPr id='2' name='Chart 1'{about}</nvGraphicFramePr><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame><clientData{client}/></oneCellAnchor></wsDr>");
+        with_parts(&[
+            ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+            ("xl/d.xml", &drawing), ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"),
+            ("xl/c.xml", &format!("<chartSpace><chart><plotArea><barChart><ser><val><numRef><f>A!A1:A2</f></numRef></val></ser></barChart></plotArea></chart>{more}</chartSpace>")),
+        ]).unwrap().lost
+    };
+    assert_eq!(told(" macro=''", " descr='' hidden='0'/>", "", ""), Vec::<&str>::new());
+    for (frame, about, client, more, what) in [
+        ("", " descr='Sales fall by half'/>", "", "", "details of charts"), ("", " hidden='1'/>", "", "", "details of charts"), ("", "><hlinkClick r:id='x'/></cNvPr>", "", "", "links"),
+        (" macro='[0]!Refresh'", "/>", "", "", "macros"), ("", "/>", " fPrintsWithSheet='0'", "", "print settings"), ("", "/>", "", "<userShapes r:id='x'/>", "drawings"),
+    ] {
+        assert_eq!(told(frame, about, client, more), vec![what], "{what}");
     }
 }
 
