@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """encode.py [NAME...]: makes the files that are shown, from the lossless pieces of render.py and the finished sound.
 
-    build/film/py/bin/python film/encode.py [youtube] [x] [web] [web-av1] [--audio FILE] [--parts FOLDER] [--out FOLDER]
+    build/film/py/bin/python film/encode.py [youtube] [x] [web] [web-av1] [readme] [--audio FILE] [--parts FOLDER] [--out FOLDER]
 
 Each is made from the pieces and none from another, since every encoder adds its own faults.
 """
@@ -34,6 +34,9 @@ FILES = {
             ["-c:v", "libx264", "-crf", "20", "-preset", "slow", "-profile:v", "high", "-maxrate", "8M", "-bufsize", "16M", "-g", "240", "-aq-mode", "3"], "160k"),
     "web-av1": ("brille-web-av1.mp4", f"{SMALL},format=yuv420p10le,{TAGS}",
                 ["-c:v", "libsvtav1", "-crf", "27", "-preset", "5", "-g", "240", "-svtav1-params", "tune=0"], "160k"),
+    # For a README on GitHub: every second frame, in 720p. A file that is dropped into a page there has at most 10 MB.
+    "readme": ("brille-readme.mp4", f"framestep=2,scale=1280:720:{EXACT},format=yuv420p,{TAGS}",
+               ["-r", "30", "-c:v", "libx264", "-crf", "24", "-preset", "veryslow", "-profile:v", "high", "-maxrate", "2M", "-bufsize", "4M", "-g", "240", "-aq-mode", "3"], "128k"),
 }
 
 a = argparse.ArgumentParser()

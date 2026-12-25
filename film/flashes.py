@@ -20,7 +20,7 @@ W, H, RATE = 240, 135, 60
 
 def frames(path, start=0.0, end=None):
     cut = ["-ss", str(start)] + (["-t", str(end - start)] if end else [])
-    data = subprocess.run([FFMPEG, "-v", "error", *cut, "-i", path, "-vf", f"scale={W}:{H}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+    data = subprocess.run([FFMPEG, "-v", "error", *cut, "-i", path, "-vf", f"fps={RATE},scale={W}:{H}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                           capture_output=True, check=True).stdout
     return np.frombuffer(data, np.uint8).reshape(-1, H, W, 3)
 
