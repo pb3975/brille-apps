@@ -67,6 +67,14 @@ fn studio(s: &State, cx: &Cx) -> El<State> {
         )
 }
 
+/// The menu for the keyboard, and whoever opens it so sees where the focus is.
+fn open_menu(s: &mut State, tx: &mut Tx) {
+    s.open_menu_here();
+    if let (Some(_), Some(first)) = (s.menu, palette::menu_lines(s).first()) {
+        tx.focus(first);
+    }
+}
+
 fn key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
     if s.dialog.is_some() || s.palette.is_some() || s.menu.is_some() {
         return false;
@@ -107,6 +115,8 @@ fn key(s: &mut State, press: KeyPress, tx: &mut Tx) -> bool {
     }
     let far = if shift { 28.0 } else { 4.0 };
     match press.key {
+        Key::Menu => open_menu(s, tx),
+        Key::F(10) if shift => open_menu(s, tx),
         Key::Char(' ') => s.open_palette_here(),
         Key::Char('f' | 'F') => s.frame_all(shift, true),
         Key::Char('e' | 'E') => {

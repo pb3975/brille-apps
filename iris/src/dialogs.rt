@@ -126,6 +126,7 @@ fn read_side(text: &str) -> Option<usize> {
 const KEYS: &[(&str, &[(&[&str], &str)])] = &[
     ("Nodes", &[
         (&["Space"], "Add a node"),
+        (&["Shift", "F10"], "The menu of the selected ones"),
         (&["E"], "Show in the preview"),
         (&["O"], "Turn off or on"),
         (&["Delete"], "Delete, and join what is around"),

@@ -620,6 +620,16 @@ impl State {
         self.open_palette(at, after.map_or(Purpose::Add, Purpose::After));
     }
 
+    /// The menu of the selected nodes for the keyboard: at the first of them, or at the edge of the sheet that it is behind.
+    pub fn open_menu_here(&mut self) {
+        let Some(node) = self.selected.first().and_then(|id| self.graph.get(*id)) else {
+            return self.open_palette_here();
+        };
+        let middle = self.camera.to_window(place::body(node, place::shape_of(&self.graph)).center());
+        let ((w, h), corner) = (self.sheet_size.get(), self.sheet_corner.get());
+        self.menu = Some(Menu { x: corner.0 + middle.x.min(w).max(0.0), y: corner.1 + middle.y.min(h).max(0.0) });
+    }
+
     pub fn add(&mut self, kind: Kind) {
         let Some(palette) = self.palette.take() else {
             return;
