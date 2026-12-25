@@ -3,7 +3,7 @@
 //! Each change starts with `begin`, which keeps the workbook as it was, and ends with `finish`, which computes what
 //! depends on the change. The kept workbooks share all cells that are the same.
 
-use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, column_name, read_at};
+use crate::cell::{Area, At, COLUMNS, Place, ROWS, Value, column_name, read_at};
 use crate::dates;
 use crate::format;
 use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
@@ -750,7 +750,8 @@ impl Doc {
 
     /// Gives the selected cells the usual look.
     pub fn clear_looks(&mut self) {
-        self.restyle("Clearing formats", |s| *s = Style::default());
+        let usual = *self.styles.get(0);
+        self.restyle("Clearing formats", |s| *s = usual);
     }
 
     // ---- Merged cells, sizes, and what doesn't show
@@ -916,8 +917,10 @@ impl Doc {
         }
         self.begin("Moving a sheet");
         let shown = self.id();
+        let before: Vec<u32> = self.book.sheets.iter().map(|s| s.id).collect();
         let sheet = self.book.sheets.remove(from);
         self.book.sheets.insert(to, sheet);
+        self.follow_sheets(&before, before[from]);
         self.sheet = self.book.position(shown).unwrap_or(0);
         self.finish_all();
     }
@@ -961,7 +964,9 @@ impl Doc {
             return;
         }
         self.begin("Deleting a sheet");
+        let before: Vec<u32> = self.book.sheets.iter().map(|s| s.id).collect();
         let gone = self.book.sheets.remove(i).id;
+        self.follow_sheets(&before, gone);
         self.follow_all(gone, &|sheet, area| if sheet == gone { None } else { Some((sheet, area)) });
         let names: Vec<Name> = self.book.names.iter().filter(|n| n.sheet != gone).cloned().collect();
         self.book.names = Rc::new(names);
@@ -1017,7 +1022,7 @@ impl Doc {
             self.select_area(Area::between(written.from.0, to));
             return Ok(());
         }
-        let known = self.book.name(text, self.id()).map(|n| n.formula.areas(At::default()));
+        let known = self.book.name(text, self.id()).map(|n| if n.formula.is_unread() { Vec::new() } else { n.formula.areas(At::default()) });
         if let Some(areas) = known {
             let Some((sheet, area)) = areas.first().copied() else {
                 return Err(format!("{text} isn't a name for cells."));
@@ -1123,9 +1128,4 @@ pub fn fixed(area: Area) -> String {
     }
     let one = |at: At| format!("${}${}", column_name(at.col), at.row + 1);
     if area.is_one() { one(area.first()) } else { format!("{}:{}", one(area.first()), one(area.last())) }
-}
-
-/// The error for something that can't be done, if a value is one.
-pub fn error_of(value: &Value) -> Option<Error> {
-    if let Value::Error(error) = value { Some(*error) } else { None }
 }

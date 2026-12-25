@@ -1,16 +1,19 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
-use super::read::is_linked;
+use super::read::{MOST, MOST_CELLS, MOST_IN_ALL, MOST_SMALL};
 use super::single::{Ranges, singled, unsingled};
-use super::{FORMATS, LINES, LONGEST, is_local, is_too_long, to_height, to_points, to_width};
+use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, to_height, to_points, to_width, units, usual_colors};
+use crate::axis::Axis;
 use crate::cell::{Area, At, Error, ROWS, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
 use crate::doc::{Doc, fixed};
 use crate::filter::{Filter, Pick};
 use crate::formula::{HERE, quoted};
+use crate::plot::LIGHT;
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
-use crate::sheet::{ARRAY, Book, Cell, Sheet, shortened};
+use crate::sheet::{ARRAY, Book, COLUMN, Cell, Sheet, shortened};
 use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
+use office::xml::escape;
 use office::zip::Builder;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -32,21 +35,33 @@ const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spre
     <xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>\
     <cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
 
+/// The colors, letters and lines that everything has which names none. LibreOffice doesn't draw the series of a chart without
+/// them. Those of a new workbook are as in Tally.
+fn theme(styles: &Styles) -> String {
+    let mut colors = styles.theme.clone().unwrap_or_else(|| {
+        let mut colors = usual_colors();
+        colors[4..10].copy_from_slice(&LIGHT[..6]);
+        colors
+    });
+    // The order here isn't that of the numbers.
+    colors.swap(0, 1);
+    colors.swap(2, 3);
+    let names = ["dk1", "lt1", "dk2", "lt2"].iter().chain(&THEME[4..]);
+    let scheme: String = names.zip(&colors).map(|(name, rgb)| format!("<a:{name}><a:srgbClr val=\"{rgb:06X}\"/></a:{name}>")).collect();
+    let font = format!("<a:latin typeface=\"{}\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/>", escape(&styles.font));
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";
+    let (fills, line) = (fill.repeat(3), format!("<a:ln w=\"9525\">{fill}</a:ln>").repeat(3));
+    let effects = "<a:effectStyle><a:effectLst/></a:effectStyle>".repeat(3);
+    format!(
+        "{HEAD}<a:theme xmlns:a=\"{DRAWING}/main\" name=\"Office\"><a:themeElements><a:clrScheme name=\"Office\">{scheme}</a:clrScheme>\
+        <a:fontScheme name=\"Office\"><a:majorFont>{font}</a:majorFont><a:minorFont>{font}</a:minorFont></a:fontScheme>\
+        <a:fmtScheme name=\"Office\"><a:fillStyleLst>{fills}</a:fillStyleLst><a:lnStyleLst>{line}</a:lnStyleLst>\
+        <a:effectStyleLst>{effects}</a:effectStyleLst><a:bgFillStyleLst>{fills}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+    )
+}
+
 /// More parts than these aren't written. The archive has room for 65,535.
 const MOST_PARTS: usize = 20_000;
-
-/// The two characters that XML has no place for and that `office` lets through.
-const NEVER: [char; 2] = ['\u{fffe}', '\u{ffff}'];
-
-fn escape(text: &str) -> String {
-    let safe = office::xml::escape(text);
-    if safe.contains(NEVER) { safe.replace(NEVER, "") } else { safe }
-}
-
-/// Text in quotes, where a new line that is only written as one would be read as a space.
-fn attribute(text: &str) -> String {
-    escape(text).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
-}
 
 /// Things that are kept once, and are named by their numbers.
 #[derive(Default)]
@@ -86,9 +101,10 @@ struct Writer<'a> {
     strings: HashMap<Rc<String>, usize>,
     strings_text: String,
     strings_used: usize,
+    cells: usize,
     has_arrays: bool,
-    /// Whether some formulas have no result, only because they can't be computed here.
-    lacks_results: bool,
+    /// Whether some formulas can't be computed here, so that their results may be out of date.
+    has_unknown: bool,
     ranges: Ranges,
 }
 
@@ -119,8 +135,9 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         strings: HashMap::new(),
         strings_text: String::new(),
         strings_used: 0,
+        cells: 0,
         has_arrays: false,
-        lacks_results: false,
+        has_unknown: false,
         ranges: Ranges::of(book),
     };
     // The first two fills are the same in every file.
@@ -141,7 +158,8 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         "{HEAD}<Types xmlns=\"{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
         <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{main}\"/>\
         <Override PartName=\"/xl/styles.xml\" ContentType=\"{KIND}.spreadsheetml.styles+xml\"/>\
-        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>"
+        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>\
+        <Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"{KIND}.theme+xml\"/>"
     );
     let mut links = String::new();
     let link = |id: usize, kind: &str, target: &str| format!("<Relationship Id=\"rId{id}\" Type=\"{LINKS}/{kind}\" Target=\"{target}\"/>");
@@ -170,29 +188,45 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     let count = book.sheets.len();
     links.push_str(&link(count + 1, "styles", "styles.xml"));
     links.push_str(&link(count + 2, "sharedStrings", "sharedStrings.xml"));
+    links.push_str(&link(count + 3, "theme", "theme/theme1.xml"));
     if w.has_arrays {
-        links.push_str(&link(count + 3, "sheetMetadata", "metadata.xml"));
+        links.push_str(&link(count + 4, "sheetMetadata", "metadata.xml"));
         let _ = write!(types, "<Override PartName=\"/xl/metadata.xml\" ContentType=\"{KIND}.spreadsheetml.sheetMetadata+xml\"/>");
         files.push(("xl/metadata.xml".to_string(), format!("{HEAD}{METADATA}")));
     }
     types.push_str("</Types>");
-    if files.len() + 6 > MOST_PARTS {
+    if files.len() + 7 > MOST_PARTS {
         return Err("This workbook has too many charts for a file.".to_string());
     }
 
     let mut zip = Builder::new();
-    zip.add("[Content_Types].xml", types.as_bytes());
-    zip.add("_rels/.rels", relationships(&link(1, "officeDocument", "xl/workbook.xml")).as_bytes());
-    zip.add("xl/workbook.xml", w.workbook(shown).as_bytes());
-    zip.add("xl/_rels/workbook.xml.rels", relationships(&links).as_bytes());
-    for (name, contents) in &files {
-        zip.add(name, contents.as_bytes());
+    let mut left = MOST_IN_ALL;
+    // Whoever is told that it is saved wants to open it again.
+    let mut add = |name: &str, text: &str| {
+        let is_large = name.starts_with("xl/worksheets/sheet") || name == "xl/sharedStrings.xml";
+        if text.len() > left.min(if is_large { MOST } else { MOST_SMALL }) {
+            return Err("This workbook is too large for Tally to open it again from a file.".to_string());
+        }
+        left -= text.len();
+        zip.add(name, text.as_bytes());
+        Ok(())
+    };
+    if w.cells > MOST_CELLS {
+        return Err("This workbook has more cells than Tally can open again from a file.".to_string());
     }
-    zip.add("xl/styles.xml", w.style_sheet().as_bytes());
+    add("[Content_Types].xml", &types)?;
+    add("_rels/.rels", &relationships(&link(1, "officeDocument", "xl/workbook.xml")))?;
+    add("xl/workbook.xml", &w.workbook(shown))?;
+    add("xl/_rels/workbook.xml.rels", &relationships(&links))?;
+    for (name, contents) in &files {
+        add(name, contents)?;
+    }
+    add("xl/theme/theme1.xml", &theme(styles))?;
+    add("xl/styles.xml", &w.style_sheet())?;
     let strings = format!(
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
     );
-    zip.add("xl/sharedStrings.xml", strings.as_bytes());
+    add("xl/sharedStrings.xml", &strings)?;
     zip.finish()
 }
 
@@ -221,13 +255,25 @@ fn relationships(links: &str) -> String {
 fn text(name: &str, text: &str) -> String {
     let short = if is_too_long(text) { shortened(text, LONGEST) } else { text };
     let keeps = short.starts_with(char::is_whitespace) || short.ends_with(char::is_whitespace) || short.contains('\n');
-    // What looks like an escaped character has to be escaped itself.
-    let mut safe = if short.contains("_x") { short.replace("_x", "_x005F_x") } else { short.to_string() };
-    let is_odd = |c: char| (c.is_ascii_control() && c != '\n' && c != '\t') || NEVER.contains(&c);
-    if safe.contains(is_odd) {
-        safe = safe.chars().map(|c| if is_odd(c) { format!("_x{:04X}_", c as u32) } else { c.to_string() }).collect();
+    format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, safe(short))
+}
+
+/// Text or a formula, with `_x0001_` for what XML can't hold. What looks like that has to be escaped itself.
+fn safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let is_odd = (c.is_ascii_control() && c != '\n' && c != '\t') || matches!(c, '\u{fffe}' | '\u{ffff}');
+        let is_like = || {
+            let next = text.as_bytes().get(i + 1..i + 7);
+            next.is_some_and(|n| n[0] == b'x' && n[5] == b'_' && n[1..5].iter().all(u8::is_ascii_hexdigit))
+        };
+        if is_odd || (c == '_' && is_like()) {
+            let _ = write!(out, "_x{:04X}_", c as u32);
+        } else {
+            out.push(c);
+        }
     }
-    format!("<{name}{}>{}</{name}>", if keeps { " xml:space=\"preserve\"" } else { "" }, escape(&safe))
+    escape(&out)
 }
 
 impl<'a> Writer<'a> {
@@ -238,7 +284,7 @@ impl<'a> Writer<'a> {
         );
         for (i, sheet) in self.book.sheets.iter().enumerate() {
             let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };
-            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", attribute(&sheet.name), i + 1, i + 1);
+            let _ = write!(out, "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&sheet.name), i + 1, i + 1);
         }
         out.push_str("</sheets>");
         let mut names = String::new();
@@ -247,7 +293,7 @@ impl<'a> Writer<'a> {
                 let _ = write!(names, "<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"{i}\" hidden=\"1\">{}</definedName>", escape(&self.cells(&(sheet.id, filter.area))));
             }
         }
-        for name in self.book.names.iter() {
+        for name in self.book.names.iter().filter(|n| !n.formula.is_linked()) {
             let own = match self.book.position(name.sheet) {
                 Some(i) if name.sheet != HERE => format!(" localSheetId=\"{i}\""),
                 _ => String::new(),
@@ -258,7 +304,7 @@ impl<'a> Writer<'a> {
             let _ = write!(out, "<definedNames>{names}</definedNames>");
         }
         // Excel may know what Tally doesn't, but it computes a file again only if it is told to.
-        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.lacks_results { " fullCalcOnLoad=\"1\"" } else { "" });
+        let _ = write!(out, "<calcPr calcId=\"191029\"{}/></workbook>", if self.has_unknown { " fullCalcOnLoad=\"1\"" } else { "" });
         out
     }
 
@@ -280,7 +326,7 @@ impl<'a> Writer<'a> {
             Some((n, _)) => *n as usize,
             None => {
                 let next = self.formats.all.len();
-                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), attribute(pattern)))
+                164 + self.formats.add(format!("<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>", 164 + known(&self.formats, pattern).unwrap_or(next), escape(pattern)))
             }
         };
         let mut align = String::new();
@@ -325,7 +371,8 @@ impl<'a> Writer<'a> {
         out.push_str(&self.fonts.write("fonts"));
         out.push_str(&self.fills.write("fills"));
         out.push_str(&self.borders.write("borders"));
-        out.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+        // Some programs give this look, and not the first one below, to cells that don't say theirs.
+        let _ = write!(out, "<cellStyleXfs count=\"1\">{}</cellStyleXfs>", self.looks_text[0].replace(" xfId=\"0\"", ""));
         let _ = write!(out, "<cellXfs count=\"{}\">{}</cellXfs>", self.looks_text.len(), self.looks_text.concat());
         out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
         out.push_str(&self.rule_looks.write("dxfs"));
@@ -383,9 +430,11 @@ impl<'a> Writer<'a> {
         }
         out.push_str("</sheetView></sheetViews>");
         let hides = if shown_rows(sheet).is_some() { " zeroHeight=\"1\"" } else { "" };
+        // Other programs have their own usual width, which is about as wide.
+        let width = if sheet.cols.usual == COLUMN { String::new() } else { format!(" defaultColWidth=\"{}\"", number(to_width(sheet.cols.usual))) };
         let _ = write!(
-            out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
-            number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual))
+            out, "<sheetFormatPr{width} defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
+            number(to_height(sheet.rows.usual))
         );
         self.columns(sheet, &mut out);
         out.push_str("<sheetData>");
@@ -472,6 +521,7 @@ impl<'a> Writer<'a> {
             self.row_start(sheet, row, out);
             out.push('>');
             for (col, cell) in cells {
+                self.cells += 1;
                 self.cell(sheet, At::new(row, *col), cell, out);
             }
             out.push_str("</row>");
@@ -499,22 +549,23 @@ impl<'a> Writer<'a> {
     fn cell(&mut self, sheet: &Sheet, at: At, cell: &Cell, out: &mut String) {
         let look = self.look(cell.style);
         let _ = write!(out, "<c r=\"{}{}\"", column_name(at.col), at.row + 1);
-        if look != 0 {
+        // LibreOffice takes a cell without it to look like its row or column.
+        if look != 0 || sheet.usual_style(at) != 0 {
             let _ = write!(out, " s=\"{look}\"");
         }
         if cell.is_blank() {
             out.push_str("/>");
             return;
         }
-        let formula = cell.formula.as_ref().filter(|f| !f.raw.as_ref().is_some_and(|text| is_linked(text)));
+        let formula = cell.formula.as_ref().filter(|f| !self.book.is_linked(f, sheet.id));
         // What could fill several cells is an array for Excel, even if it gives only one value now.
         let is_range = |name: &Rc<String>| self.ranges.has(name, sheet.id);
         let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || singled(f, is_range).is_some());
-        if is_array {
+        if is_array && formula.is_some_and(|f| f.fills.is_none()) {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
         }
-        self.lacks_results |= cell.value == Value::Error(Error::Name) && formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
+        self.has_unknown |= formula.is_some_and(|f| !self.book.can_compute(f, sheet.id));
         let kind = match &cell.value {
             Value::Text(_) if formula.is_some() => " t=\"str\"",
             Value::Text(_) => " t=\"s\"",
@@ -528,7 +579,7 @@ impl<'a> Writer<'a> {
         out.push('>');
         if let Some(formula) = formula {
             let plain = if is_array { None } else { unsingled(formula, is_range) };
-            let source = escape(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
+            let source = safe(&plain.as_ref().unwrap_or(formula).write(at, self.book, true));
             if is_array {
                 let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
                 let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());
@@ -601,7 +652,7 @@ impl<'a> Writer<'a> {
                     Words::Starts => ("beginsWith", "beginsWith", format!("LEFT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                     Words::Ends => ("endsWith", "endsWith", format!("RIGHT({first},{})={}", wanted.chars().count(), quoted_text(wanted))),
                 };
-                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", attribute(wanted)), format!("<formula>{}</formula>", escape(&test)))
+                (format!("type=\"{kind}\" operator=\"{operator}\" text=\"{}\"", escape(wanted)), format!("<formula>{}</formula>", escape(&test)))
             }
             Test::Rank { count, percent, lowest } => {
                 let flags = format!("{}{}", if *percent { " percent=\"1\"" } else { "" }, if *lowest { " bottom=\"1\"" } else { "" });
@@ -623,16 +674,25 @@ impl<'a> Writer<'a> {
 
     fn drawing(&self, sheet: &Sheet) -> String {
         let mut out = format!("{HEAD}<xdr:wsDr xmlns:xdr=\"{DRAWING}/spreadsheetDrawing\" xmlns:a=\"{DRAWING}/main\">");
-        let units = |size: f32| (size as f64 * 9525.0).round() as i64;
+        // A place is a row or a column and how far into it. So a chart covers the same cells, whatever size they have.
+        let place = |axis: &Axis, at: f64, is_row: bool| {
+            let i = axis.at(at);
+            let part = if axis.size(i) > 0.0 { ((at - axis.start(i)) / axis.size(i) as f64).max(0.0).min(1.0) } else { 0.0 };
+            (i, (part * units(axis, i, is_row)).round() as i64)
+        };
+        let corner = |name: &str, x: f64, y: f64| {
+            let ((col, dx), (row, dy)) = (place(&sheet.cols, x, false), place(&sheet.rows, y, true));
+            format!("<xdr:{name}><xdr:col>{col}</xdr:col><xdr:colOff>{dx}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{dy}</xdr:rowOff></xdr:{name}>")
+        };
         for (i, chart) in sheet.charts.iter().enumerate() {
             let n = i + 1;
+            let (x, y) = (sheet.cols.start(chart.at.col) + chart.dx as f64, sheet.rows.start(chart.at.row) + chart.dy as f64);
             let _ = write!(
                 out,
-                "<xdr:oneCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
-                <xdr:ext cx=\"{}\" cy=\"{}\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {n}\"/><xdr:cNvGraphicFramePr/>\
+                "<xdr:twoCellAnchor editAs=\"oneCell\">{}{}<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {n}\"/><xdr:cNvGraphicFramePr/>\
                 </xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{DRAWING}/chart\">\
-                <c:chart xmlns:c=\"{DRAWING}/chart\" xmlns:r=\"{LINKS}\" r:id=\"rId{n}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>",
-                chart.at.col, units(chart.dx), chart.at.row, units(chart.dy), units(chart.w), units(chart.h), n + 1
+                <c:chart xmlns:c=\"{DRAWING}/chart\" xmlns:r=\"{LINKS}\" r:id=\"rId{n}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>",
+                corner("from", x, y), corner("to", x + chart.w as f64, y + chart.h as f64), n + 1
             );
         }
         out.push_str("</xdr:wsDr>");
@@ -665,6 +725,10 @@ impl<'a> Writer<'a> {
             if chart.shape == Shape::Line {
                 series.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
             }
+            // Without it, some programs turn the bars of negative numbers around, or leave them white.
+            if matches!(chart.shape, Shape::Column | Shape::Bar) {
+                series.push_str("<c:invertIfNegative val=\"0\"/>");
+            }
             if let Some(labels) = &chart.labels {
                 let (name, kind) = if is_scatter { ("xVal", "numRef") } else { ("cat", if self.has_numbers(labels) { "numRef" } else { "strRef" }) };
                 let _ = write!(series, "<c:{name}><c:{kind}><c:f>{}</c:f></c:{kind}></c:{name}>", escape(&self.cells(labels)));
@@ -675,22 +739,31 @@ impl<'a> Writer<'a> {
         }
         let has_axes = chart.shape != Shape::Pie;
         let (across, down) = if chart.shape == Shape::Bar { ("l", "b") } else { ("b", "l") };
+        let is_turned = chart.shape == Shape::Bar && !chart.is_upward;
+        // The numbers of an axis look like the first of those that it has.
+        let pattern = |cells: Option<&Cells>| {
+            let style = cells.and_then(|c| Some(self.book.by_id(c.0)?.style(c.1.first()))).unwrap_or(0);
+            escape(self.styles.pattern(self.styles.get(style).format))
+        };
+        let (labels_pattern, pattern) = (pattern(chart.labels.as_ref()), pattern(chart.series.first().map(|s| &s.values)));
         let axis = |name: &str, id: u32, other: u32, place: &str, more: &str, grid: bool| {
             format!(
                 "<c:{name}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"{}\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{place}\"/>{}\
-                <c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
+                <c:numFmt formatCode=\"{}\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
                 <c:crossAx val=\"{other}\"/><c:crosses val=\"{}\"/>{more}</c:{name}>",
-                if chart.shape == Shape::Bar && name == "catAx" { "maxMin" } else { "minMax" },
-                if grid { "<c:majorGridlines/>" } else { "" },
-                if chart.shape == Shape::Bar && name == "valAx" { "max" } else { "autoZero" },
+                if is_turned && name == "catAx" { "maxMin" } else { "minMax" },
+                if grid { "<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"D9D9D9\"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>" } else { "" },
+                if grid { &pattern } else { &labels_pattern },
+                if is_turned && name == "valAx" { "max" } else { "autoZero" },
             )
         };
+        let between = format!("<c:crossBetween val=\"{}\"/>", if is_scatter || chart.shape == Shape::Area { "midCat" } else { "between" });
         let axes = if !has_axes {
             String::new()
         } else if is_scatter {
-            format!("{}{}", axis("valAx", 1001, 1002, across, "", false), axis("valAx", 1002, 1001, down, "", true))
+            format!("{}{}", axis("valAx", 1001, 1002, across, &between, false), axis("valAx", 1002, 1001, down, &between, true))
         } else {
-            format!("{}{}", axis("catAx", 1001, 1002, across, "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>", false), axis("valAx", 1002, 1001, down, "", true))
+            format!("{}{}", axis("catAx", 1001, 1002, across, "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>", false), axis("valAx", 1002, 1001, down, &between, true))
         };
         let ids = if has_axes { "<c:axId val=\"1001\"/><c:axId val=\"1002\"/>" } else { "" };
         let title = if chart.title.is_empty() {
@@ -702,7 +775,7 @@ impl<'a> Writer<'a> {
                 escape(&chart.title)
             )
         };
-        let legend = if chart.has_legend { "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>" } else { "" };
+        let legend = if chart.has_legend { format!("<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>", chart.legend_side) } else { String::new() };
         format!(
             "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\"><c:roundedCorners val=\"0\"/><c:chart>{title}\
             <c:plotArea><c:layout/><c:{group}>{before}{series}{after}{ids}</c:{group}>{axes}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/>\
@@ -717,7 +790,7 @@ impl<'a> Writer<'a> {
 
 /// The place of a number format that is there already.
 fn known(formats: &Parts, pattern: &str) -> Option<usize> {
-    let ending = format!("formatCode=\"{}\"/>", attribute(pattern));
+    let ending = format!("formatCode=\"{}\"/>", escape(pattern));
     formats.all.iter().position(|f| f.ends_with(&ending))
 }
 
@@ -735,7 +808,7 @@ fn font(style: &Style, name: &str) -> String {
         }
         None => out.push_str("<color theme=\"1\"/>"),
     }
-    let _ = write!(out, "<name val=\"{}\"/></font>", attribute(name));
+    let _ = write!(out, "<name val=\"{}\"/></font>", escape(name));
     out
 }
 
@@ -795,7 +868,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
             Pick::Values { keep, blanks } => {
                 let _ = write!(out, "<filters{}>", if *blanks { " blank=\"1\"" } else { "" });
                 for value in keep {
-                    let _ = write!(out, "<filter val=\"{}\"/>", attribute(value));
+                    let _ = write!(out, "<filter val=\"{}\"/>", escape(value));
                 }
                 out.push_str("</filters>");
             }
@@ -806,7 +879,7 @@ fn write_filter(filter: &Filter, out: &mut String) {
                     let found = signs.iter().find_map(|s| test.strip_prefix(s.0).map(|rest| (s.1, rest)));
                     let (name, value) = found.unwrap_or(("", test));
                     let operator = if name.is_empty() { String::new() } else { format!(" operator=\"{name}\"") };
-                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", attribute(value));
+                    let _ = write!(out, "<customFilter{operator} val=\"{}\"/>", escape(value));
                 }
                 out.push_str("</customFilters>");
             }

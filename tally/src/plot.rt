@@ -9,8 +9,9 @@ use brille::tok::Theme;
 use brille::{Align, Color, Font, Painter, Point, Rect, rgb};
 use std::rc::Rc;
 
-/// The colors of the series, in this order. Neighbors can be told apart with any kind of color blindness.
-const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
+/// The colors of the series, in this order. It is the default palette of Claude's dataviz skill, which was checked for color
+/// blindness.
+pub const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
 const DARK: [u32; 8] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263];
 
 pub fn color(i: usize, t: &Theme) -> Color {
@@ -560,18 +561,20 @@ fn bars(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, poin
         p.text_in(kit.small, &short(value, step, &data.format), own, Align::Center, kit.t.muted);
     }
     let slot = rect.h / count as f32;
-    let over: Over = pointer.filter(|(x, y)| room.contains(*x, *y)).map(|(_, y)| (((y - rect.y).max(0.0) / slot) as usize).min(count - 1));
+    let row = |i: usize| if chart.is_upward { count - 1 - i } else { i };
+    let over: Over = pointer.filter(|(x, y)| room.contains(*x, *y)).map(|(_, y)| row((((y - rect.y).max(0.0) / slot) as usize).min(count - 1)));
     if let Some(i) = over {
-        p.rect(Rect::new(rect.x, rect.y + slot * i as f32, rect.w, slot), kit.t.text.fade(0.05));
+        p.rect(Rect::new(rect.x, rect.y + slot * row(i) as f32, rect.w, slot), kit.t.text.fade(0.05));
     }
     let (wide, first) = thickness(slot, if chart.is_stacked { 1 } else { data.series.len() }, z);
     let mut sums = vec![(0.0f64, 0.0f64); count];
     for (s, line) in data.series.iter().enumerate() {
+        let s = if chart.is_upward { data.series.len() - 1 - s } else { s };
         for (i, value) in line.values.iter().enumerate() {
             let Some(value) = *value else {
                 continue;
             };
-            let top = rect.y + slot * i as f32 + first;
+            let top = rect.y + slot * row(i) as f32 + first;
             let (y, base) = if chart.is_stacked {
                 let sum = if value >= 0.0 { &mut sums[i].0 } else { &mut sums[i].1 };
                 let base = *sum;
@@ -588,7 +591,7 @@ fn bars(p: &mut Painter, kit: &Kit, room: Rect, chart: &Chart, data: &Data, poin
     }
     let every = ((kit.small.line + 1.0) / slot.max(0.01)).ceil().max(1.0) as usize;
     for i in (0..data.labels.len()).step_by(every) {
-        let own = Rect::new(room.x, rect.y + slot * (i as f32 + 0.5) - kit.small.line / 2.0, width + 0.5, kit.small.line);
+        let own = Rect::new(room.x, rect.y + slot * (row(i) as f32 + 0.5) - kit.small.line / 2.0, width + 0.5, kit.small.line);
         p.text_in(kit.small, &data.labels[i], own, Align::End, kit.t.muted);
     }
     if let (Some(i), Some(at)) = (over, pointer) {
@@ -827,6 +830,8 @@ mod tests {
             ],
             is_stacked: false,
             has_legend: true,
+            legend_side: "b",
+            is_upward: false,
             at: At::default(),
             dx: 0.0,
             dy: 0.0,
@@ -873,6 +878,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The first bar is at the end that the file says.
+    #[test]
+    fn bars_start_at_either_end() {
+        let (doc, mut chart) = sample();
+        chart.shape = Shape::Bar;
+        chart.series.truncate(1);
+        let fonts = type_::load_once();
+        let t = brille::tok::theme(false);
+        let ends = [false, true].map(|is_upward| {
+            chart.is_upward = is_upward;
+            let shown = data(&doc, &chart);
+            let picture = brille::canvas::picture(&fonts, 400.0, 260.0, 1.0, t.bg, |p| paint(p, Rect::new(0.0, 0.0, 400.0, 260.0), &chart, &shown, &t, 1.0, None));
+            [70, 200].map(|y| picture.row(y).contains(&color(0, &t).pack()))
+        });
+        // The third one has no number.
+        assert_eq!(ends, [[true, false], [false, true]]);
     }
 
     /// A sheet with these numbers in its first column, and a chart of that.

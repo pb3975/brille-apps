@@ -54,7 +54,7 @@ impl Clip {
         let own = |sheet: u32, area: Area| if sheet == HERE || sheet == self.sheet { Some((HERE, area)) } else { None };
         let brought = |formula: &Rc<Formula>, at: At| -> Option<Rc<Formula>> {
             let new = formula.moved(at, at, own).map_or(formula.clone(), Rc::new);
-            if lost(&new) > lost(formula) || !new.names().is_empty() || formula.is_unread() { None } else { Some(new) }
+            if lost(&new) > lost(formula) || !new.names().is_empty() || formula.is_unread() || formula.has_sheets() { None } else { Some(new) }
         };
         let mut sheet = source.clone();
         sheet.id = ELSEWHERE;
@@ -185,6 +185,42 @@ fn moved(area: Area, from: At, to: At) -> Area {
 impl Doc {
     // ---- References
 
+    /// References over several sheets, after one of those is gone or has another place. If it was the first or the last of
+    /// them and isn't there any more, or is beyond the other end now, the next one is, as in Excel. `before` has all
+    /// sheets as they were.
+    pub fn follow_sheets(&mut self, before: &[u32], changed: u32) {
+        let place = |id: u32| before.iter().position(|b| *b == id);
+        let ends = |first: u32, last: u32| {
+            let (from, to) = (place(first)?, place(last)?);
+            let is_kept = self.book.position(changed).is_some() && self.book.position(first) <= self.book.position(last);
+            if is_kept || (changed != first && changed != last) {
+                return Some((first, last));
+            }
+            let inner = if changed == first { &before[from + 1..to + 1] } else { &before[from..to] };
+            Some((*inner.first()?, *inner.last()?))
+        };
+        let mut sheets: Vec<Rc<Sheet>> = self.book.sheets.clone();
+        for sheet in sheets.iter_mut() {
+            let mut new: Vec<(At, Formula)> = Vec::new();
+            sheet.each(Area::ALL, |at, cell| {
+                if let Some(formula) = cell.formula.as_ref().and_then(|f| f.through(ends)) {
+                    new.push((at, formula));
+                }
+            });
+            for (at, formula) in new {
+                Rc::make_mut(sheet).touch(at, |cell| cell.formula = Some(Rc::new(formula)));
+            }
+        }
+        let mut names = self.book.names.to_vec();
+        for name in names.iter_mut() {
+            if let Some(formula) = name.formula.through(ends) {
+                name.formula = Rc::new(formula);
+            }
+        }
+        self.book.sheets = sheets;
+        self.book.names = Rc::new(names);
+    }
+
     /// Lets all references follow cells that moved, while the formulas stay where they are.
     pub fn follow_all(&mut self, _changed: u32, follow: Follow) {
         self.follow_from(0, &|at| at, follow, follow);
@@ -203,7 +239,15 @@ impl Doc {
             self.book.sheets[i].each(Area::ALL, |at, cell| {
                 if let Some(formula) = &cell.formula {
                     let from = if id == changed { before(at) } else { at };
-                    if let Some(formula) = formula.moved(from, at, own) {
+                    let mut moved = formula.moved(from, at, own);
+                    if let Some((rows, cols)) = formula.fills {
+                        // Once lines come or go inside, it takes as many cells as it needs now.
+                        let area = Area { bottom: from.row + rows - 1, right: from.col + cols - 1, ..Area::one(from) };
+                        if place(id, area).is_some_and(|(_, new)| (new.rows(), new.cols()) != (rows, cols)) {
+                            moved.get_or_insert_with(|| (**formula).clone()).fills = None;
+                        }
+                    }
+                    if let Some(formula) = moved {
                         new.push((at, Rc::new(formula)));
                     }
                 }
@@ -935,6 +979,3 @@ fn turn(formula: &Rc<Formula>, from: At, to: At) -> Rc<Formula> {
     let new = formula.turned(from, to);
     new.map_or(formula.clone(), Rc::new)
 }
-
-/// The error for a reference that leads nowhere.
-pub const LOST: Value = Value::Error(Error::Ref);

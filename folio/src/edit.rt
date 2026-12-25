@@ -4,7 +4,7 @@
 
 use super::doc::{
     Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, Marker, Name, OBJECT, Object, Para, Setup, Shape,
-    StyleId, Table, name,
+    StyleId, Table, TableLook, name,
 };
 use super::layout::Pos;
 use super::type_::{Family, family};
@@ -175,11 +175,6 @@ impl Editor {
     pub fn mark_saved(&mut self) {
         self.saved = self.version;
         self.group = Group::None;
-    }
-
-    /// For a document that is in no file, though nobody changed it yet.
-    pub fn mark_unsaved(&mut self) {
-        self.saved = u64::MAX;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1250,11 +1245,6 @@ impl Editor {
         self.commit(Group::None);
     }
 
-    /// Gives each chosen paragraph the look that its style has.
-    pub fn clear_shape(&mut self) {
-        self.shape(|s| *s = Shape::default());
-    }
-
     pub fn shown(&self) -> Shown {
         let setup = &self.doc.setup;
         let para = self.here();
@@ -1346,7 +1336,9 @@ impl Editor {
             id: self.doc.new_table_id(),
             widths: vec![width / cols as f32; cols],
             has_head: rows > 1,
+            keeps_rows: true,
             lines: Lines::Rows,
+            look: TableLook::default(),
         };
         self.begin();
         self.insert_between(Grid::new(table, rows).paras());
@@ -1857,7 +1849,7 @@ mod tests {
         let mut paras = Vec::new();
         for i in 0..14 {
             if dice.below(4) == 0 {
-                let table = Table { id: 100 + i, widths: vec![80.0; 1 + dice.below(3)], has_head: dice.below(2) == 0, lines: Lines::All };
+                let table = Table { id: 100 + i, widths: vec![80.0; 1 + dice.below(3)], has_head: dice.below(2) == 0, keeps_rows: true, lines: Lines::All, look: TableLook::default() };
                 let mut grid = Grid::new(table, 1 + dice.below(4));
                 grid.rows[0][0] = vec![Para::body("cell"), Para::body("more")];
                 paras.extend(grid.paras());

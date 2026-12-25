@@ -5,7 +5,7 @@
 
 use crate::axis::Axis;
 use crate::cell::{At, Value, COLUMNS, ROWS};
-use crate::csv::{self, Form};
+use crate::csv::{self, Form, Spelled};
 use crate::dates;
 use crate::doc::Doc;
 use crate::format::{self, Format};
@@ -24,17 +24,21 @@ const MOST_FILLED: u64 = 100_000_000;
 /// Half of a thousandth of a second, as a part of a day. Times are written no more exactly than that.
 const INSTANT: f64 = 0.0005 / 86_400.0;
 
-/// Patterns that were taken apart before, since most cells of a column have the same.
+/// What was found out before, since most cells of a column have the same pattern.
 #[derive(Default)]
-struct Known(HashMap<String, Rc<Format>>);
+struct Known {
+    formats: HashMap<String, Rc<Format>>,
+    /// For the number of a pattern, whether what it shows is read again as the same day or time.
+    dates: HashMap<u32, bool>,
+}
 
 impl Known {
     fn format(&mut self, pattern: &str) -> Rc<Format> {
-        if let Some(format) = self.0.get(pattern) {
+        if let Some(format) = self.formats.get(pattern) {
             return format.clone();
         }
         let format = Rc::new(Format::read(pattern));
-        self.0.insert(pattern.to_string(), format.clone());
+        self.formats.insert(pattern.to_string(), format.clone());
         format
     }
 
@@ -47,8 +51,11 @@ impl Known {
 /// A workbook with the cells of a text file, and what there was no room for. What looks like a formula stays text, since
 /// anyone can have made the file. It adds to `form` what only the cells say.
 pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>) {
-    let rows = csv::read(text, form.between);
+    let mut marks = Vec::new();
+    let rows = csv::read_marked(text, form.between, &mut |row, col| marks.push((row, col)));
     form.fit(&rows);
+    // Of each kind of cell, how many are in quotes that they don't need, and how many in none.
+    let mut quotes = [(0, 0); 4];
     let mut book = Book::new();
     let mut styles = Styles::new();
     let mut widths: Vec<u32> = Vec::new();
@@ -61,7 +68,14 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
     }
     for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
         for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
+            let is_quoted = marks.binary_search(&(row, col)).is_ok();
+            let mut count = |kind: usize| if !is_quoted {
+                quotes[kind].1 += 1;
+            } else if !csv::needs_quotes(text, form.between) {
+                quotes[kind].0 += 1;
+            };
             if text.is_empty() {
+                count(EMPTY);
                 continue;
             }
             if widths.len() <= col {
@@ -72,6 +86,7 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
             }
             let (value, pattern) = typed(text, &mut known);
             is_cut |= matches!(value, Value::Number(_)) && has_too_many_digits(text);
+            count(kind(&value, &known.format(pattern.as_deref().unwrap_or("General"))));
             let at = At::new(row as u32, col as u32);
             sheet.change(at, |cell| cell.value = value);
             if let Some(pattern) = pattern {
@@ -94,7 +109,32 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
     for (col, width) in widths.iter().enumerate() {
         fit(&mut sheet.cols, col as u32, *width);
     }
-    (Doc::with(book, styles), lost)
+    form.quotes = quotes.map(|(in_some, in_none)| in_some > in_none);
+    let doc = Doc::with(book, styles);
+    let mut spelled = Spelled::default();
+    for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
+        for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
+            let at = At::new(row as u32, col as u32);
+            let own = if marks.binary_search(&(row, col)).is_ok() { csv::in_quotes(text) } else { text.to_string() };
+            if usual(&doc, doc.now().cell(at), form, false, &mut known) != own {
+                spelled.add(at, &own);
+            }
+        }
+    }
+    form.spelled = Rc::new(spelled);
+    (doc, lost)
+}
+
+const EMPTY: usize = 3;
+
+/// Which kind of cell it is for the quotes of a file.
+fn kind(value: &Value, format: &Format) -> usize {
+    match value {
+        Value::Empty => EMPTY,
+        Value::Text(_) => 0,
+        _ if format.is_date() => 1,
+        _ => 2,
+    }
 }
 
 /// A sheet's name from that of a file, if there is anything in it that a sheet's name may have.
@@ -279,32 +319,37 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
     let used = sheet.used().map_or((0, 0), |u| (u.right, u.bottom));
     let right = if (used.0 + form.extra) as u64 * (used.1 as u64 + 1) <= MOST_FILLED { used.0 + form.extra } else { 0 };
     let mut known = Known::default();
-    let mut dates_known: HashMap<u32, bool> = HashMap::new();
     let mut put = |is_even: bool, quotes_more: bool| {
         let mut out = String::new();
         let mut next = 0;
+        let mut add = |out: &mut String, at: At, cell: Option<&Cell>| {
+            if at.col > 0 {
+                out.push(form.between);
+            }
+            match form.spelled.get(at).filter(|own| is_as_read(doc, cell, own, &mut known)) {
+                Some(own) if !quotes_more => out.push_str(own),
+                Some(own) => out.push_str(&csv::quoted(&csv::out_of_quotes(own), form.between, true)),
+                None => out.push_str(&usual(doc, cell, form, quotes_more, &mut known)),
+            }
+        };
         sheet.rows_with_cells(|row, cells| {
             if cells.iter().all(|c| c.1.is_blank()) {
                 return;
             }
             while next < row {
-                for _ in 0..if form.fills_empty { right } else { 0 } {
-                    out.push(form.between);
-                }
+                let count = if form.fills_empty { right + 1 } else { 0 };
+                (0..count).for_each(|col| add(&mut out, At::new(next, col), None));
                 out.push_str(form.ending);
                 next += 1;
             }
-            let mut col = 0;
+            let mut count = 0;
             for (own, cell) in cells {
-                while col < *own {
-                    out.push(form.between);
-                    col += 1;
-                }
-                out.push_str(&csv::quoted(&written(doc, cell, form, &mut dates_known, &mut known), form.between, quotes_more));
+                (count..*own).for_each(|col| add(&mut out, At::new(row, col), None));
+                add(&mut out, At::new(row, *own), Some(cell));
+                count = own + 1;
             }
-            while col < right && is_even {
-                out.push(form.between);
-                col += 1;
+            if is_even {
+                (count..right + 1).for_each(|col| add(&mut out, At::new(row, col), None));
             }
             out.push_str(form.ending);
             next = row + 1;
@@ -330,8 +375,29 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
     out
 }
 
+/// Whether a cell still has what this text of a file gave it.
+fn is_as_read(doc: &Doc, cell: Option<&Cell>, own: &str, known: &mut Known) -> bool {
+    let text = csv::out_of_quotes(own);
+    let Some(cell) = cell.filter(|c| !c.is_blank()) else {
+        return text.is_empty();
+    };
+    let (value, pattern) = typed(&text, known);
+    let is_same_look = doc.styles.pattern(doc.styles.get(cell.style).format) == pattern.as_deref().unwrap_or("General");
+    cell.formula.is_none() && cell.value == value && is_same_look
+}
+
+/// A cell as Tally writes it, with the quotes that other cells of its kind have in the file.
+fn usual(doc: &Doc, cell: Option<&Cell>, form: &Form, quotes_more: bool, known: &mut Known) -> String {
+    let Some(cell) = cell else {
+        return if form.quotes[EMPTY] { csv::in_quotes("") } else { String::new() };
+    };
+    let text = written(doc, cell, form, known);
+    let has_quotes = form.quotes[kind(&cell.value, doc.styles.format_of(doc.styles.get(cell.style)))];
+    if has_quotes { csv::in_quotes(&text) } else { csv::quoted(&text, form.between, quotes_more) }
+}
+
 /// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
-fn written(doc: &Doc, cell: &Cell, form: &Form, dates_known: &mut HashMap<u32, bool>, known: &mut Known) -> String {
+fn written(doc: &Doc, cell: &Cell, form: &Form, known: &mut Known) -> String {
     let style = doc.styles.get(cell.style);
     let format = doc.styles.format_of(style);
     let shown = format.value(&cell.value, 40);
@@ -349,7 +415,11 @@ fn written(doc: &Doc, cell: &Cell, form: &Form, dates_known: &mut HashMap<u32, b
         return if (is_typed && text.parse::<f64>() != Ok(n)) || has_many_digits(&text) { exact(n) } else { text };
     }
     if format.is_date() {
-        let is_known = *dates_known.entry(style.format).or_insert_with(|| is_read_again(format, known));
+        let is_known = known.dates.get(&style.format).copied().unwrap_or_else(|| {
+            let is_known = is_read_again(format, known);
+            known.dates.insert(style.format, is_known);
+            is_known
+        });
         let mut is_same = |text: &str| matches!(typed(text, known).0, Value::Number(m) if (m - n).abs() < INSTANT);
         if is_known && !shown.is_too_long && (!is_typed || is_same(&shown.text)) {
             return shown.text;
@@ -452,12 +522,51 @@ mod tests {
             assert_eq!(again(text, ','), text);
         }
         assert_eq!(again("5 €;4.50€;-3 €\n", ';'), "5 €;4.50€;-3 €\n");
-        assert_eq!(again("true,True\n", ','), "TRUE,TRUE\n");
         assert_eq!(again("1,5;2,5\n2,5;3,5\n", ';'), "1,5;2,5\n2,5;3,5\n");
         // Nothing in a text file is a formula, as it could come from anywhere.
         let (doc, _) = read("=1+1,2", ',', "x");
         assert!(doc.now().formula(At::default()).is_none());
         assert_eq!(doc.now().value(At::default()), &Value::text("=1+1"));
+    }
+
+    /// Nobody wants to see changes in lines that they didn't touch.
+    #[test]
+    fn cells_that_nobody_changed_are_written_as_they_were() {
+        let odd = [
+            "2e-3", "1e-05", "1E5", "1e3", ".5", "-.25", "5.", "-0", "0.0", "+5", "true", "True", "FALSE", " 7", "7 ", "$ 5", "12.50 %", "( 5 )", "1,23", "1 1/2", "3/4/20",
+            "10 am", "10:00 am", "12:5", "Jan 5", "january 5, 2020", "99999999999999.99", "1.10", "007", "tea", "'x", " a ", "=1+1", "\u{a0}5", "", "nan", "#N/A",
+        ];
+        let mut seed: u32 = 7;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 5) as usize % below
+        };
+        for i in 0..400 {
+            // None of them, all of them, or as few as there can be.
+            let quotes = |text: &str| if i % 3 == 0 { csv::in_quotes(text) } else { csv::quoted(text, ',', false) };
+            let line = |cells: Vec<&str>| cells.into_iter().map(quotes).collect::<Vec<_>>().join(",") + "\n";
+            let head = line(vec!["a", "b", "c", "d"]);
+            let rows: Vec<String> = (0..next(6)).map(|_| line((0..4).map(|_| odd[next(odd.len())]).chain(["x"]).take(4).collect())).collect();
+            let text = head + &rows.concat();
+            assert_eq!(again(&text, ','), text);
+        }
+        // As R writes tables, and Python all but numbers.
+        for text in ["\"\",\"name\",\"n\"\n\"1\",\"Tea\",1.5\n\"2\",\"Cocoa\",NA\n", "\"day\",\"n\"\n\"2026-12-24\",3\n\"\",4\n"] {
+            assert_eq!(again(text, ','), text);
+        }
+    }
+
+    #[test]
+    fn a_cell_that_was_changed_is_written_as_usual() {
+        let text = "\"a\",\"b\"\n2e-3,.5\n 7,5.\n";
+        let mut form = Form::of(text, ',', Letters::Utf8);
+        let (mut doc, _) = super::read(text, &mut form, "x");
+        doc.enter(At::new(1, 0), "0.004", &[]).unwrap();
+        doc.enter(At::new(1, 1), "=1/2", &[]).unwrap();
+        doc.select(At::new(2, 0));
+        doc.set_pattern("0.00");
+        doc.enter(At::new(3, 0), "new", &[]).unwrap();
+        assert_eq!(write(&doc, doc.now(), &form), "\"a\",\"b\"\n4E-03,0.5\n7.00,5.\n\"new\",\n");
     }
 
     /// What a cell shows is often less than what it has.
@@ -586,6 +695,7 @@ mod tests {
         let rows = "1\n".repeat(ROWS as usize);
         assert!(read(&rows, ',', "x").1.is_empty());
         assert_eq!(read(&format!("{rows}2\n"), ',', "x").1, vec!["the rows after row 1,048,576"]);
+        assert_eq!(csv::read(&format!("{rows}\n\n2\n3\n"), ',').len(), ROWS as usize + 1);
     }
 
     #[test]

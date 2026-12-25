@@ -69,13 +69,13 @@ fn chart(fonts: &Rc<Fonts>) -> Image {
 pub fn picture(width: f32, height: f32) -> Object {
     let pixels = brille::Pixmap::new(4, 4, rgb(0x336699));
     let image = Image { bytes: png::encode(&pixels), picture: Some(Picture::new(pixels)), ending: "png".to_string(), from: None };
-    Object::Picture { image: Rc::new(image), width, height, about: name("a picture") }
+    Object::Picture { image: Rc::new(image), width, height, cut: [0.0; 4], about: name("a picture") }
 }
 
 /// A report with a table and a picture.
 pub fn report(fonts: &Rc<Fonts>) -> Document {
     let image = Rc::new(chart(fonts));
-    let load = |_: &str| Some(Object::Picture { image: image.clone(), width: 451.0, height: 186.0, about: name("") });
+    let load = |_: &str| Some(Object::Picture { image: image.clone(), width: 451.0, height: 186.0, cut: [0.0; 4], about: name("") });
     let mut doc = markdown::read(REPORT, &load);
     let title = "How quiet is the reading room?";
     let band = |left: &str, middle: &str, right: &str| [left.to_string(), middle.to_string(), right.to_string()];

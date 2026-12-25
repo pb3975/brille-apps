@@ -954,6 +954,25 @@ impl Book {
         formula.ops.iter().all(is_there) && self.named(formula, sheet).iter().all(|f| f.ops.iter().all(is_there))
     }
 
+    /// Whether a formula has a name that isn't there, such as that of a table. Then nobody knows what it reads. Those of
+    /// the values in a `LET` or a `LAMBDA` have a sign in files.
+    pub fn lacks_name(&self, formula: &Formula, sheet: u32) -> bool {
+        formula.ops.iter().any(|op| matches!(op, Op::Name(name) if !name.starts_with("_xlpm.") && self.name(name, sheet).is_none()))
+    }
+
+    /// Whether a formula needs a table or another file, itself or by one of its names. No file has room for one.
+    pub fn is_linked(&self, formula: &Formula, sheet: u32) -> bool {
+        formula.is_linked() || self.named(formula, sheet).iter().any(|name| name.is_linked())
+    }
+
+    /// All sheets from one to another, in the order of their tabs.
+    pub fn between(&self, first: u32, last: u32) -> &[Rc<Sheet>] {
+        match (self.position(first), self.position(last)) {
+            (Some(first), Some(last)) if first <= last => &self.sheets[first..last + 1],
+            _ => &[],
+        }
+    }
+
     /// What a name stands for, on a sheet.
     pub fn name(&self, name: &str, sheet: u32) -> Option<&Name> {
         let mut found: Option<&Name> = None;
@@ -999,6 +1018,10 @@ impl Sheets for Book {
 
     fn sheet_name(&self, id: u32) -> Option<String> {
         self.by_id(id).map(|s| s.name.clone())
+    }
+
+    fn in_order(&self, a: u32, b: u32) -> (u32, u32) {
+        if self.position(a) <= self.position(b) { (a, b) } else { (b, a) }
     }
 }
 

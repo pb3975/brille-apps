@@ -2,12 +2,12 @@
 
 use super::doc::{
     Align, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_HANG, LIST_STEP, Level, Lines, List, Marker, OBJECT, Object, Para,
-    STYLES, Setup, Style, StyleId, Table, band_parts, name,
+    STYLES, Setup, Style, StyleId, Table, TableLook, band_parts, name,
 };
 use super::docx_read::takes;
-use super::layout::{CELL_X, CELL_Y};
+use super::layout::INK;
 use super::type_::{self, Family};
-use brille::Color;
+use brille::{Color, rgb};
 use office::xml::escape;
 use office::zip::Builder;
 use std::collections::HashMap;
@@ -52,8 +52,11 @@ pub const HIGHLIGHTS: [(&str, u32); 15] = [
     ("darkYellow", 0x808000), ("darkGray", 0x808080), ("lightGray", 0xc0c0c0), ("black", 0x000000),
 ];
 
-/// The color behind the head of a table.
+/// The color behind the head of a table, and those of its lines. The second is for lines between rows.
 pub const HEAD_FILL: &str = "F0F3F6";
+pub const LINE_INKS: [Color; 2] = [rgb(0xb4bcc5), rgb(0xd3d9df)];
+/// How thick they are, in eighths of a point.
+pub const LINE_THICK: u8 = 4;
 /// How the numbers of a list look in its first three levels. Deeper ones start over.
 pub const NUMBERS: [&str; 3] = ["decimal", "lowerLetter", "lowerRoman"];
 /// What a file can say about itself that is kept, besides its title.
@@ -360,7 +363,7 @@ impl Writer<'_> {
         section.push_str(&format!(
             "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>",
             twips(page.top), twips(page.right), twips(page.bottom), twips(page.left),
-            twips((page.top * 0.5 - 6.0).min(36.0).max(0.0)), twips((page.bottom * 0.5 - 6.0).min(36.0).max(0.0)),
+            twips(setup.band_looks[0].away(page.top)), twips(setup.band_looks[1].away(page.bottom)),
         ));
         if setup.is_first_plain {
             section.push_str("<w:titlePg/>");
@@ -521,7 +524,7 @@ impl Writer<'_> {
     }
 
     fn picture(&mut self, object: &Object) -> String {
-        let Object::Picture { image, width, height, about } = object else {
+        let Object::Picture { image, width, height, cut, about } = object else {
             return String::new();
         };
         let known = self.images.iter().position(|i| Rc::ptr_eq(i, image));
@@ -534,13 +537,15 @@ impl Writer<'_> {
         // In parts of which there are 914,400 to the inch.
         let (cx, cy) = ((width * 12700.0).round() as i64, (height * 12700.0).round() as i64);
         let about = clean(about).replace('"', "&quot;");
+        let [left, top, right, bottom] = cut.map(|share| (share * 100000.0).round() as i64);
+        let cut = if *cut == [0.0; 4] { String::new() } else { format!("<a:srcRect l=\"{left}\" t=\"{top}\" r=\"{right}\" b=\"{bottom}\"/>") };
         format!(
             "<w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>\
 <wp:docPr id=\"{number}\" name=\"Picture {number}\" descr=\"{about}\"/><wp:cNvGraphicFramePr>\
 <a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic>\
 <a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic>\
 <pic:nvPicPr><pic:cNvPr id=\"{number}\" name=\"Picture {number}\"/><pic:cNvPicPr/></pic:nvPicPr>\
-<pic:blipFill><a:blip r:embed=\"image{}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
+<pic:blipFill><a:blip r:embed=\"image{}\"/>{cut}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
 <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
 <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>",
             i + 1
@@ -558,10 +563,17 @@ impl Writer<'_> {
             Lines::None => "TablePlain",
         };
         let whole: f32 = table.widths.iter().sum();
+        let sides: &[&str] = match table.lines {
+            Lines::All => &["top", "left", "bottom", "right", "insideH", "insideV"],
+            Lines::Rows => &["top", "bottom", "insideH"],
+            Lines::None => &[],
+        };
+        let lines = table.look.ink.map_or(String::new(), |(ink, thick)| sides.iter().map(|side| border(side, ink, thick)).collect());
+        let pad = if table.look.pad == TableLook::default().pad { String::new() } else { margins(table.look.pad) };
         self.out.push_str(&format!(
-            "<w:tbl><w:tblPr><w:tblStyle w:val=\"{style}\"/><w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/>\
+            "<w:tbl><w:tblPr><w:tblStyle w:val=\"{style}\"/><w:tblW w:w=\"{}\" w:type=\"dxa\"/>{}<w:tblLayout w:type=\"fixed\"/>{pad}\
 <w:tblLook w:val=\"{}\" w:firstRow=\"{}\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"1\" w:noVBand=\"1\"/></w:tblPr><w:tblGrid>",
-            twips(whole), if table.has_head { "0620" } else { "0600" }, table.has_head as u8
+            twips(whole), borders(&lines), if table.has_head { "0620" } else { "0600" }, table.has_head as u8
         ));
         for width in &table.widths {
             self.out.push_str(&format!("<w:gridCol w:w=\"{}\"/>", twips(*width)));
@@ -582,10 +594,16 @@ impl Writer<'_> {
                     if place.is_some() {
                         self.out.push_str("</w:tr>");
                     }
-                    let head = if table.has_head && cell.row == 0 { "<w:trPr><w:tblHeader/></w:trPr>" } else { "" };
-                    self.out.push_str(&format!("<w:tr>{head}"));
+                    self.out.push_str("<w:tr>");
+                    let is_head = table.has_head && cell.row == 0;
+                    if table.keeps_rows || is_head {
+                        let (whole, head) = (if table.keeps_rows { "<w:cantSplit/>" } else { "" }, if is_head { "<w:tblHeader/>" } else { "" });
+                        self.out.push_str(&format!("<w:trPr>{whole}{head}</w:trPr>"));
+                    }
                 }
-                self.out.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/></w:tcPr>", twips(table.widths[cell.col])));
+                let is_plain = table.has_head && cell.row == 0 && !table.look.has_ground;
+                let ground = if is_plain { "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"auto\"/>" } else { "" };
+                self.out.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{ground}</w:tcPr>", twips(table.widths[cell.col])));
                 place = Some(here);
             }
             self.paragraph(para);
@@ -661,14 +679,32 @@ fn style_xml(id: StyleId, style: &Style, body: &Style) -> String {
     out
 }
 
-fn table_style(key: &str, name: &str, borders: &str) -> String {
+fn border(side: &str, ink: Color, thick: u8) -> String {
+    format!("<w:{side} w:val=\"single\" w:sz=\"{thick}\" w:space=\"0\" w:color=\"{}\"/>", ink_name(ink))
+}
+
+fn borders(sides: &str) -> String {
+    if sides.is_empty() { String::new() } else { format!("<w:tblBorders>{sides}</w:tblBorders>") }
+}
+
+/// The room around the text of all cells.
+fn margins((across, down): (f32, f32)) -> String {
+    let sides = [("top", down), ("left", across), ("bottom", down), ("right", across)];
+    let inner: String = sides.iter().map(|(side, room)| format!("<w:{side} w:w=\"{}\" w:type=\"dxa\"/>", twips(*room))).collect();
+    format!("<w:tblCellMar>{inner}</w:tblCellMar>")
+}
+
+/// A color as a file has it, where the usual one is no more than that.
+fn ink_name(ink: Color) -> String {
+    if ink == INK { "auto".to_string() } else { hex(ink) }
+}
+
+fn table_style(key: &str, name: &str, sides: &str) -> String {
     format!(
         "<w:style w:type=\"table\" w:styleId=\"{key}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"TableNormal\"/>\
-<w:tblPr>{}<w:tblCellMar><w:top w:w=\"{2}\" w:type=\"dxa\"/><w:left w:w=\"{1}\" w:type=\"dxa\"/><w:bottom w:w=\"{2}\" w:type=\"dxa\"/>\
-<w:right w:w=\"{1}\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>\
+<w:tblPr>{}{}</w:tblPr>\
 <w:tblStylePr w:type=\"firstRow\"><w:rPr><w:b/></w:rPr><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{HEAD_FILL}\"/></w:tcPr></w:tblStylePr></w:style>",
-        if borders.is_empty() { String::new() } else { format!("<w:tblBorders>{borders}</w:tblBorders>") },
-        twips(CELL_X), twips(CELL_Y)
+        borders(sides), margins(TableLook::default().pad)
     )
 }
 
@@ -688,17 +724,18 @@ fn styles(setup: &Setup) -> String {
 <w:style w:type=\"character\" w:default=\"1\" w:styleId=\"DefaultParagraphFont\"><w:name w:val=\"Default Paragraph Font\"/></w:style>\
 <w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"1F6FB5\"/><w:u w:val=\"single\"/></w:rPr></w:style>",
     );
-    for (key, name) in [("Header", "header"), ("Footer", "footer")] {
+    for ((key, name), look) in [("Header", "header"), ("Footer", "footer")].into_iter().zip(&setup.band_looks) {
         out.push_str(&format!(
             "<w:style w:type=\"paragraph\" w:styleId=\"{key}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"Normal\"/>\
 <w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/><w:ind w:left=\"0\" w:right=\"0\" w:firstLine=\"0\"/><w:jc w:val=\"left\"/></w:pPr>\
-<w:rPr><w:color w:val=\"6D7680\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr></w:style>"
+<w:rPr><w:color w:val=\"{}\"/><w:sz w:val=\"{1}\"/><w:szCs w:val=\"{1}\"/></w:rPr></w:style>",
+            ink_name(look.ink), look.size
         ));
     }
     out.push_str("<w:style w:type=\"table\" w:default=\"1\" w:styleId=\"TableNormal\"><w:name w:val=\"Normal Table\"/><w:tblPr><w:tblInd w:w=\"0\" w:type=\"dxa\"/></w:tblPr></w:style>");
-    let border = |side: &str, color: &str| format!("<w:{side} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"{color}\"/>");
-    let all: String = ["top", "left", "bottom", "right", "insideH", "insideV"].iter().map(|s| border(s, "B4BCC5")).collect();
-    let rows = format!("{}{}{}", border("top", "B4BCC5"), border("bottom", "B4BCC5"), border("insideH", "D3D9DF"));
+    let line = |side: &str, which: usize| border(side, LINE_INKS[which], LINE_THICK);
+    let all: String = ["top", "left", "bottom", "right", "insideH", "insideV"].iter().map(|s| line(s, 0)).collect();
+    let rows = format!("{}{}{}", line("top", 0), line("bottom", 0), line("insideH", 1));
     out.push_str(&table_style("TableGrid", "Table Grid", &all));
     out.push_str(&table_style("TableRows", "Table Rows", &rows));
     out.push_str(&table_style("TablePlain", "Table Plain", ""));

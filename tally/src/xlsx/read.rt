@@ -3,11 +3,13 @@
 
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
-use super::{FORMATS, LINES, Opened, from_height, from_points, from_width};
-use crate::axis::{FILTERED, HIDDEN};
+use super::table::Tables;
+use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, to_width, units, usual_colors};
+use crate::axis::{Axis, FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
 use crate::doc::Selection;
+use crate::eval;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
@@ -19,14 +21,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// The most that one part of a file may unpack to.
-const MOST: usize = 600 << 20;
-const MOST_SMALL: usize = 64 << 20;
+pub const MOST: usize = 600 << 20;
+pub const MOST_SMALL: usize = 64 << 20;
 
 /// The most that all parts may unpack to. A small file can name the same large part for each of its sheets.
-const MOST_IN_ALL: usize = 2 << 30;
+pub const MOST_IN_ALL: usize = 2 << 30;
 
 /// How many cells a file may have in all.
-const MOST_CELLS: usize = 20_000_000;
+pub const MOST_CELLS: usize = 20_000_000;
 
 const MOST_SHEETS: usize = 1000;
 const MOST_CHARTS: usize = 10_000;
@@ -161,6 +163,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         charts: 0,
         rule_areas: 0,
         ranges: Ranges::default(),
+        tables: Tables::default(),
     };
     let mut paths: Vec<(u32, String)> = Vec::new();
     let mut names: Vec<(String, Option<usize>, String)> = Vec::new();
@@ -170,7 +173,8 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     let mut scan = Scan::new(&text);
     while let Some(part) = scan.next() {
         match part {
-            Part::Open("workbookPr", a, _) => reader.is_1904 = flag(a, "date1904", false),
+            // Newer files have another one at the end, which doesn't say it again.
+            Part::Open("workbookPr", a, _) => reader.is_1904 |= flag(a, "date1904", false),
             Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
             Part::Open("calcPr", a, _) => {
                 reader.computes_all = flag(a, "fullCalcOnLoad", false);
@@ -241,6 +245,13 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         }
     }
     reader.properties(&file);
+    for (id, path) in &paths {
+        for table in file.links(path).values().filter(|l| l.0 == "table") {
+            if let Some(table) = file.tree(&table.1) {
+                reader.tables.add(&table, *id, &reader.book.by_id(*id).map_or(String::new(), |s| s.name.clone()));
+            }
+        }
+    }
     let mut found: Vec<Name> = Vec::new();
     for (name, sheet, text) in names {
         // Those of Excel itself are about printing and filters.
@@ -261,15 +272,15 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                 None => continue,
             },
         };
+        let text = reader.tables.resolved(&text, At::default(), HERE).unwrap_or(text);
         let formula = match Formula::read_from_file(&text, At::default(), &reader.book) {
             Ok(formula) => formula,
-            Err(_) if is_linked(&text) => {
-                reader.lose("names for tables and other files");
-                continue;
-            }
             // Such as several areas at once.
-            Err(_) => Formula::unread(&text, reader.next_unread()),
+            Err(_) => Formula::unread(&text, reader.next_unread(), At::default(), &reader.book),
         };
+        if formula.is_linked() {
+            reader.lose("names for tables and other files");
+        }
         reader.has_unknown |= formula.is_unread() || formula.has_unknown();
         found.push(Name { name, sheet, formula: Rc::new(formula) });
     }
@@ -316,12 +327,6 @@ const MINOR: [&str; 7] = [
     "signs for how words sound", "fonts",
 ];
 
-/// Whether a formula has brackets outside its texts, as names of tables and of other files do. Without the table or the
-/// link, Excel calls a file with such a formula damaged.
-pub fn is_linked(formula: &str) -> bool {
-    formula.split('"').step_by(2).any(|part| part.contains('['))
-}
-
 /// One of the looks that cells of a file have.
 struct FileLook {
     /// Ours that comes closest.
@@ -355,6 +360,7 @@ struct Reader {
     charts: usize,
     rule_areas: usize,
     ranges: Ranges,
+    tables: Tables,
 }
 
 /// What a sheet says about its rows, which are as good as always in order. Each list has the first of some that are alike
@@ -404,11 +410,6 @@ impl FileRows {
         hidden.push((next, ROWS));
         hidden
     }
-}
-
-/// Those of Office since 2013: background, text, both again, and six accents, then links.
-fn usual_colors() -> Vec<u32> {
-    vec![0xffffff, 0x000000, 0xe7e6e6, 0x44546a, 0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47, 0x0563c1, 0x954f72]
 }
 
 /// The 64 colors of old files, which may bring others.
@@ -489,12 +490,13 @@ impl Reader {
         let Some(scheme) = tree.find(&["themeElements", "clrScheme"]) else {
             return;
         };
-        for (i, name) in ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"].iter().enumerate() {
+        for (i, name) in THEME.iter().enumerate() {
             let color = scheme.child(name).and_then(|n| n.nodes().first().copied()).and_then(|n| n.get("lastClr").or(n.get("val"))).and_then(hex);
             if let Some(color) = color {
                 self.colors[i] = color;
             }
         }
+        self.styles.theme = Some(self.colors.clone());
     }
 
     // ---- Looks
@@ -630,6 +632,10 @@ impl Reader {
             if named.contains(&place(node, "xfId")) {
                 flaws.push("names of cell styles");
             }
+            // Cells that say nothing about their look have the first one.
+            if looks.is_empty() {
+                self.styles.start_with(style);
+            }
             looks.push(FileLook { style: self.styles.add(style), flaws, is_used: false });
         }
         if !looks.is_empty() {
@@ -650,7 +656,7 @@ impl Reader {
     }
 
     fn look(&mut self, attributes: &str, name: &str) -> u32 {
-        match whole(attributes, name).and_then(|i| self.looks.get_mut(i as usize)) {
+        match self.looks.get_mut(whole(attributes, name).unwrap_or(0) as usize) {
             Some(look) => {
                 look.is_used = true;
                 look.style
@@ -669,7 +675,8 @@ impl Reader {
         let mut scan = Scan::new(text);
         let mut current = String::new();
         let mut is_sound = false;
-        while let Some(part) = scan.next() {
+        // No more cells than these can name one.
+        while let Some(part) = scan.next().filter(|_| self.strings.len() < MOST_CELLS) {
             match part {
                 Part::Open("si", _, is_empty) => {
                     current.clear();
@@ -702,7 +709,7 @@ impl Reader {
         let mut scan = Scan::new(text);
         let mut rows = FileRows::default();
         let mut filter: Option<Filter> = None;
-        let mut is_filtered = false;
+        let mut filtered_areas: Vec<Area> = Vec::new();
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
         let mut cols = 0;
@@ -782,14 +789,8 @@ impl Reader {
                     }
                 }
                 "autoFilter" => {
-                    if let Some(area) = raw(a, "ref").and_then(Area::read) {
-                        let mut own = Filter::new(area);
-                        if !is_empty && !read_filter(&mut scan, &mut own) {
-                            is_filtered = true;
-                            self.lose("filters by dates, colors and ranks");
-                        }
-                        is_filtered |= !own.picks.is_empty();
-                        filter = Some(own);
+                    if let Some(own) = raw(a, "ref").and_then(Area::read) {
+                        filter = Some(self.read_filter(&mut scan, own, is_empty, &mut filtered_areas));
                     }
                 }
                 "conditionalFormatting" if is_extra => self.read_extra_rules(&mut scan, is_empty),
@@ -854,17 +855,46 @@ impl Reader {
             Some((_, path)) => self.read_drawing(file, &path, id),
             None => Vec::new(),
         };
+        // A table can have a filter of its own. One that is used becomes that of the sheet, if there is no other.
+        for path in links.values().filter(|l| l.0 == "table").map(|l| &l.1) {
+            let text = file.text(path, MOST_SMALL).unwrap_or_default();
+            let mut scan = Scan::new(&text);
+            while let Some(part) = scan.next() {
+                if let Part::Open("autoFilter", a, is_empty) = part {
+                    if let Some(area) = raw(a, "ref").and_then(Area::read) {
+                        let own = self.read_filter(&mut scan, area, is_empty, &mut filtered_areas);
+                        if filtered_areas.last() == Some(&area) {
+                            filter.get_or_insert(own);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let sheet = self.book.sheet(place);
         sheet.merges = Rc::new(kept);
         sheet.rules = Rc::new(rules.into_iter().map(|r| r.1).collect());
         sheet.charts = Rc::new(charts);
         // Files don't say why a row is hidden, but within a filter that is used it is because of that.
-        let (first, end) = filter.as_ref().filter(|_| is_filtered).map_or((ROWS, ROWS), |f| (f.area.top + 1, f.area.bottom + 1));
-        let (filtered, others): (Vec<u32>, Vec<u32>) = rows.hidden().into_iter().flat_map(|run| run.0..run.1).partition(|row| *row >= first && *row < end);
+        let is_filtered = |row: &u32| filtered_areas.iter().any(|a| a.top < *row && *row <= a.bottom);
+        let (filtered, others): (Vec<u32>, Vec<u32>) = rows.hidden().into_iter().flat_map(|run| run.0..run.1).partition(is_filtered);
         sheet.rows.hide_only(0, ROWS, HIDDEN, &others);
         sheet.rows.hide_only(0, ROWS, FILTERED, &filtered);
         sheet.filter = filter.map(Rc::new);
         Ok(())
+    }
+
+    /// A filter of an area, which is added to `used` if it hides rows.
+    fn read_filter(&mut self, scan: &mut Scan, area: Area, is_empty: bool, used: &mut Vec<Area>) -> Filter {
+        let mut filter = Filter::new(area);
+        let is_all = is_empty || read_picks(scan, &mut filter);
+        if !is_all {
+            self.lose("filters by dates, colors and ranks");
+        }
+        if !is_all || !filter.picks.is_empty() {
+            used.push(area);
+        }
+        filter
     }
 
     fn read_col(&mut self, place: usize, a: &str) {
@@ -934,17 +964,23 @@ impl Reader {
                     }
                 }
                 Part::Open("c", a, is_empty) => {
-                    let at = match raw(a, "r") {
-                        Some(name) => read_at(name),
-                        None => Some(At::new(row, next_col)),
-                    };
+                    let next = At::new(row, next_col);
+                    // What is no name of a cell, as some programs write, says no more than none does.
+                    let at = raw(a, "r").map_or(Some(next), |name| read_at(name).or(if is_beyond(name) { None } else { Some(next) }));
                     let at = at.filter(|at| at.row < ROWS && at.col < COLUMNS);
+                    if at.is_none() && !is_empty {
+                        self.damage("the cells after row 1,048,576 or column XFD");
+                    }
                     next_col = at.map_or(next_col, |at| at.col + 1);
                     let mut cell = Cell::new(self.look(a, "s"));
                     let kind = raw(a, "t").unwrap_or("n");
                     let mut has_value = false;
                     if !is_empty {
                         has_value = self.read_cell(scan, id, at, kind, &mut cell, &mut shared, &mut filled);
+                    }
+                    // This says that an array formula takes as many cells as it needs.
+                    if let Some(formula) = cell.formula.as_mut().filter(|f| f.fills.is_some() && whole(a, "cm").is_some_and(|m| m > 0)) {
+                        Rc::make_mut(formula).fills = None;
                     }
                     let Some(at) = at else {
                         continue;
@@ -1060,7 +1096,7 @@ impl Reader {
                     cell.value = Value::string(plain(&text));
                 }
                 Part::Open("f", a, is_empty) => {
-                    let text = if is_empty { String::new() } else { scan.text("f") };
+                    let text = if is_empty { String::new() } else { plain(&scan.text("f")) };
                     let Some(at) = at else {
                         continue;
                     };
@@ -1073,8 +1109,6 @@ impl Reader {
                     if text.trim().is_empty() {
                         // It is the same as in another cell, some way from there.
                         match index.filter(|_| is_shared).and_then(|i| shared.get(&i)) {
-                            // Without reading it, nobody knows what it is some way from there.
-                            Some(formula) if formula.is_unread() => self.lose("some formulas"),
                             Some(formula) => cell.formula = Some(Formula::copied_to(formula, at)),
                             None if is_shared => self.damage("some formulas"),
                             None => {}
@@ -1082,19 +1116,24 @@ impl Reader {
                         continue;
                     }
                     let is_array = raw(a, "t") == Some("array");
-                    let formula = Rc::new(match Formula::read_from_file(text.trim(), at, &self.book) {
+                    let text = self.tables.resolved(&text, at, sheet).unwrap_or(text);
+                    let mut formula = match Formula::read_from_file(text.trim(), at, &self.book) {
                         Ok(formula) if is_array => formula,
                         Ok(formula) => singled(&formula, |name| self.ranges.has(name, sheet)).unwrap_or(formula),
-                        Err(_) => Formula::unread(text.trim(), self.next_unread()),
-                    });
+                        Err(_) => Formula::unread(text.trim(), self.next_unread(), at, &self.book),
+                    };
+                    let area = raw(a, "ref").and_then(Area::read).filter(|r| is_array && r.first() == at);
+                    if is_array {
+                        let area = area.unwrap_or(Area::one(at));
+                        formula.fills = Some((area.rows(), area.cols())).filter(|_| area.count() <= eval::MOST);
+                    }
+                    let formula = Rc::new(formula);
                     if let Some(i) = index.filter(|_| is_shared) {
                         shared.insert(i, formula.clone());
                     }
                     if is_array {
                         cell.flags |= ARRAY;
-                        if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|r| r.first() == at && !r.is_one()) {
-                            filled.push(area);
-                        }
+                        filled.extend(area.filter(|a| !a.is_one()));
                     }
                     cell.formula = Some(formula);
                 }
@@ -1109,15 +1148,15 @@ impl Reader {
         // Results that say that something was in the way may be out of date. Files also have no other words for that and
         // for some newer errors.
         let is_unsure = matches!(cell.value, Value::Error(error) if cell.flags & ARRAY != 0 || error == Error::Value);
+        if cell.formula.as_ref().is_some_and(|f| self.book.is_linked(f, sheet)) {
+            self.lose("formulas that use tables or other files");
+        }
         if cell.formula.as_ref().is_some_and(|f| f.is_unread()) {
             // It can't be computed, so what the file says stays.
             if !has_value {
                 cell.value = Value::Error(Error::Name);
             }
             self.has_unknown = true;
-            if cell.formula.as_ref().and_then(|f| f.raw.as_ref()).is_some_and(|text| is_linked(text)) {
-                self.lose("formulas that use tables or other files");
-            }
             return true;
         }
         self.has_unknown |= cell.formula.as_ref().is_some_and(|f| f.has_unknown());
@@ -1243,24 +1282,31 @@ impl Reader {
         };
         for anchor in tree.nodes() {
             let value = |node: &Node, name: &str| node.child(name).and_then(|n| n.text().trim().parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
-            let corner = |name: &str| {
-                anchor.child(name).map(|n| {
-                    let at = At::new((value(n, "row") as u32).min(ROWS - 1), (value(n, "col") as u32).min(COLUMNS - 1));
-                    (at, (value(n, "colOff") / 9525.0).min(4000.0) as f32, (value(n, "rowOff") / 9525.0).min(4000.0) as f32)
-                })
-            };
-            let (at, dx, dy) = corner("from").unwrap_or((At::new(1, 1), 0.0, 0.0));
             let Some(sheet) = self.book.by_id(id) else {
                 continue;
             };
+            // How far into a row or a column it is, which has another size here.
+            let inside = |axis: &Axis, i: u32, far: f64, is_row: bool| {
+                let all = units(axis, i, is_row);
+                if all > 0.0 { ((far / all).min(1.0) * axis.size(i) as f64).round() as f32 } else { 0.0 }
+            };
+            let corner = |name: &str| {
+                anchor.child(name).map(|n| {
+                    let at = At::new((value(n, "row") as u32).min(ROWS - 1), (value(n, "col") as u32).min(COLUMNS - 1));
+                    (at, inside(&sheet.cols, at.col, value(n, "colOff"), false), inside(&sheet.rows, at.row, value(n, "rowOff"), true))
+                })
+            };
+            let (at, dx, dy) = corner("from").unwrap_or((At::new(1, 1), 0.0, 0.0));
             let (w, h) = match (corner("to"), anchor.child("ext")) {
                 (Some((to, tx, ty)), _) => (
                     (sheet.cols.start(to.col) - sheet.cols.start(at.col)) as f32 + tx - dx,
                     (sheet.rows.start(to.row) - sheet.rows.start(at.row)) as f32 + ty - dy,
                 ),
                 (None, Some(ext)) => {
-                    let side = |name: &str| ext.get(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as f32 / 9525.0;
-                    (side("cx"), side("cy"))
+                    let side = |name: &str| ext.get(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                    // It covers as many cells as in Excel if these have the usual size.
+                    let wide = sheet.cols.usual as f64 / (to_width(sheet.cols.usual).max(0.1) * 7.0 * 9525.0);
+                    ((side("cx") * wide).round() as f32, from_height(side("cy") / 12700.0))
                 }
                 _ => (480.0, 288.0),
             };
@@ -1287,8 +1333,10 @@ impl Reader {
         let chart = tree.child("chart")?;
         let plot = chart.child("plotArea")?;
         let mut found: Option<Chart> = None;
+        let legend = chart.child("legend");
+        let own_side = legend.and_then(|l| l.child("legendPos")).and_then(|p| p.get("val"));
         // Whether there is more to it than Tally keeps.
-        let mut has_more = has_details(plot);
+        let mut has_more = has_details(plot) || tree.child("style").is_some_and(|s| s.get("val") != Some("2"));
         for group in plot.nodes() {
             let value = |name: &str| group.child(name).and_then(|n| n.get("val")).unwrap_or("");
             let shape = match group.name.as_str() {
@@ -1311,7 +1359,9 @@ impl Reader {
                 labels: None,
                 series: Vec::new(),
                 is_stacked,
-                has_legend: chart.child("legend").is_some(),
+                has_legend: legend.is_some(),
+                legend_side: ["b", "t", "l", "tr"].into_iter().find(|side| own_side == Some(*side)).unwrap_or(if legend.is_some() { "r" } else { "b" }),
+                is_upward: false,
                 at: At::default(),
                 dx: 0.0,
                 dy: 0.0,
@@ -1335,6 +1385,13 @@ impl Reader {
                 has_more |= own.labels.is_some() && labels.is_some() && own.labels != labels;
                 own.series.push(Series { name, values });
                 own.labels = own.labels.or(labels);
+            }
+        }
+        for axis in plot.nodes().into_iter().filter(|n| n.name.ends_with("Ax")) {
+            let is_turned = axis.find(&["scaling", "orientation"]).is_some_and(|o| o.get("val") == Some("maxMin"));
+            match &mut found {
+                Some(bars) if bars.shape == Shape::Bar && axis.name != "valAx" => bars.is_upward = !is_turned,
+                _ => has_more |= is_turned,
             }
         }
         // Without any series it is a chart whose cells were deleted. It stays, as an empty one.
@@ -1364,7 +1421,7 @@ fn words_of(paragraph: &Node) -> String {
 }
 
 /// Whether a chart has something that people add to it: other colors, trend lines, numbers at its points, names of axes, or
-/// axes with their own ends.
+/// axes that are hidden or have their own ends.
 fn has_details(plot: &Node) -> bool {
     let mut open = vec![plot];
     let mut axes = 0;
@@ -1376,10 +1433,11 @@ fn has_details(plot: &Node) -> bool {
             "scaling" if ["min", "max", "logBase"].iter().any(|n| node.child(n).is_some()) => return true,
             "catAx" | "valAx" | "dateAx" | "serAx" => {
                 axes += 1;
-                if node.child("title").is_some() || axes > 2 {
+                if node.child("title").is_some() || is_on("delete") || axes > 2 {
                     return true;
                 }
             }
+            "ser" if is_on("invertIfNegative") => return true,
             "ser" | "dPt" if node.child("spPr").is_some_and(|look| has_own_color(look)) => return true,
             _ => {}
         }
@@ -1412,13 +1470,20 @@ fn drawn(anchor: &Node) -> Option<&'static str> {
     found
 }
 
+/// Whether it is the name of a cell that there isn't, such as `A2000000`.
+fn is_beyond(name: &str) -> bool {
+    let row = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    row.len() < name.len() && !row.is_empty() && row.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Characters that XML can't hold are written as `_x000D_`.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
     if !text.contains("_x") {
-        return text.replace("\r\n", "\n");
+        return text;
     }
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(at) = rest.find("_x") {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
@@ -1439,7 +1504,7 @@ fn plain(text: &str) -> String {
 }
 
 /// Reads what shows. It says whether that is all: rows can also be picked by dates, colors and ranks.
-fn read_filter(scan: &mut Scan, filter: &mut Filter) -> bool {
+fn read_picks(scan: &mut Scan, filter: &mut Filter) -> bool {
     let mut is_all = true;
     let mut is_known = true;
     let mut col = 0;

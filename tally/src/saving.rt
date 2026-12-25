@@ -76,7 +76,7 @@ impl State {
     }
 
     fn form_for(&self, path: &str) -> Option<Form> {
-        files::form_for(path, self.path.as_deref().zip(self.source.form))
+        files::form_for(path, self.path.as_deref().zip(self.source.form.clone()))
     }
 
     /// Saves as this file, or asks first if that would lose something.

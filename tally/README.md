@@ -14,7 +14,7 @@ build/o3/tally "My budget.xlsx"
 - **Cells** have number formats and your own patterns, bold and italic, sizes, colors, borders, alignment, wrapping and merging. Conditional formats are color scales, data bars and rules.
 - **Data** can be sorted by several columns, filtered by a list of values, and found and replaced. The fill handle goes on with numbers, dates, days and months.
 - **Charts** are columns, bars, lines, areas, pies and points. They sit on the sheet and follow its cells.
-- **Files** are `.xlsx`, `.xlsm`, `.csv`, `.tsv` and `.txt`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it, and asks before it saves over it. Only small things go without a word: the zoom, split panes, the paper and its margins, and who made the file. Text files keep their digits, their separator, their letters and the ends of their lines, and formulas go into them as the results that show. If a number has more digits than there is room for, Tally says so and asks too. `tally --convert FROM TO` makes one file of another without a window.
+- **Files** are `.xlsx`, `.xlsm`, `.csv`, `.tsv` and `.txt`. When a file has something that Tally can't keep, such as macros or pivot tables, it says so when it opens it, and asks before it saves over it. Only small things go without a word: the zoom, split panes, the paper and its margins, the mark of cells that a `'` made text, which way the text of a cell is read, the warnings that somebody dismissed, and who made the file. Text files keep their separator, their letters and the ends of their lines, and a cell that nobody changed or moved is written just as it was, such as `2e-3` or `"Tea"`. Formulas go into them as the results that show. If a number has more digits than there is room for, Tally says so and asks too. `tally --convert FROM TO` makes one file of another without a window.
 
 Everything can be undone, up to 200 steps, or fewer if they are very large.
 
@@ -39,10 +39,14 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 
 ## What it doesn't do
 
-- It was checked with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with files made by them, but not in Excel or LibreOffice themselves.
+- It wasn't checked in Excel itself, but with Excel's documentation, with Python's libraries for `.xlsx` and for statistics, and with LibreOffice. That read 518 test files of its own and of Apache POI before and after Tally had saved them, and their values, formulas and formats were compared.
 - Pivot tables, macros, comments and pictures of an `.xlsx` file can't be kept. Tally names what a file has of these when it opens it. A part that is damaged is named too.
-- `LET`, `LAMBDA` and other functions that Tally doesn't know keep the results that their file has, until something that they read changes. With `INDIRECT` or `OFFSET` in the formula that may be any cell. Then they give `#NAME?`, and Excel computes them again when it opens the file.
-- A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes.
+- Formulas that Tally can't compute, such as those with `LET`, `LAMBDA` or several ranges in parentheses, keep the results that their file has until something that they read changes. With `INDIRECT` or `OFFSET` in the formula that may be any cell. Then they give `#NAME?`, and so does what uses them. Excel computes them again when it opens the file.
+- A chart has the names of its series at the top, or beside a pie. Where another program had them stays in the file, and so do the colors of its theme, while Tally shows its own.
+- References through several sheets, such as `Jan:Mar!B2`, work in `SUM`, `COUNT`, `COUNTA`, `AVERAGE`, `MIN` and `MAX` only.
+- There are no tables with names. Formulas that name one, such as `SUM(Sales[Amount])`, get its cells when a file is opened. New rows below them don't count by themselves then.
+- A computation can't be stopped. A formula over a whole column, put into hundreds of thousands of cells at once, takes minutes. So does opening a file that has such formulas without their results.
+- A file can have up to 1 GB. One of Excel can have up to 20 million cells, and unpack to no more than 600 MB for a sheet and 2 GB in all. Tally doesn't open a larger one, and doesn't save one either. The results of formulas have no limit: 200,000 texts of 32,000 letters, as `REPT` can make them, take 14 GB of memory.
 - `SUMPRODUCT` and other arrays over whole columns count only the rows that are used. `COUNTIF` and its kin count them all.
 - A condition over several `OFFSET`s at once, as in `SUMIF(OFFSET(A1,{0,1,2},0),">0")`, gives `#VALUE!`, and names that use each other more than 100 deep give `#CIRC!`.
 - It can't print or make a PDF.

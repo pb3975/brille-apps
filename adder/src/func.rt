@@ -168,7 +168,7 @@ impl Func {
         match self {
             Func::Sqrt => return x.root(),
             Func::Abs => return Ok(if x.is_negative() { x.negated() } else { x.clone() }),
-            Func::Sign => return Ok(Value::whole(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 })),
+            Func::Sign => return Ok(as_known(given, Value::whole(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 }))),
             Func::Floor => return x.floor(),
             Func::Ceil => return x.negated().floor().map(|v| v.negated()),
             Func::Round => {
@@ -189,7 +189,7 @@ impl Func {
                         best = next.clone();
                     }
                 }
-                return Ok(best);
+                return Ok(as_known(given, best));
             }
             Func::Gcd | Func::Lcm => {
                 let mut all = whole(x, self)?;
@@ -214,7 +214,12 @@ impl Func {
             }
             Func::Exp if !x.is_zero() => return x.exp(),
             Func::Root => return root(x, given.get(1).unwrap_or(x)),
-            Func::Cbrt if !x.to_real().is_normal() => return root(x, &Value::whole(3)),
+            Func::Cbrt => {
+                let found = root(x, &Value::whole(3))?;
+                if found.is_exact() || !x.to_real().is_normal() {
+                    return Ok(found);
+                }
+            }
             _ => {}
         }
         let guess = match (self, given.get(1)) {
@@ -232,25 +237,8 @@ impl Func {
             (Func::Asin | Func::Acos, _) if x.to_real().abs() > 0.5 => self.near_the_end(x, is_degrees)?,
             _ => self.float(&[x.to_real()], is_degrees),
         };
-        // A whole number that is right when it is put to the test is exact.
-        let whole = Value::whole(if guess.abs() < 1e15 { guess.round() as i128 } else { 0 });
-        let is_right = if (guess - guess.round()).abs() > 1e-6 || guess.abs() >= 1e15 {
-            false
-        } else {
-            match self {
-                Func::Log => given.get(1).unwrap_or(&Value::whole(10)).power(&whole).as_ref() == Ok(x),
-                Func::Log2 => Value::whole(2).power(&whole).as_ref() == Ok(x),
-                Func::Cbrt => whole.power(&Value::whole(3)).as_ref() == Ok(x),
-                Func::Exp => x.is_zero(),
-                Func::Ln => *x == Value::whole(1),
-                Func::Asin => is_degrees && Func::Sin.value(&[whole.clone()], true)? == *x,
-                Func::Acos => is_degrees && Func::Cos.value(&[whole.clone()], true)? == *x,
-                Func::Atan => is_degrees && guess.abs() < 90.0 && Func::Tan.value(&[whole.clone()], true)? == *x,
-                _ => false,
-            }
-        };
-        if is_right {
-            return Ok(whole);
+        if let Some(exact) = self.tested(guess, given, is_degrees)? {
+            return Ok(exact);
         }
         // An exact number that isn't 0 may be too small for a float. Then 0 isn't the answer.
         if guess == 0.0 && self != Func::Acos && !x.is_zero() && matches!(x, Value::Exact(_)) {
@@ -259,14 +247,50 @@ impl Func {
         Value::from_real(guess)
     }
 
+    /// The exact value that a guess is close to, if it is right when it is put to the test.
+    fn tested(self, guess: f64, given: &[Value], is_degrees: bool) -> Result<Option<Value>, String> {
+        if !given.iter().all(|v| v.is_exact()) {
+            return Ok(None);
+        }
+        let x = &given[0];
+        // A logarithm can be a fraction, as that of 8 to base 4 is.
+        for by in 1..if matches!(self, Func::Log | Func::Log2) { 13 } else { 2 } {
+            let near = guess * by as f64;
+            if (near - near.round()).abs() > 1e-6 || near.abs() >= 1e15 {
+                continue;
+            }
+            let whole = Value::whole(near.round() as i128);
+            let of_base = |base: &Value| Ok::<bool, String>(base.power(&whole)? == x.power(&Value::whole(by))?);
+            let is_right = match self {
+                Func::Log => of_base(given.get(1).unwrap_or(&Value::whole(10)))?,
+                Func::Log2 => of_base(&Value::whole(2))?,
+                Func::Asin if is_degrees => Func::Sin.value(&[whole.clone()], true)? == *x,
+                Func::Acos if is_degrees => Func::Cos.value(&[whole.clone()], true)? == *x,
+                Func::Atan if is_degrees => guess.abs() < 90.0 && Func::Tan.value(&[whole.clone()], true)? == *x,
+                Func::Acos | Func::Ln => *x == Value::whole(1),
+                Func::Asin | Func::Atan | Func::Exp | Func::Sinh | Func::Cosh | Func::Tanh => x.is_zero(),
+                _ => false,
+            };
+            if is_right {
+                return whole.over(&Value::whole(by)).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// The sine, cosine or tangent. The quarters of a turn are taken from an exact angle before it becomes a float.
     fn of_angle(self, x: &Value, is_degrees: bool) -> Result<f64, String> {
-        let Value::Exact(_) = x else {
-            return Ok(self.float(&[if is_degrees { x.to_real() % 360.0 } else { x.to_real() }], is_degrees));
-        };
+        let size = x.to_real().abs();
         let quarter = if is_degrees { Value::whole(90) } else { Value::read(QUARTER).ok_or(NOT_REAL)? };
         let (quarters, rest) = x.split(&quarter)?;
-        let quarters = quarters.modulo(&Value::whole(4))?.to_i128().unwrap_or(0);
+        let quarters = quarters.modulo(&Value::whole(4))?.to_i128();
+        let Some(quarters) = quarters.filter(|_| is_degrees || size <= 1e100) else {
+            // A float has no digits for the angle if it is larger than this.
+            if size >= 1e15 {
+                return Err("That angle is too large".to_string());
+            }
+            return Ok(self.float(&[if is_degrees { x.to_real() % 360.0 } else { x.to_real() }], is_degrees));
+        };
         let rest = if is_degrees { rest.to_radians() } else { rest };
         Ok(match (self, if self == Func::Cos { (quarters + 1) % 4 } else { quarters }) {
             (Func::Tan, 0 | 2) => rest.tan(),
@@ -301,23 +325,22 @@ impl Func {
         Ok(if is_degrees { angle.to_degrees() } else { angle })
     }
 
-    /// The exact value for an angle that is a multiple of a twelfth of a turn, or an eighth, if it is a fraction.
+    /// The value for an angle that is a multiple of a twelfth of a turn, or an eighth, if it is a fraction. That of an
+    /// exact angle is exact.
     fn of_twelfths(self, x: &Value, is_degrees: bool) -> Option<Result<Value, String>> {
         // In units of 15 degrees.
-        let step = if is_degrees {
-            x.over(&Value::whole(15)).ok()?.modulo(&Value::whole(24)).ok()?.to_i128()?
-        } else if x.is_zero() {
-            0
-        } else {
+        let step = match x {
+            _ if x.is_zero() => 0,
+            _ if is_degrees => x.over(&Value::whole(15)).ok()?.modulo(&Value::whole(24)).ok()?.to_i128()?,
             // An angle that was typed as digits isn't a multiple of π. One that was worked out from π may be.
-            let Value::Real(x) = x else {
-                return None;
-            };
-            let steps = x / (std::f64::consts::PI / 12.0);
-            if steps.abs() > 1e9 || (steps - steps.round()).abs() > 1e-14 * steps.abs().max(1.0) {
-                return None;
+            Value::Exact(_) => return None,
+            Value::Real(x) => {
+                let steps = x / (PI / 12.0);
+                if steps.abs() > 1e9 || (steps - steps.round()).abs() > 1e-14 * steps.abs().max(1.0) {
+                    return None;
+                }
+                (steps.round() as i128).rem_euclid(24)
             }
-            (steps.round() as i128).rem_euclid(24)
         };
         let half = Value::whole(1).over(&Value::whole(2)).ok()?;
         let sine = |step: i128| match step.rem_euclid(24) {
@@ -328,17 +351,18 @@ impl Func {
             18 => Some(Value::whole(-1)),
             _ => None,
         };
-        match self {
-            Func::Sin => sine(step).map(Ok),
-            Func::Cos => sine(step + 6).map(Ok),
+        let found = match self {
+            Func::Sin => sine(step)?,
+            Func::Cos => sine(step + 6)?,
             _ => match step % 12 {
-                0 => Some(Ok(Value::whole(0))),
-                3 => Some(Ok(Value::whole(1))),
-                9 => Some(Ok(Value::whole(-1))),
-                6 => Some(Err("tan has no value there".to_string())),
-                _ => None,
+                0 => Value::whole(0),
+                3 => Value::whole(1),
+                9 => Value::whole(-1),
+                6 => return Some(Err("tan has no value there".to_string())),
+                _ => return None,
             },
-        }
+        };
+        Some(Ok(as_known(&[x.clone()], found)))
     }
 
     /// In how many ways some of a number of things can be chosen, or put in order.
@@ -379,12 +403,12 @@ fn root(x: &Value, n: &Value) -> Result<Value, String> {
         let is_odd = n.to_i128().map_or(false, |n| n % 2 != 0);
         return if is_odd { Ok(root(&x.negated(), n)?.negated()) } else { Err(NOT_REAL.to_string()) };
     }
-    let guess = x.power(&Value::whole(1).over(n)?)?;
-    // A whole number that is right when it is put to the test is exact.
-    let near = guess.to_real();
-    let whole = Value::whole(if near < 1e15 { near.round() as i128 } else { 0 });
-    let is_right = (near - near.round()).abs() < 1e-6 && whole.power(n).as_ref() == Ok(x);
-    Ok(if is_right { whole } else { guess })
+    x.power(&Value::whole(1).over(n)?)
+}
+
+/// What was found from these, as a float unless all of them are exact. One that is too large for that stays.
+fn as_known(given: &[Value], found: Value) -> Value {
+    if given.iter().all(|v| v.is_exact()) { found } else { Value::from_real(found.to_real()).unwrap_or(found) }
 }
 
 fn whole(value: &Value, func: Func) -> Result<Whole, String> {

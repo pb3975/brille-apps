@@ -1418,7 +1418,7 @@ impl State {
             Do::SheetColor => self.popup = Some(Popup::TabColor),
         }
         // A dialog's first field takes the focus by itself, but not if it is asked for the sheet.
-        let has_field = self.dialog.is_some() || self.picker.is_some() || self.asks.is_some() || self.doubts.is_some() || self.in_name_box || self.tab_name.is_some();
+        let has_field = self.has_dialog() || self.in_name_box || self.tab_name.is_some();
         if !has_field && !matches!(what, Do::Find | Do::Replace) {
             tx.focus(SHEET_KEY);
         }

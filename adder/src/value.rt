@@ -127,6 +127,11 @@ impl Ratio {
         scaled((part * more, (twice as i128 + by as i128 + i - j).max(-100_000).min(100_000) as i32))
     }
 
+    /// The `n`th root of one that isn't negative, if it is a fraction too.
+    fn exact_root(&self, n: u32) -> Option<Ratio> {
+        Some(Ratio { is_negative: false, top: self.top.exact_root(n)?, bottom: self.bottom.exact_root(n)? })
+    }
+
     fn floor(&self) -> Ratio {
         let (whole, rest) = self.top.divide(&self.bottom);
         let whole = if self.is_negative && !rest.is_zero() { whole.plus(&Whole::from(1)) } else { whole };
@@ -176,6 +181,10 @@ impl Value {
             return Err(TOO_LARGE.to_string());
         }
         Ok(Value::Exact(Ratio { is_negative: false, top, bottom: Whole::from(1) }))
+    }
+
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Value::Exact(_))
     }
 
     pub fn is_zero(&self) -> bool {
@@ -246,8 +255,10 @@ impl Value {
         if let Some(exact) = self.join(other, |a, b| a.times(b)) {
             return exact;
         }
-        if self.is_zero() || other.is_zero() {
-            return Ok(Value::whole(0));
+        // A float may only be close to 0.
+        let zeros = [self, other].into_iter().filter(|v| v.is_zero()).collect::<Vec<&Value>>();
+        if let Some(zero) = zeros.iter().find(|v| v.is_exact()).or(zeros.first()) {
+            return Ok((*zero).clone());
         }
         let ((a, i), (b, j)) = (self.wide(), other.wide());
         scaled((a * b, i + j))
@@ -261,7 +272,7 @@ impl Value {
             return exact;
         }
         if self.is_zero() {
-            return Ok(Value::whole(0));
+            return Ok(self.clone());
         }
         let ((a, i), (b, j)) = (self.wide(), other.wide());
         scaled((a / b, i - j))
@@ -302,11 +313,11 @@ impl Value {
 
     /// Euler's number to the power of this.
     pub fn exp(&self) -> Result<Value, String> {
-        if let Value::Exact(_) = self {
+        if self.is_exact() && self.to_real().abs() < 1000.0 {
             // As a power of two, and what is left of it.
-            if self.to_real().abs() < 1000.0 {
-                let (twice, rest) = self.split(&Value::read(LN_2).ok_or(NOT_REAL)?)?;
-                return scaled((rest.exp(), twice.to_i128().unwrap_or(0) as i32));
+            let (twice, rest) = self.split(&Value::read(LN_2).ok_or(NOT_REAL)?)?;
+            if let Some(twice) = twice.to_i128() {
+                return scaled((rest.exp(), twice as i32));
             }
         }
         scaled((self.to_real().exp(), 0))
@@ -345,8 +356,11 @@ impl Value {
     }
 
     pub fn power(&self, other: &Value) -> Result<Value, String> {
+        if other.is_exact() && other.is_zero() {
+            return Ok(Value::whole(1));
+        }
         if self.is_zero() {
-            return if other.is_negative() { Err(BY_ZERO.to_string()) } else { Ok(Value::whole(if other.is_zero() { 1 } else { 0 })) };
+            return if other.is_negative() { Err(BY_ZERO.to_string()) } else if other.is_zero() { Ok(Value::Real(1.0)) } else { Ok(self.clone()) };
         }
         if let (Value::Exact(base), Value::Exact(times)) = (self, other) {
             if let Some(count) = times.top.to_u128().filter(|c| times.is_whole() && *c <= MOST_BITS as u128) {
@@ -362,10 +376,9 @@ impl Value {
                     }));
                 }
             }
-            if times.bottom == Whole::from(2) {
-                let root = self.root()?;
-                if let Value::Exact(_) = root {
-                    return root.power(&Value::Exact(Ratio { bottom: Whole::from(1), ..times.clone() }));
+            if let Some(n) = times.bottom.to_u128().filter(|n| *n > 1 && *n <= MOST_BITS as u128 && !base.is_negative) {
+                if let Some(root) = base.exact_root(n as u32) {
+                    return Value::Exact(root).power(&Value::Exact(Ratio { bottom: Whole::from(1), ..times.clone() }));
                 }
             }
         }
@@ -385,9 +398,8 @@ impl Value {
             return Err(NOT_REAL.to_string());
         }
         if let Value::Exact(r) = self {
-            let (top, bottom) = (r.top.root(), r.bottom.root());
-            if top.times(&top) == r.top && bottom.times(&bottom) == r.bottom {
-                return Ok(Value::Exact(Ratio::new(false, top, bottom)));
+            if let Some(root) = r.exact_root(2) {
+                return Ok(Value::Exact(root));
             }
         }
         let x = self.to_real();
@@ -431,9 +443,8 @@ const DIGITS: usize = 15;
 /// A whole number with up to this many is written out.
 const LONGEST: usize = 21;
 
-/// A number for people: `text` has commas and a raised exponent. `is_rounded` says that it isn't all of it.
-///
-/// A float with few digits, such as that of log(1000), is taken to be exact.
+/// A number for people: `text` has commas and a raised exponent. `is_rounded` says that it isn't all of it, or that nobody
+/// knows, as with every float.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Shown {
     pub text: String,
@@ -555,8 +566,7 @@ impl Value {
                 let text = format!("{:.*e}", DIGITS - 1, x.abs());
                 let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
                 let digits = digits.replace('.', "");
-                let is_rounded = digits.trim_end_matches('0').len() > DIGITS - 3;
-                Shown { text: place_point(*x < 0.0, &digits, exponent.parse().unwrap_or(0)), is_rounded }
+                Shown { text: place_point(*x < 0.0, &digits, exponent.parse().unwrap_or(0)), is_rounded: true }
             }
         }
     }
@@ -575,7 +585,7 @@ impl Value {
     /// As it can stand in a sum: digits, or a fraction where they aren't all of it. Dots behind the digits say that more
     /// follow, so that √2 is read as the same float again, and not as an exact number that is close to it.
     ///
-    /// A fraction that is long to read only stands there if `is_exact` asks for it, and dots behind a few digits too.
+    /// A fraction that is long to read only stands there if `is_exact` asks for it.
     pub fn written(&self, is_exact: bool) -> String {
         let text = match self {
             Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && (is_exact || self.fraction().is_some()) => {
@@ -583,11 +593,7 @@ impl Value {
             }
             // Without the dots, the first digits of a long one would be all of it. Beyond a float there are none to read.
             Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && self.to_real().is_normal() => format!("{}…", self.plain()),
-            Value::Real(_) => {
-                let digits = self.plain();
-                let count = digits.trim_start_matches(|c: char| !('1'..='9').contains(&c)).len();
-                if is_exact || count > DIGITS - 3 { format!("{digits}…") } else { digits }
-            }
+            Value::Real(_) => format!("{}…", self.plain()),
             _ => self.plain(),
         };
         text.replace('-', "−")
@@ -664,9 +670,9 @@ mod tests {
         assert_eq!(shown(n("2").power(&n("100")).unwrap()), ("1.26765060022823×10³⁰".to_string(), true));
         assert_eq!(shown(n("10").power(&n("40")).unwrap()), ("1×10⁴⁰".to_string(), false));
         assert_eq!(shown(n("10").power(&n("-9")).unwrap()), ("1×10⁻⁹".to_string(), false));
-        assert_eq!(shown(Value::Real(-1234.5)), ("−1,234.5".to_string(), false));
-        assert_eq!(shown(Value::Real(0.0)), ("0".to_string(), false));
-        assert_eq!(shown(Value::Real(6.02214076e23)), ("6.02214076×10²³".to_string(), false));
+        assert_eq!(shown(Value::Real(-1234.5)), ("−1,234.5".to_string(), true));
+        assert_eq!(shown(Value::Real(0.0)), ("0".to_string(), true));
+        assert_eq!(shown(Value::Real(6.02214076e23)), ("6.02214076×10²³".to_string(), true));
         // What is all there has no ≈, however small it is.
         let small = |text: &str, places: i32| shown(n(text).shifted(places).unwrap());
         assert_eq!(small("1.602176634", -19), ("1.602176634×10⁻¹⁹".to_string(), false));

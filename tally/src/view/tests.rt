@@ -608,6 +608,24 @@ fn the_caret_shows_as_long_as_what_is_typed_goes_into_the_cell() {
     key(&mut app, Key::Char('f'), CTRL);
     assert_eq!((key_of(&mut app).as_str(), app.state.has_keys.get()), ("find/query", false));
     app.click("status");
+    keys(&mut app, &[Key::Escape]);
+    write(&mut app, "=4");
+    for open in ["menu/0", "tool/size", "tool/sums", "F1"] {
+        app.finish_motion();
+        assert!(app.state.has_keys.get(), "{open}");
+        if open == "F1" {
+            keys(&mut app, &[Key::F(1)]);
+        } else {
+            app.click(open);
+        }
+        app.frame(0.0);
+        assert!(!app.state.has_keys.get(), "{open}");
+        app.type_text("9");
+        assert_eq!(app.state.editor.as_ref().map(|e| e.text.as_str()), Some("=4"), "{open}");
+        keys(&mut app, &[Key::Escape]);
+    }
+    app.finish_motion();
+    assert!(app.state.has_keys.get());
     app.set_active(false);
     assert!(!app.state.has_keys.get());
 }
@@ -775,6 +793,10 @@ fn what_couldnt_be_opened_isnt_overwritten_without_asking() {
     assert!(app.state.doubts.is_some());
     app.click("doubt/cancel");
     assert!(app.state.doubts.is_none() && std::fs::read(&path).unwrap() == old.as_bytes());
+    // The sheet has the keys again.
+    write(&mut app, "5");
+    keys(&mut app, &[Key::Enter]);
+    assert_eq!(source(&app, "A1"), "5");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

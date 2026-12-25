@@ -125,10 +125,11 @@ pub static ALL: &'static [Function] = &[
         let is_a1 = m.flag_or(a, 1, true)?;
         let book = m.book;
         if let Some(name) = book.name(written.trim(), m.sheet) {
+            // Only one that stands for cells, and not for something that is computed from them.
             let formula = name.formula.clone();
-            return match formula.areas(m.host).first() {
-                Some((sheet, area)) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
-                None => Err(Error::Ref),
+            return match (formula.ops.len(), formula.areas(m.host).first()) {
+                (1, Some((sheet, area))) => Ok(Arg::Area(if *sheet == HERE { m.sheet } else { *sheet }, *area)),
+                _ => Err(Error::Ref),
             };
         }
         let found = if is_a1 { Written::read(written.trim()) } else { Written::read_numbered(written.trim(), m.host) }.ok_or(Error::Ref)?;
@@ -139,7 +140,7 @@ pub static ALL: &'static [Function] = &[
         Ok(Arg::Area(sheet, found.area()))
     })),
     f("LOOKUP", "srr", 2, 3, "value, lookup_range, [result_range]", "Finds the nearest value below in an ordered range.", |m, a| {
-        let wanted = m.value(a, 0);
+        let wanted = wanted(m, a);
         let (rows, cols) = m.size(&a[1]);
         let is_down = rows >= cols;
         let line = Line::new(m, &a[1], is_down, 0)?;
@@ -152,7 +153,7 @@ pub static ALL: &'static [Function] = &[
         Line::new(m, &a[1], is_down, last)?.item(i)
     }),
     f("MATCH", "srs", 2, 3, "value, range, [type]", "The place of a value in a row or column.", |m, a| {
-        let wanted = m.value(a, 0);
+        let wanted = wanted(m, a);
         let kind = m.number_or(a, 2, 1.0)?;
         let (rows, cols) = m.size(&a[1]);
         if rows > 1 && cols > 1 {
@@ -306,7 +307,7 @@ pub static ALL: &'static [Function] = &[
     f("VLOOKUP", "srss", 3, 4, "value, table, column, [any_nearest]", "Finds a value in a table's first column.", |m, a| table_lookup(m, a, true)),
     f("VSTACK", "*r", 1, 254, "array1, [array2], …", "Tables below each other.", |m, a| stack(m, a, true)),
     f("XLOOKUP", "srress", 3, 6, "value, lookup_range, return_range, [if_not_found], [match_mode], [search_mode]", "Finds a value, and gives what belongs to it.", |m, a| {
-        let wanted = m.value(a, 0);
+        let wanted = wanted(m, a);
         let (rows, cols) = m.size(&a[1]);
         if rows > 1 && cols > 1 {
             return Err(Error::Value);
@@ -336,7 +337,7 @@ pub static ALL: &'static [Function] = &[
         }
     }),
     f("XMATCH", "srss", 2, 4, "value, range, [match_mode], [search_mode]", "The place of a value in a row or column.", |m, a| {
-        let wanted = m.value(a, 0);
+        let wanted = wanted(m, a);
         let (rows, cols) = m.size(&a[1]);
         if rows > 1 && cols > 1 {
             return Err(Error::Value);
@@ -413,11 +414,16 @@ impl Line {
     }
 }
 
-fn same_kind(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(_), Value::Number(_) | Value::Empty) => true,
-        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+/// What is looked for. An empty cell stands for 0.
+fn wanted(m: &mut Machine, args: &[Arg]) -> Value {
+    match m.value(args, 0) {
+        Value::Empty => Value::Number(0.0),
+        other => other,
     }
+}
+
+fn same_kind(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
 /// The place of the first equal value. With `knows_wild`, `*` and `?` in a text stand for any.
@@ -440,8 +446,6 @@ fn exact(m: &mut Machine, line: &Line, wanted: &Value, knows_wild: bool) -> Resu
             return Ok(found);
         }
     }
-    let zero = Value::Number(0.0);
-    let wanted = if wanted.is_empty() { &zero } else { wanted };
     match &line.arg {
         Arg::Area(..) => m.find(&line.arg, wanted),
         _ => {
@@ -534,7 +538,7 @@ fn search(m: &mut Machine, line: &Line, wanted: &Value, matching: i64, searching
 }
 
 fn table_lookup(m: &mut Machine, args: &[Arg], is_down: bool) -> Answer {
-    let wanted = m.value(args, 0);
+    let wanted = wanted(m, args);
     let which = m.whole(args, 2)?;
     let is_near = m.flag_or(args, 3, true)?;
     let (rows, cols) = match &args[1] {

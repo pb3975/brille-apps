@@ -1,6 +1,7 @@
 //! Changes to a workbook: whether references follow, and whether undoing gives back what was there.
 
 use super::*;
+use crate::cell::Error;
 use crate::filter::Pick;
 use crate::moves::Paste;
 use crate::recompute::cells;
@@ -348,6 +349,88 @@ fn formulas_that_read_names_follow_them() {
     assert_eq!(doc.all("A1 A2 A3"), "=Costs!A1 1 1");
     doc.undo();
     assert_eq!(doc.all("A1 A2 A3"), "=Sheet1!A1 1 #N/A");
+}
+
+/// A workbook with a sheet for all, and one with a number in B2 for each month.
+fn year() -> Doc {
+    let mut doc = doc(&[]);
+    for (i, (name, amount)) in [("Jan", "100"), ("Feb", "200"), ("Mar 1", "300"), ("Apr", "x")].into_iter().enumerate() {
+        doc.add_sheet();
+        doc.rename_sheet(i + 1, name);
+        doc.enter(at("B2"), amount, &[]).unwrap();
+    }
+    doc.show_sheet(0);
+    doc
+}
+
+#[test]
+fn references_go_through_sheets() {
+    let mut doc = year();
+    for (cell, text) in [
+        ("A1", "=SUM('jan:mar 1'!B2)"), ("A2", "=COUNT('Jan:Mar 1'!B2)"), ("A3", "=COUNTA(Jan:Apr!A1:C3,1)"), ("A4", "=AVERAGE('Apr:Jan'!$B$2)"), ("A5", "=MIN('Jan:Mar 1'!B:B)"),
+        ("A6", "=MAX('Jan:Mar 1'!2:2, 5)"), ("A7", "=IFERROR(SUM('Jan:Mar 1'!B2),0)"), ("A8", "=SUM(Jan:Jan!B2)"),
+    ] {
+        doc.enter(at(cell), text, &[]).unwrap_or_else(|p| panic!("{text}: {}", p.what));
+    }
+    assert_eq!(doc.all("A1 A2 A3 A4 A5 A6 A7 A8"), "600 3 5 200 100 300 600 100");
+    let written = ["A1", "A3", "A4", "A5", "A6", "A8"].map(|cell| doc.src(cell));
+    assert_eq!(written, ["=SUM('Jan:Mar 1'!B2)", "=COUNTA(Jan:Apr!A1:C3,1)", "=AVERAGE(Jan:Apr!$B$2)", "=MIN('Jan:Mar 1'!B:B)", "=MAX('Jan:Mar 1'!2:2,5)", "=SUM(Jan!B2)"].map(String::from));
+    // Another function wants one range, and a person learns why it can't have this.
+    for text in ["=MEDIAN(Jan:Feb!B2)", "=SUM(Jan:Feb!B2*2)", "=SUM(-Jan:Feb!B2)", "=SUM((Jan:Feb!B2))", "=Jan:Feb!B2", "=SUM(IF(TRUE,Jan:Feb!B2))", "=SUM(Jan:May!B2)"] {
+        assert!(doc.enter(at("C1"), text, &[]).is_err(), "{text}");
+    }
+    // Only what one of the sheets has there counts, hidden or not.
+    doc.hide_sheet(2, true);
+    doc.show_sheet(2);
+    doc.enter(at("B2"), "250", &[]).unwrap();
+    doc.enter(at("B3"), "1", &[]).unwrap();
+    doc.show_sheet(0);
+    assert_eq!(doc.all("A1 A2 A3 A4 A5 A6 A7 A8"), "650 3 6 216.6666667 1 300 650 100");
+    doc.show_sheet(2);
+    doc.enter(at("B2"), "=1/0", &[]).unwrap();
+    doc.show_sheet(0);
+    assert_eq!(doc.all("A1 A2 A3 A7"), "#DIV/0! 2 6 0");
+}
+
+#[test]
+fn references_through_sheets_follow_those() {
+    let mut doc = year();
+    doc.enter(at("D4"), "=SUM(Jan:Apr!B2)", &[]).unwrap();
+    doc.define("quarter", "SUM(Jan:Apr!$B$2)").unwrap();
+    let all = |doc: &Doc| (doc.src("D4"), doc.get("D4"));
+    let is = |text: &str, value: &str| (text.to_string(), value.to_string());
+    // A copy counts from its own place, and one of cells that move reads the same ones.
+    doc.selection = Selection::area(area("D4"));
+    let clip = doc.copy(false).unwrap();
+    doc.select(at("E5"));
+    doc.paste(&clip, Paste::All, false).unwrap();
+    assert_eq!((doc.src("E5"), doc.get("E5")), is("=SUM(Jan:Apr!C3)", "0"));
+    doc.change_lines(true, 0, 1, true).unwrap();
+    assert_eq!((doc.src("D5"), doc.get("D5")), is("=SUM(Jan:Apr!B2)", "600"));
+    doc.undo();
+    // One that comes in between counts too.
+    doc.show_sheet(1);
+    doc.add_sheet();
+    doc.enter(at("B2"), "1000", &[]).unwrap();
+    doc.show_sheet(0);
+    assert_eq!(all(&doc), is("=SUM(Jan:Apr!B2)", "1600"));
+    doc.move_sheet(2, 5);
+    assert_eq!(all(&doc), is("=SUM(Jan:Apr!B2)", "600"));
+    // Without its end it goes to the next one inside, and so it does if that goes beyond the other end.
+    doc.move_sheet(1, 4);
+    assert_eq!(all(&doc), is("=SUM(Feb:Apr!B2)", "500"));
+    doc.remove_sheet(3);
+    assert_eq!(all(&doc), is("=SUM('Feb:Mar 1'!B2)", "500"));
+    doc.move_sheet(2, 0);
+    doc.show_sheet(1);
+    assert_eq!(all(&doc), is("=SUM(Feb!B2)", "200"));
+    assert_eq!(doc.book.names[0].formula.write(At::default(), &doc.book, false), "SUM(Feb!$B$2)");
+    doc.remove_sheet(2);
+    assert_eq!(all(&doc), is("=SUM(#REF!)", "#REF!"));
+    for _ in 0..4 {
+        doc.undo();
+    }
+    assert_eq!(all(&doc), is("=SUM(Jan:Apr!B2)", "600"));
 }
 
 #[test]

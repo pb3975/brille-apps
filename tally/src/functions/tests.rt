@@ -728,6 +728,11 @@ fn lookups() {
         ("MATCH(5,{9,7,5,3},-1)", "3"),
         ("MATCH(4,{9,7,5,3},-1)", "3"),
         ("MATCH(8,A12:F12,0)", "#N/A"),
+        // An empty cell looks for 0, and not for other empty ones.
+        ("MATCH(Z99,F:F)", "#N/A"),
+        ("MATCH(Z99,F11:F99,-1)", "3"),
+        ("LOOKUP(Z99,F:F)", "#N/A"),
+        ("XLOOKUP(Z99,F:F,F:F,\"none\",-1)", "\"none\""),
         ("MATCH(\"E*\",A:A,0)", "6"),
         ("XMATCH(8,A12:F12,1)", "5"),
         ("INDEX(A2:C7,2,2)", "0.25"),

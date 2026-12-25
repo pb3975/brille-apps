@@ -1,6 +1,6 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, name};
+use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, TableLook, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
@@ -16,6 +16,8 @@ use std::rc::Rc;
 const UNSEEN: &str = "characters that no one can see";
 /// More than any document, so that a wrong file can't fill the memory.
 const MOST_BYTES: u64 = 256 << 20;
+/// The most text in one, in bytes. All of its lines are kept in memory, where they need some thirty times as much.
+const MOST_TEXT: usize = 64 << 20;
 
 /// The ending of a file's name in small letters, with no dot.
 pub fn ending(path: &str) -> String {
@@ -24,6 +26,11 @@ pub fn ending(path: &str) -> String {
 
 pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether two paths are of one file.
+pub fn is_same(a: &str, b: &str) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// How a document is written.
@@ -144,17 +151,27 @@ pub struct Opened {
     pub print: Print,
 }
 
+fn letters(doc: &Document) -> usize {
+    doc.paras.iter().map(|p| p.text.len()).sum()
+}
+
 pub fn open(path: &str) -> Result<Opened, String> {
     let bytes = read_bytes(path)?;
     let print = Print::of(&bytes);
     let is_word = is_word(&bytes);
+    let fits = |letters: usize| match letters > MOST_TEXT {
+        true => Err(format!("Can't open {}: it has more text in it than Folio can hold", file_name(path))),
+        false => Ok(()),
+    };
     let word = |bytes: Vec<u8>| {
         let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
+        fits(letters(&opened.doc))?;
         Ok(Opened { doc: opened.doc, lost: opened.lost, has_unshown: opened.has_unshown, kind: Kind::Word, form: Form::default(), print })
     };
     match ending(path).as_str() {
         "md" | "markdown" if !is_word => {
             let (text, form, mut lost) = decode(&bytes);
+            fits(text.len())?;
             // A picture that is named often is read once.
             let known: RefCell<HashMap<String, Option<Object>>> = RefCell::new(HashMap::new());
             let load = |to: &str| {
@@ -180,6 +197,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         }
         _ => {
             let (text, form, mut lost) = decode(&bytes);
+            fits(text.len())?;
             let (doc, is_whole) = read_text(&text);
             if !is_whole {
                 lost.push(UNSEEN);
@@ -224,7 +242,7 @@ fn picture_beside(path: &str, to: &str) -> Option<Object> {
         return None;
     };
     let (width, height) = usual_size(&image);
-    Some(Object::Picture { image: Rc::new(image), width, height, about: name("") })
+    Some(Object::Picture { image: Rc::new(image), width, height, cut: [0.0; 4], about: name("") })
 }
 
 /// How large a picture is on paper if nothing says so: as on a screen, but no wider than the text.
@@ -364,7 +382,7 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
         if let (Some(cell), false) = (&para.cell, is_text) {
             // A cell is a line of plain text there.
             let side = para.shape.align.filter(|a| *a != Align::Left);
-            let is_plain = para.style == StyleId::Body && para.list.is_none() && cell.table.lines == Lines::Rows;
+            let is_plain = para.style == StyleId::Body && para.list.is_none() && cell.table.lines == Lines::Rows && cell.table.look == TableLook::default();
             if !is_plain || *sides.entry((cell.table.id, cell.col)).or_insert(side) != side {
                 return true;
             }
@@ -391,9 +409,9 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
             let is_plain = f.bold != Some(false) && f.italic != Some(false) && f.size.is_none() && f.color.is_none()
                 && f.highlight.map_or(true, |h| h == rgb(markdown::HIGHLIGHT)) && f.font.as_ref().map_or(true, |f| type_::family(f) == Family::Mono);
             let is_resized = match &f.object {
-                Some(Object::Picture { image, width, height, .. }) if !image.bytes.is_empty() => {
+                Some(Object::Picture { image, width, height, cut, .. }) if !image.bytes.is_empty() => {
                     let usual = usual_size(image);
-                    (width - usual.0).abs() > 1.0 || (height - usual.1).abs() > 1.0
+                    (width - usual.0).abs() > 1.0 || (height - usual.1).abs() > 1.0 || *cut != [0.0; 4]
                 }
                 _ => false,
             };
@@ -412,11 +430,17 @@ pub struct Saved {
 /// Saves a document. A new file is written beside the old one and then takes its place, so that nothing is lost if
 /// that fails halfway.
 pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved, String> {
+    // Whoever is told that it is saved wants to open it again.
+    let fits = |is_it: bool| match is_it {
+        true => Ok(()),
+        false => Err(format!("Can't save {}: it is too large for Folio to open it again", file_name(path))),
+    };
     let (bytes, form) = match kind {
         Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let mut pictures = Pictures { path, folder: format!("{stem}-pictures"), known: Vec::new(), new: Vec::new(), next: 1, there: None };
             let text = markdown::write(doc, &mut |image| pictures.address(image));
+            fits(text.len() <= MOST_TEXT)?;
             if !pictures.new.is_empty() {
                 let into = format!("{}{}", folder(path), pictures.folder);
                 fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {}: {}", pictures.folder, why(e)))?;
@@ -426,12 +450,14 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
             }
             encode(if form.ends_last { &text } else { text.trim_end_matches('\n') }, form)
         }
-        Kind::Text => encode(&write_text(doc, form.ends_last), form),
+        Kind::Text => {
+            let text = write_text(doc, form.ends_last);
+            fits(text.len() <= MOST_TEXT)?;
+            encode(&text, form)
+        }
         Kind::Word => (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form),
     };
-    if bytes.len() as u64 > MOST_BYTES {
-        return Err(format!("Can't save {}: it is too large for Folio to open it again", file_name(path)));
-    }
+    fits(bytes.len() as u64 <= MOST_BYTES && letters(doc) <= MOST_TEXT)?;
     write(path, &bytes)?;
     Ok(Saved { form, print: Print::of(&bytes) })
 }
@@ -513,13 +539,18 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
     // Its name is short, as that of the file may be as long as names can be.
     let beside = (0..100).map(|i| format!("{}.folio-{}-{i}.part", folder(&whole), std::process::id()))
         .find(|p| fs::symlink_metadata(p).is_err()).unwrap_or(format!("{whole}.part"));
-    let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| file.write_all(bytes));
+    let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| {
+        // Before there is anything in it that others may not read.
+        if let Some(old) = &old {
+            let _ = file.set_permissions(old.permissions());
+        }
+        file.write_all(bytes)?;
+        // The old one goes only when this is on the disk.
+        file.sync_all()
+    });
     if let Err(e) = written {
         let _ = fs::remove_file(&beside);
         return Err(fail(e));
-    }
-    if let Some(old) = old {
-        let _ = fs::set_permissions(&beside, old.permissions());
     }
     fs::rename(&beside, &whole).map_err(|e| {
         let _ = fs::remove_file(&beside);
@@ -625,6 +656,8 @@ mod tests {
             loses(Kind::Markdown, &doc)
         };
         assert!(!changed(0, &|_| {}) && changed(2, &|p| p.shape.align = Some(Align::Center)) && changed(1, &|p| p.shape.align = None));
+        let black = |p: &mut Para| Rc::make_mut(&mut p.cell.as_mut().unwrap().table).look.ink = Some((rgb(0), 4));
+        assert!(changed(0, &black));
         assert!(changed(3, &|p| p.style = StyleId::Heading2) && changed(4, &|p| p.style = StyleId::Code));
         let mut para = Para::body("x");
         para.shape.starts_page = true;
@@ -661,7 +694,7 @@ mod tests {
         assert_eq!(read_bytes(&path("n.md")).unwrap(), text.as_bytes());
         // One that is new gets a name that is free, and keeps it. Under another name, all of them go along.
         let image = Image { bytes: [bytes(one), b"more".to_vec()].concat(), ending: "png".to_string(), picture: None, from: None };
-        let two = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, about: name("New") };
+        let two = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, cut: [0.0; 4], about: name("New") };
         let mut para = Para::body("");
         para.insert(0, &OBJECT.to_string(), Format { object: Some(two), ..Format::default() });
         let mut paras: Vec<Para> = opened.doc.paras.iter().map(|p| (**p).clone()).collect();
@@ -715,6 +748,26 @@ mod tests {
         assert!(open(&path("c.txt")).is_err() && open(&path("none.docx")).is_err() && open(&path("")).is_err());
         assert!(keep(&path("no/such/folder.docx"), &doc, Form::default()).is_err());
         assert_eq!(fs::read_dir(&at).unwrap().count(), 5);
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_text_is_no_longer_than_folio_can_hold() {
+        let at = std::env::temp_dir().join(format!("folio-long-{}", std::process::id()));
+        fs::create_dir_all(&at).unwrap();
+        let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
+        let mut long = Document::from(vec![Para::body(&"a".repeat(MOST_TEXT / 4)); 4], Setup::default());
+        assert!(keep(&path("a.docx"), &long, Form::default()).is_ok());
+        long.paras.push(Rc::new(Para::body("a")));
+        for name in ["a.docx", "a.md", "a.txt"] {
+            assert!(keep(&path(name), &long, Form::default()).is_err_and(|e| e.contains("too large")), "{name}");
+        }
+        fs::write(path("a.docx"), docx_write::write(&long).unwrap()).unwrap();
+        fs::write(path("a.md"), "a".repeat(MOST_TEXT + 1)).unwrap();
+        fs::write(path("a.txt"), "a".repeat(MOST_TEXT + 1)).unwrap();
+        for name in ["a.docx", "a.md", "a.txt"] {
+            assert!(open(&path(name)).is_err_and(|e| e.contains("more text")), "{name}");
+        }
         fs::remove_dir_all(&at).unwrap();
     }
 }

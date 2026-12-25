@@ -1,7 +1,8 @@
 //! Files that are written and read again, and files that are damaged.
 
+use super::read::MOST_SMALL;
 use super::*;
-use crate::cell::{Area, At, COLUMNS, Error, Value, read_at};
+use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
 use crate::doc::{Doc, Selection};
 use crate::filter::Pick;
@@ -85,6 +86,8 @@ fn full() -> Doc {
         series: vec![Series { name: Some((id, area("B1"))), values: (id, area("B2:B4")) }, Series { name: None, values: (id, area("D2:D4")) }],
         is_stacked: true,
         has_legend: true,
+        legend_side: "b",
+        is_upward: false,
         at: At::new(5, 3),
         dx: 12.0,
         dy: 7.0,
@@ -296,6 +299,9 @@ fn damage_is_said() {
     zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='c' Type='x/sharedStrings' Target='no.xml'/></Relationships>");
     zip.add("xl/s.xml", sheet.as_bytes());
     assert!(read(&zip.finish().unwrap()).is_err());
+    // As a mark for the end of a line can be there in two ways, and in both at once.
+    let sheet = "<worksheet><sheetData><row><c t='inlineStr'><is><t>a_x000d_\r\nb\r\nc</t></is></c></row></sheetData></worksheet>";
+    assert_eq!(with_parts(&[("xl/s.xml", sheet)]).unwrap().book.sheets[0].value(At::default()), &Value::text("a\nb\nc"));
 }
 
 #[test]
@@ -336,17 +342,64 @@ fn looks_that_there_is_no_place_for_are_said_if_they_are_used() {
     assert!(part(&open("0").doc(), "xl/styles.xml").contains("<name val=\"Aptos\"/>"));
 }
 
+/// Other programs and Macs have letters of 10 and 12 points where Excel has 11, and most cells don't say so.
+#[test]
+fn the_usual_look_of_a_file_stays() {
+    let styles = "<styleSheet><fonts><font><sz val='12'/><name val='Arial'/></font><font><b/><sz val='12'/><name val='Arial'/></font></fonts>\
+        <cellXfs><xf fontId='0'><alignment vertical='center'/></xf><xf fontId='1'><alignment vertical='center'/></xf></cellXfs></styleSheet>";
+    let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c s='0'><v>2</v></c><c s='1'><v>3</v></c></row></sheetData></worksheet>";
+    let opened = with_parts(&[("xl/styles.xml", styles), ("xl/s.xml", sheet)]).unwrap();
+    let mut doc = opened.doc();
+    doc.enter(At::new(4, 4), "new", &[]).unwrap();
+    doc.select(At::new(0, 2));
+    doc.clear_looks();
+    let again = read(&write(&doc, false).unwrap()).unwrap().doc();
+    for doc in [&doc, &again] {
+        for name in ["A1", "B1", "C1", "E5", "F9"] {
+            let look = doc.styles.get(doc.now().style(area(name).first()));
+            assert_eq!((look.size, look.down, look.bold), (28, Down::Middle, false), "{name}");
+        }
+    }
+    let styles = part(&doc, "xl/styles.xml");
+    let look = "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf></cellStyleXfs>";
+    assert!(styles.contains("<fonts count=\"1\"><font><sz val=\"12\"/>") && styles.contains(look), "{styles}");
+    assert!(crate::files::no_place_for(&doc, true).is_empty());
+    // In a column with another look, a cell with the usual one has to say so.
+    doc.select(At::new(0, 0));
+    doc.selection.areas = vec![Area { top: 0, bottom: ROWS - 1, left: 0, right: 0 }];
+    doc.restyle("", |s| s.bold = true);
+    doc.select(At::new(0, 0));
+    doc.clear_looks();
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<c r=\"A1\" s=\"0\"><v>1</v></c>"));
+}
+
 #[test]
 fn days_since_1904_are_moved_but_times_arent() {
     let formats = ["0", "14", "20", "46", "22"].map(|n| format!("<xf numFmtId='{n}'/>")).concat();
     let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c s='1'><v>1</v></c><c s='2'><v>0.5</v></c><c s='3'><v>1.5</v></c><c s='4'><v>2.5</v></c>\
         <c s='1' t='d'><v>2020-05-05</v></c></row></sheetData></worksheet>";
-    let opened = with_parts(&[
-        ("xl/workbook.xml", "<workbook><workbookPr date1904='1'/><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
-        ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
-    ]).unwrap();
-    let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
-    assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+    // Excel has something of its own at the end that sounds the same.
+    for more in ["", "<extLst><ext><x15:workbookPr chartTrackingRefBase='1'/></ext></extLst>"] {
+        let opened = with_parts(&[
+            ("xl/workbook.xml", &format!("<workbook><workbookPr date1904='1'/><sheets><sheet name='A' r:id='a'/></sheets>{more}</workbook>")),
+            ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
+        ]).unwrap();
+        let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
+        assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+    }
+}
+
+#[test]
+fn cells_with_odd_names_arent_lost() {
+    let cell = |name: &str| format!("<c r='{name}'><v>7</v></c>");
+    let sheet = |cells: &[&str]| with_sheet(&format!("<sheetData><row r='1'>{}</row></sheetData>", cells.iter().map(|name| cell(name)).collect::<String>()));
+    let opened = sheet(&["1_1", "2_1", "B", ""]);
+    assert_eq!((opened.damaged.len(), opened.book.sheets[0].used()), (0, Some(area("A1:D1"))));
+    // There is no place for these.
+    for name in ["XFE1", "A1048577", "AAAA9"] {
+        let opened = sheet(&["A1", name]);
+        assert_eq!((opened.damaged, opened.book.sheets[0].used()), (vec!["the cells after row 1,048,576 or column XFD"], Some(area("A1"))), "{name}");
+    }
 }
 
 #[test]
@@ -415,12 +468,13 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     doc.selection = Selection::one(At::new(8, 8));
     doc.enter(At::new(8, 8), "=NOW()", &[]).unwrap();
     doc.change_lines(true, 0, 2, true).unwrap();
+    // Nobody knows what `rate` is, so it could have been this.
+    let wanted = "10 11 2 3 Error(Name)";
     assert_eq!(all(&doc, 2), wanted);
-    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && !part(&doc, "xl/workbook.xml").contains("fullCalc"));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(&source.replace("A1:A2", "A3:A4")) && part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
     // Then it isn't known here, but Excel may find out.
     doc.enter(At::new(2, 0), "4", &[]).unwrap();
     assert_eq!(all(&doc, 2), "Error(Name) Error(Name) Error(Name) Empty Error(Name)");
-    assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
     doc.enter(At::new(2, 0), "2", &[]).unwrap();
     assert_eq!(all(&doc, 2), wanted);
     doc.define("rate", "5").unwrap();
@@ -428,7 +482,126 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
     for _ in 0..9 {
         doc.undo();
     }
-    assert_eq!(all(&doc, 0), wanted);
+    assert_eq!(all(&doc, 0), "10 11 2 3 8");
+}
+
+/// Everything in a workbook that can be read, by a formula that can't, in every way that files have.
+#[test]
+fn no_old_result_stays_when_what_it_reads_changes() {
+    let open = |formula: &str| {
+        let book = "<workbook><sheets><sheet name='All' r:id='a'/><sheet name='Jan' r:id='b'/><sheet name='Feb' r:id='c'/><sheet name='Mar 1' r:id='d'/></sheets>\
+            <definedNames><definedName name='both'>Jan!$B$2,Feb!$B$2</definedName><definedName name='other'>[1]Costs!$B$2</definedName></definedNames></workbook>";
+        let links = ["a", "b", "c", "d"].map(|id| format!("<Relationship Id='{id}' Type='x/worksheet' Target='{id}.xml'/>")).concat();
+        let cells = format!(
+            "<worksheet><sheetData><row><c><f>{formula}</f><v>600</v></c><c><f>IFERROR(A1,0)*2</f><v>1200</v></c><c r='C1'><v>1</v></c></row><row><c><v>1</v></c></row></sheetData></worksheet>"
+        );
+        let month = "<worksheet><sheetData><row r='2'><c r='B2'><v>200</v></c></row></sheetData></worksheet>";
+        with_parts(&[
+            ("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &format!("<Relationships>{links}</Relationships>")), ("xl/a.xml", &cells), ("xl/b.xml", month),
+            ("xl/c.xml", month), ("xl/d.xml", month),
+        ]).unwrap()
+    };
+    let result = |doc: &Doc| doc.book.sheets[0].value(At::default()).clone();
+    // Sheets with other names, a table, several areas, a function that is made and used at once, a name that a sheet has for
+    // itself, and names of a table and of several areas. What is around it may not hide that.
+    for formula in [
+        "SUM(Jan:Gone!B2)", "MEDIAN(Jan:Feb!B2)", "COUNT(Jan:Feb!B2*1)", "IFERROR(MEDIAN('Jan:Mar 1'!B2),0)", "COUNTA(Jan:'Mar 1'!B2)", "SUM(Sales[Amount])",
+        "IFERROR(SUBTOTAL(109,Sales[Amount]),0)", "SUM([2024])", "SUM((Jan!B2,Feb!B2))", "RANK(200,(Jan!B2,Feb!B2))", "COUNT(LARGE((Jan!B2,Feb!B2),1))",
+        "_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)(Jan!B2)", "Feb!Total*2", "SUM(Sales)", "COUNTA(Sales)", "IFERROR(SUM(both),0)", "SUM(Jan!B2:Total)", "OFFSET(Feb!B2,0,0)+SUM((A2,A2))",
+        "IFERROR(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3),0)", "COUNT(_xlfn.LET(_xlpm.x,Jan!B2,_xlpm.x*3))",
+    ] {
+        let opened = open(formula);
+        assert!(opened.has_unknown, "{formula}");
+        let mut doc = opened.doc();
+        doc.recalculate();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        doc.show_sheet(1);
+        doc.enter(At::new(1, 1), "250", &[]).unwrap();
+        assert_eq!(result(&doc), Value::Error(Error::Name), "{formula}");
+        let is_kept = !formula.contains('[');
+        let file = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
+        assert_eq!((file.0.contains("t=\"e\"><f>"), file.0.contains("<v>#NAME?</v>"), file.1.contains("fullCalcOnLoad=\"1\"")), (is_kept, true, is_kept), "{formula}");
+        doc.undo();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        // Excel computes it, whether it changed here or not.
+        assert_eq!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""), is_kept, "{formula}");
+    }
+    // What isn't read can change. What is in another file can't, and only its result has a place in a new one.
+    for (formula, is_kept) in [
+        ("SUM((Jan!B2,Feb!B2))", true), ("_xlfn.LAMBDA(_xlpm.x,_xlpm.x*3)(Jan!B2)", true), ("[1]Costs!B2*3", false), ("'[1]All costs'!B2*3", false), ("SUM([1]Jan:Mar!B2,[2]!Total)", false),
+        ("other*3", false),
+    ] {
+        let opened = open(formula);
+        assert_eq!(opened.lost.contains(&"formulas that use tables or other files"), !is_kept, "{formula}");
+        let mut doc = opened.doc();
+        doc.enter(At::new(5, 5), "250", &[]).unwrap();
+        assert_eq!(result(&doc), Value::Number(600.0), "{formula}");
+        let file = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
+        assert_eq!((file.0.contains(&format!("<f>{formula}</f><v>600</v>")), file.0.contains("<v>600</v>"), file.1.contains("[1]")), (is_kept, true, false), "{formula}");
+    }
+}
+
+#[test]
+fn formulas_that_use_tables_get_their_cells() {
+    let table = "<table displayName='Sales' ref='A1:B4' totalsRowCount='1'><tableColumns><tableColumn name='Day'/><tableColumn name='Amount'/></tableColumns></table>";
+    let sheet = "<worksheet><sheetData><row><c t='str'><v>Day</v></c><c t='str'><v>Amount</v></c></row><row><c><v>1</v></c><c><v>10</v></c><c><f>Sales[[#This Row],[Amount]]*2</f><v>20</v></c></row>\
+        <row><c><v>2</v></c><c><v>20</v></c><c><f>SUM(days)</f><v>3</v></c></row><row r='4'><c r='B4'><f>SUBTOTAL(109,Sales[Amount])</f><v>30</v></c></row></sheetData>\
+        <tableParts><tablePart r:id='x'/></tableParts></worksheet>";
+    let opened = with_parts(&[
+        ("xl/s.xml", sheet), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='x' Type='x/table' Target='tables/t.xml'/></Relationships>"), ("xl/tables/t.xml", table),
+        ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames><definedName name='days'>Sales[Day]</definedName></definedNames></workbook>"),
+    ]).unwrap();
+    assert_eq!((opened.lost.clone(), opened.has_unknown), (vec!["tables"], false));
+    let mut doc = opened.doc();
+    doc.enter(At::new(1, 1), "15", &[]).unwrap();
+    doc.enter(At::new(1, 0), "5", &[]).unwrap();
+    assert_eq!(["C2", "C3", "B4"].map(|name| doc.now().value(read_at(name).unwrap()).clone()), [30.0, 7.0, 35.0].map(Value::Number));
+    let written = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(written.contains("<f>$B2*2</f><v>30</v>") && written.contains("<f>SUBTOTAL(109,$B$2:$B$3)</f><v>35</v>"), "{written}");
+    assert!(part(&doc, "xl/workbook.xml").contains("<definedName name=\"days\">A!$A$2:$A$3</definedName>"));
+}
+
+/// `SUBTOTAL` leaves out what a filter hides, and also counts what somebody hid.
+#[test]
+fn a_filter_of_a_table_is_kept() {
+    let table = |filter: &str| {
+        let table = format!("<table displayName='Sales' ref='A1:B5'>{filter}<tableColumns><tableColumn name='Day'/><tableColumn name='Amount'/></tableColumns></table>");
+        let row = |n: u32, more: &str| format!("<row r='{n}'{more}><c r='A{n}'><v>{n}</v></c><c r='B{n}'><v>{n}0</v></c></row>");
+        let sheet = format!(
+            "<worksheet><sheetData>{}{}{}{}{}{}<row r='8'><c r='B8'><f>SUBTOTAL(9,Sales[Amount])</f><v>0</v></c></row></sheetData><tableParts><tablePart r:id='x'/></tableParts></worksheet>",
+            row(1, ""), row(2, ""), row(3, " hidden='1'"), row(4, " hidden='1'"), row(5, ""), row(6, " hidden='1'"),
+        );
+        with_parts(&[
+            ("xl/s.xml", &sheet), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='x' Type='x/table' Target='tables/t.xml'/></Relationships>"),
+            ("xl/tables/t.xml", &table), ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
+        ]).unwrap().doc()
+    };
+    let mut doc = table("<autoFilter ref='A1:B5'><filterColumn colId='1'><filters><filter val='20'/><filter val='50'/></filters></filterColumn></autoFilter>");
+    doc.recalculate();
+    assert_eq!((doc.now().value(At::new(7, 1)), doc.now().filter.as_ref().map(|f| f.area)), (&Value::Number(70.0), Some(area("A1:B5"))));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<autoFilter ref=\"A1:B5\">"));
+    // The buttons of one that hides nothing are only a look of the table.
+    let mut doc = table("<autoFilter ref='A1:B5'/>");
+    doc.recalculate();
+    assert_eq!((doc.now().value(At::new(7, 1)), doc.now().filter.is_none()), (&Value::Number(140.0), true));
+}
+
+/// Excel would compute them with what is in their places now.
+#[test]
+fn formulas_that_cant_be_read_follow_their_cells() {
+    let mut doc = with_sheet(
+        "<sheetData><row><c><v>1</v></c><c><f>SUM((A1,$A$3))+\"A1\"</f><v>4</v></c><c><f>_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(A1)</f><v>2</v></c><c><f t='shared' si='0' ref='D1:D2'>SUM((A1,A2))</f><v>3</v></c></row>\
+        <row><c><v>2</v></c><c r='D2'><f t='shared' si='0'/><v>5</v></c></row><row><c><v>3</v></c></row></sheetData>",
+    ).doc();
+    let written = |doc: &Doc| part(doc, "xl/worksheets/sheet1.xml");
+    let shared = written(&doc);
+    assert!(shared.contains("<f>SUM((A1,A2))</f><v>3</v>") && shared.contains("<f>SUM((A2,A3))</f><v>5</v>"));
+    doc.change_lines(true, 1, 1, false).unwrap();
+    doc.rename_sheet(0, "It's");
+    doc.move_cells(doc.id(), area("A1"), At::new(6, 6)).unwrap();
+    let file = written(&doc);
+    assert!(file.contains("<f>SUM((G7,$A$2))+&quot;A1&quot;</f><v>4</v>") && file.contains("<f>_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(G7)</f><v>2</v>"), "{file}");
+    assert!(file.contains("<c r=\"D1\" t=\"e\"><f>SUM((G7,#REF!))</f><v>#NAME?</v>"), "{file}");
 }
 
 /// The same text can give something else in each cell, so none may get the result of another one.
@@ -512,6 +685,42 @@ fn the_last_digits_of_what_others_computed_make_no_difference() {
     assert_eq!((value(&doc, "C1"), value(&doc, "C2")), (Value::Error(Error::Name), Value::Error(Error::Name)));
 }
 
+/// Those from before formulas could fill other cells by themselves. A label below one of them stays.
+#[test]
+fn old_array_formulas_keep_their_size() {
+    let label = "<c t='str'><v>label</v></c>";
+    let mut doc = with_sheet(&format!(
+        "<sheetData><row><c><v>1</v></c><c><f t='array' ref='B1'>A1:A4*2</f><v>2</v></c><c><f t='array' ref='C1:C2'>A1:A4*2</f><v>2</v></c>\
+        <c><f t='array' ref='D1:D6'>A1:A4*2</f><v>2</v></c><c><f>FREQUENCY(A1:A4,2)</f><v>2</v></c><c><f>SUM(COLUMN(B1:D1)*A1)</f><v>2</v></c>\
+        <c cm='1'><f t='array' ref='G1:G4'>A1:A4*2</f><v>2</v></c><c><f>SUM(C1:C2,G1:G4)</f></c></row>\
+        <row><c><v>2</v></c>{label}<c r='C2'><v>4</v></c><c r='E2' t='str'><v>label</v></c></row><row><c><v>3</v></c><c r='C3' t='str'><v>label</v></c></row><row><c><v>4</v></c></row></sheetData>"
+    )).doc();
+    let all = |doc: &Doc, cells: &str| {
+        let sheet = doc.now();
+        crate::recompute::cells(area(cells)).map(|at| crate::eval::to_text(sheet.value(at)).map_or_else(|e| e.name().to_string(), |t| t.to_string())).collect::<Vec<String>>().join(" ")
+    };
+    doc.enter(At::new(0, 0), "10", &[]).unwrap();
+    assert_eq!([all(&doc, "B1:H1"), all(&doc, "B2:C3"), all(&doc, "D2:D6"), all(&doc, "E2:G2")], ["20 20 20 1 20 20 62", "label 4  label", "4 6 8 #N/A #N/A", "label  4"]);
+    let written = part(&doc, "xl/worksheets/sheet1.xml");
+    for cell in [
+        "<c r=\"B1\"><f t=\"array\" ref=\"B1\">A1:A4*2</f><v>20</v>", "<c r=\"C1\"><f t=\"array\" ref=\"C1:C2\">", "<c r=\"D1\"><f t=\"array\" ref=\"D1:D6\">",
+        "<c r=\"E1\"><f>FREQUENCY(A1:A4,2)</f><v>1</v>", "<c r=\"G1\" cm=\"1\"><f t=\"array\" ref=\"G1:G4\">",
+    ] {
+        assert!(written.contains(cell), "{cell} in {written}");
+    }
+    // It goes to other places as it is.
+    doc.selection = Selection::area(area("C1"));
+    let clip = doc.copy(false).unwrap();
+    doc.select(At::new(0, 9));
+    doc.paste(&clip, crate::moves::Paste::All, false).unwrap();
+    doc.move_cells(doc.id(), area("B1"), At::new(0, 11)).unwrap();
+    assert_eq!((all(&doc, "J1:J3"), all(&doc, "L1:L3")), ("124 0 ".to_string(), "20  ".to_string()));
+    // A line that comes in between has a place in it too, and so has what was below.
+    doc.change_lines(true, 1, 1, true).unwrap();
+    doc.enter(At::new(1, 0), "5", &[]).unwrap();
+    assert_eq!((all(&doc, "D1:D6"), all(&doc, "L1:L3"), all(&doc, "G1:G5")), ("20 10 4 6 8 ".to_string(), "20  ".to_string(), "20 10 4 6 8".to_string()));
+}
+
 /// Each cell of a table can have another result for the same text.
 #[test]
 fn results_of_formulas_that_cant_be_read_go_with_them() {
@@ -533,7 +742,7 @@ fn results_of_formulas_that_cant_be_read_go_with_them() {
     assert_eq!(all(&doc, "A2 B2 C2 C3 C4 D2"), "4 5 1 2 3 6");
     doc.move_cells(doc.id(), area("C2"), At::new(5, 5)).unwrap();
     assert_eq!(all(&doc, "C2 C3 F6 F7 F8"), "Empty Empty 1 2 3");
-    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f t=\"array\" ref=\"F6:F8\">TRANSPOSE((A9,A9))</f><v>1</v>"));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f t=\"array\" ref=\"F6:F8\">TRANSPOSE((A11,A11))</f><v>1</v>"));
     // Nobody knows what it would be in another cell, so only the result comes there.
     doc.selection = Selection::area(area("F6:F8"));
     let clip = doc.copy(false).unwrap();
@@ -646,6 +855,9 @@ fn text_that_a_cell_cant_have_is_written_so_that_excel_opens_it() {
     let odd = "a\u{1}b\u{fffe}c\u{ffff}_x0041_";
     doc.book.sheet(0).change(At::new(0, 0), |c| c.value = Value::text(odd));
     doc.book.sheet(0).change(At::new(1, 0), |c| c.value = Value::text(&"\u{1f600}".repeat(20_000)));
+    // The names of newer functions begin like an escaped letter.
+    doc.enter(At::new(2, 0), "=CONCAT(\"\u{1}_x0041_\",\"_x\")", &[]).unwrap();
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<f>_xlfn.CONCAT(&quot;_x0001__x005F_x0041_&quot;,&quot;_x&quot;)</f><v>_x0001__x005F_x0041__x</v>"));
     let strings = part(&doc, "xl/sharedStrings.xml");
     assert!(strings.contains("<t>a_x0001_b_xFFFE_c_xFFFF__x005F_x0041_</t>"));
     let back = read(&write(&doc, false).unwrap()).unwrap();
@@ -653,6 +865,7 @@ fn text_that_a_cell_cant_have_is_written_so_that_excel_opens_it() {
     assert_eq!(sheet.value(At::new(0, 0)), &Value::text(odd));
     // Excel counts these letters twice, and has room for an uneven number.
     assert_eq!(sheet.value(At::new(1, 0)), &Value::text(&"\u{1f600}".repeat(16_383)));
+    assert_eq!(back.doc().source_of(1, At::new(2, 0)), doc.source_of(1, At::new(2, 0)));
 }
 
 #[test]
@@ -662,6 +875,20 @@ fn colors_are_lighter_and_darker_as_in_excel() {
     let links = "<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='t' Type='x/theme' Target='t.xml'/></Relationships>";
     let opened = with_parts(&[("xl/s.xml", sheet), ("xl/t.xml", theme), ("xl/_rels/workbook.xml.rels", links)]).unwrap();
     assert_eq!(opened.book.sheets[0].color, Some(0x376092));
+}
+
+#[test]
+fn charts_have_colors_in_other_programs() {
+    let doc = full();
+    assert!(part(&doc, "xl/_rels/workbook.xml.rels").contains("/theme\" Target=\"theme/theme1.xml\""));
+    let theme = part(&doc, "xl/theme/theme1.xml");
+    assert!(theme.contains("<a:dk1><a:srgbClr val=\"000000\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1><a:dk2>"), "{theme}");
+    assert!(theme.contains("<a:accent1><a:srgbClr val=\"257DE0\"/></a:accent1><a:accent2><a:srgbClr val=\"F47230\"/>"), "{theme}");
+    // Those of a file stay.
+    let own = theme.replace("257DE0", "4F81BD").replace("000000", "222222");
+    let links = "<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='t' Type='x/theme' Target='t.xml'/></Relationships>";
+    let opened = with_parts(&[("xl/s.xml", "<worksheet/>"), ("xl/t.xml", &own), ("xl/_rels/workbook.xml.rels", links)]).unwrap();
+    assert_eq!(part(&opened.doc(), "xl/theme/theme1.xml"), own);
 }
 
 #[test]
@@ -687,6 +914,9 @@ fn charts_say_what_they_lose() {
         ]).unwrap()
     };
     let series = |more: &str| format!("<c:ser>{more}<c:val><c:numRef><c:f>A!$A$1:$A$3</c:f></c:numRef></c:val></c:ser>");
+    let turned = |bars: &str, axis: &str, way: &str| {
+        format!("<c:barChart><c:barDir val='{bars}'/>{}</c:barChart><c:{axis}><c:scaling><c:orientation val='{way}'/></c:scaling></c:{axis}>", series(""))
+    };
     let opened = chart(&format!("<c:barChart><c:grouping val='stacked'/>{}</c:barChart><c:catAx/><c:valAx/>", series("<c:spPr><a:solidFill><a:schemeClr val='accent1'/></a:solidFill></c:spPr>")));
     assert_eq!(flaws(&opened), (vec![], vec![]));
     let doc = opened.doc();
@@ -697,10 +927,25 @@ fn charts_say_what_they_lose() {
         format!("<c:lineChart>{}</c:lineChart><c:valAx><c:title/></c:valAx>", series("")), format!("<c:lineChart>{}</c:lineChart>", series("<c:trendline/>")),
         format!("<c:lineChart>{}</c:lineChart>", series("<c:tx><c:v>a name</c:v></c:tx>")), format!("<c:lineChart>{0}</c:lineChart><c:barChart>{0}</c:barChart>", series("")),
         format!("<c:barChart>{}</c:barChart>", series("<c:spPr><a:solidFill><a:srgbClr val='FF0000'/></a:solidFill></c:spPr>")),
+        format!("<c:lineChart>{}</c:lineChart><c:catAx><c:delete val='1'/></c:catAx>", series("")), turned("col", "catAx", "maxMin"),
+        turned("col", "valAx", "maxMin"), turned("bar", "valAx", "maxMin"),
     ] {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
     }
     assert_eq!(chart("<c:radarChart/>").lost, vec!["some charts"]);
+    // Which end the bars start from and where the names are stays.
+    for (way, legend, expected) in [
+        ("minMax", "", (true, false, "b")), ("maxMin", "<c:legend><c:legendPos val='tr'/></c:legend>", (false, true, "tr")),
+        ("minMax", "<c:legend/>", (true, true, "r")), ("maxMin", "<c:legend><c:legendPos val='b'/></c:legend>", (false, true, "b")),
+    ] {
+        let opened = chart(&format!("{}</c:plotArea>{legend}<c:plotArea>", turned("bar", "catAx", way)));
+        assert!(opened.lost.is_empty(), "{way} {legend}");
+        let doc = opened.doc();
+        for doc in [&doc, &read(&write(&doc, false).unwrap()).unwrap().doc()] {
+            let chart = &doc.now().charts[0];
+            assert_eq!((chart.is_upward, chart.has_legend, chart.legend_side), expected);
+        }
+    }
 }
 
 #[test]
@@ -802,9 +1047,70 @@ fn charts_are_as_high_as_the_rows_that_they_cover() {
 }
 
 #[test]
+fn charts_cover_the_same_cells_in_other_programs() {
+    let mut doc = Doc::new();
+    doc.set_sizes(false, 1, 2, Some(205.0));
+    doc.set_sizes(true, 3, 4, Some(88.0));
+    doc.selection = Selection::area(area("C:D"));
+    doc.hide(false, true);
+    let chart = |at: At, dx: f32, w: f32, h: f32| Chart {
+        shape: Shape::Column, title: String::new(), labels: None, series: vec![Series { name: None, values: (1, area("A1:A3")) }], is_stacked: false,
+        has_legend: false, legend_side: "b", is_upward: true, at, dx, dy: 11.0, w, h,
+    };
+    // From the middle of the wide column to a quarter of the one after those that are hidden.
+    doc.book.sheet(0).charts = Rc::new(vec![chart(At::new(0, 1), 102.5, 102.5 + 20.0, 99.0), chart(At::new(9, 5), 0.0, 160.0, 220.0)]);
+    let file = part(&doc, "xl/drawings/drawing1.xml");
+    let corner = |name: &str, col: u32, dx: u32, row: u32, dy: u32| {
+        format!("<xdr:{name}><xdr:col>{col}</xdr:col><xdr:colOff>{dx}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{dy}</xdr:rowOff></xdr:{name}>")
+    };
+    // The wide column has room for 25 characters, which are 175 pixels in Excel, and a row is 15 points high.
+    let first = corner("from", 1, 833_438, 0, 95_250) + &corner("to", 4, 156_270, 3, 381_000);
+    assert!(file.contains(&first), "{file}");
+    let second = corner("from", 5, 0, 9, 95_250) + &corner("to", 7, 0, 19, 95_250);
+    assert!(file.contains(&second), "{file}");
+    let back = read(&write(&doc, false).unwrap()).unwrap().doc();
+    let sizes: Vec<(At, f32, f32, f32, f32)> = back.now().charts.iter().map(|c| (c.at, c.dx, c.dy, c.w, c.h)).collect();
+    assert_eq!(sizes, vec![(At::new(0, 1), 103.0, 11.0, 122.0, 99.0), (At::new(9, 5), 0.0, 11.0, 160.0, 220.0)]);
+    assert_eq!(part(&back, "xl/drawings/drawing1.xml").matches("<xdr:twoCellAnchor editAs=\"oneCell\">").count(), 2);
+    // Others say how large one is.
+    let sized = "<wsDr><oneCellAnchor><from><col>0</col><row>0</row></from><ext cx='3125391' cy='1905000'/><graphicFrame><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame></oneCellAnchor></wsDr>";
+    let opened = with_parts(&[
+        ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),
+        ("xl/d.xml", sized), ("xl/_rels/d.xml.rels", "<Relationships><Relationship Id='c' Type='x/chart' Target='c.xml'/></Relationships>"),
+        ("xl/c.xml", "<chartSpace><chart><plotArea><barChart><ser><val><numRef><f>A!A1:A2</f></numRef></val></ser></barChart></plotArea></chart></chartSpace>"),
+    ]).unwrap();
+    // Five columns and ten rows.
+    assert_eq!((opened.book.sheets[0].charts[0].w, opened.book.sheets[0].charts[0].h), (400.0, 220.0));
+}
+
+#[test]
+fn bars_of_negative_numbers_go_down() {
+    let doc = full();
+    let count = |chart: u32, what: &str| part(&doc, &format!("xl/charts/chart{chart}.xml")).matches(what).count();
+    assert!(count(1, "<c:barDir ") == 1 && count(1, "<c:ser>") > 0 && count(2, "<c:scatterStyle ") == 1);
+    assert_eq!(count(1, "<c:invertIfNegative val=\"0\"/>"), count(1, "<c:ser>"));
+    assert_eq!(count(2, "<c:invertIfNegative "), 0);
+}
+
+#[test]
 fn a_file_that_may_have_macros_says_so() {
     let kinds = |has_macros: bool| office::zip::Archive::read(write(&Doc::new(), has_macros).unwrap()).unwrap().text("[Content_Types].xml", 1 << 20).unwrap();
     assert!(kinds(true).contains("vnd.ms-excel.sheet.macroEnabled.main+xml") && !kinds(false).contains("macroEnabled"));
+}
+
+/// Whoever is told that a workbook is saved has nothing if no one can open it again.
+#[test]
+fn what_is_too_large_to_open_is_not_saved() {
+    let mut doc = full();
+    doc.show_sheet(0);
+    let mut charts: Vec<Chart> = doc.now().charts.to_vec();
+    charts[0].title = "a".repeat(MOST_SMALL - 10_000);
+    doc.book.sheet(0).charts = Rc::new(charts.clone());
+    let kept = read(&write(&doc, false).unwrap()).unwrap();
+    assert_eq!((kept.lost.len(), kept.book.sheets[0].charts[0].title.len()), (0, MOST_SMALL - 10_000));
+    charts[0].title = "a".repeat(MOST_SMALL);
+    doc.book.sheet(0).charts = Rc::new(charts);
+    assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.

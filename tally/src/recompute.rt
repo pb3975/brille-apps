@@ -5,7 +5,7 @@
 //! right order without sorting, and a formula that waits for itself is a circle.
 
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
-use crate::eval::{Arg, Cache, Digest, Machine};
+use crate::eval::{Arg, Cache, Digest, Machine, spread};
 use crate::formula::{Array, Formula, HERE, Op, Two};
 use crate::functions;
 use crate::sheet::{ARRAY, Book, Cell, DIRTY, SPILLED, same_value};
@@ -165,15 +165,15 @@ struct Graph {
 impl Graph {
     /// Adds what a formula reads, also by its names.
     fn add(&mut self, book: &Book, place: Place, formula: &Formula) {
-        self.add_own(place, formula);
+        self.add_own(book, place, formula);
         for name in book.named(formula, place.sheet()) {
-            self.add_own(place, &name);
+            self.add_own(book, place, &name);
         }
     }
 
-    fn add_own(&mut self, place: Place, formula: &Formula) {
+    fn add_own(&mut self, book: &Book, place: Place, formula: &Formula) {
         let host = place.at();
-        let mut is_volatile = formula.is_volatile;
+        let mut is_volatile = formula.is_volatile || book.lacks_name(formula, place.sheet());
         for op in &formula.ops {
             let (sheet, area) = match op {
                 Op::Cell(sheet, spot) => match spot.at(host) {
@@ -184,6 +184,14 @@ impl Graph {
                     (Some(a), Some(b)) => (*sheet, Area::between(a, b)),
                     _ => continue,
                 },
+                Op::Sheets(first, last, from, to) => {
+                    if let (Some(a), Some(b)) = (from.at(host), to.at(host)) {
+                        for sheet in book.between(*first, *last) {
+                            self.reads(place, sheet.id, Area::between(a, b));
+                        }
+                    }
+                    continue;
+                }
                 // What is between two cells is only known once both are.
                 Op::Two(Two::Range) => {
                     is_volatile = true;
@@ -542,6 +550,9 @@ impl Engine {
                         Arg::Value(machine.one(&result))
                     };
                 }
+                if let Some((rows, cols)) = formula.fills {
+                    result = fitted(result, rows, cols);
+                }
                 let (waits, uses_arrays) = (std::mem::take(&mut machine.waits), machine.uses_arrays);
                 if waits.is_empty() {
                     stack.pop();
@@ -737,6 +748,17 @@ impl Engine {
 /// Whether a result from a file says anything. Files have only this error for formulas that had no room for theirs.
 fn had_room(result: &Arg) -> bool {
     !matches!(result, Arg::Value(Value::Error(Error::Value | Error::Spill)))
+}
+
+/// A result in just so many rows and columns. A single row or column is in all of them.
+fn fitted(result: Arg, rows: u32, cols: u32) -> Arg {
+    let table = match result {
+        Arg::Array(table) => table,
+        Arg::Value(value) => Rc::new(Array { rows: 1, cols: 1, data: vec![value] }),
+        other => return other,
+    };
+    let data = (0..rows as usize * cols as usize).map(|i| spread(&table, i as u32 / cols, i as u32 % cols).clone()).collect();
+    Arg::Array(Rc::new(Array { rows, cols, data }))
 }
 
 /// What a cell keeps of a result: 0 for nothing, and no zero with a sign, such as the sum of no numbers has.

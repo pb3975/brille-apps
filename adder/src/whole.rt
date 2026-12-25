@@ -222,23 +222,33 @@ impl Whole {
         a
     }
 
-    /// The square root, rounded down.
-    pub fn root(&self) -> Whole {
-        if self.is_zero() {
-            return Whole::default();
+    /// The `n`th root, if it is a whole number too. `n` can't be 0.
+    pub fn exact_root(&self, n: u32) -> Option<Whole> {
+        if self.is_zero() || self.is_one() {
+            return Some(self.clone());
         }
-        // It starts too large, and each step comes closer from above.
-        let mut guess = Whole::from(1).power(1);
-        for _ in 0..self.bits() / 2 + 1 {
-            guess = guess.plus(&guess);
-        }
-        loop {
-            let next = guess.plus(&self.divide(&guess).0).divide_small(2).0;
-            if next.compare(&guess) != Ordering::Less {
-                return guess;
+        // A float has the first 40 bits right. That is all of a short root, and for others it is where to start.
+        let more = self.0.len().saturating_sub(4);
+        let front = Whole(self.0[more..].to_vec()).to_u128().unwrap_or(1);
+        let log = ((front as f64).log2() + 32.0 * more as f64) / n as f64;
+        let twice = (log as u32).saturating_sub(40);
+        let mut root = Whole::from(2f64.powf(log - twice as f64).round() as u128).times(&Whole::from(2).power(twice));
+        if twice > 0 {
+            // Each step comes closer. The first ends above the root, and the others go down from there.
+            let step = |guess: &Whole| {
+                let next = guess.times(&Whole::from(n as u128 - 1)).plus(&self.divide(&guess.power(n - 1)).0);
+                next.divide_small(n).0
+            };
+            root = step(&root);
+            loop {
+                let next = step(&root);
+                if next.compare(&root) != Ordering::Less {
+                    break;
+                }
+                root = next;
             }
-            guess = next;
         }
+        (root.power(n) == *self).then(|| root)
     }
 
     /// Reads digits. Other characters aren't allowed.
@@ -321,9 +331,14 @@ mod tests {
         let mut seed = 9;
         for i in 0..300 {
             let a = random(&mut seed, i % 7);
-            let root = a.root();
-            let next = root.plus(&Whole::from(1));
-            assert!(root.times(&root).compare(&a) != Ordering::Greater && next.times(&next).compare(&a) == Ordering::Greater);
+            let n = i as u32 % 5 + 1;
+            assert_eq!(a.power(n).exact_root(n).as_ref(), Some(&a), "{n}");
+            if n > 1 && a.bits() > 1 {
+                assert_eq!(a.power(n).plus(&Whole::from(1)).exact_root(n), None, "{n}");
+            }
+        }
+        for (a, n) in [(2u128, 12_000u32), (3, 799), (1_099_511_627_776, 900), (u128::MAX, 311), (999_999_999_999, 1000)] {
+            assert_eq!(Whole::from(a).power(n).exact_root(n), Some(Whole::from(a)));
         }
         assert_eq!(Whole::from(360).common(&Whole::from(84)), Whole::from(12));
         assert_eq!(Whole::from(7).common(&Whole::default()), Whole::from(7));

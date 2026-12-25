@@ -23,7 +23,8 @@ impl Word {
     /// What a processor keeps of any number: the lowest bits, without what is behind the point.
     pub fn cut(&self, value: &Value) -> Result<i128, String> {
         let whole = match &value.trunc()? {
-            Value::Real(x) if x.abs() < 1e37 => *x as i128,
+            // A larger float doesn't have all of its bits.
+            Value::Real(x) if x.abs() <= 2f64.powi(53) => *x as i128,
             Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
             Value::Exact(r) => {
                 // The lowest 100 bits of a long one.
@@ -355,16 +356,16 @@ mod tests {
         all(&Setting::new(), &[
             ("sin 30", "0.5"), ("cos(60)", "0.5"), ("tan 45", "1"), ("tan 90", "! tan has no value there"), ("sin⁻¹(0.5)", "30"),
             ("acos(−1)", "180"), ("atan 1", "45"), ("sin 45", "≈0.707106781186548"), ("sin² 30", "0.25"), ("√9 + 1", "4"), ("√(9 + 16)", "5"),
-            ("√2^2", "2"), ("√4 × 2", "4"), ("2√9", "6"), ("cbrt(−27)", "−3"), ("root(32, 5)", "2"), ("log 1000", "3"), ("log(8, 2)", "3"),
-            ("log2 1024", "10"), ("ln 1", "0"), ("ln e", "1"), ("ln(0)", "! A logarithm needs a number above 0"), ("max(1,234)", "234"),
+            ("√2^2", "2"), ("(√2)^2", "≈2"), ("√4 × 2", "4"), ("2√9", "6"), ("cbrt(−27)", "−3"), ("root(32, 5)", "2"), ("log 1000", "3"), ("log(8, 2)", "3"),
+            ("log2 1024", "10"), ("ln 1", "0"), ("ln e", "≈1"), ("ln(0)", "! A logarithm needs a number above 0"), ("max(1,234)", "234"),
             ("min(3, 1, 2)", "1"), ("round(2.345, 2)", "2.35"), ("round(−2.5)", "−3"), ("floor(−1.5)", "−2"), ("ceil 1.2", "2"),
             ("gcd(12, 18)", "6"), ("lcm(4, 6)", "12"), ("choose(5, 2)", "10"), ("arrange(5, 2)", "20"), ("abs(−3)", "3"),
             ("asin 2", "! asin needs a number from −1 to 1"), ("max(1)", "1"), ("root(9)", "! root takes two numbers, with a comma between them"),
         ]);
         let radians = Setting { is_degrees: false, ..Setting::new() };
         all(&radians, &[
-            ("sin π", "0"), ("sin 2π", "0"), ("cos π", "−1"), ("sin(π ÷ 6)", "0.5"), ("cos(π ÷ 3)", "0.5"), ("tan(π/4)", "1"),
-            ("sin(100π)", "0"), ("sin 3.14159", "≈0.00000265358979323535"), ("cos 0", "1"), ("π r", "! “r” has no value"),
+            ("sin π", "≈0"), ("sin 2π", "≈0"), ("cos π", "≈−1"), ("sin(π ÷ 6)", "≈0.5"), ("cos(π ÷ 3)", "≈0.5"), ("tan(π/4)", "≈1"),
+            ("sin(100π)", "≈0"), ("sin 3.14159", "≈0.00000265358979323535"), ("cos 0", "1"), ("π r", "! “r” has no value"),
         ]);
     }
 
@@ -373,7 +374,7 @@ mod tests {
         // Worked out elsewhere, with 60 digits.
         all(&Setting::new(), &[
             ("sin(10^10)", "≈−0.984807753012208"), ("cos(77163332.15)", "≈−0.846657866138248"), ("tan(89.9999999999)", "≈572,957,795,130.823"),
-            ("sin(−750)", "−0.5"), ("ln(1 + 1 ÷ 10^20)", "1×10⁻²⁰"), ("log(1.0000001)", "≈4.34294460188529×10⁻⁸"), ("exp(204.3)", "≈5.32552775989559×10⁸⁸"),
+            ("sin(−750)", "−0.5"), ("ln(1 + 1 ÷ 10^20)", "≈1×10⁻²⁰"), ("log(1.0000001)", "≈4.34294460188529×10⁻⁸"), ("exp(204.3)", "≈5.32552775989559×10⁸⁸"),
             ("e^148.85", "≈4.41299699074837×10⁶⁴"), ("root(4086 × 10^228, 5)", "≈2.10019525268838×10⁴⁶"), ("log(10^400)", "400"), ("log2(2^2000)", "2,000"),
             ("ln(10^400)", "≈921.034037197618"), ("log(10^400, 10^100)", "4"), ("cbrt(−(10^402))", "−1×10¹³⁴"),
             ("acos(0.99999999999999)", "≈0.00000810284684541396"), ("acos(−0.998937020051)", "≈177.357964525828"), ("asin(0.99999999)", "≈89.9918971531478"),
@@ -383,13 +384,46 @@ mod tests {
             ("sinh 1", "≈1.1752011936438"), ("sinh(711)", "! That is too large"),
             // Just above 0, floats have only some of these digits.
             ("√(10^−631)", "! That is too small"), ("exp(−740)", "! That is too small"), ("exp(−708)", "≈3.30755300363841×10⁻³⁰⁸"),
-            ("√(3000!)", "! That is too large"), ("e^−1000", "! That is too small"), ("sin(10^−400)", "! That is too small"), ("log(e ÷ e)", "0"),
+            ("√(3000!)", "! That is too large"), ("e^−1000", "! That is too small"), ("sin(10^−400)", "! That is too small"), ("log(e ÷ e)", "≈0"),
         ]);
         let radians = Setting { is_degrees: false, ..Setting::new() };
         all(&radians, &[
             ("sin 99.9", "≈−0.589924161317407"), ("cos(3331.34)", "≈0.313625839322976"), ("tan(−68982.667)", "≈0.451965849135203"), ("acos 1", "0"),
             // Digits are exact, and with dots behind them they are what was worked out.
-            ("sin 3.141592653589793", "≈2.3846264338328×10⁻¹⁶"), ("sin 3.141592653589793…", "0"), ("cos 1.5707963267948966…", "0"),
+            ("sin 3.141592653589793", "≈2.3846264338328×10⁻¹⁶"), ("sin 3.141592653589793…", "≈0"), ("cos 1.5707963267948966…", "≈0"),
+        ]);
+    }
+
+    #[test]
+    fn only_what_is_exact_says_so() {
+        all(&Setting::new(), &[
+            // The first is 5×10⁻¹¹. A float has no digits left for that, and few digits don't make it exact.
+            ("√(10^20 + 1) − 10^10", "≈0"), ("(√(10^20 + 1) − 10^10) × 10^11", "≈0"), ("(√(10^20 + 1) − 10^10) ÷ 3", "≈0"), ("(√2 − √2)²", "≈0"),
+            ("exp(√2 − √2)", "≈1"), ("0^(√2 − √2)", "≈1"), ("(√(10^20 + 1) − 10^10) mod 2", "≈0"), ("sign(√2 − √2)", "≈0"),
+            ("√(1 + 10^−17)", "≈1"), ("e^(10^−17)", "≈1"), ("cos(10^−9)", "≈1"), ("√3 × √3 + 1", "≈4"), ("floor(√2 × √2)", "≈2"), ("round(√2, 1)", "≈1.4"),
+            ("min(10^10, √(10^20 − 1))", "≈10,000,000,000"), ("max(3, √2)", "≈3"), ("log(√10)", "≈0.5"), ("8^√0", "1"),
+            // These are fractions, whatever way leads to them.
+            ("√2 × 0", "0"), ("√2^0", "1"), ("0^0", "1"), ("0^√2", "0"), ("√2.25", "1.5"), ("cbrt 0.001", "0.1"), ("8^(2 ÷ 3)", "4"), ("0.00032^(1 ÷ 5)", "0.2"),
+            ("8^(−1 ÷ 3)", "0.5"), ("cbrt(10^60)", "100,000,000,000,000,000,000"), ("root((2 ÷ 3)^7, 7) × 3", "2"), ("log(8, 4)", "1.5"), ("log(0.001)", "−3"),
+            ("log2(1 ÷ 8)", "−3"), ("log(4, 8)", "≈0.666666666666667"), ("log(4, 8) × 3", "2"), ("exp 0", "1"), ("cosh 0", "1"), ("sinh 0", "0"), ("tanh 0", "0"),
+            // One that is too long to be exact is a float in all of its parts.
+            ("exp(3^2500 ÷ 2^3960)", "≈200.527861475214"), ("sin(3^2500 ÷ 2^3960)", "≈0.0923871527352997"),
+        ]);
+        let radians = Setting { is_degrees: false, ..Setting::new() };
+        all(&radians, &[
+            ("sin 0", "0"), ("cos 0", "1"), ("tan(√2 − √2)", "≈0"), ("asin 0", "0"), ("atan 0", "0"), ("acos 1", "0"), ("asin 1", "≈1.5707963267949"),
+            ("sin(3^2500 ÷ 2^3960)", "≈−0.831738636219024"),
+        ]);
+    }
+
+    #[test]
+    fn angles_can_be_too_large() {
+        let why = "! That angle is too large";
+        all(&Setting::new(), &[("sin(360 × 10^300 + 30)", "0.5"), ("sin(10^20 × √2)", why)]);
+        let radians = Setting { is_degrees: false, ..Setting::new() };
+        // The first two were worked out elsewhere, with 400 digits.
+        all(&radians, &[
+            ("sin(10^100)", "≈−0.372376123661277"), ("cos(10^99)", "≈0.962152496650695"), ("sin(10^101)", why), ("cos(−10^130)", why), ("tan(10^300)", why), ("sin(10^20 × √2)", why),
         ]);
     }
 
@@ -455,7 +489,7 @@ mod tests {
             ("log10^2(1000)", "9"), ("log10^2 1000", "9"), ("log2^2(8)", "9"), ("log2^−1 8", "≈0.333333333333333"), ("max^2(1,234)", "54,756"),
             ("max^−1(1,4)", "0.25"), ("5^2(1,234)", "30,850"),
             // By itself, log10^2 is the logarithm of 100.
-            ("log10^2", "2"), ("log2^3 + 1", "≈1.90308998699194"), ("log10^3 mod 2", "1"), ("log10^2.5", "2.5"), ("log10^2e1", "20"),
+            ("log10^2", "2"), ("log2^3 + 1", "≈1.90308998699194"), ("log10^3 mod 2", "1"), ("log10^2.5", "≈2.5"), ("log10^2e1", "20"),
             ("sinh^−1(1)", "! sinh⁻¹ isn't known here"), ("sinh⁻¹ 1", "! sinh⁻¹ isn't known here"),
         ]);
     }
@@ -557,12 +591,12 @@ mod tests {
     #[test]
     fn dots_keep_a_number_as_inexact_as_it_was() {
         let setting = Setting::new();
-        for (text, wanted) in [("√2", "1.4142135623730951…"), ("−π", "−3.141592653589793…"), ("√2 × √2 ÷ 4", "0.5000000000000001…"), ("√0.3 ÷ √1.2", "0.5"), ("1 ÷ 3", "1÷3")] {
+        for (text, wanted) in [("√2", "1.4142135623730951…"), ("−π", "−3.141592653589793…"), ("√2 × √2 ÷ 4", "0.5000000000000001…"), ("√0.3 ÷ √1.2", "0.5…"), ("1 ÷ 3", "1÷3")] {
             let value = setting.work_out(text).unwrap().1;
             assert_eq!(value.written(false).as_str(), wanted);
             assert_eq!(setting.work_out(&value.written(true)).unwrap().1, value, "{text}");
         }
-        all(&setting, &[("1.4142135623730951…²", "2"), ("1.4142135623730951²", "≈2"), ("1e400…", "! That is too large"), ("5 …", "! “…” means nothing here")]);
+        all(&setting, &[("1.4142135623730951…²", "≈2"), ("1.4142135623730951²", "≈2"), ("1e400…", "! That is too large"), ("5 …", "! “…” means nothing here")]);
     }
 
     #[test]

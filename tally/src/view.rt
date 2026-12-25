@@ -45,7 +45,8 @@ pub fn view(s: &State, cx: &Cx) -> El<State> {
         s.canvas.set((w, h, cx.scale));
     }
     // What is typed goes on in its cell though a button or nothing has the focus.
-    s.has_keys.set(cx.is_active() && !cx.is_typing());
+    let is_open = s.menu.is_some() || s.popup.is_some() || s.context.is_some() || s.has_dialog();
+    s.has_keys.set(cx.is_active() && !cx.is_typing() && !is_open);
     let in_field = ["find/query", "find/with", NAME_KEY, "rename", "chart/title", "chart/range", "rule/a", "rule/b"].iter().any(|k| cx.has_focus(k));
     let mut middle = row().grow(1.0).child(col().grow(1.0).child(sheet(s, cx)).child(beside(tabs(s, cx))));
     if s.panel.is_some() {
