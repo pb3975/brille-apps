@@ -1,6 +1,6 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
-use super::read::{MOST, MOST_CELLS, MOST_IN_ALL, MOST_SMALL, MOST_TEXT};
+use super::read::{MOST, MOST_CELLS, MOST_IN_ALL, MOST_SMALL};
 use super::single::{Ranges, singled, unsingled};
 use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, mark, to_height, to_points, to_width, units, usual_colors};
 use crate::axis::Axis;
@@ -102,9 +102,6 @@ struct Writer<'a> {
     strings_text: String,
     strings_used: usize,
     cells: usize,
-    /// How long the text of all cells is, and how long it may be.
-    letters: usize,
-    most_letters: usize,
     has_arrays: bool,
     /// Whether some results aren't what Excel would give, or may not be.
     is_unsure: bool,
@@ -122,11 +119,11 @@ fn number(n: f64) -> String {
 
 /// The file of a workbook. Excel wants one that may have macros to say so, and opens it only if its name agrees.
 pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
-    write_up_to(doc, has_macros, MOST_CELLS, MOST_TEXT)
+    write_up_to(doc, has_macros, MOST_CELLS)
 }
 
-/// The same with a limit for its cells, and one for their text.
-pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize, most_text: usize) -> Result<Vec<u8>, String> {
+/// The same with a limit for its cells.
+pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize) -> Result<Vec<u8>, String> {
     let main = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml".to_string() } else { format!("{KIND}.spreadsheetml.sheet.main+xml") };
     let (book, styles, shown) = (&doc.book, &doc.styles, doc.sheet);
     let mut w = Writer {
@@ -144,8 +141,6 @@ pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize, most_text: us
         strings_text: String::new(),
         strings_used: 0,
         cells: 0,
-        letters: 0,
-        most_letters: most_text,
         has_arrays: false,
         is_unsure: false,
         ranges: Ranges::of(book),
@@ -223,9 +218,6 @@ pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize, most_text: us
     };
     if w.cells > most_cells {
         return Err("This workbook has more cells than Tally can open again from a file.".to_string());
-    }
-    if w.letters > most_text {
-        return Err("This workbook has more text in its cells than Tally can open again from a file.".to_string());
     }
     add(&mut zip, "[Content_Types].xml", &types)?;
     add(&mut zip, "_rels/.rels", &relationships(&link(1, "officeDocument", "xl/workbook.xml")))?;
@@ -528,6 +520,10 @@ impl<'a> Writer<'a> {
         rows.dedup();
         let mut next = 0;
         sheet.rows_with_cells(|row, cells| {
+            // It is too large already, and the results of formulas could take all of the memory.
+            if out.len() > MOST {
+                return;
+            }
             while next < rows.len() && rows[next] < row {
                 self.row_start(sheet, rows[next], out);
                 out.push_str("/>");
@@ -605,16 +601,10 @@ impl<'a> Writer<'a> {
                     [None, col] => format!(" r1=\"{}\"", col.unwrap_or(at).name()),
                 });
             } else if is_array {
-                let area = sheet.spills.iter().find(|s| s.first() == at).copied().unwrap_or(Area::one(at));
+                let area = sheet.spill(at).unwrap_or(Area::one(at));
                 let _ = write!(out, "<f t=\"array\" ref=\"{}\">{source}</f>", area.name());
             } else {
                 let _ = write!(out, "<f>{source}</f>");
-            }
-        }
-        if let Value::Text(text) = &cell.value {
-            self.letters += text.len();
-            if self.letters > self.most_letters {
-                return;
             }
         }
         match &cell.value {

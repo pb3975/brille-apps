@@ -274,6 +274,7 @@ fn odd_sheets() {
         <row r='3'><c r='A3'><f t='shared' si='0' ref='A3:A4'>B3+$B$1</f><v>5</v></c><c r='A4'><f t='shared' si='0'/></c><c r='A5'><f>[1]Other!A1</f><v>8</v></c>\
         <c r='A6'><f t='array' ref='A6:XFD1048576'>1</f></c></row></sheetData><mergeCells><mergeCell ref='A1:B2'/><mergeCell ref='B2:C3'/><mergeCell ref='x'/></mergeCells>",
     );
+    assert!(opened.lost.contains(&"formulas that fill millions of cells"));
     let sheet = &opened.book.sheets[0];
     let value = |name: &str| sheet.value(read_at(name).unwrap()).clone();
     assert_eq!((value("A1"), value("B1"), value("B7")), (Value::Number(1.0), Value::Number(2.0), Value::text("ab")));
@@ -617,6 +618,76 @@ fn a_formula_without_a_result_leaves_none_of_its_cells_empty() {
         }
         // This one has no result from the start.
         assert_eq!(all(&open("_xlfn.LET(_xlpm.x,A1:A3,_xlpm.x*TODAY())", kind)), wanted("B1 B2 B3 C1 C2 D1"));
+    }
+}
+
+/// Those cells are where the formula is, but how many it needs depends on what it reads, which can be elsewhere.
+#[test]
+fn a_formula_without_a_result_has_as_many_cells_as_its_range_has_lines() {
+    let sheet = |cells: &str| format!("<worksheet><sheetData>{cells}</sheetData></worksheet>");
+    let numbers: String = (1..6).map(|i| format!("<row r='{i}'><c r='A{i}'><v>{i}</v></c></row>")).collect();
+    let open = |formula: &str, kind: &str| {
+        let filled: String = (2..6).map(|i| format!("<row r='{i}'><c r='C{i}'><v>{i}</v></c></row>")).collect();
+        with_parts(&[
+            ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/><sheet name='T' r:id='t'/></sheets><calcPr/></workbook>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='t' Type='x/worksheet' Target='t.xml'/></Relationships>"),
+            ("xl/s.xml", &sheet(&format!("<row r='1'><c r='C1'{kind}><f t='array' ref='C1:C5'>{formula}</f><v>1</v></c></row>{filled}"))), ("xl/t.xml", &sheet(&numbers)),
+        ]).unwrap().doc()
+    };
+    let unknown = |doc: &Doc| {
+        let mut all = Vec::new();
+        doc.book.sheets[0].each(area("C:C"), |at, cell| all.extend(Some(at.name()).filter(|_| cell.value == Value::Error(Error::Name))));
+        all.join(" ")
+    };
+    for kind in [" cm='1'", ""] {
+        let mut doc = open("_xlfn.LET(_xlpm.x,T!A1:A5,_xlpm.x)", kind);
+        doc.change_lines(true, 1, 1, false).unwrap();
+        doc.show_sheet(1);
+        doc.enter(At::new(3, 0), "7", &[]).unwrap();
+        assert_eq!(unknown(&doc), "C1 C2 C3 C4 C5", "{kind}");
+    }
+    let mut doc = open("_xlfn.LET(_xlpm.x,T!A1:A5,_xlpm.x+T!B1)", " cm='1'");
+    doc.show_sheet(1);
+    doc.change_lines(true, 2, 2, true).unwrap();
+    assert_eq!(unknown(&doc), "C1 C2 C3 C4 C5 C6 C7");
+    doc.change_lines(true, 1, 4, false).unwrap();
+    assert_eq!(unknown(&doc), "C1 C2 C3");
+    // A range with another number of lines says nothing about it.
+    let mut doc = open("_xlfn.LET(_xlpm.x,T!A1:A4,_xlfn.VSTACK(_xlpm.x,9))", " cm='1'");
+    doc.show_sheet(1);
+    doc.change_lines(true, 1, 1, false).unwrap();
+    assert_eq!(unknown(&doc), "C1 C2 C3 C4 C5");
+}
+
+/// A sheet can have as many of them as it has rows, and what they fill never becomes a number that nobody computes.
+#[test]
+fn every_formula_that_fills_cells_is_known_however_many_there_are() {
+    let rows: String = (1..10_002).map(|i| {
+        format!("<row><c><v>{i}</v></c><c cm='1'><f t='array' ref='B{i}:C{i}'>_xlfn.LET(_xlpm.x,A{i},_xlfn.HSTACK(_xlpm.x,_xlpm.x*2))</f><v>{i}</v></c><c><v>{0}</v></c><c><f>C{i}*10</f><v>{0}0</v></c></row>", i * 2)
+    }).collect();
+    let mut doc = with_sheet(&format!("<sheetData>{rows}</sheetData>")).doc();
+    let last = |doc: &Doc| [1, 2, 3].map(|col| doc.now().value(At::new(10_000, col)).clone());
+    assert_eq!(last(&doc), [10_001.0, 20_002.0, 200_020.0].map(Value::Number));
+    doc.enter(At::new(10_000, 0), "0.5", &[]).unwrap();
+    let unknown = [(); 3].map(|_| Value::Error(Error::Name));
+    assert_eq!(last(&doc), unknown);
+    let again = read(&write(&doc, false).unwrap()).unwrap().doc();
+    assert_eq!((last(&again), again.now().spills.len(), again.now().value(At::new(9_999, 2))), (unknown, 10_001, &Value::Number(20_000.0)));
+}
+
+/// Two formulas can't fill the same cell. The first one does, and the other is computed again.
+#[test]
+fn formulas_that_fill_the_same_cells_in_a_file() {
+    let array = |at: &str, cells: &str| format!("<c r='{at}'><f t='array' ref='{cells}'>1</f><v>1</v></c>");
+    for (cells, spills, missing) in [
+        (format!("<row r='1'>{}</row><row r='2'>{}</row>", array("B1", "B1:B3"), array("A2", "A2:C2")), vec!["B1:B3"], vec!["A2"]),
+        (format!("<row r='1'>{}{}</row>", array("A1", "A1:B1"), array("B1", "B1:B2")), vec!["B1:B2"], vec!["A1"]),
+        (format!("<row r='1'>{}{}</row>", array("A1", "A1:B1"), array("A1", "A1:A2")), vec!["A1:B1"], vec!["A1"]),
+        (format!("<row r='2'>{}</row><row r='1'>{}{}</row>", array("A2", "A2:A3"), array("A1", "A1:B1"), array("C1", "C1:C2")), vec!["A1:B1", "C1:C2", "A2:A3"], vec![]),
+    ] {
+        let opened = with_sheet(&format!("<sheetData>{cells}</sheetData>"));
+        let named = opened.missing.iter().map(|place| place.at().name()).collect::<Vec<String>>();
+        assert_eq!((opened.book.sheets[0].spills.iter().map(|s| s.name()).collect::<Vec<String>>(), named), (spills.iter().map(|s| s.to_string()).collect(), missing.iter().map(|m| m.to_string()).collect()), "{cells}");
     }
 }
 
@@ -1340,6 +1411,13 @@ fn charts_say_what_they_lose() {
         (with_axis("catAx", "<c:crossesAt val='5'/>"), false), (with_axis("catAx", "<c:crosses val='max'/>"), false), (with_axis("catAx", "<c:tickLblPos val='none'/>"), false),
         (with_axis("catAx", "<c:tickLblPos val='low'/>"), false), (with_axis("catAx", "<c:tickLblSkip val='3'/>"), false), (with_axis("dateAx", "<c:baseTimeUnit val='days'/>"), true),
         (with_axis("dateAx", "<c:baseTimeUnit val='months'/>"), false),
+        // LibreOffice writes labels that show nothing for each piece, and lines without a color.
+        (own("pieChart", &format!("<c:dLbls><c:dLbl><c:idx val='0'/>{0}</c:dLbl><c:dLbl><c:idx val='1'/>{0}</c:dLbl>{0}</c:dLbls>", "<c:showVal val='0'/><c:showPercent val='0'/>")), true),
+        (own("pieChart", "<c:dLbls><c:dLbl><c:idx val='0'/><c:showVal val='1'/></c:dLbl><c:showVal val='0'/></c:dLbls>"), false),
+        (own("pieChart", "<c:dLbls><c:dLbl><c:idx val='0'/><c:tx/><c:showVal val='0'/></c:dLbl><c:showVal val='0'/></c:dLbls>"), false),
+        (own("pieChart", "<c:dLbls><c:showPercent val='1'/></c:dLbls>"), false),
+        (format!("<c:lineChart>{}<c:hiLowLines><c:spPr><a:ln><a:noFill/></a:ln></c:spPr></c:hiLowLines></c:lineChart>", series("")), true),
+        (format!("<c:lineChart>{}<c:hiLowLines/></c:lineChart>", series("")), false),
         // Other shades, what shows through, shadows and thick lines.
         (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:lumMod val='40000'/><a:lumOff val='60000'/></a:schemeClr></a:solidFill>", "")), false),
         (own("barChart", &look("<a:solidFill><a:schemeClr val='accent2'><a:alpha val='20000'/></a:schemeClr></a:solidFill>", "")), false),
@@ -1588,32 +1666,34 @@ fn what_is_too_large_to_open_is_not_saved() {
     assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
     let mut doc = Doc::new();
     doc.enter(At::default(), "=SEQUENCE(4)", &[]).unwrap();
-    assert!(write_up_to(&doc, false, 4, 0).is_ok() && write_up_to(&doc, false, 3, 0).is_err_and(|e| e.contains("more cells")));
-    for (at, text) in [("C1", "\u{e9}t\u{e9}"), ("C2", "=C1&C1")] {
-        doc.enter(read_at(at).unwrap(), text, &[]).unwrap();
-    }
-    assert!(write_up_to(&doc, false, 9, 15).is_ok() && write_up_to(&doc, false, 9, 14).is_err_and(|e| e.contains("more text")));
+    assert!(write_up_to(&doc, false, 4).is_ok() && write_up_to(&doc, false, 3).is_err_and(|e| e.contains("more cells")));
 }
 
-/// Many cells can name one long text. Going through all of them would take hours.
+/// Many cells can name one text. If that is longer than any that Excel has, going through all of them could take hours.
 #[test]
-fn cells_have_only_so_much_text_in_all() {
-    let with_text = |count: usize| {
-        let cells = "<c t='s'><v>0</v></c>".repeat(count);
-        let text = "x".repeat(MOST_TEXT / 1000);
+fn cells_have_only_so_much_text_that_is_too_long() {
+    let with_text = |count: usize, length: usize| {
+        let rows = "<row><c t='s'><v>0</v></c></row>".repeat(count);
+        let text = "x".repeat(length);
         with_parts(&[
-            ("xl/s.xml", &format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")), ("xl/strings.xml", &format!("<sst><si><t>{text}</t></si></sst>")),
+            ("xl/s.xml", &format!("<worksheet><sheetData>{rows}</sheetData></worksheet>")), ("xl/strings.xml", &format!("<sst><si><t>{text}</t></si></sst>")),
         ])
     };
-    assert!(with_text(1000).is_ok() && with_text(1001).is_err_and(|e| e.contains("more text")));
+    assert!(with_text(1000, MOST_TEXT / 1000).is_ok() && with_text(1001, MOST_TEXT / 1000).is_err_and(|e| e.contains("more text")));
+    assert!(with_text(MOST_TEXT / LONGEST + 1000, LONGEST).is_ok());
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.
 #[test]
 fn small_files_dont_become_large() {
-    let arrays: String = (0..60).map(|i| format!("<row r='{0}'><c r='A{0}'><f t='array' ref='A{0}:XFD{1}'>1</f><v>1</v></c></row>", i * 200 + 1, i * 200 + 200)).collect();
-    let opened = with_sheet(&format!("<sheetData>{arrays}</sheetData>"));
-    assert_eq!((opened.book.sheets[0].spills.len(), opened.missing.len()), (6, 54));
+    let with_arrays = |count: usize| {
+        let arrays: String = (0..count).map(|i| format!("<row r='{0}'><c r='A{0}'><f t='array' ref='A{0}:XFD{1}'>1</f><v>1</v></c></row>", i * 200 + 1, i * 200 + 200)).collect();
+        with_parts(&[("xl/s.xml", &format!("<worksheet><sheetData>{arrays}</sheetData></worksheet>"))])
+    };
+    let opened = with_arrays(6).unwrap();
+    assert_eq!((opened.book.sheets[0].spills.len(), opened.missing.len()), (6, 0));
+    // What it has no room for would be old numbers that no formula knows of.
+    assert!(with_arrays(7).is_err_and(|e| e.contains("more cells")));
     let anchor = "<oneCellAnchor><graphicFrame><graphic><graphicData><chart r:id='c'/></graphicData></graphic></graphicFrame></oneCellAnchor>";
     let opened = with_parts(&[
         ("xl/s.xml", "<worksheet><drawing r:id='d'/></worksheet>"), ("xl/_rels/s.xml.rels", "<Relationships><Relationship Id='d' Type='x/drawing' Target='d.xml'/></Relationships>"),

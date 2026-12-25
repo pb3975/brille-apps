@@ -4,6 +4,7 @@ use crate::axis::FILTERED;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value};
 use crate::chart::Chart;
 use crate::doc::{Doc, MOST_CELLS, MOST_TEXT, Selection, TOO_MANY};
+use crate::files::LARGEST;
 use crate::formula::{Formula, HERE, Op};
 use crate::recompute::cells;
 use crate::rules::{Rule, Test, frame};
@@ -236,14 +237,30 @@ impl Doc {
                 Some((if sheet == HERE && to == id { HERE } else { to }, area))
             };
             let mut new: Vec<(At, Rc<Formula>)> = Vec::new();
+            // What a formula reads, before and now.
+            let mut ranges: Vec<(Area, Area)> = Vec::new();
             self.book.sheets[i].each(Area::ALL, |at, cell| {
                 if let Some(formula) = &cell.formula {
                     let from = if id == changed { before(at) } else { at };
-                    let mut moved = formula.moved(from, at, own);
-                    if let Some((rows, cols)) = formula.fills.or(formula.filled) {
-                        // Once lines come or go inside, it takes as many cells as it needs now.
+                    let size = formula.fills.or(formula.filled);
+                    ranges.clear();
+                    let mut moved = formula.moved(from, at, |sheet, area| {
+                        let new = own(sheet, area)?;
+                        if size.is_some() {
+                            ranges.push((area, new.1));
+                        }
+                        Some(new)
+                    });
+                    if let Some((rows, cols)) = size {
                         let area = Area { bottom: from.row + rows - 1, right: from.col + cols - 1, ..Area::one(from) };
-                        if let Some(new) = place(id, area).map(|(_, new)| (new.rows(), new.cols())).filter(|new| *new != (rows, cols)) {
+                        let there = place(id, area).map_or((rows, cols), |(_, new)| (new.rows(), new.cols()));
+                        // Most formulas give something for each line of a range, and so they need more or fewer cells when
+                        // that does. The values of a what-if table are beside it.
+                        let after = |lines: u32, count: fn(Area) -> u32| ranges.iter().filter(|r| count(r.0) == lines).map(|r| count(r.1)).max().unwrap_or(lines);
+                        let new = if formula.is_what_if() { there } else { (after(rows, Area::rows), after(cols, Area::cols)) };
+                        // Once lines come or go inside, an older one takes as many cells as it needs too.
+                        let is_other = if formula.fills.is_some() { there != (rows, cols) } else { new != (rows, cols) };
+                        if is_other {
                             let moved = moved.get_or_insert_with(|| (**formula).clone());
                             (moved.fills, moved.filled) = (None, Some(new));
                         }
@@ -628,6 +645,10 @@ impl Doc {
             return out;
         }
         for (i, row) in rows.iter().enumerate() {
+            // Cells can have a long text in common, but here each of them has its own.
+            if out.len() as u64 > LARGEST {
+                return String::new();
+            }
             if i > 0 {
                 out.push('\n');
             }

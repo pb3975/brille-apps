@@ -5,7 +5,7 @@ use super::known::{has_more, has_own_look, is_on};
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
 use super::table::Tables;
-use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, mark, to_width, units, usual_colors};
+use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, is_too_long, mark, to_width, units, usual_colors};
 use crate::axis::{Axis, FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
@@ -34,8 +34,11 @@ pub const MOST_IN_ALL: usize = 2 << 30;
 /// How many cells a file may have in all.
 pub const MOST_CELLS: usize = 20_000_000;
 
-/// How long the text of all cells may be in all, as if none had it in common with others. A small file can name a long
-/// text in each of its cells, and whatever goes through these, such as saving, goes through all of it.
+const TOO_MANY: &str = "This file has more cells than Tally can open.";
+
+/// How long the texts that Excel has no room for may be in all cells together, as if none had one in common with others.
+/// A small file can name a text of many millions of letters in each of its cells, and whatever goes through these, such as
+/// saving, goes through all of it.
 pub const MOST_TEXT: usize = 4 << 30;
 
 const MOST_SHEETS: usize = 1000;
@@ -1074,10 +1077,10 @@ impl Reader {
                     };
                     self.count += 1;
                     if self.count > MOST_CELLS {
-                        return Err("This file has more cells than Tally can open.".to_string());
+                        return Err(TOO_MANY.to_string());
                     }
                     if let Value::Text(text) = &cell.value {
-                        self.letters += text.len();
+                        self.letters += if is_too_long(text) { text.len() } else { 0 };
                         if self.letters > MOST_TEXT {
                             return Err("This file has more text in its cells than Tally can open.".to_string());
                         }
@@ -1101,8 +1104,7 @@ impl Reader {
         let sheet = self.book.sheet(place);
         sheet.row_styles.set_all(in_order(std::mem::take(&mut rows.styles)));
         sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
-        self.mark_filled(place, id, filled);
-        Ok(())
+        self.mark_filled(place, id, filled)
     }
 
     /// Has everything on a sheet computed, if its results are from before the last changes.
@@ -1125,22 +1127,34 @@ impl Reader {
     }
 
     /// Cells that an array formula in another one fills.
-    fn mark_filled(&mut self, place: usize, id: u32, filled: Vec<Area>) {
-        let sheet = self.book.sheet(place);
+    fn mark_filled(&mut self, place: usize, id: u32, filled: Vec<Area>) -> Result<(), String> {
+        let mut filled = filled;
+        filled.sort_by(|a, b| a.first().cmp(&b.first()));
         let mut spills: Vec<Area> = Vec::new();
         for area in filled {
-            // These cells take as much room as those that the file has.
-            let count = area.count() as usize;
-            let is_fine = count <= 4_000_000 && self.count + count <= MOST_CELLS && spills.len() < 10_000 && !spills.iter().any(|s| s.meets(area));
-            let mut is_free = true;
-            if is_fine {
-                sheet.each(area, |at, cell| is_free &= at == area.first() || cell.formula.is_none());
-            }
-            if !is_fine || !is_free {
+            // Nothing here can have so many results.
+            if area.count() > eval::MOST {
+                self.lose("formulas that fill millions of cells");
                 self.missing.push(Place::new(id, area.first()));
                 continue;
             }
-            self.count += count;
+            let sheet = self.book.sheet(place);
+            // Another formula can be in the way, or what one before it fills.
+            let mut is_free = spills.last().map(|last| last.first()) != Some(area.first());
+            let mut there = 0;
+            sheet.each(area, |at, cell| {
+                is_free &= at == area.first() || (cell.formula.is_none() && !cell.is_spilled());
+                there += 1;
+            });
+            // New cells take as much room as those that the file has, and looking at some for nothing takes time too.
+            self.count += area.count() as usize - if is_free { there } else { 0 };
+            if self.count > MOST_CELLS {
+                return Err(TOO_MANY.to_string());
+            }
+            if !is_free {
+                self.missing.push(Place::new(id, area.first()));
+                continue;
+            }
             for at in crate::recompute::cells(area).skip(1) {
                 sheet.change(at, |cell| {
                     if cell.value.is_empty() {
@@ -1151,8 +1165,8 @@ impl Reader {
             }
             spills.push(area);
         }
-        spills.sort_by(|a, b| a.first().cmp(&b.first()));
-        sheet.spills = Rc::new(spills);
+        self.book.sheet(place).spills = Rc::new(spills);
+        Ok(())
     }
 
     /// What is in a `c` element. It says whether there is a value that can stay.
