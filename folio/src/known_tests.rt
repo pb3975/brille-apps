@@ -428,6 +428,17 @@ fn what_pictures_lose_is_told() {
     }
     let fine = with_picture(&picture("descr=\"A lake\"/>", &format!("<a:lum/><a:alphaModFix amt=\"100000\"/>{}", extra("<a14:useLocalDpi val=\"0\"/>")), "<a:prstGeom prst=\"rect\"/>"));
     assert!(fine.lost.is_empty(), "{:?}", fine.lost);
+    // A link is kept, whichever of the two elements has it.
+    let outside = "<Relationship Id=\"one\" Type=\"x/image\" Target=\"one.png\"/><Relationship Id=\"l\" Type=\"x/hyperlink\" TargetMode=\"External\" Target=\"https://a.org\"/>";
+    let link = "><a:hlinkClick r:id=\"l\"/></";
+    let whole = picture("/>", "", "");
+    for body in [whole.replacen("name=\"P\" />", &format!("name=\"P\" {link}wp:docPr>"), 1), whole.replacen("name=\"P\"/>", &format!("name=\"P\"{link}pic:cNvPr>"), 1)] {
+        assert!(body.contains("hlinkClick"));
+        let all = opened(file(&body, STYLED, &[("@", outside), ("word/one.png", "x")]));
+        for all in [&opened(write(&all.doc)), &all] {
+            assert_eq!((all.doc.paras[0].runs[0].format.link.clone(), all.lost.len()), (Some(name("https://a.org")), 0), "{body}");
+        }
+    }
     // A long description is kept whole.
     let long = "word ".repeat(200) + "end";
     let all = with_picture(&picture(&format!("descr=\"{long}\"/>"), "", ""));
