@@ -20,7 +20,7 @@ pub const ALL: &[Sample] = &[
 ];
 
 const MARBLE: &str = "\
-iris 1
+iris 2
 node 2 noise 0 0
   scale 1.6
   detail 7
@@ -68,7 +68,7 @@ show 1
 ";
 
 const PLANET: &str = "\
-iris 1
+iris 2
 node 2 time 0 0
   to 1
   seconds 40
@@ -154,7 +154,7 @@ show 1
 ";
 
 const NEON: &str = "\
-iris 1
+iris 2
 node 3 shape 0 0
   kind box
   size 0.9
@@ -250,7 +250,7 @@ show 1
 ";
 
 const TOPOGRAPHY: &str = "\
-iris 1
+iris 2
 node 2 noise 0 120
   scale 1.6
   detail 6
@@ -311,7 +311,7 @@ show 1
 ";
 
 const CLOTH: &str = "\
-iris 1
+iris 2
 node 2 waves 0 0
   count 48
 node 3 waves 0 220
@@ -392,7 +392,7 @@ show 1
 ";
 
 const GLASS: &str = "\
-iris 1
+iris 2
 node 2 cells 0 60
   scale 6.5
   jitter 0.9
@@ -457,7 +457,7 @@ show 1
 ";
 
 const DUNES: &str = "\
-iris 1
+iris 2
 node 2 gradient 0 0
   angle 90
 node 3 ramp 200 0
@@ -556,7 +556,7 @@ show 1
 ";
 
 const MANDALA: &str = "\
-iris 1
+iris 2
 node 2 time 0 0
   kind swing
   from 0

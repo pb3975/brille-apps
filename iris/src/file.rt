@@ -1,7 +1,7 @@
 //! Pictures as text, for files and for the clipboard.
 //!
 //! ```text
-//! iris 1
+//! iris 2
 //! node 2 noise 40 80
 //!   scale 6
 //!   evolve < 5.number
@@ -19,7 +19,8 @@ use brille::{Color, rgb};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-const VERSION: u32 = 1;
+/// In version 1, a star was thinner the less Depth it had.
+const VERSION: u32 = 2;
 pub const MOST_BYTES: usize = 4 << 20;
 pub const MOST_STOPS: usize = 32;
 pub const MOST_POINTS: usize = 16;
@@ -237,11 +238,11 @@ pub fn read_nodes(text: &str) -> Result<Read, String> {
     }
     let mut lines = text.lines().enumerate().map(|(i, line)| (i + 1, line.trim())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
     let head = lines.next().map_or("", |l| l.1);
-    match head.strip_prefix("iris ").map(|v| v.trim().parse::<u32>()) {
-        Some(Ok(VERSION)) => {}
+    let version = match head.strip_prefix("iris ").map(|v| v.trim().parse::<u32>()) {
+        Some(Ok(v @ 1..=VERSION)) => v,
         Some(Ok(v)) if v > VERSION => return Err("This picture was made by a newer Iris.".to_string()),
         _ => return Err("This isn't a picture of Iris.".to_string()),
-    }
+    };
 
     let mut nodes: Vec<Node> = Vec::new();
     let mut ids = HashSet::new();
@@ -322,8 +323,40 @@ pub fn read_nodes(text: &str) -> Result<Read, String> {
             })
         })?;
     }
+    if version == 1 {
+        turn_depths(&mut graph);
+    }
     let shown = shown.filter(|id| graph.get(*id).is_some_and(|n| n.spec().is_picture()));
     Ok(Read { nodes: graph.nodes.iter().map(|n| n.as_ref().clone()).collect(), shown })
+}
+
+/// Has the stars of version 1 look as they did. What was drawn for a Depth is now drawn for 1 less it.
+fn turn_depths(graph: &mut Graph) {
+    let (shape, math) = (spec(Kind::Shape), spec(Kind::Math));
+    let (Some(kind), Some(depth), Some(second)) = (shape.param("kind"), shape.param("depth"), math.param("b")) else {
+        return;
+    };
+    let is_star = |n: &Node| n.kind == Kind::Shape && matches!(n.values[kind], Value::Choice(3));
+    let stars: Vec<Node> = graph.nodes.iter().filter(|n| is_star(n)).map(|n| n.as_ref().clone()).collect();
+    for mut star in stars {
+        if let Value::Number(old) = star.values[depth] {
+            star.values[depth] = Value::Number(1.0 - old);
+        }
+        let end = End { node: star.id, slot: shape.inputs.len() + depth };
+        let (x, y, wire) = (star.x, star.y, star.wires[end.slot]);
+        if let Some(node) = graph.edit(star.id) {
+            *node = star;
+        }
+        // A number that comes over a wire goes through a node that takes it from 1.
+        if let (Some(tap), false) = (wire, graph.is_full()) {
+            let less = graph.add(Kind::Math, x - 200.0, y + 120.0);
+            if let Some(node) = graph.edit(less) {
+                node.values[..2].clone_from_slice(&[Value::Choice(1), Value::Number(1.0)]);
+            }
+            let _ = graph.connect(tap, End { node: less, slot: math.inputs.len() + second });
+            let _ = graph.connect(Tap { node: less, out: 0 }, end);
+        }
+    }
 }
 
 /// A whole picture, and the node that it shows.
@@ -431,6 +464,21 @@ mod tests {
         // Drawing the words of a text takes longer the more there are.
         let words = |count: usize| read(&format!("iris 1\nnode 1 output 0 0\nnode 2 text 0 0\n text \"{}\"\n", "a".repeat(count)));
         assert!(words(MOST_LETTERS).is_ok() && words(MOST_LETTERS + 1).is_err());
+    }
+
+    #[test]
+    fn a_star_of_the_first_version_looks_as_it_did() {
+        let file = |version: u32, star: &str, more: &str| format!("iris {version}\nnode 1 output 0 0\n image < 2.shape\nnode 2 shape 0 0\n{star}{more}");
+        let same = |old: &str, new: &str| read(&file(1, old, "")).unwrap() == read(&file(2, new, "")).unwrap();
+        assert!(same(" kind star\n depth 0.25\n", " kind star\n depth 0.75\n") && same(" kind star\n", " kind star\n"));
+        // Other shapes are as they were.
+        assert!(same(" kind ring\n depth 0.25\n", " kind ring\n depth 0.25\n"));
+        // The depth can come over a wire.
+        let (graph, _) = read(&file(1, " kind star\n depth < 3.number\n", "node 3 time 0 0\n from 0.25\n")).unwrap();
+        let from = graph.get(2).unwrap().wires.iter().flatten().next().unwrap().node;
+        assert_eq!((graph.nodes.len(), graph.numbers(0.0)[&3], graph.numbers(0.0)[&from]), (4, 0.25, 0.75));
+        assert!(read(&write(&graph, 1)).unwrap().0 == graph);
+        assert_eq!(read(&file(0, "", "")).unwrap_err(), "This isn't a picture of Iris.");
     }
 
     #[test]
