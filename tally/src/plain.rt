@@ -4,13 +4,13 @@
 //! no digit is lost by that, and a date only if it is written again just as it was.
 
 use crate::axis::Axis;
-use crate::cell::{At, Value, COLUMNS, ROWS};
-use crate::csv::{self, Form, Spelled};
+use crate::cell::{Area, At, Value, COLUMNS, ROWS};
+use crate::csv::{self, Form, Line, Spelled};
 use crate::dates;
 use crate::doc::Doc;
 use crate::format::{self, Format};
 use crate::input;
-use crate::sheet::{Book, Cell, LONGEST_NAME, SPILLED, Sheet, shortened};
+use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, SPILLED, Sheet, shortened};
 use crate::style::Styles;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -51,9 +51,10 @@ impl Known {
 /// A workbook with the cells of a text file, and what there was no room for. What looks like a formula stays text, since
 /// anyone can have made the file. It adds to `form` what only the cells say.
 pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>) {
-    let mut marks = Vec::new();
-    let rows = csv::read_marked(text, form.between, &mut |row, col| marks.push((row, col)));
-    form.fit(&rows);
+    let table = csv::read(text, form.between);
+    let rows = &table.rows;
+    form.fit(rows);
+    let quoted = |row: usize, col: usize| table.quoted.binary_search_by(|own| (own.0, own.1).cmp(&(row, col))).ok();
     // Of each kind of cell, how many are in quotes that they don't need, and how many in none.
     let mut quotes = [(0, 0); 4];
     let mut book = Book::new();
@@ -68,7 +69,7 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
     }
     for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
         for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
-            let is_quoted = marks.binary_search(&(row, col)).is_ok();
+            let is_quoted = quoted(row, col).is_some();
             let mut count = |kind: usize| if !is_quoted {
                 quotes[kind].1 += 1;
             } else if !csv::needs_quotes(text, form.between) {
@@ -97,6 +98,12 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
         }
     }
     let is_filled = |cells: &[String]| cells.iter().any(|c| !c.is_empty());
+    let mut lines = Bands::new();
+    lines.set_all(rows.iter().enumerate().take(ROWS as usize).map(|(row, cells)| {
+        let ending = table.endings.get(row).copied().unwrap_or(form.ending);
+        (row as u32, row as u32 + 1, Line { cells: cells.len() as u32, is_empty: !is_filled(cells), ending })
+    }).collect());
+    sheet.lines = Rc::new(lines);
     if rows.iter().skip(ROWS as usize).any(|row| is_filled(row)) {
         lost.push("the rows after row 1,048,576");
     }
@@ -115,7 +122,11 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
     for (row, cells) in rows.iter().enumerate().take(ROWS as usize) {
         for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
             let at = At::new(row as u32, col as u32);
-            let own = if marks.binary_search(&(row, col)).is_ok() { csv::in_quotes(text) } else { text.to_string() };
+            let own = match quoted(row, col) {
+                Some(i) if table.is_open && i + 1 == table.quoted.len() => csv::in_quotes(text),
+                Some(i) => table.quoted[i].2.to_string(),
+                None => text.to_string(),
+            };
             if usual(&doc, doc.now().cell(at), form, false, &mut known) != own {
                 spelled.add(at, &own);
             }
@@ -316,12 +327,16 @@ fn pattern_like(text: &str) -> Option<String> {
 
 /// A sheet as text, in the form that a file has.
 pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
-    let used = sheet.used().map_or((0, 0), |u| (u.right, u.bottom));
-    let right = if (used.0 + form.extra) as u64 * (used.1 as u64 + 1) <= MOST_FILLED { used.0 + form.extra } else { 0 };
+    let last = sheet.last_in(Area::ALL).unwrap_or_default();
+    let lines = sheet.lines.all();
+    // As many cells as a row has if all have as many.
+    let most = lines.iter().map(|line| line.2.cells).max().unwrap_or(1);
+    let wide = if (last.col + 1) as u64 * (last.row as u64 + 1) <= MOST_FILLED { most.max(last.col + 1) } else { most };
     let mut known = Known::default();
     let mut put = |is_even: bool, quotes_more: bool| {
         let mut out = String::new();
         let mut next = 0;
+        let mut ending = "";
         let mut add = |out: &mut String, at: At, cell: Option<&Cell>| {
             if at.col > 0 {
                 out.push(form.between);
@@ -332,38 +347,52 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
                 None => out.push_str(&usual(doc, cell, form, quotes_more, &mut known)),
             }
         };
-        sheet.rows_with_cells(|row, cells| {
-            if cells.iter().all(|c| c.1.is_blank()) {
-                return;
-            }
-            while next < row {
-                let count = if form.fills_empty { right + 1 } else { 0 };
-                (0..count).for_each(|col| add(&mut out, At::new(next, col), None));
-                out.push_str(form.ending);
-                next += 1;
-            }
+        let mut add_row = |row: u32, cells: &[(u32, &Cell)]| {
+            let line = sheet.lines.get(row);
             let mut count = 0;
-            for (own, cell) in cells {
+            for (own, cell) in cells.iter().filter(|c| !c.1.is_blank()) {
                 (count..*own).for_each(|col| add(&mut out, At::new(row, col), None));
                 add(&mut out, At::new(row, *own), Some(cell));
                 count = own + 1;
             }
-            if is_even {
-                (count..right + 1).for_each(|col| add(&mut out, At::new(row, col), None));
+            let least = match line {
+                // An empty line stays as it is. What somebody emptied is just as one between new rows.
+                Some(line) if count == 0 && line.is_empty => if is_even && line.cells > 1 { wide } else { line.cells },
+                _ if count == 0 => if form.fills_empty { wide } else { 0 },
+                _ if is_even => wide,
+                Some(line) => line.cells,
+                None => 0,
+            };
+            (count..least).for_each(|col| add(&mut out, At::new(row, col), None));
+            ending = line.map_or(form.ending, |line| line.ending);
+            out.push_str(ending);
+        };
+        sheet.rows_with_cells(|row, cells| {
+            if cells.iter().any(|c| !c.1.is_blank()) {
+                (next..row).for_each(|row| add_row(row, &[]));
+                add_row(row, cells);
+                next = row + 1;
             }
-            out.push_str(form.ending);
-            next = row + 1;
         });
-        if !form.has_last_ending && out.ends_with(form.ending) {
-            out.truncate(out.len() - form.ending.len());
+        // The empty lines at the end of the file.
+        for (from, to, _) in lines.iter().filter(|line| line.2.is_empty) {
+            (next.max(*from)..*to).for_each(|row| add_row(row, &[]));
+        }
+        if !form.has_last_ending {
+            out.truncate(out.len() - ending.len());
         }
         out
     };
     let mut out = put(form.is_even, false);
-    if form.names_sign {
-        return format!("sep={}{}{out}", form.between, form.ending);
+    if !form.head.is_empty() {
+        return form.head.clone() + &out;
     }
-    let is_clear = |out: &String| csv::named_sign(out).is_none() && csv::sign(out).map_or(used.0 == 0 || form.is_even, |sign| sign == form.between);
+    let is_clear = |out: &String| {
+        let sign = csv::sign(out);
+        // The file wasn't clearer before.
+        let is_as_before = sign == form.guess;
+        csv::named_sign(out).is_none() && (is_as_before || sign.map_or(last.col == 0 || form.is_even, |sign| sign == form.between))
+    };
     // A reader may take the wrong sign for that between the cells. Then what else could pass for it gets quotes, or all
     // rows get as many of them.
     for (is_even, quotes_more) in [(form.is_even, true), (true, false), (true, true)] {
@@ -530,6 +559,75 @@ mod tests {
         assert_eq!(doc.now().value(At::default()), &Value::text("=1+1"));
     }
 
+    /// Rows of all lengths, empty ones at the end, two kinds of ends of lines, and quotes that close too early.
+    #[test]
+    fn any_text_that_nobody_changed_is_the_same_when_it_is_saved() {
+        for text in [
+            "Report\n\nname,qty,note\nx,1,\ny,2,ok\nz,3,\n",
+            "a,b\n1,2\n\n\n",
+            "a,b\n1,2\n,\n,\n",
+            "a,b\n,\n\n1,2",
+            "\n", "\n\n\n", ",", "\"\"\n\"\"", "a\n\n\"\"",
+            "a,b\r\n1,2\n3,4\r\n", "a,b\n1,2\r", "a\r\rb\n\r\n",
+            "a,5\" pipe,\"x\"y\n6\" pipe,b,c\n",
+            "\"x\"\"\" y\"z\",\"\"0\n",
+        ] {
+            assert_eq!(again(text, ','), text);
+        }
+        // The ending of a file can say another sign than its text does.
+        assert_eq!(again("Tea, green\nMilk, sugar\n", '\t'), "Tea, green\nMilk, sugar\n");
+        let mut seed: u32 = 5;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 5) as usize % below
+        };
+        let bits = ["a", "\"", ",", ",", "\n", "\n", "\r\n", "\r", "1", ".5", ";", "\"\"", "\"b\"", " ", "2e-3", "2026-01-31", "true"];
+        for _ in 0..3000 {
+            let text: String = (0..next(30)).map(|_| bits[next(bits.len())]).collect();
+            let between = csv::sign(&text).unwrap_or(',');
+            // Quotes that nobody closed are closed.
+            let end = if csv::read(&text, between).is_open { "\"" } else { "" };
+            assert_eq!(again(&text, between).trim_end_matches(['\r', '\n']), format!("{text}{end}").trim_end_matches(['\r', '\n']), "{text:?}");
+            if end.is_empty() {
+                assert_eq!(again(&text, between), text);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_lines_that_were_changed_are_others() {
+        let text = "Report\n\nname,qty,note\r\nx,1,\ny,2,ok\r\nz,3,\n\n\n";
+        let changed = |change: &dyn Fn(&mut Doc)| {
+            let mut form = Form::of(text, ',', Letters::Utf8);
+            let (mut doc, _) = super::read(text, &mut form, "x");
+            change(&mut doc);
+            write(&doc, doc.now(), &form)
+        };
+        let enter = |doc: &mut Doc, at: &str, text: &str| doc.enter(Area::read(at).unwrap().first(), text, &[]).unwrap();
+        assert_eq!(changed(&|doc| enter(doc, "B5", "4")), text.replace("y,2", "y,4"));
+        assert_eq!(changed(&|doc| enter(doc, "B6", "")), text.replace("z,3", "z,"));
+        assert_eq!(changed(&|doc| enter(doc, "D4", "new")), text.replace("x,1,", "x,1,,new"));
+        assert_eq!(changed(&|doc| enter(doc, "A7", "w")), text.replace("z,3,\n\n", "z,3,\nw\n"));
+        // A look isn't in the file.
+        let color = |doc: &mut Doc| {
+            doc.select(At::new(4, 9));
+            doc.set_pattern("0.00");
+        };
+        assert_eq!(changed(&color), text);
+        // Lines go with their rows, and with columns that come and go.
+        let lines = |is_rows: bool, at: u32, count: u32, comes: bool| changed(&|doc: &mut Doc| doc.change_lines(is_rows, at, count, comes).unwrap());
+        assert_eq!(lines(true, 0, 2, true), format!("\n\n{text}"));
+        assert_eq!(lines(true, 1, 3, false), text.replace("\nname,qty,note\r\nx,1,\n", ""));
+        assert_eq!(lines(false, 1, 1, false), "Report\n\nname,note\r\nx,\ny,ok\r\nz,\n\n\n");
+        assert_eq!(lines(false, 1, 1, true), "Report\n\nname,,qty,note\r\nx,,1,\ny,,2,ok\r\nz,,3,\n\n\n");
+        // Of what was emptied after the last text, nothing stays.
+        let empty = |doc: &mut Doc| {
+            doc.select_area(Area::read("A3:C6").unwrap());
+            doc.clear();
+        };
+        assert_eq!(changed(&empty), "Report\n\n\n\n");
+    }
+
     /// Nobody wants to see changes in lines that they didn't touch.
     #[test]
     fn cells_that_nobody_changed_are_written_as_they_were() {
@@ -599,7 +697,7 @@ mod tests {
     #[test]
     fn a_sign_that_is_named_stays_named() {
         let mut form = Form::of("", ';', Letters::Utf8);
-        form.names_sign = true;
+        form.head = "sep=;\n".to_string();
         let (doc, _) = super::read("a,b;1\n", &mut form, "x");
         assert_eq!(write(&doc, doc.now(), &form), "sep=;\na,b;1\n");
     }
@@ -696,7 +794,7 @@ mod tests {
         let rows = "1\n".repeat(ROWS as usize);
         assert!(read(&rows, ',', "x").1.is_empty());
         assert_eq!(read(&format!("{rows}2\n"), ',', "x").1, vec!["the rows after row 1,048,576"]);
-        assert_eq!(csv::read(&format!("{rows}\n\n2\n3\n"), ',').len(), ROWS as usize + 1);
+        assert_eq!(csv::read(&format!("{rows}\n\n2\n3\n"), ',').rows.len(), ROWS as usize + 1);
     }
 
     #[test]

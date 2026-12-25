@@ -130,7 +130,7 @@ fn assert_same(a: &Doc, b: &Opened) {
             all
         };
         assert_eq!(list(&a.book, x, &a.styles), list(&b.book, y, &b.styles));
-        let bands = |bands: &crate::sheet::Bands, styles: &Styles| bands.all().iter().map(|b| (b.0, b.1, style(styles, b.2))).collect::<Vec<(u32, u32, String)>>();
+        let bands = |bands: &crate::sheet::Bands<u32>, styles: &Styles| bands.all().iter().map(|b| (b.0, b.1, style(styles, b.2))).collect::<Vec<(u32, u32, String)>>();
         assert_eq!(bands(&x.col_styles, &a.styles), bands(&y.col_styles, &b.styles));
         assert_eq!(bands(&x.row_styles, &a.styles), bands(&y.row_styles, &b.styles));
         for (r, s) in x.rules.iter().zip(y.rules.iter()) {

@@ -856,7 +856,7 @@ impl Doc {
     /// Text from other apps, with tabs between cells. Each is read as if it had been typed. It gives whether a cell had no
     /// room for all of its text.
     pub fn paste_text(&mut self, text: &str) -> Result<bool, String> {
-        let mut rows = crate::csv::read(text, '\t');
+        let mut rows = crate::csv::read(text, '\t').rows;
         if rows.is_empty() {
             return Ok(false);
         }

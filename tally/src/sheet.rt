@@ -6,6 +6,7 @@
 use crate::axis::Axis;
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
 use crate::chart::Chart;
+use crate::csv::Line;
 use crate::filter::Filter;
 use crate::formula::{Formula, HERE, Op, Sheets, without_prefix};
 use crate::functions;
@@ -247,25 +248,29 @@ impl Column {
     }
 }
 
-/// Looks of whole rows or columns, as runs from the first up to the one after the last.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct Bands(Vec<(u32, u32, u32)>);
+/// What whole rows or columns have, as runs from the first up to the one after the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bands<T>(Vec<(u32, u32, T)>);
 
-impl Bands {
-    pub fn get(&self, i: u32) -> Option<u32> {
+impl<T: Copy + PartialEq> Bands<T> {
+    pub fn new() -> Bands<T> {
+        Bands(Vec::new())
+    }
+
+    pub fn get(&self, i: u32) -> Option<T> {
         let at = self.0.partition_point(|b| b.0 <= i);
         if at == 0 { None } else { self.0.get(at - 1).filter(|b| i < b.1).map(|b| b.2) }
     }
 
-    pub fn set(&mut self, from: u32, to: u32, style: Option<u32>) {
+    pub fn set(&mut self, from: u32, to: u32, own: Option<T>) {
         let mut bands = Vec::with_capacity(self.0.len() + 2);
         for band in &self.0 {
             if band.0 < from {
                 bands.push((band.0, band.1.min(from), band.2));
             }
         }
-        if let Some(style) = style {
-            bands.push((from, to, style));
+        if let Some(own) = own {
+            bands.push((from, to, own));
         }
         for band in &self.0 {
             if band.1 > to {
@@ -277,13 +282,13 @@ impl Bands {
     }
 
     /// All at once, in order.
-    pub fn set_all(&mut self, bands: Vec<(u32, u32, u32)>) {
+    pub fn set_all(&mut self, bands: Vec<(u32, u32, T)>) {
         self.0 = bands;
         self.join();
     }
 
     fn join(&mut self) {
-        let mut kept: Vec<(u32, u32, u32)> = Vec::with_capacity(self.0.len());
+        let mut kept: Vec<(u32, u32, T)> = Vec::with_capacity(self.0.len());
         for band in &self.0 {
             if band.0 >= band.1 {
                 continue;
@@ -296,7 +301,7 @@ impl Bands {
         self.0 = kept;
     }
 
-    pub fn all(&self) -> &[(u32, u32, u32)] {
+    pub fn all(&self) -> &[(u32, u32, T)] {
         &self.0
     }
 
@@ -329,8 +334,10 @@ pub struct Sheet {
     columns: Vec<Rc<Column>>,
     pub rows: Axis,
     pub cols: Axis,
-    pub row_styles: Bands,
-    pub col_styles: Bands,
+    pub row_styles: Bands<u32>,
+    pub col_styles: Bands<u32>,
+    /// What a text file has for the rows besides the texts of their cells.
+    pub lines: Rc<Bands<Line>>,
     pub merges: Rc<Vec<Area>>,
     /// How many rows and columns stay in place.
     pub frozen: (u32, u32),
@@ -370,8 +377,9 @@ impl Sheet {
             columns: Vec::new(),
             rows: Axis::new(ROWS, ROW),
             cols: Axis::new(COLUMNS, COLUMN),
-            row_styles: Bands::default(),
-            col_styles: Bands::default(),
+            row_styles: Bands::new(),
+            col_styles: Bands::new(),
+            lines: Rc::new(Bands::new()),
             merges: Rc::new(Vec::new()),
             frozen: (0, 0),
             filter: None,
@@ -689,6 +697,9 @@ impl Sheet {
         }
         self.rows.insert(at, count);
         self.row_styles.insert(at, count, ROWS);
+        if !self.lines.0.is_empty() {
+            Rc::make_mut(&mut self.lines).insert(at, count, ROWS);
+        }
         self.fill_new(Area { top: at, bottom: (at + count).min(ROWS) - 1, left: 0, right: COLUMNS - 1 });
     }
 
@@ -716,6 +727,9 @@ impl Sheet {
         }
         self.rows.remove(at, count);
         self.row_styles.remove(at, count);
+        if !self.lines.0.is_empty() {
+            Rc::make_mut(&mut self.lines).remove(at, count);
+        }
     }
 
     pub fn insert_cols(&mut self, at: u32, count: u32) {
@@ -727,6 +741,7 @@ impl Sheet {
         }
         self.cols.insert(at, count);
         self.col_styles.insert(at, count, COLUMNS);
+        self.change_lines(|cells| if cells > at { cells + count } else { cells });
         self.fill_new(Area { left: at, right: (at + count).min(COLUMNS) - 1, top: 0, bottom: ROWS - 1 });
     }
 
@@ -737,6 +752,16 @@ impl Sheet {
         }
         self.cols.remove(at, count);
         self.col_styles.remove(at, count);
+        self.change_lines(|cells| cells - (cells.min(at + count) - cells.min(at)));
+    }
+
+    /// Lines get more or fewer cells. A line with only one is no part of a table, or it is empty.
+    fn change_lines<F: Fn(u32) -> u32>(&mut self, change: F) {
+        if !self.lines.0.is_empty() {
+            for (_, _, line) in Rc::make_mut(&mut self.lines).0.iter_mut().filter(|band| band.2.cells > 1) {
+                line.cells = change(line.cells).max(1);
+            }
+        }
     }
 
     /// New cells look like those above or to the left of them.
@@ -1196,7 +1221,7 @@ mod tests {
 
     #[test]
     fn looks_of_whole_columns() {
-        let mut bands = Bands::default();
+        let mut bands = Bands::new();
         bands.set(2, 5, Some(7));
         bands.set(4, 8, Some(9));
         assert_eq!((bands.get(1), bands.get(3), bands.get(4), bands.get(8)), (None, Some(7), Some(9), None));

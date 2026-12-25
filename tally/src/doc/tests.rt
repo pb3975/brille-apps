@@ -501,7 +501,7 @@ fn all_of(doc: &Doc) -> String {
     for sheet in &doc.book.sheets {
         let sheet: &Sheet = sheet;
         out.push_str(&format!("{} {} {:?} {:?} {:?} {:?} {:?} {:?}\n", sheet.id, sheet.name, sheet.merges, sheet.frozen, sheet.rows, sheet.cols, sheet.spills, sheet.filter));
-        out.push_str(&format!("{:?} {:?}\n", sheet.row_styles, sheet.col_styles));
+        out.push_str(&format!("{:?} {:?} {:?}\n", sheet.row_styles, sheet.col_styles, sheet.lines));
         for (at, cell) in sheet.list(Area::ALL) {
             let formula = cell.formula.as_ref().map(|f| f.write(at, &doc.book, false));
             out.push_str(&format!("{} {:?} {formula:?} {} {}\n", at.name(), cell.value, cell.style, cell.flags));

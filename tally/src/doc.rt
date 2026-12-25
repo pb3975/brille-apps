@@ -583,7 +583,7 @@ impl Doc {
     /// the end of the sheet.
     fn reach(&self, area: Area) -> Reach {
         let sheet = self.now();
-        let bands = |looks: &Bands, is_rows: bool| -> Vec<Area> {
+        let bands = |looks: &Bands<u32>, is_rows: bool| -> Vec<Area> {
             let band = |from: u32, to: u32| if is_rows { Area { top: from, bottom: to - 1, ..Area::ALL } } else { Area { left: from, right: to - 1, ..Area::ALL } };
             looks.all().iter().filter_map(|b| band(b.0, b.1).common(area)).collect()
         };
@@ -1104,7 +1104,7 @@ impl Reach {
 }
 
 /// Changes each run of columns or rows that look the same. A run is `None` if it has no look.
-fn restyle_bands<F: FnMut(Option<u32>) -> Option<u32>>(bands: &mut Bands, from: u32, to: u32, mut change: F) {
+fn restyle_bands<F: FnMut(Option<u32>) -> Option<u32>>(bands: &mut Bands<u32>, from: u32, to: u32, mut change: F) {
     let old = bands.all().to_vec();
     let mut at = from;
     while at < to {

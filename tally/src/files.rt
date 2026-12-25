@@ -94,7 +94,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         None if ending(path) == "tsv" => (usual, text.as_str()),
         None => (csv::sign(&text).unwrap_or(usual), text.as_str()),
     };
-    let mut form = Form { names_sign: named.is_some(), ..Form::of(&text, between, letters) };
+    let mut form = Form { head: text[..text.len() - cells.len()].to_string(), ..Form::of(&text, between, letters) };
     let (doc, mut missing) = plain::read(cells, &mut form, stem(path));
     if is_damaged {
         missing.push("some characters that are damaged");
