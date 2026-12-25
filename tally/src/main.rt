@@ -45,6 +45,12 @@ mod xlsx;
 
 use brille::{App, Tx};
 use state::{After, State};
+use std::io::{self, Write};
+
+/// Says this on standard error. If nobody reads it, the work goes on, and the status still tells how it went.
+fn say(text: &str) {
+    let _ = writeln!(io::stderr(), "tally: {text}");
+}
 
 /// `--convert FROM TO` makes one file of another, without a window.
 fn convert(from: &str, to: &str) -> u8 {
@@ -54,23 +60,23 @@ fn convert(from: &str, to: &str) -> u8 {
             return Err(format!("{to} has to end in one of {}", files::ENDINGS.join(", ")));
         }
         for what in found.missing {
-            eprintln!("tally: {what} couldn't be opened");
+            say(&format!("{what} couldn't be opened"));
         }
         if found.was_old {
-            eprintln!("tally: the results may have been out of date, so they were computed again");
+            say("the results may have been out of date, so they were computed again");
         }
         if found.has_unknown {
-            eprintln!("tally: some formulas can't be computed");
+            say("some formulas can't be computed");
         }
         for what in found.lost.into_iter().chain(files::no_place_for(&found.doc, form.is_some())) {
-            eprintln!("tally: {what} can't be kept");
+            say(&format!("{what} can't be kept"));
         }
         files::save(&found.doc, to, form.as_ref())
     });
     match result {
         Ok(_) => 0,
         Err(problem) => {
-            eprintln!("tally: {problem}");
+            say(&problem);
             1
         }
     }
@@ -82,14 +88,15 @@ fn main() -> u8 {
         return match &args[1..] {
             [option, from, to] if option == "--convert" => convert(from, to),
             _ => {
-                eprintln!("tally: --convert takes two files and nothing else: tally --convert FROM TO");
+                say("--convert takes two files and nothing else: tally --convert FROM TO");
                 2
             }
         };
     }
-    if args.iter().any(|a| a == "--help") {
-        println!("tally FILE                opens a file, after any options");
-        println!("tally --convert FROM TO   makes one file of another without a window. The end of a name says of which kind it is\n");
+    if args.iter().take_while(|a| *a != "--").any(|a| a == "--help") {
+        // Brille prints the rest, and ends the program if nobody reads it.
+        let line = "tally --convert FROM TO   makes one file of another without a window. The end of a name says of which kind it is";
+        let _ = writeln!(io::stdout(), "{line}\n");
     }
     let fonts = type_::load();
     let state = State::new(&fonts, doc::Doc::new());
