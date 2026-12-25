@@ -2778,18 +2778,6 @@ fn find_styles(node: &Node, all: &mut HashSet<String>) {
     }
 }
 
-/// Whether there is any of these elements in one, at any depth.
-fn has_any_of(node: &Node, wanted: &[&str]) -> bool {
-    let mut open: Vec<&Node> = vec![node];
-    while let Some(part) = open.pop() {
-        if wanted.contains(&part.name.as_str()) {
-            return true;
-        }
-        open.extend(part.nodes());
-    }
-    false
-}
-
 /// A header or a footer: its three parts, how the text of the first looks, and what it has that Folio can't have there.
 #[derive(Clone, Default, PartialEq)]
 struct ReadBand {
