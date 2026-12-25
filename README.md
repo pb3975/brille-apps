@@ -60,7 +60,7 @@ Every app can also run without a window: `--snap FILE.png` makes a picture, `--t
 
 [Folio](folio) is a word processor. It lays out pages as you type, with styles, nested lists, tables, pictures, headers and page numbers, and opens and saves `.docx`, Markdown and plain text.
 
-**How finished:** it can't print or make a PDF, and doesn't check the spelling. Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. Only pictures in PNG are shown. It was checked with python-docx and with 3,000 real Markdown files, but not in Word itself.
+**How finished:** it can't print or make a PDF, and doesn't check the spelling. Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it, and asks before it saves over it. Only pictures in PNG are shown. It was checked with python-docx, with LibreOffice and with 3,000 real Markdown files, but not in Word itself.
 
 ## Tally
 
@@ -68,7 +68,7 @@ Every app can also run without a window: `--snap FILE.png` makes a picture, `--t
 
 [Tally](tally) is a spreadsheet with 292 functions, arrays that spill, conditional formats, filters and charts. It opens and saves `.xlsx` and `.csv`, and undoes up to 200 steps.
 
-**How finished:** it can't print. Pivot tables, macros, comments and pictures of an `.xlsx` file aren't kept, and Tally names those that a file has. `LET` and `LAMBDA` aren't there. A computation can't be stopped, and one over whole columns can take minutes. It was checked with Excel's documentation and with Python's libraries, but not in Excel or LibreOffice themselves.
+**How finished:** it can't print. Pivot tables, macros, comments and pictures of an `.xlsx` file aren't kept, and Tally names those that a file has. `LET`, `LAMBDA` and tables with names aren't there. A computation can't be stopped, and one over whole columns can take minutes. It was checked with Excel's documentation, with Python's libraries and with LibreOffice, but not in Excel itself.
 
 ## Adder
 

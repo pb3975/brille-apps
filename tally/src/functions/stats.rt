@@ -516,6 +516,19 @@ fn trend(m: &mut Machine, args: &[Arg]) -> Answer {
     }))
 }
 
+// `binomial`, `poisson`, `beyond_stirling` and `apart` follow dbinom, dpois, stirlerr and bd0 of dbinom.c by Catherine
+// Loader. They were changed: they are ported to Rattle, compute the first errors of Stirling's formula instead of storing
+// them, and use one series for the others. Its notice is:
+//
+// The author of this software is Catherine Loader, catherine@research.bell-labs.com.
+// Copyright (c) 1999-2000 Lucent Technologies, Bell Laboratories.
+// Permission to use, copy, modify, and distribute this software for any purpose without fee is hereby granted, with the
+// exceptions noted below, and provided that this entire notice is included in all copies of any software which is or
+// includes a copy or modification of this software and in all copies of the supporting documentation for such software.
+// THIS SOFTWARE IS BEING PROVIDED "AS IS", WITHOUT ANY EXPRESS OR IMPLIED WARRANTY. IN PARTICULAR, NEITHER THE AUTHOR NOR
+// LUCENT TECHNOLOGIES MAKE ANY REPRESENTATION OR WARRANTY OF ANY KIND CONCERNING THE MERCHANTABILITY OF THIS SOFTWARE OR
+// ITS FITNESS FOR ANY PARTICULAR PURPOSE.
+
 fn binomial(k: i64, n: i64, p: f64) -> f64 {
     if p == 0.0 || p == 1.0 {
         return if (p == 0.0 && k == 0) || (p == 1.0 && k == n) { 1.0 } else { 0.0 };

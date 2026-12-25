@@ -341,6 +341,21 @@ pub static ALL: &'static [Function] = &[
     }),
 ];
 
+// `roman` follows ScInterpreter::ScRoman in main/sc/source/core/tool/interpr2.cxx of Apache OpenOffice,
+// https://github.com/apache/openoffice. It was changed: it is ported to Rattle, and its loop is arranged in another way.
+// The notice of that file is:
+//
+// Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information regarding copyright ownership. The ASF licenses this file to you
+// under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific
+// language governing permissions and limitations under the License.
+
 /// Each form after the usual one takes a smaller sign from a larger one if that makes it shorter: 499 is `CDXCIX`, then
 /// `LDVLIV`, `XDIX`, `VDIV` and `ID`.
 fn roman(n: i64, form: i64) -> String {

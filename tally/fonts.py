@@ -110,7 +110,8 @@ def main():
     text = [
         "//! The fonts of the cells. `fonts.py` writes this file.",
         "//!",
-        "//! Inter is (c) The Inter Project Authors, under the SIL Open Font License 1.1: see `fonts/OFL-Inter.txt`.",
+        "//! Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter): under the SIL Open Font License 1.1, see",
+        "//! `fonts/OFL-Inter.txt`.",
         "",
     ]
     for name, file in FACES:
