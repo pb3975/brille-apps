@@ -11,7 +11,8 @@ use crate::sheet::Book;
 use std::rc::Rc;
 
 /// Functions of Excel that Tally hasn't got, and whose results come from their arguments alone. Those that aren't here ask
-/// the world outside or look at more than they are given, or somebody made them.
+/// the world outside or look at more than they are given, or somebody made them. The last one is what Google Sheets has in
+/// a file for a function that Excel lacks. It always fails, and the last result is beside it.
 const HARMLESS: &str = " LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY ISOMITTED GROUPBY PIVOTBY PERCENTOF \
     AREAS EXPAND WRAPCOLS WRAPROWS TRIMRANGE _TRO_ALL _TRO_LEADING _TRO_TRAILING \
     ACOT ACOTH CEILING.PRECISE COTH CSCH FLOOR.PRECISE ISO.CEILING MULTINOMIAL SECH SERIESSUM \
@@ -29,7 +30,7 @@ const HARMLESS: &str = " LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY ISOMIT
     YIELD YIELDDISC YIELDMAT \
     DAVERAGE DCOUNT DCOUNTA DGET DMAX DMIN DPRODUCT DSTDEV DSTDEVP DSUM DVAR DVARP \
     ARRAYTOTEXT ASC BAHTTEXT DBCS ENCODEURL FILTERXML FINDB LEFTB LENB MIDB REGEXEXTRACT REGEXREPLACE REGEXTEST REPLACEB RIGHTB \
-    SEARCHB VALUETOTEXT ";
+    SEARCHB VALUETOTEXT __XLUDF.DUMMYFUNCTION ";
 
 /// Whether a function gives something else as time goes on, or each time.
 pub fn is_clock(function: &str) -> bool {
