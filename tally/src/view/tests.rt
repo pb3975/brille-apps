@@ -1578,8 +1578,16 @@ fn a_key_opens_the_menu_of_what_is_selected() {
     // Also after a click on a tool, which keeps the focus.
     app.click("tool/bold");
     assert!(opens(&mut app, "Conditional formats\u{2026}"));
+    // Among the menus and tools it is still about the sheet.
+    keys(&mut app, &[Key::F(6), Key::Right]);
+    assert!(app.focused().is_some_and(|key| key != SHEET_KEY) && opens(&mut app, "Conditional formats\u{2026}"));
     key(&mut app, Key::Char(' '), CTRL);
     assert!(opens(&mut app, "Column width\u{2026}"));
+    app.state.scroll_to(9_000.0, 0.0);
+    app.state.scroll = app.state.to;
+    assert!(opens(&mut app, "Column width\u{2026}") && app.state.to.0 > 8_000.0);
+    app.state.scroll_to(0.0, 0.0);
+    app.state.scroll = app.state.to;
     key(&mut app, Key::Char(' '), SHIFT);
     assert!(opens(&mut app, "Insert\u{2026}"));
     click(&mut app, "B2");

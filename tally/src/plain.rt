@@ -614,12 +614,16 @@ mod tests {
             doc.set_pattern("0.00");
         };
         assert_eq!(changed(&color), text);
+        let (mut doc, _) = read("a,b\n1,2\n", ',', "x");
+        color(&mut doc);
+        assert_eq!(write(&doc, doc.now(), &form(',')), "a,b\n1,2\n");
         // Lines go with their rows, and with columns that come and go.
         let lines = |is_rows: bool, at: u32, count: u32, comes: bool| changed(&|doc: &mut Doc| doc.change_lines(is_rows, at, count, comes).unwrap());
         assert_eq!(lines(true, 0, 2, true), format!("\n\n{text}"));
         assert_eq!(lines(true, 1, 3, false), text.replace("\nname,qty,note\r\nx,1,\n", ""));
         assert_eq!(lines(false, 1, 1, false), "Report\n\nname,note\r\nx,\ny,ok\r\nz,\n\n\n");
         assert_eq!(lines(false, 1, 1, true), "Report\n\nname,,qty,note\r\nx,,1,\ny,,2,ok\r\nz,,3,\n\n\n");
+        assert_eq!(lines(false, 0, 1, true), ",Report\n\n,name,qty,note\r\n,x,1,\n,y,2,ok\r\n,z,3,\n\n\n");
         // Of what was emptied after the last text, nothing stays.
         let empty = |doc: &mut Doc| {
             doc.select_area(Area::read("A3:C6").unwrap());

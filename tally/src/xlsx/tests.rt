@@ -1011,6 +1011,9 @@ fn what_if_tables_are_kept() {
     let opened = with_parts(&[("xl/workbook.xml", book), ("xl/s.xml", sheet)]).unwrap();
     assert_eq!(opened.lost, vec!["settings for computing"]);
     assert_eq!(results(&opened.doc(), "A1:C2"), "1 #NAME? 1  #NAME? ");
+    // The time can be in what it computes.
+    let clock = with_sheet("<sheetData><row><c><v>1</v></c><c><f t='dataTable' ref='B1:B2' r1='A1'/><v>1</v></c><c><f>NOW()</f><v>30000</v></c></row><row><c r='B2'><v>2</v></c></row></sheetData>").doc();
+    assert_eq!(results(&clock, "B1:B2"), "#NAME? #NAME?");
     let problem = Formula::read("TABLE(A1,B1)", At::default(), &Doc::new().book).unwrap_err();
     assert!(problem.what.contains("what-if"));
 }
