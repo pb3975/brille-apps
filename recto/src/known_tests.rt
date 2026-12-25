@@ -42,13 +42,15 @@ fn what_recto_does_not_keep_is_told() {
     let control = |says: &str| format!("<w:p><w:sdt><w:sdtPr>{says}</w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>");
     let section = |says: &str| format!("{}<w:sectPr>{says}</w:sectPr>", line("", "", TEXT));
     let row = |says: &str| format!("<w:trPr>{says}</w:trPr>");
+    let shared = |end: &str| format!("{}{}", line(&format!("<w:rPr>{end}</w:rPr>"), "", TEXT), line("", "", TEXT));
     for (body, words) in [
         // Something that no one has thought of, wherever it is.
         (line("", "<w:hologram/>", TEXT), EFFECTS),
         // A heading in the line of its text. Word writes both of these, and each does it alone.
-        (line("<w:rPr><w:vanish/><w:specVanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
-        (line("<w:rPr><w:vanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
-        (line("<w:rPr><w:specVanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
+        (shared("<w:vanish/><w:specVanish/>"), "paragraphs that share a line with the next one"),
+        (shared("<w:vanish/>"), "paragraphs that share a line with the next one"),
+        (shared("<w:specVanish/>"), "paragraphs that share a line with the next one"),
+        (format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", shared("<w:vanish/>")), "paragraphs that share a line with the next one"),
         (line("<w:rPr><w:vanish/></w:rPr>", "", ""), "hidden text"),
         (line("<w:hologram/>", "", TEXT), "other settings of paragraphs"),
         (line("", "", &format!("{TEXT}<w:hologram/>")), "parts that Recto doesn't know"),
@@ -511,6 +513,20 @@ fn what_only_some_letters_have_is_told_where_they_are() {
     assert_eq!((read(other, "word"), read(other, "déjà")), (vec![], vec![asian]));
 }
 
+/// There is nothing that such a paragraph could share its line with.
+#[test]
+fn a_hidden_end_is_no_loss_where_no_paragraph_follows() {
+    let hidden = line("<w:rPr><w:vanish/></w:rPr>", "", TEXT);
+    let plain = line("", "", TEXT);
+    let cells = |cells: &[&str]| format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", cells.iter().map(|c| format!("<w:tc>{c}</w:tc>")).collect::<String>());
+    for body in [
+        hidden.clone(), format!("{hidden}{}{plain}", cells(&[&plain])), format!("{}{plain}", cells(&[&hidden, &hidden])),
+        format!("{hidden}{}", line("<w:pageBreakBefore/>", "", TEXT)), format!("{}{plain}", line("<w:rPr><w:vanish w:val=\"0\"/></w:rPr>", "", TEXT)),
+    ] {
+        assert_eq!(told(&body), Vec::<&str>::new(), "{body}");
+    }
+}
+
 #[test]
 fn signs_of_lists_are_told_where_they_look_different() {
     let read = |level: &str| {
@@ -559,6 +575,14 @@ fn signs_of_lists_keep_their_look() {
             let format = all.doc.paras[0].sign_format();
             assert_eq!((Some((format.bold, format.italic, format.color)), all.lost.len()), (wanted, 0), "{level} {end} {text} {more}");
         }
+        // An empty item has them too, and what is typed into it looks as it did before.
+        let body = format!("<w:p><w:pPr><w:numPr><w:numId w:val=\"7\"/></w:numPr><w:rPr>{end}<w:sz w:val=\"40\"/></w:rPr></w:pPr></w:p>");
+        let first = opened(file(&body, &styles, &[("@", &relation("numbering")), ("word/numbering.xml", &numbering)]));
+        let again = opened(write(&first.doc));
+        let looks = |all: &Opened| (all.doc.paras[0].sign_format(), all.doc.paras[0].runs[0].format.clone(), all.lost.len());
+        let format = looks(&again).0;
+        let wanted = if level.is_empty() && end.is_empty() { look(false, false, None) } else { wanted };
+        assert_eq!((looks(&again), Some((format.bold, format.italic, format.color))), (looks(&first), wanted), "{level} {end}");
     }
 }
 

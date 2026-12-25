@@ -58,7 +58,8 @@ Recto has [a list](src/known.rt) of what it knows in a Word file, and names what
 - Signs of the fonts Symbol and Wingdings become the same signs of all fonts, and a pattern behind text becomes one color.
 - Of letters: joined ones and the room between pairs, up to a point more or less room between those of a style, how those of different heights stand on a line, and that the spelling of some text isn't checked.
 - Of paragraphs: that a single line may be left alone on a page, which it never is here, and the finer rules for how words are split and which signs a Chinese or Japanese line can't start with.
-- Of lists: how far each level is indented, and of its signs and numbers the size, the font, and a line through them or a color behind them that comes from the end of their paragraph. Recto names other kinds of signs and numbers.
+- Of lists: how far each level is indented, and of its signs and numbers all of their look but bold, italic and a color: the size, the font, and what comes from the end of their paragraph, such as a line through them, a color behind them, or capitals. Recto names other kinds of signs and numbers.
+- Of lists, two things differ after saving. A number that is bold, as all of its text is, isn't bold any more once some of the text isn't, and it is the same with italic and a color. What is typed in Word into an empty item looks like its number.
 - Of tables: whether Word may change the widths of the columns, rows that are up to 24 points high, and a few points of difference in where the table stands and in the room within its cells.
 - Of headers and footers: how far they are from the edge of the paper, and the language of their text.
 - Of links: which window they open in.

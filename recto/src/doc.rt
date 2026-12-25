@@ -333,6 +333,22 @@ impl Para {
         format
     }
 
+    /// Gives the number or the sign a look, which is kept only if it isn't what it would have anyway.
+    pub fn set_sign(&mut self, look: SignLook) {
+        self.shape.sign = None;
+        let Format { bold, italic, color, .. } = self.sign_format();
+        self.shape.sign = Some(look).filter(|look| *look != SignLook { bold, italic, color });
+    }
+
+    /// Changes the look of the number or the sign as that of all of the text is changed.
+    pub fn change_sign<F: FnOnce(&mut Format)>(&mut self, change: F) {
+        if let Some(SignLook { bold, italic, color }) = self.shape.sign {
+            let mut format = Format { bold, italic, color, ..Format::default() };
+            change(&mut format);
+            self.set_sign(SignLook { bold: format.bold, italic: format.italic, color: format.color });
+        }
+    }
+
     /// With no text, but otherwise the same.
     pub fn emptied(&self, format: Format) -> Para {
         Para { text: String::new(), runs: vec![Run { end: 0, format }], ..self.clone_rest() }

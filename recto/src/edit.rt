@@ -811,6 +811,8 @@ impl Editor {
         }
         let sign = &text[..text.len() - 1];
         let mut new = para.slice(text.len(), para.text.len());
+        // It may have been an item of another list.
+        new.shape.sign = None;
         let is_number = |s: &str| s.len() < 4 && !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
         match sign {
             "-" | "*" | "•" => new.list = Some(self.list_for(self.caret.para, Marker::Bullet)),
@@ -1020,7 +1022,8 @@ impl Editor {
                 change(&mut format, self.here(), &self.doc.setup);
                 if self.here().text.is_empty() {
                     // An empty paragraph keeps it, even if the caret goes away and comes back.
-                    let empty = self.here().emptied(format);
+                    let mut empty = self.here().emptied(format);
+                    empty.change_sign(|f| change(f, self.here(), &self.doc.setup));
                     self.begin();
                     self.put(self.caret.para, empty);
                     self.commit(Group::None);
@@ -1039,7 +1042,7 @@ impl Editor {
             para.format(spans[k].1, spans[k].2, |f| change(f, &context, setup));
             if spans[k].2 - spans[k].1 == para.text.len() {
                 // The number of an item goes along with all of its text.
-                para.shape.sign = None;
+                para.change_sign(|f| change(f, &context, setup));
             }
         });
         self.commit(Group::None);
@@ -1829,6 +1832,59 @@ mod tests {
         assert_eq!(is_bold(&e), vec![false, false]);
         e.set_bold(true);
         assert_eq!(is_bold(&e), vec![true, true]);
+    }
+
+    /// The end of a paragraph has its own look in a file, and a size or a link of the text is nothing to it.
+    #[test]
+    fn a_number_keeps_what_a_change_of_its_text_isnt_about() {
+        let red = Some(brille::rgb(0xff0000));
+        let sign = Some(SignLook { bold: Some(true), color: red, ..SignLook::default() });
+        let list = Some(List { id: 1, marker: Marker::Number, depth: 0 });
+        let item = |text: &str| Para { shape: Shape { sign, ..Shape::default() }, list, ..Para::body(text) };
+        let look = |e: &Editor| e.doc.paras.iter().map(|p| p.sign_format()).map(|f| (f.bold, f.italic, f.color)).collect::<Vec<_>>();
+        let of = |change: &dyn Fn(&mut Editor)| {
+            let mut e = Editor::new(Document::from(vec![item("one two"), item("")], Setup::default()));
+            e.select_all();
+            change(&mut e);
+            // What is empty can only be changed by itself.
+            let end = e.end();
+            e.select(end, end);
+            change(&mut e);
+            let all = look(&e);
+            assert_eq!(all[0], all[1]);
+            all[0]
+        };
+        assert_eq!(of(&|e| e.step_size(true)), (Some(true), None, red));
+        assert_eq!(of(&|e| e.format(|f, _, _| f.underline = true)), (Some(true), None, red));
+        assert_eq!(of(&|e| e.set_font("Inter")), (Some(true), None, red));
+        assert_eq!(of(&|e| e.set_italic(true)), (Some(true), Some(true), red));
+        assert_eq!(of(&|e| e.set_bold(false)), (None, None, red));
+        assert_eq!(of(&|e| e.format(|f, _, _| f.color = None)), (Some(true), None, None));
+        assert_eq!(of(&|e| e.clear_format()), (None, None, None));
+        // Once it looks as all of its text does, it follows that.
+        let mut e = Editor::new(Document::from(vec![item("one two")], Setup::default()));
+        e.select_all();
+        e.set_bold(true);
+        e.format(|f, _, _| f.color = red);
+        assert_eq!((look(&e), e.para(0).shape.sign), (vec![(Some(true), None, red)], None));
+    }
+
+    #[test]
+    fn a_new_list_has_nothing_of_the_numbers_of_an_old_one() {
+        let sign = Some(SignLook { bold: Some(true), ..SignLook::default() });
+        let list = Some(List { id: 1, marker: Marker::Number, depth: 0 });
+        let item = Para { shape: Shape { sign, ..Shape::default() }, list, ..Para::body("one") };
+        let open = || Editor::new(Document::from(vec![item.clone()], Setup::default()));
+        let mut e = open();
+        let end = e.end();
+        e.select(end, end);
+        typed(&mut e, "\n\nafter\n- new");
+        let last = e.doc.paras.last().unwrap();
+        assert_eq!((last.list.map(|l| l.marker), last.sign_format()), (Some(Marker::Bullet), Format::default()));
+        let mut e = open();
+        e.backspace(false);
+        typed(&mut e, "1. ");
+        assert_eq!((e.para(0).list.is_some(), e.para(0).sign_format()), (true, Format::default()));
     }
 
     #[test]

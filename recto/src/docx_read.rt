@@ -1155,6 +1155,8 @@ struct Draft {
     starts_page: bool,
     /// Whether it is what came after a break in the same paragraph.
     is_rest: bool,
+    /// The look of a run with nothing in it, which is that of what is typed into an empty item. Its number can have another.
+    typed: Option<Format>,
 }
 
 struct Reader<'a> {
@@ -1178,6 +1180,8 @@ struct Reader<'a> {
     fields: Vec<Field>,
     /// Whether the next paragraph starts a page, because of a break before it.
     breaks: bool,
+    /// Whether the next paragraph shares a line with the one before, if there is one in the same cell or beside no table.
+    goes_on: bool,
     tables: u32,
     /// The cell that is being read, and what its table's style says.
     cell: Option<Cell>,
@@ -1289,6 +1293,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         ended: 0,
         fields: Vec::new(),
         breaks: false,
+        goes_on: false,
         tables: 0,
         cell: None,
         table_says: None,
@@ -1853,8 +1858,11 @@ impl Reader<'_> {
         let had_ground = self.had_ground;
         self.had_ground |= para.asks[FILL] == Some(true);
         let mark = own.and_then(|o| o.child("w:rPr"));
-        let mut draft = Draft { text: String::new(), runs: Vec::new(), starts_page: std::mem::replace(&mut self.breaks, false), is_rest: false };
+        let mut draft = Draft { text: String::new(), runs: Vec::new(), starts_page: std::mem::replace(&mut self.breaks, false), is_rest: false, typed: None };
         draft.starts_page |= para.starts_page == Some(true);
+        if std::mem::take(&mut self.goes_on) && !draft.starts_page {
+            self.lose(RUN_IN);
+        }
         let start = self.paras.len();
         let shape_of = |reader: &Reader, draft: Draft, is_empty: bool| -> Para {
             let mut done = Para::new(id, "");
@@ -1874,13 +1882,12 @@ impl Reader<'_> {
                     says.add(mark, &reader.styles.theme, reader.known);
                 }
                 if is_empty {
-                    done.runs[0].format = reader.format(&says, id, None);
+                    done.runs[0].format = draft.typed.filter(|_| list.is_some()).unwrap_or_else(|| reader.format(&says, id, None));
                 }
                 if let Some((_, level)) = found.filter(|_| list.is_some()) {
                     (says.bold, says.italic, says.color) = (level.look.bold.or(says.bold), level.look.italic.or(says.italic), level.look.color.or(says.color));
                     let Format { bold, italic, color, .. } = reader.format(&says, id, None);
-                    let usual = done.sign_format();
-                    done.shape.sign = Some(SignLook { bold, italic, color }).filter(|_| (bold, italic, color) != (usual.bold, usual.italic, usual.color));
+                    done.set_sign(SignLook { bold, italic, color });
                 }
             }
             let usual = reader.setup.usual_frame(&done);
@@ -1918,8 +1925,10 @@ impl Reader<'_> {
         self.tell_paragraph(own, named, &para, id, list.is_some(), text);
         // Where the end of a paragraph is hidden, the next one goes on in its line. One with no text isn't there at all.
         let ends = |what: &str| mark.and_then(|m| m.child(what)).map(is_on);
-        if ends("w:vanish").or(run.is_hidden) == Some(true) || ends("w:specVanish") == Some(true) {
-            self.lose(if text.is_empty() { HIDDEN } else { RUN_IN });
+        let is_hidden = ends("w:vanish").or(run.is_hidden) == Some(true) || ends("w:specVanish") == Some(true);
+        self.goes_on = is_hidden && !text.is_empty();
+        if is_hidden && text.is_empty() {
+            self.lose(HIDDEN);
         }
         // A height in points is only kept as how many times the font's own it is.
         let is_in_points = match para.line {
@@ -2091,6 +2100,9 @@ impl Reader<'_> {
         let by_field = self.fields.iter().rev().filter(|f| f.is_result).find_map(|f| link_of(&f.says));
         let link = link.cloned().or(by_field);
         let format = self.format(&says, id, link.as_ref());
+        if node.nodes().iter().all(|n| n.name == "w:rPr") {
+            draft.typed = Some(format.clone());
+        }
         let shows = ["w:t", "w:tab", "w:ptab", "w:sym", "w:softHyphen", "w:noBreakHyphen", "w:ruby"];
         if node.nodes().iter().any(|n| shows.contains(&n.name.as_str())) {
             self.tell_asks(&says.asks, &[CAPITALS, SMALL_CAPITALS, UNDERLINE, STRIKE, FROM_RIGHT]);
@@ -2126,7 +2138,7 @@ impl Reader<'_> {
                         return;
                     }
                     // What comes after it is a paragraph of its own, which starts a page.
-                    let whole = std::mem::replace(draft, Draft { text: String::new(), runs: Vec::new(), starts_page: true, is_rest: true });
+                    let whole = std::mem::replace(draft, Draft { text: String::new(), runs: Vec::new(), starts_page: true, is_rest: true, typed: None });
                     let is_empty = whole.text.is_empty();
                     // If nothing was before it, there is nothing to keep, unless that is a page with nothing on it.
                     if !is_empty || whole.starts_page || self.paras.is_empty() {
@@ -2375,6 +2387,7 @@ impl Reader<'_> {
     // ---- Tables
 
     fn table(&mut self, node: &Node) {
+        self.goes_on = false;
         let own = node.child("w:tblPr");
         let style = own.and_then(|o| o.child("w:tblStyle")).and_then(value);
         self.use_style(style);
@@ -2574,6 +2587,7 @@ impl Reader<'_> {
         let had_ground = self.had_ground;
         self.had_ground |= node.child("w:tcPr").map_or(false, has_fill);
         self.blocks(node);
+        self.goes_on = false;
         self.had_ground = had_ground;
         self.cell = outer;
         let mut own = std::mem::take(&mut self.paras);
