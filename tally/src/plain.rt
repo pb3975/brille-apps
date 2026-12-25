@@ -695,6 +695,7 @@ mod tests {
         let rows = "1\n".repeat(ROWS as usize);
         assert!(read(&rows, ',', "x").1.is_empty());
         assert_eq!(read(&format!("{rows}2\n"), ',', "x").1, vec!["the rows after row 1,048,576"]);
+        assert_eq!(csv::read(&format!("{rows}\n\n2\n3\n"), ',').len(), ROWS as usize + 1);
     }
 
     #[test]

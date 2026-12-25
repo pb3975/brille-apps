@@ -1,6 +1,6 @@
 //! Text with a cell for each part: `.csv` files, and what other apps put on the clipboard.
 
-use crate::cell::At;
+use crate::cell::{At, ROWS};
 use std::rc::Rc;
 
 /// How a file writes its characters.
@@ -189,8 +189,15 @@ pub fn read_marked(text: &str, between: char, mark: &mut dyn FnMut(usize, usize)
                 chars.next();
             }
             row.push(std::mem::take(&mut cell));
-            rows.push(std::mem::take(&mut row));
+            let done = std::mem::take(&mut row);
             is_fresh = true;
+            if rows.len() < ROWS as usize {
+                rows.push(done);
+            } else if done.iter().any(|cell| !cell.is_empty()) {
+                // A sheet has no room for more, and one of them is enough to say so.
+                rows.push(done);
+                return rows;
+            }
         } else if c == '"' && is_fresh {
             mark(rows.len(), row.len());
             is_quoted = true;
