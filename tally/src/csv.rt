@@ -22,6 +22,8 @@ pub struct Form {
     /// The end of a line, and whether the last one has it too.
     pub ending: &'static str,
     pub has_last_ending: bool,
+    /// A new line in a cell, which is often another one than those between the rows.
+    pub new_line: &'static str,
     /// Whether an empty row still has the signs between its cells.
     pub fills_empty: bool,
     /// Whether all rows have as many cells. Those of a list, or under a title, don't.
@@ -108,6 +110,7 @@ impl Form {
             letters: Letters::Utf8,
             ending: "\n",
             has_last_ending: true,
+            new_line: "\n",
             fills_empty: false,
             is_even: true,
             head: String::new(),
@@ -119,25 +122,25 @@ impl Form {
     }
 
     pub fn of(text: &str, between: char, letters: Letters) -> Form {
-        // A new line in a cell is often another one than those between the rows.
-        let mut ends = [("\n", 0), ("\r\n", 0), ("\r", 0)];
+        // Those in cells, and those between the rows.
+        let mut ends = [[("\n", 0), ("\r\n", 0), ("\r", 0)]; 2];
         let mut quotes = Quotes::default();
         let mut last = ' ';
         for c in text.chars() {
+            let own = &mut ends[quotes.pass(c, between) as usize];
             match c {
-                _ if !quotes.pass(c, between) => {}
                 '\n' if last == '\r' => {
-                    ends[1].1 += 1;
-                    ends[2].1 -= 1;
+                    own[1].1 += 1;
+                    own[2].1 -= 1;
                 }
-                '\n' => ends[0].1 += 1,
-                '\r' => ends[2].1 += 1,
+                '\n' => own[0].1 += 1,
+                '\r' => own[2].1 += 1,
                 _ => {}
             }
             last = c;
         }
-        let ending = ends.iter().fold(ends[0], |best, end| if end.1 > best.1 { *end } else { best }).0;
-        Form { letters, ending, has_last_ending: text.is_empty() || text.ends_with(['\n', '\r']), guess: sign(text), ..Form::new(between) }
+        let [new_line, ending] = ends.map(|own| own.iter().fold(own[0], |best, end| if end.1 > best.1 { *end } else { best }).0);
+        Form { letters, ending, new_line, has_last_ending: text.is_empty() || text.ends_with(['\n', '\r']), guess: sign(text), ..Form::new(between) }
     }
 
     /// Looks at the cells for what they have in common.

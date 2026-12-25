@@ -8,6 +8,7 @@ use crate::cell::{Area, At, Value, COLUMNS, ROWS};
 use crate::csv::{self, Form, Line, Spelled};
 use crate::dates;
 use crate::doc::Doc;
+use crate::files::LARGEST;
 use crate::format::{self, Format};
 use crate::input;
 use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, SPILLED, Sheet, shortened};
@@ -349,6 +350,10 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
             }
         };
         let mut add_row = |row: u32, cells: &[(u32, &Cell)]| {
+            // It is too large for a file already. Cells can have a long text in common, but here each of them has its own.
+            if out.len() as u64 > LARGEST {
+                return;
+            }
             let line = sheet.lines.get(row);
             let mut count = 0;
             for (own, cell) in cells.iter().filter(|c| !c.1.is_blank()) {
@@ -422,7 +427,9 @@ fn usual(doc: &Doc, cell: Option<&Cell>, form: &Form, quotes_more: bool, known: 
     };
     let text = written(doc, cell, form, known);
     let has_quotes = form.quotes[kind(&cell.value, doc.styles.format_of(doc.styles.get(cell.style)))];
-    if has_quotes { csv::in_quotes(&text) } else { csv::quoted(&text, form.between, quotes_more) }
+    let text = if has_quotes { csv::in_quotes(&text) } else { csv::quoted(&text, form.between, quotes_more) };
+    // What a formula gives can have both signs already.
+    if form.new_line == "\n" || text.contains('\r') { text } else { text.replace('\n', form.new_line) }
 }
 
 /// A cell as it shows. But what shows may be less than what was typed, and a file must not lose any of that.
@@ -606,6 +613,26 @@ mod tests {
         doc.enter(Area::read("D1").unwrap().first(), "=LEN(A1)", &[]).unwrap();
         doc.enter(Area::read("C1").unwrap().first(), "2", &[]).unwrap();
         assert_eq!(write(&doc, doc.now(), &form), "\"12 High St\r\nLeeds\",\"a\rb\",2,16\r\n");
+    }
+
+    #[test]
+    fn a_cell_that_moved_or_changed_has_the_new_lines_of_its_file() {
+        let changed = |text: &str, change: &dyn Fn(&mut Doc)| {
+            let mut form = Form::of(text, ',', Letters::Utf8);
+            let (mut doc, _) = super::read(text, &mut form, "x");
+            change(&mut doc);
+            write(&doc, doc.now(), &form)
+        };
+        let sort = |doc: &mut Doc| doc.sort(Area::read("A1:B2").unwrap(), &[(0, false)]).unwrap();
+        for (rows, cells) in [("\r\n", "\r\n"), ("\r\n", "\n"), ("\n", "\r\n"), ("\n", "\r")] {
+            let file = |text: &str| text.replace('\n', rows).replace('/', cells);
+            let text = file("b,\"one/two\"\na,\"three/four\"\n");
+            assert_eq!(changed(&text, &sort), file("a,\"three/four\"\nb,\"one/two\"\n"));
+            assert_eq!(changed(&text, &|doc| doc.change_lines(true, 0, 1, true).unwrap()), file(&format!("\n{}", "b,\"one/two\"\na,\"three/four\"\n")));
+            assert_eq!(changed(&text, &|doc| doc.enter(At::new(0, 1), "one\ntwo!", &[]).unwrap()), file("b,\"one/two!\"\na,\"three/four\"\n"));
+            assert_eq!(changed(&text, &|doc| doc.enter(At::new(0, 1), "=\"x\"&CHAR(13)&CHAR(10)", &[]).unwrap()), format!("b,\"x\r\n\"{rows}a,\"three{cells}four\"{rows}"));
+        }
+        assert_eq!(changed("b,1\r\n", &|doc| doc.enter(At::new(0, 1), "one\ntwo", &[]).unwrap()), "b,\"one\ntwo\"\r\n");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::SystemTime;
 pub const ENDINGS: &[&str] = &[".xlsx", ".xlsm", ".csv", ".tsv", ".txt"];
 
 /// No file is this large, and reading one would only fill the memory.
-const LARGEST: u64 = 1 << 30;
+pub const LARGEST: u64 = 1 << 30;
 
 fn ending(path: &str) -> String {
     path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map_or(String::new(), |n| n.1.to_ascii_lowercase())
