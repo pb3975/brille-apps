@@ -254,6 +254,11 @@ fn part(doc: &Doc, name: &str) -> String {
     office::zip::Archive::read(write(doc, false).unwrap()).unwrap().text(name, 1 << 28).unwrap()
 }
 
+/// What a cell shows.
+fn shown_at(doc: &Doc, at: At) -> String {
+    doc.now().cell(at).map_or(String::new(), |cell| doc.styles.format_of(doc.styles.get(cell.style)).value(&cell.value, 40).text.trim().to_string())
+}
+
 /// What a file without anything special has lost, and what is damaged in it.
 fn flaws(opened: &Opened) -> (Vec<&'static str>, Vec<&'static str>) {
     (opened.lost.clone(), opened.damaged.clone())
@@ -377,7 +382,7 @@ fn the_usual_look_of_a_file_stays() {
 }
 
 #[test]
-fn days_since_1904_are_moved_but_times_arent() {
+fn days_since_1904_stay_the_numbers_that_they_were() {
     let formats = ["0", "14", "20", "46", "22"].map(|n| format!("<xf numFmtId='{n}'/>")).concat();
     let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c s='1'><v>1</v></c><c s='2'><v>0.5</v></c><c s='3'><v>1.5</v></c><c s='4'><v>2.5</v></c>\
         <c s='1' t='d'><v>2020-05-05</v></c></row></sheetData></worksheet>";
@@ -388,7 +393,68 @@ fn days_since_1904_are_moved_but_times_arent() {
             ("xl/styles.xml", &format!("<styleSheet><cellXfs>{formats}</cellXfs></styleSheet>")), ("xl/s.xml", sheet),
         ]).unwrap();
         let values: Vec<Value> = (0..6).map(|col| opened.book.sheets[0].value(At::new(0, col)).clone()).collect();
-        assert_eq!(values, [1.0, 1463.0, 0.5, 1.5, 1464.5, 43_956.0].map(Value::Number).to_vec());
+        assert_eq!(values, [1.0, 1.0, 0.5, 1.5, 2.5, 42_494.0].map(Value::Number).to_vec());
+        let doc = opened.doc();
+        let shown = |doc: &Doc| (0..6).map(|col| shown_at(doc, At::new(0, col))).collect::<Vec<String>>().join(" | ");
+        assert_eq!(shown(&doc), "1 | 1/2/1904 | 12:00 | 36:00:00 | 1/3/1904 12:00 | 5/5/2020");
+        assert!(part(&doc, "xl/workbook.xml").contains("<workbookPr date1904=\"1\"/>"));
+        assert_eq!(shown(&read(&write(&doc, false).unwrap()).unwrap().doc()), shown(&doc));
+    }
+}
+
+/// A formula with the number of a day in it goes on to mean the same one.
+#[test]
+fn formulas_count_from_1904_if_their_workbook_does() {
+    let open = |attributes: &str, cells: &str| {
+        let book = format!("<workbook><workbookPr {attributes}/><sheets><sheet name='A' r:id='a'/></sheets></workbook>");
+        let styles = "<styleSheet><numFmts count='1'><numFmt numFmtId='164' formatCode='yyyy-mm-dd'/></numFmts><cellXfs><xf numFmtId='0'/><xf numFmtId='164'/><xf numFmtId='20'/></cellXfs></styleSheet>";
+        with_parts(&[("xl/workbook.xml", &book), ("xl/styles.xml", styles), ("xl/s.xml", &format!("<worksheet><sheetData>{cells}</sheetData></worksheet>"))]).unwrap().doc()
+    };
+    let cells = "<row><c s='1'><v>40000</v></c><c><f>A1-39999</f><v>1</v></c><c><f>IF(A1&gt;40010,\"late\",\"in time\")</f><v>0</v></c><c><f>YEAR(A2+A3)</f><v>2013</v></c></row>\
+        <row><c><v>40000</v></c></row><row><c><v>0</v></c></row>";
+    let mut doc = open("date1904='1'", cells);
+    doc.clock = || 46_381.25;
+    let shown = |doc: &Doc, names: &str| names.split(' ').map(|name| shown_at(doc, read_at(name).unwrap())).collect::<Vec<String>>().join(" | ");
+    let source = |doc: &Doc, name: &str| doc.source_of(doc.id(), read_at(name).unwrap());
+    doc.enter(At::new(0, 0), "2013-07-08", &[]).unwrap();
+    doc.enter(At::new(2, 0), "1", &[]).unwrap();
+    assert_eq!((shown(&doc, "A1 B1 C1 D1"), source(&doc, "A1")), ("2013-07-08 | 2 | in time | 2013".to_string(), "2013-07-08".to_string()));
+    for (row, text) in ["1904-01-01", "0:30", "1903-12-31", "2024-01-31", "2024-02-29", "=TODAY()", "=A1", "=-0.5"].into_iter().enumerate() {
+        doc.enter(At::new(row as u32, 5), text, &[]).unwrap();
+    }
+    assert_eq!(doc.now().value(At::new(2, 5)), &Value::text("1903-12-31"));
+    assert_eq!((source(&doc, "F1"), source(&doc, "F2"), doc.now().value(At::new(3, 5))), ("1904-01-01".to_string(), "0:30:00".to_string(), &Value::Number(43_860.0)));
+    // The last days of months go on as such.
+    doc.fill(area("F4:F5"), area("F4:F7"), false, false).unwrap();
+    assert_eq!(shown(&doc, "F1 F2 F4 F5 F6 F7"), "1904-01-01 | 0:30 | 2024-01-31 | 2024-02-29 | 2024-03-31 | 2024-04-30");
+    doc.selection = Selection::area(area("F8"));
+    doc.set_pattern("h:mm");
+    doc.enter(At::new(8, 5), "=TODAY()", &[]).unwrap();
+    assert_eq!((shown(&doc, "F8"), doc.now().value(At::new(8, 5))), ("-12:00".to_string(), &Value::Number(44_919.0)));
+    let form = crate::csv::Form::new(',');
+    assert_eq!(crate::plain::write(&doc, doc.now(), &form).lines().next(), Some("2013-07-08,2,in time,2013,,1904-01-01"));
+
+    // Whatever has a day in it says the same in both, but for the number itself.
+    let formulas = [
+        "TEXT(DATE(2024,1,31),\"yyyy-mm-dd ddd\")", "TEXT(EDATE(\"2024-01-31\",1),\"d mmm yy\")", "TEXT(EOMONTH(DATE(2024,1,3),1),\"yyyy-mm-dd\")", "TEXT(WORKDAY(DATE(2024,1,5),3,G1:G2),\"yyyy-mm-dd\")",
+        "TEXT(WORKDAY.INTL(DATE(2024,1,5),30,11),\"yyyy-mm-dd\")", "TEXT(DATEVALUE(\"3/5/2024\"),\"yyyy-mm-dd\")", "TEXT(\"2024-03-05\"+1,\"yyyy-mm-dd\")", "TEXT(\"2024-03-05\",\"dddd\")", "TEXT(--\"2024-03-05\",\"d\")",
+        "NETWORKDAYS(\"2024-01-01\",DATE(2024,1,31),G1:G2)", "NETWORKDAYS(\"2024-01-01\",DATE(2024,1,31),\"2024-01-08\")", "WEEKDAY(DATE(2024,1,31))", "WEEKNUM(DATE(2024,1,31))", "ISOWEEKNUM(DATE(2024,1,31))",
+        "YEARFRAC(\"2024-01-31\",DATE(2025,3,1),1)", "DATEDIF(\"2024-01-31\",DATE(2025,3,1),\"yd\")", "DAYS360(\"2024-02-29\",DATE(2025,3,31))", "DAYS(DATE(2025,3,1),\"2024-01-31\")", "TEXT(NOW(),\"yyyy-mm-dd h:mm\")",
+        "YEAR(TODAY())&MONTH(G1)&DAY(G1)&HOUR(NOW())", "COUNTIF(G1:G3,\">=2024-01-09\")", "COUNTIF(G1:G3,\"2024-01-08\")", "COUNTIF(G1:G3,G1)", "SUMIFS(H1:H3,G1:G3,\"<\"&DATE(2024,1,9))", "SUM(\"2024-01-31\",-DATE(2024,1,31))",
+        "MAX(G1:G2)-\"2024-01-08\"", "G1=\"2024-01-08\"+0", "XNPV(0.1,H1:H2,G1:G2)", "DATE(1900,1,1)", "YEAR(-1)", "TIMEVALUE(\"2024-01-31 12:00\")", "HOUR(\"12:00\")",
+    ];
+    let results = [("", 0.0), ("date1904='1'", 1462.0)].map(|(attributes, first)| {
+        let mut doc = open(attributes, &format!("<row><c r='G1' s='1'><v>{}</v></c><c><v>1</v></c></row><row><c r='G2' s='1'><v>{}</v></c><c><v>20</v></c></row><row><c r='G3' t='str'><v>2024-01-08</v></c><c><v>300</v></c></row>", 45_299.0 - first, 45_300.0 - first));
+        doc.clock = || 46_381.25;
+        formulas.iter().enumerate().map(|(row, formula)| {
+            doc.enter(At::new(row as u32 + 9, 0), &format!("=({formula})&\"\""), &[]).unwrap();
+            shown_at(&doc, At::new(row as u32 + 9, 0))
+        }).collect::<Vec<String>>()
+    });
+    for (i, formula) in formulas.iter().enumerate() {
+        let is_early = formula.contains("1900");
+        assert_eq!(results[1][i] == results[0][i], !is_early, "{formula}: {} {}", results[0][i], results[1][i]);
+        assert_eq!(results[1][i].starts_with('#'), is_early || formula.contains("-1"), "{formula}: {}", results[1][i]);
     }
 }
 

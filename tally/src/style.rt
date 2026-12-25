@@ -104,6 +104,8 @@ pub struct Styles {
     pattern_index: HashMap<String, u32>,
     /// The name of the font of all cells. Tally shows its own, so only files need it.
     pub font: String,
+    /// The same as that of the workbook. It has to be there before the first pattern for a date.
+    pub first_day: f64,
     /// The twelve colors of the theme that the file came with, which other programs give to its charts.
     pub theme: Option<Vec<u32>>,
 }
@@ -113,7 +115,7 @@ const MOST: usize = 200_000;
 
 impl Styles {
     pub fn new() -> Styles {
-        let mut styles = Styles { all: Vec::new(), index: HashMap::new(), patterns: Vec::new(), pattern_index: HashMap::new(), font: "Calibri".to_string(), theme: None };
+        let mut styles = Styles { all: Vec::new(), index: HashMap::new(), patterns: Vec::new(), pattern_index: HashMap::new(), font: "Calibri".to_string(), first_day: 0.0, theme: None };
         styles.format("General");
         styles.add(Style::default());
         styles
@@ -159,9 +161,14 @@ impl Styles {
             return 0;
         }
         let id = self.patterns.len() as u32;
-        self.patterns.push(Pattern { text: pattern.to_string(), format: Rc::new(Format::read(pattern)) });
+        self.patterns.push(Pattern { text: pattern.to_string(), format: Rc::new(self.read(pattern)) });
         self.pattern_index.insert(pattern.to_string(), id);
         id
+    }
+
+    /// What a pattern makes of the numbers of this workbook, without keeping it.
+    pub fn read(&self, pattern: &str) -> Format {
+        Format::read_for(pattern, self.first_day)
     }
 
     pub fn pattern(&self, id: u32) -> &str {

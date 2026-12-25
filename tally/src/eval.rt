@@ -373,7 +373,7 @@ impl<'a> Machine<'a> {
             Some(Arg::Value(Value::Number(n))) => Ok(*n),
             Some(arg) => {
                 let value = self.one(arg);
-                to_number(&value)
+                self.to_number(&value)
             }
             None => Ok(0.0),
         }
@@ -441,7 +441,7 @@ impl<'a> Machine<'a> {
                 }
             }
             Arg::Value(Value::Empty) => {}
-            Arg::Value(value) => take(&Value::Number(to_number(value)?)),
+            Arg::Value(value) => take(&Value::Number(self.to_number(value)?)),
             Arg::Missing => take(&Value::Number(0.0)),
             Arg::Sheets(..) => return Err(Error::Value),
             Arg::Decided => {}
@@ -474,11 +474,15 @@ impl<'a> Machine<'a> {
         Ok(found)
     }
 
+    pub fn to_number(&self, value: &Value) -> Result<f64, Error> {
+        to_number(value, self.book.first_day)
+    }
+
     pub fn pattern(&mut self, text: &str) -> Rc<Format> {
         if let Some(known) = self.cache.patterns.get(text) {
             return known.clone();
         }
-        let format = Rc::new(Format::read(text));
+        let format = Rc::new(Format::read_for(text, self.book.first_day));
         self.cache.patterns.insert(text.to_string(), format.clone());
         format
     }
@@ -747,9 +751,10 @@ impl<'a> Machine<'a> {
                 }
                 Op::Negative | Op::Percent | Op::Positive => {
                     let arg = stack.pop().unwrap_or(Arg::Missing);
+                    let first_day = self.book.first_day;
                     self.each_value(&arg, |value| match op {
                         Op::Positive => value.clone(),
-                        _ => match to_number(value) {
+                        _ => match to_number(value, first_day) {
                             Ok(n) => Value::Number(if *op == Op::Percent { n / 100.0 } else { -n }),
                             Err(error) => Value::Error(error),
                         },
@@ -1054,7 +1059,7 @@ impl<'a> Machine<'a> {
                 }
                 _ => &nothing,
             };
-            return Arg::Value(compute(two, a, b, is_last));
+            return Arg::Value(compute(two, a, b, is_last, self.book.first_day));
         }
         self.uses_arrays = true;
         let (a, b) = match (self.table(left), self.table(right)) {
@@ -1068,7 +1073,7 @@ impl<'a> Machine<'a> {
         let mut data = Vec::with_capacity((rows * cols) as usize);
         for row in 0..rows {
             for col in 0..cols {
-                data.push(compute(two, spread(&a, row, col), spread(&b, row, col), is_last));
+                data.push(compute(two, spread(&a, row, col), spread(&b, row, col), is_last, self.book.first_day));
             }
         }
         Arg::Array(Rc::new(Array { rows, cols, data }))
@@ -1100,12 +1105,12 @@ fn matches(key: &Wanted, value: &Value) -> bool {
 
 // ---- Values as other kinds
 
-pub fn to_number(value: &Value) -> Result<f64, Error> {
+pub fn to_number(value: &Value, first_day: f64) -> Result<f64, Error> {
     match value {
         Value::Number(n) => Ok(*n),
         Value::Empty => Ok(0.0),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::Text(text) => input::to_number(text).ok_or(Error::Value),
+        Value::Text(text) => input::to_number(text, first_day).ok_or(Error::Value),
         Value::Error(error) => Err(*error),
     }
 }
@@ -1138,7 +1143,7 @@ pub fn to_bool(value: &Value) -> Result<bool, Error> {
     }
 }
 
-fn compute(two: Two, a: &Value, b: &Value, is_last: bool) -> Value {
+fn compute(two: Two, a: &Value, b: &Value, is_last: bool, first_day: f64) -> Value {
     if let (Value::Number(x), Value::Number(y)) = (a, b) {
         return arithmetic(two, *x, *y, is_last);
     }
@@ -1161,7 +1166,7 @@ fn compute(two: Two, a: &Value, b: &Value, is_last: bool) -> Value {
         Two::Equal | Two::NotEqual | Two::Less | Two::LessEqual | Two::More | Two::MoreEqual => {
             Value::Bool(holds(two, compare(a, b)))
         }
-        _ => match (to_number(a), to_number(b)) {
+        _ => match (to_number(a, first_day), to_number(b, first_day)) {
             (Ok(x), Ok(y)) => arithmetic(two, x, y, is_last),
             (Err(error), _) | (_, Err(error)) => Value::Error(error),
         },
@@ -1342,13 +1347,15 @@ pub struct Criterion {
     wanted: Value,
     /// The text in small letters, if it has `*` or `?`.
     wild: Option<Vec<char>>,
+    /// That of the workbook, for days in texts.
+    first_day: f64,
 }
 
 impl Criterion {
-    pub fn read(value: &Value) -> Criterion {
+    pub fn read(value: &Value, first_day: f64) -> Criterion {
         let Value::Text(text) = value else {
             let wanted = if value.is_empty() { Value::Number(0.0) } else { value.clone() };
-            return Criterion { two: Two::Equal, wanted, wild: None };
+            return Criterion { two: Two::Equal, wanted, wild: None, first_day };
         };
         let signs = [
             ("<=", Two::LessEqual), (">=", Two::MoreEqual), ("<>", Two::NotEqual), ("<", Two::Less), (">", Two::More), ("=", Two::Equal),
@@ -1366,14 +1373,14 @@ impl Criterion {
             // `=` finds cells that are empty, and `""` also those with an empty text.
             if has_sign { Value::Empty } else { Value::text("") }
         } else {
-            match input::read(rest).value {
+            match input::read_for(rest, first_day).value {
                 Value::Text(_) => Value::text(rest),
                 other => other,
             }
         };
         let is_wild = matches!(two, Two::Equal | Two::NotEqual) && matches!(wanted, Value::Text(_)) && rest.contains(['*', '?', '~']);
         let wild = if is_wild { Some(rest.to_lowercase().chars().collect()) } else { None };
-        Criterion { two, wanted, wild }
+        Criterion { two, wanted, wild, first_day }
     }
 
     /// Whether it finds a cell with nothing in it.
@@ -1396,7 +1403,7 @@ impl Criterion {
             // Errors have no order, but are different.
             (Value::Error(a), Value::Error(b)) => (a == b) != is_not,
             (Value::Number(_), Value::Text(text)) if matches!(self.two, Two::Equal | Two::NotEqual) => {
-                let found = input::to_number(text).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
+                let found = input::to_number(text, self.first_day).map_or(false, |n| compare(&Value::Number(n), &self.wanted).is_eq());
                 found != is_not
             }
             _ => {

@@ -8,11 +8,13 @@ use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width,
 use crate::axis::{Axis, FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
+use crate::dates;
 use crate::doc::Selection;
 use crate::eval;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
 use crate::habits::Habits;
+use crate::input;
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::sheet::{ARRAY, Book, Cell, Name, SPILLED};
 use crate::style::{Across, Down, Edge, Line, Style, Styles};
@@ -147,7 +149,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
 
     let mut reader = Reader {
         selections: Vec::new(),
-        book: Book { sheets: Vec::new(), names: Rc::new(Vec::new()), next_id: 1 },
+        book: Book { sheets: Vec::new(), names: Rc::new(Vec::new()), next_id: 1, first_day: 0.0 },
         styles: Styles::new(),
         strings: Vec::new(),
         looks: vec![FileLook { style: 0, flaws: Vec::new(), is_used: false }],
@@ -159,7 +161,6 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         damaged: Vec::new(),
         has_unknown: false,
         unread: 0,
-        is_1904: false,
         is_old: false,
         was_manual: false,
         has_old_tables: false,
@@ -179,7 +180,11 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     while let Some(part) = scan.next() {
         match part {
             // Newer files have another one at the end, which doesn't say it again.
-            Part::Open("workbookPr", a, _) => reader.is_1904 |= flag(a, "date1904", false),
+            Part::Open("workbookPr", a, _) => {
+                if flag(a, "date1904", false) {
+                    (reader.book.first_day, reader.styles.first_day) = (dates::LATER, dates::LATER);
+                }
+            }
             Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
             Part::Open("calcPr", a, _) => {
                 let mode = raw(a, "calcMode").unwrap_or("auto");
@@ -377,7 +382,6 @@ struct Reader {
     has_unknown: bool,
     /// How many formulas couldn't be read.
     unread: u32,
-    is_1904: bool,
     /// Whether the results may be from before the last changes: the program that wrote the file left it to others to compute
     /// it, or somebody has to ask for that.
     is_old: bool,
@@ -693,12 +697,6 @@ impl Reader {
             }
             None => 0,
         }
-    }
-
-    /// Whether a look shows a day, and not only a time or how long something took.
-    fn is_day(&self, style: u32) -> bool {
-        let format = self.styles.format_of(self.styles.get(style));
-        format.is_day() && !format.is_length()
     }
 
     fn read_strings(&mut self, text: &str) {
@@ -1100,7 +1098,7 @@ impl Reader {
                         "str" => Value::string(plain(&text)),
                         "b" => Value::Bool(text.trim() == "1" || text.trim() == "true"),
                         "e" => Value::Error(Error::named(text.trim()).unwrap_or(Error::Value)),
-                        "d" => crate::input::moment(text.trim_end_matches('Z').replace('T', " ").as_str()).map_or(Value::string(text), |m| Value::Number(m.0)),
+                        "d" => input::to_number(&text.trim_end_matches('Z').replace('T', " "), self.book.first_day).map_or(Value::string(text), Value::Number),
                         _ => match text.trim().parse::<f64>() {
                             Ok(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
                             _ => {
@@ -1177,11 +1175,6 @@ impl Reader {
                 }
                 _ => {}
             }
-        }
-        // Days are counted from another one there, but not how long something took, and not what is written as a date.
-        let is_day = self.is_1904 && kind != "d" && self.is_day(cell.style);
-        if let (Value::Number(n), true) = (&cell.value, is_day) {
-            cell.value = Value::Number(n + 1462.0);
         }
         // Results that say that something was in the way may be out of date. Files also have no other words for that and
         // for some newer errors.

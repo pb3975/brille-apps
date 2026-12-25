@@ -894,12 +894,14 @@ pub struct Book {
     pub names: Rc<Vec<Name>>,
     /// The number that the next sheet gets.
     pub next_id: u32,
+    /// What its numbers of days lack to those that count from 1900: 0, or `dates::LATER`.
+    pub first_day: f64,
 }
 
 impl Book {
     /// With one empty sheet.
     pub fn new() -> Book {
-        Book { sheets: vec![Rc::new(Sheet::new(1, "Sheet1"))], names: Rc::new(Vec::new()), next_id: 2 }
+        Book { sheets: vec![Rc::new(Sheet::new(1, "Sheet1"))], names: Rc::new(Vec::new()), next_id: 2, first_day: 0.0 }
     }
 
     pub fn position(&self, id: u32) -> Option<usize> {

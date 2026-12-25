@@ -419,7 +419,7 @@ impl Doc {
             let pattern = if style.format == 0 { self.likely_pattern(id, at, &formula) } else { None };
             return Ok((Value::Empty, Some(Rc::new(formula)), pattern));
         }
-        let typed = input::read(text);
+        let typed = input::read_for(text, self.book.first_day);
         if let Value::Text(_) = typed.value {
             // `+A1` and `-A1*2` are formulas too.
             if trimmed.starts_with(['+', '-']) && trimmed.len() > 1 {
@@ -517,11 +517,11 @@ impl Doc {
         let format = self.styles.format_of(self.styles.get(cell.style));
         match &cell.value {
             Value::Number(n) => {
-                if format.is_date() && *n >= 0.0 && *n < dates::END {
-                    let pattern = if *n < 1.0 { "h:mm:ss" } else if *n == n.floor() { "yyyy-mm-dd" } else { "yyyy-mm-dd h:mm:ss" };
-                    let text = format::Format::read(pattern).number(*n, 40).text;
+                if format.is_date() && *n >= 0.0 && n + self.book.first_day < dates::END {
+                    let pattern = if format.is_time(*n) { "h:mm:ss" } else if *n == n.floor() { "yyyy-mm-dd" } else { "yyyy-mm-dd h:mm:ss" };
+                    let text = self.styles.read(pattern).number(*n, 40).text;
                     // Only if that is all there is to it.
-                    if input::moment(&text).is_some_and(|m| (m.0 - n).abs() < 1.0e-9) {
+                    if input::to_number(&text, self.book.first_day).is_some_and(|m| (m - n).abs() < 1.0e-9) {
                         return text;
                     }
                 }

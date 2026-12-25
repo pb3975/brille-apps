@@ -420,7 +420,8 @@ fn written(doc: &Doc, cell: &Cell, form: &Form, known: &mut Known) -> String {
             known.dates.insert(style.format, is_known);
             is_known
         });
-        let mut is_same = |text: &str| matches!(typed(text, known).0, Value::Number(m) if (m - n).abs() < INSTANT);
+        // The days of a text file count from 1900, and times are the same everywhere.
+        let mut is_same = |text: &str| matches!(typed(text, known).0, Value::Number(m) if [0.0, format.first_day].iter().any(|first| (m - first - n).abs() < INSTANT));
         if is_known && !shown.is_too_long && (!is_typed || is_same(&shown.text)) {
             return shown.text;
         }
@@ -437,7 +438,7 @@ fn is_read_again(format: &Format, known: &mut Known) -> bool {
     // It has a day after the 12th, a year that two digits are enough for, and a minute that can't be an hour.
     let day = if format.is_day() { dates::serial(1999, 10, 23).unwrap_or(0.0) } else { 0.0 };
     let probe = day + (5.0 * 60.0 + 37.0) / 1440.0;
-    match typed(&format.number(probe, 40).text, known).0 {
+    match typed(&format.number(probe - if format.is_day() { format.first_day } else { 0.0 }, 40).text, known).0 {
         Value::Number(n) if format.is_day() => n.floor() == day || dates::date(n) == (1999, 10, 1),
         Value::Number(n) => (n - probe).abs() < INSTANT,
         _ => false,
@@ -448,14 +449,14 @@ fn is_read_again(format: &Format, known: &mut Known) -> bool {
 fn moment(n: f64, format: &Format) -> String {
     let instants = (n * 86_400_000.0).round();
     let (is_second, is_day) = (instants % 1000.0 == 0.0, instants % 86_400_000.0 == 0.0);
-    let pattern = match (n < 1.0 || format.is_length(), is_day, is_second) {
+    let pattern = match (format.is_time(n) || format.is_length(), is_day, is_second) {
         (true, _, true) => "[h]:mm:ss",
         (true, _, false) => "[h]:mm:ss.000",
         (false, true, _) => "yyyy-mm-dd",
         (false, false, true) => "yyyy-mm-dd hh:mm:ss",
         (false, false, false) => "yyyy-mm-dd hh:mm:ss.000",
     };
-    Format::read(pattern).number(n, 40).text
+    Format::read_for(pattern, format.first_day).number(n, 40).text
 }
 
 /// Whether text with a number in it, such as `$1,200.50` or `3 kg`, says all of the number.

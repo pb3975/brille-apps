@@ -3,7 +3,7 @@
 use super::{Function, f, volatile};
 use crate::cell::{Error, Value};
 use crate::dates::{self, END, add_months, days_in_month, is_leap, serial};
-use crate::eval::{Answer, Arg, Machine, number, to_number};
+use crate::eval::{Answer, Arg, Machine, number};
 use crate::input;
 
 pub static ALL: &'static [Function] = &[
@@ -13,7 +13,7 @@ pub static ALL: &'static [Function] = &[
         if !(1900..=9999).contains(&year) || month.abs() > 200_000 || day.abs() > 4_000_000 {
             return Err(Error::Num);
         }
-        serial(year, month, day).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+        dated(m, serial(year, month, day))
     }),
     f("DATEDIF", "sss", 3, 3, "start, end, unit", "The time between two dates in \"y\", \"m\", \"d\", \"ym\", \"md\" or \"yd\".", |m, a| {
         let (from, to, unit) = (day(m, a, 0)?, day(m, a, 1)?, m.text(a, 2)?);
@@ -45,7 +45,7 @@ pub static ALL: &'static [Function] = &[
     }),
     f("DATEVALUE", "s", 1, 1, "text", "The date that a text has.", |m, a| {
         let written = m.text(a, 0)?;
-        input::moment(&written).map_or(Err(Error::Value), |found| number(found.0.floor()))
+        input::to_number(&written, m.book.first_day).filter(|_| input::moment(&written).is_some()).map_or(Err(Error::Value), |n| number(n.floor()))
     }),
     f("DAY", "s", 1, 1, "date", "The day of the month.", |m, a| number(dates::date(day(m, a, 0)?).2 as f64)),
     f("DAYS", "ss", 2, 2, "end, start", "The days between two dates.", |m, a| number(day(m, a, 0)? - day(m, a, 1)?)),
@@ -58,7 +58,7 @@ pub static ALL: &'static [Function] = &[
         if months.abs() > 120_000.0 {
             return Err(Error::Num);
         }
-        add_months(from, months as i64).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+        dated(m, add_months(from, months as i64))
     }),
     f("EOMONTH", "ss", 2, 2, "start, months", "The last day of a month some months later.", |m, a| {
         let (from, months) = (day(m, a, 0)?, m.number(a, 1)?.trunc());
@@ -66,7 +66,7 @@ pub static ALL: &'static [Function] = &[
             return Err(Error::Num);
         }
         let (year, month, _) = dates::date(from);
-        serial(year, month + months as i64 + 1, 0).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
+        dated(m, serial(year, month + months as i64 + 1, 0))
     }),
     f("HOUR", "s", 1, 1, "time", "The hour, from 0 to 23.", |m, a| number(dates::time(moment(m, a, 0)?).0 as f64)),
     f("ISOWEEKNUM", "s", 1, 1, "date", "The number of the week, as ISO 8601 has it.", |m, a| number(iso_week(day(m, a, 0)?))),
@@ -80,7 +80,7 @@ pub static ALL: &'static [Function] = &[
         let (weekend, free) = (weekend(m, a, 2)?, holidays(m, a, 3)?);
         number(work_days(day(m, a, 0)?, day(m, a, 1)?, weekend, &free))
     }),
-    volatile(f("NOW", "", 0, 0, "", "The date and time now.", |m, _| number(m.now))),
+    volatile(f("NOW", "", 0, 0, "", "The date and time now.", |m, _| dated(m, Some(m.now)))),
     f("SECOND", "s", 1, 1, "time", "The second.", |m, a| number(dates::time(moment(m, a, 0)?).2 as f64)),
     f("TIME", "sss", 3, 3, "hour, minute, second", "A time from its parts.", |m, a| {
         let (hour, minute, second) = (m.whole(a, 0)?, m.whole(a, 1)?, m.whole(a, 2)?);
@@ -94,7 +94,7 @@ pub static ALL: &'static [Function] = &[
         let written = m.text(a, 0)?;
         input::moment(&written).map_or(Err(Error::Value), |found| number(found.0 - found.0.floor()))
     }),
-    volatile(f("TODAY", "", 0, 0, "", "The date of today.", |m, _| number(m.now.floor()))),
+    volatile(f("TODAY", "", 0, 0, "", "The date of today.", |m, _| dated(m, Some(m.now.floor())))),
     f("WEEKDAY", "ss", 1, 2, "date, [type]", "The day of the week as a number. Sunday is 1.", |m, a| {
         let (date, kind) = (day(m, a, 0)?, m.whole_or(a, 1, 1)?);
         let from_monday = dates::weekday(date);
@@ -121,11 +121,13 @@ pub static ALL: &'static [Function] = &[
     }),
     f("WORKDAY", "ssr", 2, 3, "start, days, [holidays]", "The date that is so many working days later.", |m, a| {
         let free = holidays(m, a, 2)?;
-        after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), WEEKEND, &free)
+        let date = after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), WEEKEND, &free);
+        dated(m, date)
     }),
     f("WORKDAY.INTL", "sssr", 2, 4, "start, days, [weekend], [holidays]", "The same, with another weekend.", |m, a| {
         let (weekend, free) = (weekend(m, a, 2)?, holidays(m, a, 3)?);
-        after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), weekend, &free)
+        let date = after_work_days(day(m, a, 0)?, m.number(a, 1)?.trunc(), weekend, &free);
+        dated(m, date)
     }),
     f("YEAR", "s", 1, 1, "date", "The year of a date.", |m, a| number(dates::date(day(m, a, 0)?).0 as f64)),
     f("YEARFRAC", "sss", 2, 3, "start, end, [basis]", "The time between two dates in years.", |m, a| {
@@ -145,9 +147,15 @@ pub static ALL: &'static [Function] = &[
 /// Which days are free, from Monday on.
 const WEEKEND: [bool; 7] = [false, false, false, false, false, true, true];
 
+/// A day and a time as `dates` counts them, from the number that the workbook has for them.
 fn moment(m: &mut Machine, args: &[Arg], i: usize) -> Result<f64, Error> {
     let n = m.number(args, i)?;
-    if (0.0..END).contains(&n) { Ok(n) } else { Err(Error::Num) }
+    if n >= 0.0 && n + m.book.first_day < END { Ok(n + m.book.first_day) } else { Err(Error::Num) }
+}
+
+/// The other way around.
+fn dated(m: &Machine, moment: Option<f64>) -> Answer {
+    moment.map(|n| n - m.book.first_day).filter(|n| *n >= 0.0).map_or(Err(Error::Num), number)
 }
 
 fn day(m: &mut Machine, args: &[Arg], i: usize) -> Result<f64, Error> {
@@ -210,7 +218,7 @@ fn holidays(m: &mut Machine, args: &[Arg], i: usize) -> Result<Vec<f64>, Error> 
     if let Some(arg) = args.get(i).filter(|a| **a != Arg::Missing) {
         for value in &m.table(arg)?.data {
             if !value.is_empty() {
-                found.push(to_number(value)?.floor());
+                found.push(m.to_number(value)?.floor() + m.book.first_day);
             }
         }
     }
@@ -263,7 +271,7 @@ fn work_days(from: f64, to: f64, weekend: [bool; 7], free: &[f64]) -> f64 {
     count as f64 * sign
 }
 
-fn after_work_days(from: f64, days: f64, weekend: [bool; 7], free: &[f64]) -> Answer {
+fn after_work_days(from: f64, days: f64, weekend: [bool; 7], free: &[f64]) -> Option<f64> {
     let step = if days < 0.0 { -1.0 } else { 1.0 };
     let mut left = days.abs();
     let mut date = from;
@@ -277,12 +285,12 @@ fn after_work_days(from: f64, days: f64, weekend: [bool; 7], free: &[f64]) -> An
     while left > 0.0 {
         date += step;
         if !(0.0..END).contains(&date) {
-            return Err(Error::Num);
+            return None;
         }
         let is_free = weekend[dates::weekday(date) as usize] || free.binary_search_by(|d| d.total_cmp(&date)).is_ok();
         if !is_free {
             left -= 1.0;
         }
     }
-    if (0.0..END).contains(&date) { number(date) } else { Err(Error::Num) }
+    Some(date).filter(|d| (0.0..END).contains(d))
 }

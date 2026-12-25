@@ -283,8 +283,9 @@ fn safe(text: &str) -> String {
 impl<'a> Writer<'a> {
     fn workbook(&self, shown: usize) -> String {
         let mut out = format!(
-            "{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\"><workbookPr/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" \
-            windowWidth=\"24000\" windowHeight=\"14000\" activeTab=\"{shown}\"/></bookViews><sheets>"
+            "{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{LINKS}\"><workbookPr{}/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" \
+            windowWidth=\"24000\" windowHeight=\"14000\" activeTab=\"{shown}\"/></bookViews><sheets>",
+            if self.book.first_day == 0.0 { "" } else { " date1904=\"1\"" }
         );
         for (i, sheet) in self.book.sheets.iter().enumerate() {
             let state = if sheet.is_hidden { " state=\"hidden\"" } else { "" };

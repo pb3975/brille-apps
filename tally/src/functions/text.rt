@@ -86,7 +86,7 @@ pub static ALL: &'static [Function] = &[
         if plain.is_empty() {
             return number(0.0);
         }
-        number(input::to_number(&plain).ok_or(Error::Value)? / 100f64.powi(percents))
+        number(input::to_number(&plain, 0.0).ok_or(Error::Value)? / 100f64.powi(percents))
     }),
     f("PROPER", "s", 1, 1, "text", "A text with a capital at the start of each word.", |m, a| {
         let mut result = String::new();
@@ -157,7 +157,7 @@ pub static ALL: &'static [Function] = &[
         let format = m.pattern(&pattern);
         // Text that is a number is formatted as one.
         let value = match &value {
-            Value::Text(t) if !format.is_text() => input::to_number(t).map_or(value.clone(), Value::Number),
+            Value::Text(t) if !format.is_text() => input::to_number(t, m.book.first_day).map_or(value.clone(), Value::Number),
             _ => value,
         };
         if pattern.is_empty() {

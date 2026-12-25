@@ -260,6 +260,8 @@ struct Section {
 pub struct Format {
     sections: Vec<Section>,
     is_general: bool,
+    /// The first day of the workbook whose numbers it shows.
+    pub first_day: f64,
 }
 
 /// How a value looks.
@@ -734,12 +736,17 @@ impl Section {
         out
     }
 
-    fn date(&self, value: f64) -> Shown {
+    fn date(&self, value: f64, sign: bool, first_day: f64) -> Shown {
         let mut out = Shown { color: self.color, ..Shown::default() };
-        if value < 0.0 || value >= dates::END {
+        // Those that count from 1904 have times and days with a minus, which is why some people want them.
+        if (value < 0.0 && first_day == 0.0) || value + first_day >= dates::END {
             out.is_too_long = true;
             return out;
         }
+        if sign {
+            out.text.push('-');
+        }
+        let value = value.abs();
         // Round first, so that 59.9996 seconds aren't shown as 60.
         let unit = 86_400.0 * 10f64.powi(self.parts_of_second as i32);
         let units = ((value - value.floor()) * unit).round();
@@ -750,7 +757,7 @@ impl Section {
         }
         let ticks = 10f64.powi(self.parts_of_second as i32);
         let seconds = (units / ticks).floor();
-        let (year, month, date) = dates::date(day);
+        let (year, month, date) = dates::date(day + first_day);
         let (hour, minute, second) = ((seconds / 3600.0) as i64, (seconds / 60.0) as i64 % 60, seconds as i64 % 60);
         let shown_hour = if self.has_half { (hour + 11) % 12 + 1 } else { hour };
         let all = day * 86_400.0 + seconds;
@@ -770,7 +777,7 @@ impl Section {
                 Part::Month(5) => dates::MONTHS[(month - 1).max(0) as usize % 12][..1].to_string(),
                 Part::Month(size) if *size >= 3 => name(&dates::MONTHS, month - 1, *size == 4),
                 Part::Month(size) => two(month, *size),
-                Part::Day(size) if *size >= 3 => name(&dates::DAYS, dates::weekday(day), *size == 4),
+                Part::Day(size) if *size >= 3 => name(&dates::DAYS, dates::weekday(day + first_day), *size == 4),
                 Part::Day(size) => two(date, *size),
                 Part::Hour(size) => two(shown_hour, *size),
                 Part::Minute(size) => two(minute, *size),
@@ -836,7 +843,14 @@ impl Format {
         }
         sections.push(Section::read(&all[start.min(all.len())..]));
         let is_general = pattern.is_empty() || pattern.eq_ignore_ascii_case("general");
-        Format { sections, is_general }
+        Format { sections, is_general, first_day: 0.0 }
+    }
+
+    /// The same for a workbook with this first day.
+    pub fn read_for(pattern: &str, first_day: f64) -> Format {
+        let mut format = Format::read(pattern);
+        format.first_day = first_day;
+        format
     }
 
     pub fn is_general(&self) -> bool {
@@ -851,6 +865,11 @@ impl Format {
     /// Whether it shows a day, a month or a year, and not only a time.
     pub fn is_day(&self) -> bool {
         self.sections.first().is_some_and(|s| s.parts.iter().any(|p| matches!(p, Part::Day(_) | Part::Month(_) | Part::Year(_))))
+    }
+
+    /// Whether this number is only a time for it. In a workbook that counts from 1900 no day is less than 1.
+    pub fn is_time(&self, value: f64) -> bool {
+        value < 1.0 && !(self.first_day > 0.0 && self.is_day())
     }
 
     /// Whether it shows how long something took, which may be more than a day.
@@ -886,7 +905,7 @@ impl Format {
         match section.kind {
             Kind::Number => section.number(value.abs(), sign, room),
             Kind::Fraction => section.fraction(value.abs(), sign),
-            Kind::Date => section.date(value),
+            Kind::Date => section.date(value, sign, self.first_day),
             Kind::Text => {
                 let text = general(value, 40).unwrap_or_default();
                 section.text(&text)

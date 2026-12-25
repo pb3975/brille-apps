@@ -430,9 +430,9 @@ impl State {
 
     /// How the value of the cell with the cursor would look with a pattern.
     pub fn sample(&self, pattern: &str) -> String {
-        let format = Format::read(pattern);
+        let format = self.doc.styles.read(pattern);
         let value = match self.doc.now().value(self.doc.cursor()) {
-            Value::Empty => Value::Number(if format.is_date() { (self.doc.clock)() } else { 1234.5 }),
+            Value::Empty => Value::Number(if format.is_date() { (self.doc.clock)() - self.doc.book.first_day } else { 1234.5 }),
             other => other.clone(),
         };
         let shown = format.value(&value, 40);
