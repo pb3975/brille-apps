@@ -493,6 +493,23 @@ fn a_cut_picture_stays_cut() {
 }
 
 /// Files that were made long ago have their pictures and boxes in shapes of another kind.
+/// Pictures of a single color are small in a file, however large they are.
+#[test]
+fn not_every_picture_is_shown_if_they_are_very_large() {
+    let large = png::encode(&Pixmap::new(8192, 4096, rgb(0x336699)));
+    let paras = (0..10).map(|i| {
+        // Each has something of its own after its end, or else the file would have only one.
+        let image = Image { bytes: [large.clone(), vec![i]].concat(), ending: "png".to_string(), picture: None, from: None };
+        let object = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, cut: [0.0; 4], about: name("") };
+        let mut para = Para::body("");
+        para.insert(0, &OBJECT.to_string(), Format { object: Some(object), ..Format::default() });
+        para
+    }).collect();
+    let all = opened(write(&Document::from(paras, Setup::default())));
+    let shown = all.doc.paras.iter().filter(|p| matches!(&p.runs[0].format.object, Some(Object::Picture { image, .. }) if image.picture.is_some())).count();
+    assert_eq!((all.doc.paras.len(), shown, all.has_unshown), (10, 8, true));
+}
+
 #[test]
 fn older_shapes_keep_their_text_and_pictures() {
     let read = |shape: &str| {

@@ -436,7 +436,7 @@ impl State {
                 self.kind = kind;
                 self.form = form;
                 self.print = Some(print);
-                let unshown = "Pictures that aren't PNG are kept, but not shown.";
+                let unshown = "Pictures that aren't PNG, or are too large, are kept, but not shown.";
                 if !lost.is_empty() {
                     let told = would_lose(&lost);
                     self.say(Tone::Warning, &if has_unshown { format!("{told} {unshown}") } else { told });

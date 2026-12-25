@@ -35,9 +35,10 @@ They are as in Word, and F1 lists them.
 ## What it doesn't do
 
 - Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
-- A Word file can have at most half a million paragraphs and cells here. Folio doesn't open a longer one, and doesn't save one either.
+- A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Folio doesn't open a longer one, and doesn't save one either.
+- Headers and footers stand about halfway into the margins, so those of a Word file can move a little.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
-- Only pictures in PNG are shown. Others in a Word file are kept as they are. What a Word file cuts off at the sides of a picture stays hidden and is kept, but can't be changed here.
+- Only pictures in PNG are shown, of up to 67 million pixels each and 268 million in a Word file. Others in a Word file are kept as they are. What a Word file cuts off at the sides of a picture stays hidden and is kept, but can't be changed here.
 - In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.
 - It was checked with python-docx and with 3,000 real Markdown files, but not in Word itself.
 

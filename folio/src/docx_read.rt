@@ -29,10 +29,18 @@ const LONGEST_CHAIN: usize = 24;
 /// The most paragraphs that a document may have, with one for each cell that has nothing in it. A small file can ask
 /// for far more than the computer has room for.
 const MOST_PARAS: usize = 500_000;
+/// How many pixels are shown, which take four bytes each. Pictures of a single color can be a thousand times smaller in a file.
+const MOST_PIXELS: usize = 1 << 28;
 
 /// Whether `read` takes a file with these two parts, as `docx_write` makes them.
 pub fn takes(body: &str, numbering: &str) -> bool {
     body.matches("<w:p>").count() <= MOST_PARAS && [body, numbering].iter().all(|text| text.len() <= MOST && fits(text))
+}
+
+/// How many a PNG says that it has.
+fn pixels_of(png: &[u8]) -> usize {
+    let side = |at: usize| png.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    side(16).saturating_mul(side(20))
 }
 
 /// What is told when several places can lose the same.
@@ -737,6 +745,8 @@ struct Reader<'a> {
     images: HashMap<String, Result<Rc<Image>, &'static str>>,
     lost: Vec<&'static str>,
     has_unshown: bool,
+    /// Of all pictures so far.
+    pixels: usize,
     paras: Vec<Para>,
     /// How many paragraphs and cells there were so far.
     made: usize,
@@ -789,6 +799,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
         images: HashMap::new(),
         lost,
         has_unshown: false,
+        pixels: 0,
         paras: Vec::new(),
         made: 0,
         flows: Vec::new(),
@@ -1644,9 +1655,13 @@ impl Reader<'_> {
         image
     }
 
-    fn read_image(&self, path: &str) -> Result<Rc<Image>, &'static str> {
+    fn read_image(&mut self, path: &str) -> Result<Rc<Image>, &'static str> {
         let bytes = self.archive.find(path, MOST).map_err(|_| DAMAGED_PICTURES)?.ok_or(ELSEWHERE)?;
-        let picture = png::decode(&bytes, Color::WHITE).map(Picture::new);
+        let pixels = self.pixels.saturating_add(pixels_of(&bytes));
+        let picture = if pixels <= MOST_PIXELS { png::decode(&bytes, Color::WHITE).map(Picture::new) } else { None };
+        if picture.is_some() {
+            self.pixels = pixels;
+        }
         let ending = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("png", |(_, e)| e).to_lowercase();
         Ok(Rc::new(Image { bytes, ending, picture, from: None }))
     }
