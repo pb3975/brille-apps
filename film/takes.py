@@ -97,7 +97,8 @@ def helix(scale, scene="finest50k"):
             t.place(640, 384)                                 # after the first turn, so that no atom shows its name
         t.lines.append(f"scroll 0 {-9.0 * ((i + 1) / count) ** 1.6:.3f}")
         t.frame()
-    return t.step("key Space").at(45.6)                       # the turning stops
+    t.step("key Space").at(45.4).step("settle")               # the turning stops, and a large picture gets as fine
+    return t.at(45.6)
 
 
 def sidewinder(scale):
@@ -153,7 +154,7 @@ def save_helix():
 
 
 def save_helix_close():
-    # At rest it is as fine by itself, and the many frames before that are quicker.
+    # Once it has settled it is as fine by itself, and the many frames before that are quicker.
     helix(6, "bench50k").last((0, 0, 1280, 720), "helix-close", 45.4)
 
 
