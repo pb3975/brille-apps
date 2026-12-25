@@ -29,7 +29,7 @@ F1 lists all keys. L tidies up, F brings everything into view, and Ctrl+Z takes 
 - Blur, glow, blends and resizing calculate with sRGB values and not with linear light, so what is halfway between two colors is a little darker than light would be. Only the color ramp mixes in OKLab.
 - Where a photo is see-through, its color is black. So if its color and its opacity are blurred apart and put together again, it gets a dark rim.
 - The export looks like the preview, but for what is finer than two or three pixels of the preview, as a hundred thin stripes are. The small pictures on the nodes show thin lines fainter.
-- A picture of hundreds of large nodes needs memory: a zoomed preview of 900 nodes took up to 3.8 GB.
+- A picture of hundreds of large nodes needs memory: a zoomed preview of 900 nodes took up to 3.9 GB.
 - Escape during the drag of a slider keeps the value. Ctrl+Z takes it back.
 
 ## How it works
