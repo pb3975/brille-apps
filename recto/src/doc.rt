@@ -192,6 +192,16 @@ pub struct Shape {
     /// How much further in the first line starts than the others. Less than 0 hangs it out.
     pub first: Option<f32>,
     pub starts_page: bool,
+    /// How the number or the sign of an item looks, if a file has it otherwise than `Para::sign_format` has it.
+    pub sign: Option<SignLook>,
+}
+
+/// How a number or a sign of a list differs from the style of its item.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct SignLook {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub color: Option<Color>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -297,6 +307,25 @@ impl Para {
 
     pub fn body(text: &str) -> Para {
         Para::new(StyleId::Body, text)
+    }
+
+    /// How the number or the sign in front of an item looks: as the style says, but for what all of its text has, or a
+    /// file says more.
+    pub fn sign_format(&self) -> Format {
+        let Format { bold, italic, color, font, size, .. } = self.runs[0].format.clone();
+        let all = |has: &dyn Fn(&Format) -> bool| self.runs.iter().all(|run| has(&run.format));
+        let mut format = Format {
+            bold: bold.filter(|_| all(&|f| f.bold == bold)),
+            italic: italic.filter(|_| all(&|f| f.italic == italic)),
+            color: color.filter(|_| all(&|f| f.color == color)),
+            size: size.filter(|_| all(&|f| f.size == size)),
+            font: font.filter(|own| all(&|f| f.font.as_ref() == Some(own))),
+            ..Format::default()
+        };
+        if let Some(sign) = self.shape.sign {
+            (format.bold, format.italic, format.color) = (sign.bold, sign.italic, sign.color);
+        }
+        format
     }
 
     /// With no text, but otherwise the same.

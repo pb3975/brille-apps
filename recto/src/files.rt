@@ -401,6 +401,7 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
             starts_page: para.shape.starts_page && !is_text,
             left: para.shape.left.filter(|_| !belongs),
             align: para.shape.align.filter(|_| is_text || para.cell.is_none()),
+            sign: para.shape.sign.filter(|_| para.list.is_some()),
             ..para.shape
         };
         // Spaces in front of a text mean something else there.

@@ -45,6 +45,11 @@ fn what_recto_does_not_keep_is_told() {
     for (body, words) in [
         // Something that no one has thought of, wherever it is.
         (line("", "<w:hologram/>", TEXT), EFFECTS),
+        // A heading in the line of its text. Word writes both of these, and each does it alone.
+        (line("<w:rPr><w:vanish/><w:specVanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
+        (line("<w:rPr><w:vanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
+        (line("<w:rPr><w:specVanish/></w:rPr>", "", TEXT), "paragraphs that share a line with the next one"),
+        (line("<w:rPr><w:vanish/></w:rPr>", "", ""), "hidden text"),
         (line("<w:hologram/>", "", TEXT), "other settings of paragraphs"),
         (line("", "", &format!("{TEXT}<w:hologram/>")), "parts that Recto doesn't know"),
         (section("<w:hologram/>"), "other settings of pages"),
@@ -515,7 +520,7 @@ fn signs_of_lists_are_told_where_they_look_different() {
     };
     let other = vec!["other numbers and signs of lists"];
     assert_eq!(read("<w:rPr><w:rFonts w:hint=\"default\"/><w:b w:val=\"0\"/><w:color w:val=\"000000\"/></w:rPr><w:pPr><w:ind w:left=\"720\"/></w:pPr>"), Vec::<&str>::new());
-    for level in ["<w:rPr><w:b/></w:rPr>", "<w:rPr><w:color w:val=\"FF0000\"/></w:rPr>", "<w:suff w:val=\"nothing\"/>", "<w:isLgl/>", "<w:lvlRestart w:val=\"0\"/>", "<w:lvlPicBulletId w:val=\"0\"/>"] {
+    for level in ["<w:rPr><w:strike/></w:rPr>", "<w:rPr><w:highlight w:val=\"yellow\"/></w:rPr>", "<w:suff w:val=\"nothing\"/>", "<w:isLgl/>", "<w:lvlRestart w:val=\"0\"/>", "<w:lvlPicBulletId w:val=\"0\"/>"] {
         assert_eq!(read(level), other, "{level}");
     }
     // A level without numbers may have words.
@@ -525,6 +530,36 @@ fn signs_of_lists_are_told_where_they_look_different() {
         (all.doc.paras[0].list, all.lost)
     };
     assert_eq!((none(""), none("%1"), none("Note %1")), ((None, vec![]), (None, vec![]), (None, other)));
+}
+
+/// The number of an item looks as the end of its paragraph does, unless its level says more.
+#[test]
+fn signs_of_lists_keep_their_look() {
+    let red = Some(brille::rgb(0xff0000));
+    let look = |bold: bool, italic: bool, color| Some((Some(bold).filter(|b| *b), Some(italic).filter(|i| *i), color));
+    let (bold, plain) = ("<w:b/><w:i/><w:color w:val=\"FF0000\"/>", "");
+    for (level, end, text, more, wanted) in [
+        // The end of what was made bold as a whole is bold too.
+        (plain, bold, bold, "", look(true, true, red)),
+        (plain, bold, plain, "", look(true, true, red)),
+        (plain, bold, bold, "x", look(true, true, red)),
+        (plain, plain, bold, "", look(false, false, None)),
+        (plain, plain, bold, "x", look(false, false, None)),
+        (bold, plain, plain, "", look(true, true, red)),
+        ("<w:b w:val=\"0\"/><w:i w:val=\"0\"/><w:color w:val=\"auto\"/>", bold, bold, "", look(false, false, None)),
+        (plain, "<w:rStyle w:val=\"s\"/>", plain, "", look(true, false, None)),
+    ] {
+        let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:rPr>{level}</w:rPr></w:lvl></w:abstractNum>\
+<w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>");
+        let styles = format!("{STYLED}<w:style w:type=\"character\" w:styleId=\"s\"><w:name w:val=\"Strong\"/><w:rPr><w:b/></w:rPr></w:style>");
+        let body = format!("<w:p><w:pPr><w:numPr><w:numId w:val=\"7\"/></w:numPr><w:rPr>{end}</w:rPr></w:pPr><w:r><w:rPr>{text}</w:rPr>{TEXT}</w:r><w:r><w:t>{more}</w:t></w:r></w:p>");
+        let first = opened(file(&body, &styles, &[("@", &relation("numbering")), ("word/numbering.xml", &numbering)]));
+        let again = opened(write(&first.doc));
+        for all in [&first, &again] {
+            let format = all.doc.paras[0].sign_format();
+            assert_eq!((Some((format.bold, format.italic, format.color)), all.lost.len()), (wanted, 0), "{level} {end} {text} {more}");
+        }
+    }
 }
 
 /// Word marks places for its own table of contents. Someone may have set a link to one of these.

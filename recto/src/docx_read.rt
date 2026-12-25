@@ -9,7 +9,8 @@
 
 use super::doc::{
     Align, Band, BandLook, Cell, DEEPEST_LIST, Document, Format, Image, LETTER, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name,
-    OBJECT, Object, Page, Para, Run, SOFT_HYPHEN, STYLES, Setup, StyleId, Table, TableLook, WHOLE_HYPHEN, look, name,
+    OBJECT, Object, Page, Para, Run, SOFT_HYPHEN, STYLES, Setup, SignLook, StyleId, Table, TableLook, WHOLE_HYPHEN, look,
+    name,
 };
 use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, LINE_INKS, LINE_THICK, NUMBERS, SWITCHES};
 use super::known::{ASIAN, BINDING, CELLS, CHANGES, DATA, FIELDS, FRAMES, Known, OUTLINE, PROTECTION, chosen};
@@ -51,6 +52,7 @@ const CONTROLS: &str = "form controls, but for their text";
 const FORMULAS: &str = "formulas, but for their text";
 const SYMBOLS: &str = "some symbols";
 const HIDDEN: &str = "hidden text";
+const RUN_IN: &str = "paragraphs that share a line with the next one";
 const LINK_NOTES: &str = "notes that show at links";
 const PAGE_NUMBERS: &str = "how pages are numbered";
 const HEIGHTS: &str = "heights of lines in points";
@@ -900,6 +902,15 @@ struct ListLevel {
     marker: Option<Marker>,
     /// Whether it looks as it does here.
     is_usual: bool,
+    look: LevelLook,
+}
+
+/// What a level says of its numbers or signs, whatever its items look like.
+#[derive(Clone, Copy, Default)]
+struct LevelLook {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<Option<Color>>,
 }
 
 /// What the number that a paragraph names stands for.
@@ -928,12 +939,11 @@ struct Lists {
 
 const LIST_LEVELS: usize = DEEPEST_LIST as usize + 1;
 
-/// Whether the numbers or signs of a level are in a color, or bold, or something of that kind.
+/// Whether the numbers or signs of a level are crossed out, or have a color behind them, or something of that kind.
 fn has_mark_look(node: &Node) -> bool {
     node.nodes().iter().any(|part| match part.name.as_str() {
-        "w:b" | "w:i" | "w:strike" | "w:dstrike" | "w:caps" | "w:smallCaps" | "w:vanish" => is_on(part),
+        "w:strike" | "w:dstrike" | "w:caps" | "w:smallCaps" | "w:vanish" => is_on(part),
         "w:u" => !matches!(value(part), None | Some("none")),
-        "w:color" => color_of(value(part)).flatten().map_or(false, |c| c != Color::BLACK),
         "w:highlight" => value(part) != Some("none"),
         "w:shd" => shade_of(part).flatten().map_or(false, |c| c != Color::WHITE),
         "w:vertAlign" => value(part) != Some("baseline"),
@@ -947,6 +957,8 @@ fn list_level(node: &Node, depth: usize, known: &Known) -> ListLevel {
     known.check(node, |_| has_more = true);
     let kind = node.child("w:numFmt").and_then(value);
     let text = node.child("w:lvlText").and_then(value);
+    let says = |name: &str| node.find(&["w:rPr", name]);
+    let look = LevelLook { bold: says("w:b").map(is_on), italic: says("w:i").map(is_on), color: says("w:color").and_then(|c| color_of(value(c))) };
     // A list that doesn't say where it starts does so at 0.
     let starts_usual = node.child("w:start").and_then(value) == Some("1");
     match kind {
@@ -954,12 +966,14 @@ fn list_level(node: &Node, depth: usize, known: &Known) -> ListLevel {
         Some("bullet") => ListLevel {
             marker: Some(Marker::Bullet),
             is_usual: !has_more && text.map_or(true, |t| ["", "\u{f0b7}", "\u{f0a7}", "o", "•", "·", "●", "◦", "○", "▪", "■"].contains(&t)),
+            look,
         },
         // It can still have words of its own, as in `Note %1`, where no number stands for the `%1`.
-        Some("none") => ListLevel { marker: None, is_usual: text.map_or(true, |t| t.chars().all(|c| c == '%' || c == ' ' || c.is_ascii_digit())) },
+        Some("none") => ListLevel { marker: None, is_usual: text.map_or(true, |t| t.chars().all(|c| c == '%' || c == ' ' || c.is_ascii_digit())), look },
         kind => ListLevel {
             marker: Some(Marker::Number),
             is_usual: !has_more && starts_usual && kind.map_or(true, |k| k == NUMBERS[depth % 3]) && text.map_or(true, |t| t == format!("%{}.", depth + 1)),
+            look,
         },
     }
 }
@@ -972,7 +986,7 @@ impl Lists {
         };
         let number = |node: Option<&Node>| node.and_then(value).and_then(|v| v.parse::<u32>().ok());
         let depth_of = |node: &Node| node.get("w:ilvl").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let usual = vec![ListLevel { marker: Some(Marker::Number), is_usual: true }; LIST_LEVELS];
+        let usual = vec![ListLevel { marker: Some(Marker::Number), is_usual: true, look: LevelLook::default() }; LIST_LEVELS];
         let mut kinds: HashMap<u32, Vec<ListLevel>> = HashMap::new();
         // One that belongs to a style has its levels where that style is defined.
         let defined = |node: &Node| {
@@ -1018,8 +1032,8 @@ impl Lists {
         lists
     }
 
-    /// The list of the next paragraph, which names this number, unless it shows no marker. And whether that is so here.
-    fn next(&mut self, number: u32, depth: usize, is_heading: bool) -> Option<(Option<List>, bool)> {
+    /// The list of the next paragraph, which names this number, unless it shows no marker. And its level.
+    fn next(&mut self, number: u32, depth: usize, is_heading: bool) -> Option<(Option<List>, ListLevel)> {
         let Lists { all, counts, last } = self;
         let own = all.get_mut(&number)?;
         let level = *own.levels.get(depth)?;
@@ -1041,7 +1055,7 @@ impl Lists {
         count.ids[depth + 1..].fill(below);
         count.has_items[depth] = true;
         count.has_items[depth + 1..].fill(false);
-        Some((level.marker.map(|marker| List { id, marker, depth: depth as u8 }), level.is_usual))
+        Some((level.marker.map(|marker| List { id, marker, depth: depth as u8 }), level))
     }
 }
 
@@ -1825,15 +1839,15 @@ impl Reader<'_> {
             let digit = at.and_then(|i| self.styles.entries[i].name.strip_prefix("list ").and_then(|n| n.chars().next_back())).and_then(|c| c.to_digit(10));
             if let (Some(digit), 0) = (digit, level) {
                 level = (digit as u8).max(1) - 1;
-                return self.lists.next(number, 0, is_heading).map(|(l, is_usual)| (l.map(|l| List { depth: level, ..l }), is_usual));
+                return self.lists.next(number, 0, is_heading).map(|(l, own)| (l.map(|l| List { depth: level, ..l }), own));
             }
             self.lists.next(number, level as usize, is_heading)
         });
-        let list = if is_heading && found.map_or(false, |f| f.0.is_some() || !f.1) {
+        let list = if is_heading && found.map_or(false, |f| f.0.is_some() || !f.1.is_usual) {
             self.lose("the numbers of headings");
             None
         } else {
-            if found.map_or(false, |f| !f.1) {
+            if found.map_or(false, |f| !f.1.is_usual) {
                 self.lose("other numbers and signs of lists");
             }
             found.and_then(|f| f.0)
@@ -1851,14 +1865,26 @@ impl Reader<'_> {
             done.list = list;
             done.cell = reader.cell.clone();
             done.shape.starts_page = draft.starts_page;
-            if is_empty {
+            if !is_empty {
+                done.runs = draft.runs;
+            }
+            if is_empty || list.is_some() {
                 let mut says = run.clone();
                 if let Some(mark) = mark {
+                    if let Some(i) = mark.child("w:rStyle").and_then(value).and_then(|key| reader.styles.position(key)) {
+                        says.merge(&reader.styles.sums[i].1);
+                    }
                     says.add(mark, &reader.styles.theme, reader.known);
                 }
-                done.runs[0].format = reader.format(&says, id, None);
-            } else {
-                done.runs = draft.runs;
+                if is_empty {
+                    done.runs[0].format = reader.format(&says, id, None);
+                }
+                if let Some((_, level)) = found.filter(|_| list.is_some()) {
+                    (says.bold, says.italic, says.color) = (level.look.bold.or(says.bold), level.look.italic.or(says.italic), level.look.color.or(says.color));
+                    let Format { bold, italic, color, .. } = reader.format(&says, id, None);
+                    let usual = done.sign_format();
+                    done.shape.sign = Some(SignLook { bold, italic, color }).filter(|_| (bold, italic, color) != (usual.bold, usual.italic, usual.color));
+                }
             }
             let usual = reader.setup.usual_frame(&done);
             let style = reader.setup.style(id);
@@ -1893,6 +1919,11 @@ impl Reader<'_> {
         // What was before a break has been put away, and it had text.
         let text = if self.paras.len() > start && is_empty { "-" } else { draft.text.as_str() };
         self.tell_paragraph(own, named, &para, id, list.is_some(), text);
+        // Where the end of a paragraph is hidden, the next one goes on in its line. One with no text isn't there at all.
+        let ends = |what: &str| mark.and_then(|m| m.child(what)).map(is_on);
+        if ends("w:vanish").or(run.is_hidden) == Some(true) || ends("w:specVanish") == Some(true) {
+            self.lose(if text.is_empty() { HIDDEN } else { RUN_IN });
+        }
         // A height in points is only kept as how many times the font's own it is.
         let is_in_points = match para.line {
             Some(Height::Points(_)) => true,
