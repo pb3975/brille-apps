@@ -342,7 +342,8 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 let elem_col = cols(line, 77, 78).trim();
                 let has_element = !elem_col.is_empty() && elem_col.chars().all(|c| c.is_ascii_alphabetic());
                 let found = if has_element { element_by_symbol(elem_col) } else { 0 };
-                let z = if found != 0 { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
+                // X is an atom of which nobody knows the element.
+                let z = if found != 0 || elem_col == "X" { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
 
                 let atom = Atom { name: atom_name, res_name, res_seq, icode, chain, is_het, ..Atom::simple(z, x, y, z_pos) };
                 if let Some(idx) = entry.add(atom, cols(line, 17, 17).trim())? {

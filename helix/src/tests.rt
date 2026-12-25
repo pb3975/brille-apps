@@ -1185,6 +1185,9 @@ fn a_byte_order_mark_is_no_part_of_a_file() {
     assert_eq!(parse_str("w", xyz, "xyz").unwrap().formula, "H2O");
     assert_eq!(parse_str("w", xyz, "").unwrap().formula, "H2O");
     let pdb = format!("\u{feff}{}", to_pdb(&small_helix(), |_, _| true));
+    // X in the column of the element is one that nobody knows, and not the uranium of its name.
+    let unknown = format!("HETATM    1 UNK  UNX A   1    {:>8.3}{:>8.3}{:>8.3}{:>24}\n", 0.0, 0.0, 0.0, "X");
+    assert_eq!(parse_pdb("unknown", &unknown).unwrap().atoms[0].z, 0);
     assert_eq!(parse_str("h", &pdb, "pdb").unwrap().atoms.len(), 64);
 }
 
