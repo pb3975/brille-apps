@@ -324,7 +324,8 @@ impl<'a> Writer<'a> {
         out.push_str(&self.fonts.write("fonts"));
         out.push_str(&self.fills.write("fills"));
         out.push_str(&self.borders.write("borders"));
-        out.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+        // Some programs give this look, and not the first one below, to cells that don't say theirs.
+        let _ = write!(out, "<cellStyleXfs count=\"1\">{}</cellStyleXfs>", self.looks_text[0].replace(" xfId=\"0\"", ""));
         let _ = write!(out, "<cellXfs count=\"{}\">{}</cellXfs>", self.looks_text.len(), self.looks_text.concat());
         out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
         out.push_str(&self.rule_looks.write("dxfs"));
@@ -498,7 +499,8 @@ impl<'a> Writer<'a> {
     fn cell(&mut self, sheet: &Sheet, at: At, cell: &Cell, out: &mut String) {
         let look = self.look(cell.style);
         let _ = write!(out, "<c r=\"{}{}\"", column_name(at.col), at.row + 1);
-        if look != 0 {
+        // LibreOffice takes a cell without it to look like its row or column.
+        if look != 0 || sheet.usual_style(at) != 0 {
             let _ = write!(out, " s=\"{look}\"");
         }
         if cell.is_blank() {

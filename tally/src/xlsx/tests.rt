@@ -1,7 +1,7 @@
 //! Files that are written and read again, and files that are damaged.
 
 use super::*;
-use crate::cell::{Area, At, COLUMNS, Error, Value, read_at};
+use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
 use crate::doc::{Doc, Selection};
 use crate::filter::Pick;
@@ -359,8 +359,17 @@ fn the_usual_look_of_a_file_stays() {
             assert_eq!((look.size, look.down, look.bold), (28, Down::Middle, false), "{name}");
         }
     }
-    assert!(part(&doc, "xl/styles.xml").contains("<fonts count=\"1\"><font><sz val=\"12\"/>"));
+    let styles = part(&doc, "xl/styles.xml");
+    let look = "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf></cellStyleXfs>";
+    assert!(styles.contains("<fonts count=\"1\"><font><sz val=\"12\"/>") && styles.contains(look), "{styles}");
     assert!(crate::files::no_place_for(&doc, true).is_empty());
+    // In a column with another look, a cell with the usual one has to say so.
+    doc.select(At::new(0, 0));
+    doc.selection.areas = vec![Area { top: 0, bottom: ROWS - 1, left: 0, right: 0 }];
+    doc.restyle("", |s| s.bold = true);
+    doc.select(At::new(0, 0));
+    doc.clear_looks();
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains("<c r=\"A1\" s=\"0\"><v>1</v></c>"));
 }
 
 #[test]
