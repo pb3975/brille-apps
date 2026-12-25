@@ -50,7 +50,7 @@ If you have Rattle in another clone of Brille already, link it from there instea
 | `tools/window_test.py` | Opens each app from `build/dev` in a real X11 window, compares every pixel with a run without a window, and closes it. Needs Python, Xvfb and xdotool |
 | `brille/tools/bazel.sh test //...` | Proves everything, then builds it and runs the tests. `//helix/...` is one app and what is below it. A proved program is at `bazel-bin/helix/helix` |
 
-Before the last one, `brille/tools/get-rattle.sh --proofs` gets what it needs, 0.5 GB more. It also takes gcc. Proving Helix, and what is below it in Brille, took 74 seconds on a Ryzen 9 9955HX with 32 threads, and 12 GB of disk. All apps take about 25 minutes on 4 of those threads, and 26 GB. That fits into 16 GB of memory. `brille/tools/bazel.sh clean --expunge` gives most of the disk back.
+Before the last one, `brille/tools/get-rattle.sh --proofs` gets what it needs, 0.5 GB more. It also takes gcc. Proving Helix, and what is below it in Brille, took about a minute on a Ryzen 9 9955HX with 32 threads, and 12 GB of disk. All apps take about 25 minutes on 4 of those threads, and 26 GB. That fits into 16 GB of memory. `brille/tools/bazel.sh clean --expunge` gives most of the disk back.
 
 Every app can also run without a window: `--snap FILE.png` makes a picture, `--tree` prints what is shown, `--script FILE` clicks and types, and `--help` lists the rest.
 

@@ -80,7 +80,7 @@ jobs:
           brille/tools/get-rattle.sh --proofs
         env:
           GH_TOKEN: ${{ secrets.BRILLE_TOKEN }}
-      # The largest proof takes 9 GB of memory if it is there, and Tally's job 17 GB of disk. GitHub's runners have 16 GB
+      # The largest proof takes 10 GB of memory if it is there, and Tally's job 17 GB of disk. GitHub's runners have 16 GB
       # of memory and promise 14 of disk, but hold much that nobody here needs. Ours have 5 GB of memory.
       - name: Make room in memory and on the disk if there is little
         run: |
