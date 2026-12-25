@@ -8,8 +8,8 @@
 //! usual value.
 
 use super::doc::{
-    Align, Band, BandLook, Cell, DEEPEST_LIST, Document, Format, Image, LETTER, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name,
-    OBJECT, Object, Page, Para, Run, SOFT_HYPHEN, STYLES, Setup, SignLook, StyleId, Table, TableLook, WHOLE_HYPHEN, look,
+    Align, Band, BandLook, Cell, DEEPEST_LIST, Document, Format, Image, LETTER, LINE_BREAK, LIST_STEP, Level, Lines, List, MOST_PARAS, Marker,
+    Name, OBJECT, Object, Page, Para, Run, SOFT_HYPHEN, STYLES, Setup, SignLook, StyleId, TOO_MANY, Table, TableLook, WHOLE_HYPHEN, look,
     name,
 };
 use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, LINE_INKS, LINE_THICK, NUMBERS, SWITCHES};
@@ -29,9 +29,6 @@ const MOST: usize = 256 << 20;
 const MOST_COLUMNS: usize = 63;
 /// How long a chain of styles may be.
 const LONGEST_CHAIN: usize = 24;
-/// The most paragraphs that a document may have, with one for each cell that has nothing in it. A small file can ask
-/// for far more than the computer has room for.
-const MOST_PARAS: usize = 500_000;
 /// How many pixels are shown, which take four bytes each. Pictures of a single color can be a thousand times smaller in a file.
 const MOST_PIXELS: usize = 1 << 28;
 
@@ -1315,7 +1312,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     reader.bands(&sections, asks("w:evenAndOddHeaders"));
     reader.blocks(body);
     if reader.made > MOST_PARAS {
-        return Err("it has more paragraphs and cells than Recto can hold".to_string());
+        return Err(TOO_MANY.to_string());
     }
     known.check(&xml, |what| reader.lose(what));
     if let Some(settings) = &settings {

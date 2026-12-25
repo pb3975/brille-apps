@@ -4,8 +4,8 @@
 //! say things about the file, stays text as it is written there, and is written the same way again.
 
 use super::doc::{
-    Align, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object, Para,
-    Setup, StyleId, Table, TableLook, name,
+    Align, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, MOST_PARAS, Marker, Name, OBJECT, Object,
+    Para, Setup, StyleId, Table, TableLook, name,
 };
 use super::layout::Pos;
 use super::type_::{self, Family};
@@ -106,7 +106,7 @@ pub fn read(text: &str, load: Load) -> Document {
     open(text, load).0
 }
 
-/// Reads a document, and says what of it can't be written again.
+/// Reads a document, and says what of it can't be written again. One of more than `MOST_PARAS` ends soon after these.
 pub fn open(text: &str, load: Load) -> (Document, Vec<&'static str>) {
     let (front, text) = split_front(text);
     let own: Vec<String> = text.lines().map(clean).collect();
@@ -557,7 +557,7 @@ impl<'a> Reader<'a> {
 
     fn blocks(&mut self, lines: Source) {
         let mut i = 0;
-        while i < lines.wide.len() {
+        while i < lines.wide.len() && self.paras.len() <= MOST_PARAS {
             i = self.block(lines, i);
         }
         self.flush();
@@ -853,7 +853,7 @@ impl<'a> Reader<'a> {
         if left.is_none() {
             self.tell_quoted();
         }
-        let count = code.len().max(1);
+        let count = code.len().max(1).min(MOST_PARAS + 1);
         for i in 0..count {
             let mut para = Para::new(StyleId::Code, code.get(i).map_or("", |l| l.as_str()));
             para.shape.left = left;
@@ -937,6 +937,9 @@ impl<'a> Reader<'a> {
             self.paras.push(Para::body(""));
         }
         for (row, cells) in rows.iter().enumerate() {
+            if self.paras.len() > MOST_PARAS {
+                break;
+            }
             for (col, align) in columns.iter().enumerate() {
                 let mut para = Para::body("");
                 self.inline(cells.get(col).map_or("", |c| c.as_str()), &mut para);

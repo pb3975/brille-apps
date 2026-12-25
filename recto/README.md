@@ -38,7 +38,7 @@ They are as in Word, and F1 lists them.
 - Comments, footnotes, columns, text boxes, charts, form controls and marked changes of a Word file aren't kept, and neither is much else that Word can do. Recto names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
 - A formula of a Word file becomes a line of text, such as `x=(-b±√(b^2-4ac))/(2a)`, and Recto says so.
 - Some things of a Word file do nothing here, but are kept for Word: the languages of its text, places where a word may be split, and the settings that split words at the ends of lines, swap the margins on every other page, mark changes, and leave names and times out of the file.
-- A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Recto doesn't open a longer one, and doesn't save one either.
+- A document can have at most 64 MB of text and half a million paragraphs and cells, and a Markdown file two million lines. Recto doesn't open a longer one, and doesn't save one either.
 - Headers and footers stand about halfway into the margins, so those of a Word file can move a little. All text in one has the same size and color.
 - Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Recto says so.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.

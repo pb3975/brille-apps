@@ -24,6 +24,11 @@ pub const SOFT_HYPHEN: char = '\u{ad}';
 /// Keeps what is around it on one line. Few fonts have it, so it is drawn as any other hyphen.
 pub const WHOLE_HYPHEN: char = '\u{2011}';
 
+/// The most paragraphs that a document may have, with one for each cell that has nothing in it. A small file can ask
+/// for far more than the computer has room for.
+pub const MOST_PARAS: usize = 500_000;
+pub const TOO_MANY: &str = "it has more paragraphs and cells than Recto can hold";
+
 /// A picture as it was in its file, and as pixels if it could be read.
 pub struct Image {
     pub bytes: Vec<u8>,

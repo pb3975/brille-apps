@@ -1,6 +1,6 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, TableLook, name};
+use super::doc::{Align, Document, Format, Image, Lines, MOST_PARAS, OBJECT, Object, Para, Setup, Shape, StyleId, TOO_MANY, TableLook, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
@@ -18,6 +18,8 @@ const UNSEEN: &str = "characters that no one can see";
 const MOST_BYTES: u64 = 256 << 20;
 /// The most text in one, in bytes. All of its lines are kept in memory, where they need some thirty times as much.
 const MOST_TEXT: usize = 64 << 20;
+/// The most lines in Markdown, where there is an empty one between paragraphs.
+const MOST_LINES: usize = 4 * MOST_PARAS;
 
 /// The ending of a file's name in small letters, with no dot.
 pub fn ending(path: &str) -> String {
@@ -163,6 +165,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         true => Err(format!("Can't open {}: it has more text in it than Recto can hold", file_name(path))),
         false => Ok(()),
     };
+    let has_room = |count: usize, most: usize| if count > most { Err(format!("Can't open {}: {TOO_MANY}", file_name(path))) } else { Ok(()) };
     let word = |bytes: Vec<u8>| {
         let opened = docx_read::read(bytes).map_err(|e| format!("Can't open {}: {e}", file_name(path)))?;
         fits(letters(&opened.doc))?;
@@ -172,6 +175,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         "md" | "markdown" if !is_word => {
             let (text, form, mut lost) = decode(&bytes);
             fits(text.len())?;
+            has_room(text.lines().count(), MOST_LINES)?;
             // A picture that is named often is read once.
             let known: RefCell<HashMap<String, Option<Object>>> = RefCell::new(HashMap::new());
             let load = |to: &str| {
@@ -183,6 +187,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
                 found
             };
             let (doc, more) = markdown::open(&text, &load);
+            has_room(doc.paras.len(), MOST_PARAS)?;
             if text.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == OBJECT) {
                 lost.push(UNSEEN);
             }
@@ -198,6 +203,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         _ => {
             let (text, form, mut lost) = decode(&bytes);
             fits(text.len())?;
+            has_room(text.lines().count(), MOST_PARAS)?;
             let (doc, is_whole) = read_text(&text);
             if !is_whole {
                 lost.push(UNSEEN);
@@ -442,7 +448,7 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let mut pictures = Pictures { path, folder: format!("{stem}-pictures"), known: Vec::new(), new: Vec::new(), next: 1, there: None };
             let text = markdown::write(doc, &mut |image| pictures.address(image));
-            fits(text.len() <= MOST_TEXT)?;
+            fits(text.len() <= MOST_TEXT && doc.paras.len() <= MOST_PARAS && text.lines().count() <= MOST_LINES)?;
             if !pictures.new.is_empty() {
                 let into = format!("{}{}", folder(path), pictures.folder);
                 fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {}: {}", pictures.folder, why(e)))?;
@@ -454,7 +460,7 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
         }
         Kind::Text => {
             let text = write_text(doc, form.ends_last);
-            fits(text.len() <= MOST_TEXT)?;
+            fits(text.len() <= MOST_TEXT && text.lines().count() <= MOST_PARAS)?;
             encode(&text, form)
         }
         Kind::Word => (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form),
@@ -773,6 +779,20 @@ mod tests {
         fs::write(path("a.txt"), "a".repeat(MOST_TEXT + 1)).unwrap();
         for name in ["a.docx", "a.md", "a.txt"] {
             assert!(open(&path(name)).is_err_and(|e| e.contains("more text")), "{name}");
+        }
+        // A line can be nothing but its end, and a cell nothing but the sign beside it.
+        let table = format!("|{0}\n|{1}\n", "|".repeat(60), "-|".repeat(60)) + &"|\n".repeat(MOST_PARAS / 50);
+        for (name, text) in [
+            ("a.txt", "\n".repeat(MOST_PARAS + 1)), ("a.md", "a\n\n".repeat(MOST_PARAS + 1)), ("a.md", "\n".repeat(MOST_LINES + 1)), ("a.md", table),
+            ("a.md", format!("```\n{}", "\n".repeat(MOST_PARAS + 1))),
+        ] {
+            fs::write(path(name), &text).unwrap();
+            assert!(open(&path(name)).is_err_and(|e| e.contains("more paragraphs and cells")), "{name} {:?}", &text[..9]);
+        }
+        let many = |count: usize| Document::from(vec![Para::body(""); count], Setup::default());
+        for name in ["a.md", "a.txt"] {
+            assert!(keep(&path(name), &many(MOST_PARAS), Form::default()).is_ok() && open(&path(name)).is_ok(), "{name}");
+            assert!(keep(&path(name), &many(MOST_PARAS + 1), Form::default()).is_err_and(|e| e.contains("too large")), "{name}");
         }
         fs::remove_dir_all(&at).unwrap();
     }
