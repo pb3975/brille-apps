@@ -5,7 +5,7 @@
 //! bonds between residues and the title are read. As in `parse`, a damaged file returns a clear error and never panics.
 
 use crate::molecule::{Atom, Bond, Molecule, element_by_symbol};
-use crate::parse::{Entry, MAX_BONDS, Place, valid_coord};
+use crate::parse::{Entry, MAX_BONDS, POLYPROLINE, Place, valid_coord};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -225,17 +225,17 @@ pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
             }
             category @ ("_struct_conf" | "_struct_sheet_range") => {
                 let is_sheet = category == "_struct_sheet_range";
-                let kind = table.column(&["conf_type_id"]);
+                let [kind, class] = ["conf_type_id", "pdbx_PDB_helix_class"].map(|name| table.column(&[name]));
                 let (first, last) = (residue_columns(&table, "beg_"), residue_columns(&table, "end_"));
                 while tables.next_row(&mut table, &mut row)? {
                     let (Some(first), Some(last)) = (place(&row, first), place(&row, last)) else {
                         continue;
                     };
-                    // Turns and bends can be here too. A helix of polyproline is a stretched strand, and drawn as a tube.
+                    // Turns and bends can be here too.
                     let kind = value(&row, kind);
                     if is_sheet || kind == "STRN" {
                         entry.strands.push((first, last));
-                    } else if kind.starts_with("HELX") && !kind.contains("_PP_") {
+                    } else if kind.starts_with("HELX") && !kind.contains("_PP_") && value(&row, class) != POLYPROLINE {
                         entry.helices.push((first, last));
                     }
                 }

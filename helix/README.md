@@ -26,8 +26,8 @@ Run tests with `brille/tools/test.sh helix`. Use `--scenes` to list built-in sce
 ## What it doesn't do
 
 - Formula and mass count the atoms that are there. Most files of proteins and DNA have no hydrogens, and nor do the built-in ones, so the real mass is higher. The panel then says "no H".
-- While a molecule turns, it is drawn coarser: with one sample for each pixel, or one for each 2x2 pixels if the view has more than 1.1 million, or 400,000 with more than 14,000 atoms. From 25,000 atoms on it also has no shade between atoms then. The scene `finest50k`, which the film uses, turns in the quality of an export, and takes many times as long for each frame.
-- Helices and strands are only those that a file names. If it names none, as PDB files of predicted models often don't, the ribbon is a plain tube, and the panel says so.
+- While a molecule turns, it is drawn coarser: with one sample for each pixel, or one for each 2x2 pixels if the view has more than 1.1 million, or 400,000 with more than 14,000 atoms. Above 25,000 atoms it also has no shade between atoms then. The scene `finest50k`, which the film uses, turns in the quality of an export, and takes many times as long for each frame.
+- Helices and strands are only those that a file names. If it names none, as PDB files of predicted models often don't, the ribbon is a plain tube, and the panel says so. A helix of polyproline, as in collagen, is drawn as a tube too.
 - In old PDB files that name no elements, a ligand's atom can be misread, such as `HO1` as holmium.
 - Of a file with several models, molecules or steps, only the first is shown, and the panel says "Model 1 of 10". Of an atom in several places, as in many crystals, only the first place in the file is shown, and nothing says so.
 - Of the files, only SDF and MOL bring double bonds. PDB and mmCIF files list some bonds and XYZ files none; the rest are guessed from distances, and all of them are drawn as single ones. The guess works for proteins, metals and salts, but boron cages lose some.

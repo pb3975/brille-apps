@@ -23,6 +23,8 @@ const MAX_CROWD: u32 = 200;
 /// The longest name and description that are kept. A damaged file can have a line of many megabytes.
 const MAX_NAME: usize = 120;
 const MAX_DESCRIPTION: usize = 400;
+/// The class of a helix of polyproline, as in collagen. It is a stretched strand, and drawn as a tube.
+pub const POLYPROLINE: &str = "10";
 
 /// Opens a file from disk, checking size limits before reading.
 pub fn load_file(path: &str) -> Result<Molecule, String> {
@@ -305,7 +307,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     title.push_str(part);
                 }
             }
-            "HELIX " => {
+            "HELIX " if cols(line, 39, 40).trim() != POLYPROLINE => {
                 if let (Some(first), Some(last)) = (place(line, 20, 22), place(line, 20, 34)) {
                     entry.helices.push((first, last));
                 }

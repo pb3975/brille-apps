@@ -1039,6 +1039,11 @@ fn a_file_with_several_models_says_which_one_is_shown() {
         ("xyz", xyz.repeat(3) + "\n", 2, 1, 3),
         ("xyz", xyz.to_string() + "2\ncut off\nH 0 0 0\n", 2, 1, 1),
         ("sdf", sdf.repeat(4), 2, 1, 4),
+    // The files of the Protein Data Bank say it with a class of their own.
+    for (class, is) in [(1, molecule::SecStruct::Helix), (10, molecule::SecStruct::None)] {
+        let text = text.replace("LOOP_", &format!("_struct_conf.pdbx_PDB_helix_class {class}\nLOOP_"));
+        assert_eq!(parse_cif("x", &text).unwrap().atoms[0].sec, is, "{class}");
+    }
         ("sdf", sdf.to_string(), 2, 1, 1),
     ] {
         let path = format!("{dir}/helix-models-{}.{ext}", std::process::id());
@@ -1425,11 +1430,11 @@ fn helices_and_strands_are_those_that_the_file_names() {
     assert!(!told.lacks_structure() && secs(&told).contains(&molecule::SecStruct::Helix));
 
     let mut r = Runtime::new(State::new(), view, (1160.0, 740.0), Env { is_dark: true, scale: 1.0 });
-    for (mol, says) in [(silent, true), (told, false)] {
+    for (mol, says) in [(silent, true), (told, false), (collagen, true)] {
         r.state.set_molecule(mol, "");
         r.touch();
         r.finish_motion();
-        assert!(r.shows("No helices or strands in this file") == says);
+        assert!(r.shows("No alpha helices or strands in this file") == says);
     }
 }
 
@@ -1475,6 +1480,10 @@ fn a_ligand_keeps_its_bonds_in_ribbon() {
 fn an_exported_picture_is_smooth_at_every_size() {
     // Over 2.4 megapixels the window begins with one sample a pixel.
     assert_eq!(internal_size(RenderQuality::Sharp, 2400, 1600, 100).0, 2400);
+    // Collagen is no alpha helix.
+    let collagen = record.replace("  1    ", " 10    ");
+    let collagen = parse_pdb("collagen", &(collagen + &to_pdb(&atoms, |_, _| true))).unwrap();
+    assert!(collagen.lacks_structure());
     for (w, h) in [(320, 200), (1920, 1200), (2400, 1600), (4096, 4096)] {
         let (rw, rh, _) = internal_size(RenderQuality::Export, w, h, 100);
         assert_eq!((rw, rh), (w * 2, h * 2), "{w}x{h} is not supersampled");
@@ -1485,6 +1494,20 @@ fn an_exported_picture_is_smooth_at_every_size() {
     cam.frame(mol.center, mol.radius);
     let mut scratch = RenderScratch::default();
     let sharp = RenderSettings { quality: RenderQuality::Sharp, ..RenderSettings::default() };
+#[test]
+fn a_residue_is_in_a_helix_if_any_of_several_that_overlap_holds_it() {
+    let line = |chain: char, first: i32, last: i32| format!("HELIX    1   1 ALA {chain} {first:>4}  ALA {chain} {last:>4}  1\n");
+    // The wrong way round, inside a long one, across its end, and in another chain. None is where it would be in order.
+    let records = line('A', 15, 14) + &line('A', 6, 7) + &line('B', 1, 2) + &line('A', 2, 9) + &line('A', 9, 11);
+    let atoms = small_helix();
+    let mut pdb = records + &to_pdb(&atoms, |_, _| true);
+    pdb.push_str(&to_pdb(&atoms, |_, _| true).replace(" A ", " B "));
+    let mol = parse_pdb("overlaps", &pdb).unwrap();
+    let is_helix = |a: &Atom| if a.sec == molecule::SecStruct::Helix { 'H' } else { '-' };
+    let secs: String = mol.atoms.iter().filter(|a| a.name == "CA").map(is_helix).collect();
+    assert_eq!(secs, "-HHHHHHHHHH--HH-HH--------------");
+}
+
     let export = RenderSettings { quality: RenderQuality::Export, ..RenderSettings::default() };
     let a = render_molecule(&mol, &cam, &sharp, 200, 150, &mut scratch).pixels;
     let b = render_molecule(&mol, &cam, &export, 200, 150, &mut scratch).pixels;
