@@ -335,8 +335,9 @@ fn a_section_has_the_header_of_the_one_before() {
     let all = opened(file("<w:p/><w:sectPr><w:headerReference r:id=\"h1\"/></w:sectPr>", "", &[("@", &relations), ("word/h1.xml", framed)]));
     assert_eq!((all.doc.setup.header[0].as_str(), all.lost), ("Top", vec!["the look of headers and footers"]));
     // Text from top to bottom is told, and paper is Letter where nothing says how large it is, as in Word.
-    let all = opened(file("<w:p/><w:sectPr><w:textDirection w:val=\"tbRl\"/></w:sectPr>", "", &[]));
-    assert_eq!((all.doc.setup.page, all.lost), (Page::new(LETTER), vec!["text from top to bottom"]));
+    let all = opened(file("<w:p/><w:sectPr><w:textDirection w:val=\"tbRl\"/><w:docGrid w:type=\"lines\" w:linePitch=\"360\"/></w:sectPr>", "", &[]));
+    assert_eq!((all.doc.setup.page, all.lost), (Page::new(LETTER), vec!["text from top to bottom", "the grid that lines stand on"]));
+    assert!(opened(file("<w:p/><w:sectPr><w:docGrid w:linePitch=\"360\"/></w:sectPr>", "", &[])).lost.is_empty());
     assert_eq!(opened(file("<w:p/>", "", &[])).doc.setup.page, Page::new(LETTER));
     let two = format!("<w:p><w:pPr><w:sectPr>{sizes}</w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>");
     let all = opened(file(&two, "", &[]));
@@ -385,6 +386,21 @@ fn signs_of_other_fonts_are_what_they_look_like() {
     assert_eq!(opened(file(&line("", "", &sign("Webdings", "F021")), "", &[])).lost, vec!["some symbols"]);
 }
 
+/// Dots of a second color are the mix of both, as they look from afar.
+#[test]
+fn a_pattern_behind_text_is_a_color() {
+    let shaded = |says: &str| opened(file(&line("", &format!("<w:shd {says}/>"), "<w:t>x</w:t>"), "", &[])).doc.paras[0].runs[0].format.highlight;
+    for (says, color) in [
+        ("w:val=\"clear\" w:fill=\"FFEE00\"", Some(rgb(0xffee00))),
+        ("w:val=\"pct20\" w:color=\"auto\" w:fill=\"FFFFFF\"", Some(rgb(0xcccccc))),
+        ("w:val=\"pct50\" w:color=\"FF0000\" w:fill=\"0000FF\"", Some(rgb(0x800080))),
+        ("w:val=\"solid\" w:color=\"00AA00\" w:fill=\"auto\"", Some(rgb(0x00aa00))),
+        ("w:val=\"clear\" w:color=\"auto\" w:fill=\"auto\"", None),
+    ] {
+        assert_eq!(shaded(says), color, "{says}");
+    }
+}
+
 /// All that Folio can't show and would not write again. Each of these is told by one name, and nothing else is.
 #[test]
 fn what_is_lost_is_told() {
@@ -425,6 +441,7 @@ fn what_is_lost_is_told() {
         (table("<w:tblStyle w:val=\"grid\"/>", "", "<w:tcBorders><w:top w:val=\"single\" w:sz=\"24\"/></w:tcBorders>"), "the look of cells"),
         (table("<w:tblBorders><w:top w:val=\"double\"/><w:bottom w:val=\"double\"/></w:tblBorders>", "", ""), "the look of cells"),
         (table("", "", "<w:tcMar><w:left w:w=\"300\" w:type=\"dxa\"/></w:tcMar>"), "the look of cells"),
+        (table("<w:tblCellMar><w:top w:w=\"100\" w:type=\"dxa\"/></w:tblCellMar>", "", ""), "the look of cells"),
         (table("", "<w:trHeight w:val=\"900\"/>", ""), "the heights of rows"),
         (table("", "", "<w:shd w:fill=\"00FF00\"/>"), "the look of cells"),
         (table("", "", "<w:vAlign w:val=\"center\"/>"), "the look of cells"),
