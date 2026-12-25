@@ -19,6 +19,10 @@ pub fn name(text: &str) -> Name {
 pub const OBJECT: char = '\u{fffc}';
 /// Starts a new line in the same paragraph.
 pub const LINE_BREAK: char = '\n';
+/// Says where a word may be split. It isn't shown, and no line ends at it here.
+pub const SOFT_HYPHEN: char = '\u{ad}';
+/// Keeps what is around it on one line. Few fonts have it, so it is drawn as any other hyphen.
+pub const WHOLE_HYPHEN: char = '\u{2011}';
 
 /// A picture as it was in its file, and as pixels if it could be read.
 pub struct Image {
@@ -83,6 +87,8 @@ pub struct Format {
     pub color: Option<Color>,
     pub highlight: Option<Color>,
     pub link: Option<Name>,
+    /// What it is written in, as in `fr-FR`, if that isn't the language of the document. Folio only keeps it.
+    pub language: Option<Name>,
     pub object: Option<Object>,
     /// Whether it is what Markdown has and Folio doesn't, such as HTML or a formula. It is shown and saved as it is written.
     pub is_raw: bool,
@@ -149,6 +155,11 @@ impl StyleId {
             StyleId::Heading3 => 3,
             _ => 0,
         }
+    }
+
+    /// Whether it stays on one page with what comes after it.
+    pub fn leads(self) -> bool {
+        self.heading() > 0 || matches!(self, StyleId::Title | StyleId::Subtitle)
     }
 
     pub fn of_heading(level: usize) -> StyleId {
@@ -604,6 +615,9 @@ pub fn band_parts(part: &str) -> Vec<(&str, bool)> {
     all
 }
 
+/// How far it is from one tab stop to the next in a new document.
+pub const TAB: f32 = 36.0;
+
 /// What is so for the whole document.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Setup {
@@ -620,6 +634,13 @@ pub struct Setup {
     pub title: Option<String>,
     /// What else its file says about it, such as who wrote it, by the names that a file of Word has for these.
     pub about: Vec<(&'static str, String)>,
+    /// The languages of a Word file: of most of its text, of East Asian letters, and of what is written from right to
+    /// left. They are only kept.
+    pub languages: [Option<Name>; 3],
+    /// How far it is from one tab stop to the next.
+    pub tab: f32,
+    /// What a Word file switches on for Word, by the names that it has for these. They are only kept.
+    pub switches: Vec<&'static str>,
     /// The lines at the start of a Markdown file that say things about it, as they are.
     pub front: String,
 }
@@ -807,6 +828,9 @@ impl Default for Setup {
             is_first_plain: false,
             title: None,
             about: Vec::new(),
+            languages: Default::default(),
+            tab: TAB,
+            switches: Vec::new(),
             front: String::new(),
         }
     }
@@ -840,6 +864,18 @@ impl Document {
             all.push(Rc::new(Para::body("")));
         }
         Document { paras: all, setup: Rc::new(setup) }
+    }
+
+    /// The same for a file that can't say which language a text is in.
+    pub fn without_languages(&self) -> Document {
+        let mut doc = self.clone();
+        for para in &mut doc.paras {
+            if para.runs.iter().any(|r| r.format.language.is_some()) {
+                let length = para.text.len();
+                Rc::make_mut(para).format(0, length, |f| f.language = None);
+            }
+        }
+        doc
     }
 
     /// The paragraphs of the table that this one is in: the first, and the one after the last.
@@ -901,7 +937,12 @@ impl Document {
 
 /// A paragraph's text for places that hold only text: with a space for each break, and with no pictures.
 pub fn plain(text: &str) -> String {
-    text.chars().filter(|c| *c != OBJECT).map(|c| if c == LINE_BREAK || c == '\t' { ' ' } else { c }).collect()
+    let shown = |c: char| match c {
+        LINE_BREAK | '\t' => ' ',
+        WHOLE_HYPHEN => '-',
+        c => c,
+    };
+    text.chars().filter(|c| *c != OBJECT && *c != SOFT_HYPHEN).map(shown).collect()
 }
 
 /// The same with the breaks as they are.

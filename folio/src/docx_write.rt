@@ -1,8 +1,8 @@
 //! Writes a document as Word does: a ZIP file with XML in it.
 
 use super::doc::{
-    Align, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_HANG, LIST_STEP, Level, Lines, List, Marker, OBJECT, Object, Para,
-    STYLES, Setup, Style, StyleId, Table, TableLook, band_parts, name,
+    Align, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_HANG, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object, Para,
+    SOFT_HYPHEN, STYLES, Setup, Style, StyleId, Table, TableLook, WHOLE_HYPHEN, band_parts, name,
 };
 use super::docx_read::takes;
 use super::layout::INK;
@@ -59,10 +59,15 @@ pub const LINE_INKS: [Color; 2] = [rgb(0xb4bcc5), rgb(0xd3d9df)];
 pub const LINE_THICK: u8 = 4;
 /// How the numbers of a list look in its first three levels. Deeper ones start over.
 pub const NUMBERS: [&str; 3] = ["decimal", "lowerLetter", "lowerRoman"];
-/// What a file can say about itself that is kept, besides its title.
-pub const ABOUT: [&str; 9] = [
-    "dc:creator", "dc:subject", "dc:description", "dc:language", "dc:identifier", "cp:keywords", "cp:category", "cp:contentStatus", "dcterms:created",
+/// What a file can say about itself that is kept, besides its title. The last ones are in a part of their own.
+pub const ABOUT: [&str; 13] = [
+    "dc:creator", "dc:subject", "dc:description", "dc:language", "dc:identifier", "cp:keywords", "cp:category", "cp:contentStatus", "cp:version",
+    "dcterms:created", "Company", "Manager", "HyperlinkBase",
 ];
+/// What the settings of a file can switch on that is kept, in the order that Word insists on.
+pub const SWITCHES: [&str; 5] = ["w:removePersonalInformation", "w:removeDateAndTime", "w:mirrorMargins", "w:trackRevisions", LAST_SWITCH];
+/// The only one of them that comes after the tab stops.
+const LAST_SWITCH: &str = "w:autoHyphenation";
 
 const LEVELS: usize = DEEPEST_LIST as usize + 1;
 
@@ -163,17 +168,19 @@ pub fn write(doc: &Document) -> Result<Vec<u8>, String> {
     }
 
     let title = doc.title();
-    let about: String = setup.about.iter().map(|(name, text)| {
-        let kind = if *name == "dcterms:created" { " xsi:type=\"dcterms:W3CDTF\"" } else { "" };
-        format!("<{name}{kind}>{}</{name}>", clean(text))
-    }).collect();
+    let about = |is_core: bool| -> String {
+        setup.about.iter().filter(|(name, _)| name.contains(':') == is_core).map(|(name, text)| {
+            let kind = if *name == "dcterms:created" { " xsi:type=\"dcterms:W3CDTF\"" } else { "" };
+            format!("<{name}{kind}>{}</{name}>", clean(text))
+        }).collect()
+    };
     let core = format!(
         "{HEAD}<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
 xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" \
-xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{about}</cp:coreProperties>",
-        clean(&title)
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{}</cp:coreProperties>",
+        clean(&title), about(true)
     );
-    let app = format!("{HEAD}<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Folio</Application></Properties>");
+    let app = format!("{HEAD}<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Folio</Application>{}</Properties>", about(false));
 
     let mut zip = Builder::new();
     zip.add("[Content_Types].xml", types.as_bytes());
@@ -182,7 +189,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{
     zip.add("word/_rels/document.xml.rels", relations(&own).as_bytes());
     zip.add("word/styles.xml", styles(setup).as_bytes());
     zip.add("word/numbering.xml", numbering.as_bytes());
-    zip.add("word/settings.xml", settings().as_bytes());
+    zip.add("word/settings.xml", settings(setup).as_bytes());
     zip.add("word/fontTable.xml", fonts().as_bytes());
     if has_header {
         zip.add("word/header1.xml", band(setup, &setup.header, "hdr", "Header", &title).as_bytes());
@@ -307,7 +314,35 @@ fn run_xml(format: &Format) -> String {
         Level::Sub => out.push_str("<w:vertAlign w:val=\"subscript\"/>"),
         Level::Base => {}
     }
+    if let Some(language) = &format.language {
+        out.push_str(&format!("<w:lang w:val=\"{language}\"/>"));
+    }
     if out.is_empty() { out } else { format!("<w:rPr>{out}</w:rPr>") }
+}
+
+/// The inside of a run with this text. Some signs are elements there.
+fn text_xml(text: &str) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    for (at, c) in text.char_indices().chain([(text.len(), LINE_BREAK)]) {
+        let sign = match c {
+            LINE_BREAK => "<w:br/>",
+            '\t' => "<w:tab/>",
+            SOFT_HYPHEN => "<w:softHyphen/>",
+            WHOLE_HYPHEN => "<w:noBreakHyphen/>",
+            _ => continue,
+        };
+        if at > from {
+            let part = &text[from..at];
+            let keeps = if part.starts_with(char::is_whitespace) || part.ends_with(char::is_whitespace) { " xml:space=\"preserve\"" } else { "" };
+            out.push_str(&format!("<w:t{keeps}>{}</w:t>", clean(part)));
+        }
+        if at < text.len() {
+            out.push_str(sign);
+        }
+        from = at + c.len_utf8();
+    }
+    out
 }
 
 // ---- The text
@@ -503,24 +538,7 @@ impl Writer<'_> {
             }
             return;
         }
-        self.out.push_str("<w:r>");
-        self.out.push_str(&own);
-        let mut from = 0;
-        for (at, c) in text.char_indices().chain([(text.len(), LINE_BREAK)]) {
-            if c != LINE_BREAK && c != '\t' {
-                continue;
-            }
-            if at > from {
-                let part = &text[from..at];
-                let keeps = if part.starts_with(char::is_whitespace) || part.ends_with(char::is_whitespace) { " xml:space=\"preserve\"" } else { "" };
-                self.out.push_str(&format!("<w:t{keeps}>{}</w:t>", clean(part)));
-            }
-            if at < text.len() {
-                self.out.push_str(if c == '\t' { "<w:tab/>" } else { "<w:br/>" });
-            }
-            from = at + 1;
-        }
-        self.out.push_str("</w:r>");
+        self.out.push_str(&format!("<w:r>{own}{}</w:r>", text_xml(text)));
     }
 
     fn picture(&mut self, object: &Object) -> String {
@@ -650,7 +668,7 @@ fn style_xml(id: StyleId, style: &Style, body: &Style) -> String {
     }
     out.push_str("<w:qFormat/><w:pPr>");
     let level = id.heading();
-    if level > 0 {
+    if id.leads() {
         out.push_str("<w:keepNext/><w:keepLines/>");
     }
     match id {
@@ -711,9 +729,9 @@ fn table_style(key: &str, name: &str, sides: &str) -> String {
 fn styles(setup: &Setup) -> String {
     let body = setup.style(StyleId::Body);
     let mut out = format!(
-        "{HEAD}<w:styles {NAMES}><w:docDefaults><w:rPrDefault><w:rPr>{}<w:sz w:val=\"{1}\"/><w:szCs w:val=\"{1}\"/></w:rPr></w:rPrDefault>\
+        "{HEAD}<w:styles {NAMES}><w:docDefaults><w:rPrDefault><w:rPr>{}<w:sz w:val=\"{1}\"/><w:szCs w:val=\"{1}\"/>{2}</w:rPr></w:rPrDefault>\
 <w:pPrDefault/></w:docDefaults>",
-        font_xml(&body.font), body.size
+        font_xml(&body.font), body.size, languages(&setup.languages)
     );
     for id in STYLES {
         out.push_str(&style_xml(id, setup.style(id), body));
@@ -743,10 +761,21 @@ fn styles(setup: &Setup) -> String {
     out
 }
 
-fn settings() -> String {
+/// What most of the text is written in, and what its East Asian letters and those from right to left are.
+fn languages(all: &[Option<Name>; 3]) -> String {
+    let named = ["val", "eastAsia", "bidi"].iter().zip(all).filter_map(|(kind, language)| language.as_ref().map(|l| (kind, l)));
+    let inner: String = named.map(|(kind, language)| format!(" w:{kind}=\"{language}\"")).collect();
+    if inner.is_empty() { inner } else { format!("<w:lang{inner}/>") }
+}
+
+fn settings(setup: &Setup) -> String {
+    let switches = |is_last: bool| -> String {
+        SWITCHES.iter().filter(|s| (**s == LAST_SWITCH) == is_last && setup.switches.contains(s)).map(|s| format!("<{s}/>")).collect()
+    };
     format!(
-        "{HEAD}<w:settings {NAMES}><w:zoom w:percent=\"100\"/><w:defaultTabStop w:val=\"720\"/><w:characterSpacingControl w:val=\"doNotCompress\"/>\
-<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat></w:settings>"
+        "{HEAD}<w:settings {NAMES}><w:zoom w:percent=\"100\"/>{}<w:defaultTabStop w:val=\"{}\"/>{}<w:characterSpacingControl w:val=\"doNotCompress\"/>\
+<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat></w:settings>",
+        switches(false), twips(setup.tab), switches(true)
     )
 }
 
@@ -784,7 +813,7 @@ fn band(setup: &Setup, parts: &super::doc::Band, root: &str, style: &str, title:
                 };
                 out.push_str(&format!("<w:fldSimple w:instr=\" {name} \"><w:r><w:t>{value}</w:t></w:r></w:fldSimple>"));
             } else {
-                out.push_str(&format!("<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", clean(text)));
+                out.push_str(&format!("<w:r>{}</w:r>", text_xml(text)));
             }
         }
     }

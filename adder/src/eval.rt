@@ -26,13 +26,18 @@ impl Word {
             // A larger float doesn't have all of its bits.
             Value::Real(x) if x.abs() <= 2f64.powi(53) => *x as i128,
             Value::Real(_) => return Err("That is too large for whole numbers".to_string()),
-            Value::Exact(r) => {
+            Value::Exact(r) | Value::Near(r) => {
                 // The lowest 100 bits of a long one.
                 let low = r.top.divide(&super::whole::Whole::from(1 << 100)).1.to_u128().unwrap_or(0) as i128;
                 if r.is_negative { -low } else { low }
             }
         };
         Ok(self.wrap(whole))
+    }
+
+    /// The same as a value, for calculating on.
+    pub fn kept(&self, value: &Value) -> Result<Value, String> {
+        Ok(Value::whole(self.cut(value)?).after(&[value.clone()]))
     }
 
     /// Whether a number has all its bits here, with a sign or without one.
@@ -105,7 +110,7 @@ impl Setting {
             let mut value = self.named(name).ok()?;
             // Bits only uses what is left of it in a word. The whole of it can be too long to write in base 16.
             if let Some(word) = self.word {
-                value = Value::whole(word.cut(&value).ok()?);
+                value = word.kept(&value).ok()?;
             }
             other.in_digits(&value, is_exact)
         };
@@ -158,34 +163,36 @@ impl Setting {
     }
 
     fn value(&self, node: &Node) -> Result<Value, String> {
-        let value = match node {
-            Node::Number(value) => value.clone(),
-            Node::Name(name) => self.named(name)?,
-            Node::Minus(inner) => self.value(inner)?.negated(),
-            Node::Not(inner) => Value::whole(!bits(&self.value(inner)?)?),
-            Node::Factorial(inner) => self.value(inner)?.factorial()?,
-            Node::Percent(inner) => self.value(inner)?.over(&Value::whole(100))?,
-            Node::Pair(op, left, right) => {
-                let a = self.value(left)?;
-                // 200 + 10% is 220 on every calculator.
-                let b = match (op, &**right) {
-                    (Op::Plus | Op::Minus, Node::Percent(share)) => a.times(&self.value(share)?.over(&Value::whole(100))?)?,
-                    _ => self.value(right)?,
-                };
-                self.pair(*op, &a, &b)?
-            }
-            Node::Call(func, given) => {
-                let mut values = Vec::with_capacity(given.len());
-                for node in given {
-                    values.push(self.value(node)?);
-                }
-                func.value(&values, self.is_degrees)?
-            }
+        let is_share = |op: &Op, right: &Node| matches!((op, right), (Op::Plus | Op::Minus, Node::Percent(_)));
+        let parts: Vec<&Node> = match node {
+            Node::Number(_) | Node::Name(_) => Vec::new(),
+            Node::Minus(inner) | Node::Not(inner) | Node::Factorial(inner) | Node::Percent(inner) => vec![&**inner],
+            Node::Pair(op, left, right) => match &**right {
+                Node::Percent(share) if is_share(op, right) => vec![&**left, &**share],
+                right => vec![&**left, right],
+            },
+            Node::Call(_, given) => given.iter().collect(),
         };
-        let Some(word) = self.word else {
-            return Ok(value);
+        let parts = parts.into_iter().map(|part| self.value(part)).collect::<Result<Vec<Value>, String>>()?;
+        let value = match (node, &parts[..]) {
+            (Node::Number(value), _) => value.clone(),
+            (Node::Name(name), _) => self.named(name)?,
+            (Node::Minus(_), [x]) => x.negated(),
+            (Node::Not(_), [x]) => Value::whole(!bits(x)?),
+            (Node::Factorial(_), [x]) => x.factorial()?,
+            (Node::Percent(_), [x]) => x.over(&Value::whole(100))?,
+            // 200 + 10% is 220 on every calculator.
+            (Node::Pair(op, _, right), [a, b]) if is_share(op, right) => self.pair(*op, a, &a.times(&b.over(&Value::whole(100))?)?)?,
+            (Node::Pair(op, _, _), [a, b]) => self.pair(*op, a, b)?,
+            (Node::Call(func, _), _) => func.value(&parts, self.is_degrees)?,
+            _ => return Err(super::value::NOT_REAL.to_string()),
         };
-        Ok(Value::whole(word.cut(&value)?))
+        // This is the one place that decides what is exact, for every operation and function.
+        let value = value.after(&parts);
+        match self.word {
+            Some(word) => word.kept(&value),
+            None => Ok(value),
+        }
     }
 
     fn pair(&self, op: Op, a: &Value, b: &Value) -> Result<Value, String> {
@@ -402,10 +409,17 @@ mod tests {
             ("exp(√2 − √2)", "≈1"), ("0^(√2 − √2)", "≈1"), ("(√(10^20 + 1) − 10^10) mod 2", "≈0"), ("sign(√2 − √2)", "≈0"),
             ("√(1 + 10^−17)", "≈1"), ("e^(10^−17)", "≈1"), ("cos(10^−9)", "≈1"), ("√3 × √3 + 1", "≈4"), ("floor(√2 × √2)", "≈2"), ("round(√2, 1)", "≈1.4"),
             ("min(10^10, √(10^20 − 1))", "≈10,000,000,000"), ("max(3, √2)", "≈3"), ("log(√10)", "≈0.5"), ("8^√0", "1"),
+            // The first is 1, and the second has no value. Only a float says otherwise, so not even 0 is sure behind one.
+            ("0^(√2 × √2 − 2)", "≈0"), ("0 ÷ (√2 × √2 − 2)", "≈0"), ("√2 × 0", "≈0"), ("(√2)^0", "≈1"), ("1^√2", "≈1"),
             // These are fractions, whatever way leads to them.
-            ("√2 × 0", "0"), ("√2^0", "1"), ("0^0", "1"), ("0^√2", "0"), ("√2.25", "1.5"), ("cbrt 0.001", "0.1"), ("8^(2 ÷ 3)", "4"), ("0.00032^(1 ÷ 5)", "0.2"),
+            ("0^0", "1"), ("√2.25", "1.5"), ("cbrt 0.001", "0.1"), ("8^(2 ÷ 3)", "4"), ("0.00032^(1 ÷ 5)", "0.2"),
             ("8^(−1 ÷ 3)", "0.5"), ("cbrt(10^60)", "100,000,000,000,000,000,000"), ("root((2 ÷ 3)^7, 7) × 3", "2"), ("log(8, 4)", "1.5"), ("log(0.001)", "−3"),
             ("log2(1 ÷ 8)", "−3"), ("log(4, 8)", "≈0.666666666666667"), ("log(4, 8) × 3", "2"), ("exp 0", "1"), ("cosh 0", "1"), ("sinh 0", "0"), ("tanh 0", "0"),
+            ("log(2^100 × 3^50, 12)", "50"), ("log(2, 2^40)", "0.025"), ("log(4 ÷ 9, 27 ÷ 8) × 3", "−2"), ("log2(2^39999)", "39,999"), ("log(1, 7)", "0"),
+            ("asin 0.5 + asin(−1)", "−60"), ("acos(−0.5) + acos 0", "210"), ("atan(−1)", "−45"), ("atan 0.5", "≈26.565051177078"), ("tan(1 ÷ 10^400)", "! That is too small"),
+            // They are next to a power of the base, and far too long to try that with their own powers.
+            ("log(10^1000 + 1)", "≈1,000"), ("log2(2^3500 + 1)", "≈3,500"), ("log(1 ÷ (10^1000 + 1))", "≈−1,000"), ("log(10^4000 − 1)", "≈4,000"),
+            ("log(1 + 2 × 10^−20 + 10^−1010, 1 + 10^−20 + 10^−1010)", "≈2"),
             // One that is too long to be exact is a float in all of its parts.
             ("exp(3^2500 ÷ 2^3960)", "≈200.527861475214"), ("sin(3^2500 ÷ 2^3960)", "≈0.0923871527352997"),
         ]);
@@ -414,6 +428,105 @@ mod tests {
             ("sin 0", "0"), ("cos 0", "1"), ("tan(√2 − √2)", "≈0"), ("asin 0", "0"), ("atan 0", "0"), ("acos 1", "0"), ("asin 1", "≈1.5707963267949"),
             ("sin(3^2500 ÷ 2^3960)", "≈−0.831738636219024"),
         ]);
+    }
+
+    /// Random sums, in every mode. What a float led to is never exact, whatever is done to it.
+    #[test]
+    fn nothing_behind_a_float_is_exact() {
+        fn sum(pick: &mut dyn FnMut(usize) -> usize, levels: usize) -> String {
+            if levels == 0 {
+                return ["0", "1", "2", "3", "0.5", "4", "9", "30", "90", "1000", "√2", "π", "e", "(√2 × √2 − 2)", "1.5…"][pick(15)].to_string();
+            }
+            let a = sum(pick, levels - 1);
+            match pick(5) {
+                0 | 1 => {
+                    let op = ["+", "−", "×", "÷", "^", "mod", "and", "or", "xor", "<<", ">>"][pick(11)];
+                    format!("({a}) {op} ({})", sum(pick, levels - 1))
+                }
+                2 => format!("({a}){}", ["!", "%", "²", "⁻¹", " + 10%", " × 0"][pick(6)]),
+                3 => format!("{}({a})", ["−", "not ", "√", "∛", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh"][pick(13)]),
+                _ => {
+                    let (func, _, least, most) = super::super::func::ALL[pick(27)];
+                    let more = (1..if most > least { least + pick(2) } else { least }).map(|_| format!(", {}", sum(pick, levels - 1))).collect::<String>();
+                    format!("{}({a}{more})", func.name())
+                }
+            }
+        }
+        /// The value of a tree, after a look at all that is in it.
+        fn check(setting: &Setting, node: &Node, seen: &mut usize) -> Option<Value> {
+            let parts: Vec<&Node> = match node {
+                Node::Number(_) | Node::Name(_) => Vec::new(),
+                Node::Minus(inner) | Node::Not(inner) | Node::Factorial(inner) | Node::Percent(inner) => vec![&**inner],
+                Node::Pair(_, left, right) => vec![&**left, &**right],
+                Node::Call(_, given) => given.iter().collect(),
+            };
+            let is_near = parts.into_iter().map(|part| check(setting, part, seen)).collect::<Vec<_>>().iter().any(|v| v.as_ref().map_or(false, |v| !v.is_exact()));
+            let value = setting.value(node).ok();
+            if let Some(value) = value.as_ref().filter(|_| is_near) {
+                assert!(!value.is_exact() && value.show().is_rounded, "{node:?} is {value:?}");
+                *seen += 1;
+            }
+            value
+        }
+        let mut seed = 11u32;
+        let mut pick = |most: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % most
+        };
+        let mut seen = 0;
+        for i in 0..3000 {
+            let text = sum(&mut pick, 1 + i % 3);
+            let word = (i % 4 == 0).then(|| Word { bits: [8, 16, 32, 64][i / 4 % 4], is_signed: i % 8 == 0 });
+            let setting = Setting { is_degrees: i % 2 == 0, word, ..Setting::new() };
+            if let Ok(entry) = setting.read(&text, None) {
+                check(&setting, &entry.node, &mut seen);
+            }
+        }
+        assert!(seen > 1000, "{seen}");
+    }
+
+    #[test]
+    fn what_bits_keeps_of_a_float_is_only_close() {
+        let long = Setting { word: Some(Word { bits: 64, is_signed: false }), ..Setting::new() };
+        all(&long, &[
+            // The whole part of the first is one less.
+            ("√(2^62 − 1)", "≈2,147,483,648"), ("log(10^15 − 1)", "≈15"), ("cbrt(2^60 − 1)", "≈1,048,576"), ("√2", "≈1"), ("π", "≈3"), ("√2 − √2", "≈0"),
+            ("not √2", "≈18,446,744,073,709,551,614"), ("(√2 << 60) or 1", "≈1,152,921,504,606,846,977"), ("gcd(√17, 6)", "≈2"), ("sin 45", "≈0"),
+            // A float has all of its bits up to 2^53, which is between these.
+            ("exp 36", "≈4,311,231,547,115,195"), ("exp 37", "! That is too large for whole numbers"),
+            // These are whole numbers all the way, and a processor drops what is behind the point.
+            ("√16", "4"), ("7 ÷ 2", "3"), ("log 1000", "3"), ("sin 30", "0"), ("cbrt 27 << 2", "12"),
+        ]);
+        let hex = Setting { base: 16, ..long.clone() };
+        all(&hex, &[("FF…", "≈255"), ("0xFF… + 1", "≈256"), ("FFFFFFFFFFFFFFFF…", "≈18,446,744,073,709,551,615")]);
+        assert_eq!(long.write_for("1.5… + 2", &hex, false, false), ("1… + 2".to_string(), false));
+    }
+
+    #[test]
+    fn powers_with_long_exponents() {
+        all(&Setting::new(), &[
+            ("(−1)^(10^31 + 1)", "−1"), ("(−1)^(10^31)", "1"), ("1^(10^40)", "1"), ("0^(10^40)", "0"), ("(−1)^(−(10^31) − 1)", "−1"),
+            // Worked out elsewhere, with 200 digits.
+            ("(−1 − 10^−31)^(10^31 + 1)", "≈−2.71828182845905"), ("(1 − 10^−35)^(10^36)", "≈0.0000453999297624849"),
+            ("2^(10^31)", "! That is too large"), ("0.5^(10^31)", "! That is too small"), ("(−2)^(10^31 + 1)", "! That is too large"),
+            ("(√2 − √2 − 1)^(2^53 + 1)", "≈−1"), ("(−1)^(√2 × 10^20)", "! That isn't a real number"), ("(−8)^(1 ÷ 3)", "! That isn't a real number"),
+        ]);
+    }
+
+    #[test]
+    fn exact_numbers_have_up_to_12_000_digits() {
+        all(&Setting::new(), &[
+            ("10^12000", "1×10¹²⁰⁰⁰"), ("2^39999 ÷ 2^39998", "2"), ("10^6000 × 10^6000 ÷ 10^11999", "10"), ("3500! ÷ 3499!", "3,500"), ("10^−12000 × 10^12000", "1"),
+            ("choose(100000, 3100)", "≈7.35882607947679×10⁵⁹⁹⁹"), ("choose(5, 3)", "10"), ("arrange(5, 0)", "1"), ("choose(3, 4)", "0"),
+            ("10^9000 × 10^9000", "! That is too large"), ("10^12100", "! That is too large"), ("4000!", "! That is too large"), ("arrange(10^30, 3000)", "! That is too large"),
+            ("choose(10^30, 10^29)", "! That is too large"), ("10^−9000 × 10^−9000", "! That is too small"),
+        ]);
+    }
+
+    #[test]
+    fn mod_needs_digits_for_what_is_left() {
+        let why = "! That is too large for mod";
+        all(&Setting::new(), &[("10^30 mod 7", "1"), ("10^20 mod π", why), ("(√2 × 10^20) mod 3", why), ("100 mod π", "≈2.61062773871642")]);
     }
 
     #[test]
@@ -455,7 +568,7 @@ mod tests {
         let why = "! A sign is missing between these numbers";
         all(&Setting::new(), &[
             ("1 000 + 5", why), ("1 1/2", why), ("3 .5", why), ("sin^2 30 40", why), ("0b11 5", why), ("(5)3", "15"), ("2(3)4", "24"),
-            ("5! 3", "360"), ("50% 3", "1.5"), ("2² 3", "12"), ("2 π 0", "0"),
+            ("5! 3", "360"), ("50% 3", "1.5"), ("2² 3", "12"), ("2 π 0", "≈0"),
         ]);
         all(&Setting { base: 2, ..Setting::new() }, &[("1111 0000", why), ("1.1", "! A number in base 2 has no point"), ("1111(10)", "30")]);
         all(&Setting { base: 16, ..Setting::new() }, &[("DEAD BEEF", why), (".5", "! A number in base 16 has no point")]);
@@ -596,7 +709,7 @@ mod tests {
             assert_eq!(value.written(false).as_str(), wanted);
             assert_eq!(setting.work_out(&value.written(true)).unwrap().1, value, "{text}");
         }
-        all(&setting, &[("1.4142135623730951…²", "≈2"), ("1.4142135623730951²", "≈2"), ("1e400…", "! That is too large"), ("5 …", "! “…” means nothing here")]);
+        all(&setting, &[("1.4142135623730951…²", "≈2"), ("1.4142135623730951²", "≈2"), ("1e400…", "≈1×10⁴⁰⁰"), ("5… − 5…", "≈0"), ("5 …", "! “…” means nothing here")]);
     }
 
     #[test]
@@ -628,7 +741,7 @@ mod tests {
         assert_eq!(then.write_for("rs", &now, true, false).0.as_str(), "(1)(4)");
         // In base 16, a is a digit.
         let hex = Setting { base: 16, word: Some(Word { bits: 32, is_signed: true }), ..now.clone() };
-        assert_eq!(now.write_for("12a + e + r", &hex, false, false), ("C(2) + 2 + r".to_string(), false));
+        assert_eq!(now.write_for("12a + e + r", &hex, false, false), ("C(2) + 2… + r".to_string(), false));
         assert_eq!(now.write_for("1.5 + 12", &hex, false, false), ("1 + C".to_string(), false));
         // 10^400 ÷ 3 is too long for base 16, but its lowest bits aren't.
         let long = Setting { names: named(&[("r", "10^400/3")]).names, ..hex.clone() };

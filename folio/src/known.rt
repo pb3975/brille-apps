@@ -1,0 +1,843 @@
+//! What Folio knows of the elements in a Word file.
+//!
+//! A file can have far more in it than Folio keeps. So this isn't a list of what is lost, but of what is understood, and
+//! whatever isn't in it is told as lost. A program that writes something new can't make Folio lose it without a word.
+
+use office::xml::Node;
+use std::collections::HashMap;
+
+pub const CHANGES: &str = "changes that were marked";
+pub const FIELDS: &str = "fields, but for their text";
+pub const CELLS: &str = "the look of cells";
+/// Told only where there are such letters.
+pub const ASIAN: &str = "fonts and settings for Asian, Arabic or Hebrew letters";
+/// Told only of what isn't a heading.
+pub const OUTLINE: &str = "outline levels of paragraphs";
+pub const PROTECTION: &str = "what protects it from changes";
+pub const DATA: &str = "data for other programs";
+pub const FRAMES: &str = "frames and shadows of pictures";
+pub const BINDING: &str = "room for the binding of a book";
+
+/// A line in brackets names elements, and what is told of anything in them that isn't listed below it.
+///
+/// The others are an element each, with the attributes that it may have. `a|b` are the only values that an attribute may
+/// have, where OFF stands for all that switch something off, and a star for any end. One with a `!` has to be there.
+/// If something else is there, what is behind the colon is told, or else what the group says. An element that has some in
+/// it and no group of its own is told too.
+///
+/// `*` is for any attributes. With a `.`, `docx_read` sees to all of the element: it keeps it, or tells of it. With a
+/// `~`, no one misses it, and the README lists such things.
+const KNOWN: &str = "
+[w:document] parts that Folio doesn't know
+w:body
+w:background w:color=FFFFFF|ffffff|auto w:themeColor=background1 : the color of pages
+
+[w:background] the color of pages
+v:background *
+
+[w:body w:hdr w:ftr w:p w:hyperlink w:fldSimple w:sdtContent w:ins w:moveTo w:smartTag w:customXml w:dir w:bdo w:rubyBase w:tbl w:tr w:tc w:txbxContent] parts that Folio doesn't know
+w:p
+w:r
+w:tbl
+w:tr
+w:tc
+w:pPr .
+w:tblPr
+w:tblPrEx .
+w:tblGrid
+w:trPr
+w:tcPr
+w:sectPr
+w:sdt
+w:hyperlink r:id w:anchor w:docLocation w:history w:tgtFrame w:tooltip= : notes that show at links
+w:fldSimple w:instr w:fldLock w:dirty
+w:ins *
+w:moveTo *
+w:del .
+w:moveFrom .
+w:dir *
+w:bdo *
+w:smartTag *
+w:smartTagPr ~
+w:customXml ! : data for other programs
+w:customXmlPr ~
+w:bookmarkStart .
+w:bookmarkEnd ~
+w:proofErr ~
+w:commentRangeStart ~
+w:commentRangeEnd ~
+w:moveFromRangeStart ~
+w:moveFromRangeEnd ~
+w:moveToRangeStart ~
+w:moveToRangeEnd ~
+w:customXmlInsRangeStart ! : changes that were marked
+w:customXmlInsRangeEnd ~
+w:customXmlDelRangeStart ! : changes that were marked
+w:customXmlDelRangeEnd ~
+w:customXmlMoveFromRangeStart ! : changes that were marked
+w:customXmlMoveFromRangeEnd ~
+w:customXmlMoveToRangeStart ! : changes that were marked
+w:customXmlMoveToRangeEnd ~
+w:permStart ! : what protects it from changes
+w:permEnd ~
+w:altChunk .
+w:subDoc ! : parts of other files
+m:oMath .
+m:oMathPara .
+
+[w:sdt] form controls, but for their text
+w:sdtPr .
+w:sdtEndPr ~
+w:sdtContent
+
+[w:r] parts that Folio doesn't know
+w:rPr .
+w:t
+w:tab
+w:br w:type w:clear
+w:cr
+w:ptab .
+w:softHyphen
+w:noBreakHyphen
+w:sym .
+w16se:symEx .
+w:drawing
+w:pict *
+w:object *
+w:ruby
+w:fldChar w:fldCharType w:fldLock w:dirty
+w:instrText
+w:delText ~
+w:delInstrText ~
+w:footnoteReference .
+w:endnoteReference .
+w:commentReference ~
+w:lastRenderedPageBreak ~
+w:annotationRef ~
+w:footnoteRef ~
+w:endnoteRef ~
+w:separator ~
+w:continuationSeparator ~
+w:pgNum ! : fields, but for their text
+w:dayShort ! : fields, but for their text
+w:dayLong ! : fields, but for their text
+w:monthShort ! : fields, but for their text
+w:monthLong ! : fields, but for their text
+w:yearShort ! : fields, but for their text
+w:yearLong ! : fields, but for their text
+w:contentPart ! : drawings
+
+[w:fldChar] fields, but for their text
+w:ffData .
+w:fldData ~
+w:numberingChange ! : changes that were marked
+
+[w:ruby] small text above other text
+w:rubyPr ~
+w:rt ~
+w:rubyBase
+
+[w:tblPr] other settings of tables
+w:tblStyle .
+w:tblpPr .
+w:tblOverlap ~
+w:bidiVisual !w:val=OFF : writing from right to left
+w:tblStyleRowBandSize ~
+w:tblStyleColBandSize ~
+w:tblW ~
+w:tblLayout ~
+w:jc .
+w:tblCellSpacing w:w=0 w:type : the look of cells
+w:tblInd .
+w:tblBorders .
+w:shd .
+w:tblCellMar .
+w:tblLook .
+w:tblCaption w:val= : descriptions of tables
+w:tblDescription w:val= : descriptions of tables
+w:tblPrChange ! : changes that were marked
+
+[w:tblGrid] other settings of tables
+w:gridCol w:w
+w:tblGridChange ! : changes that were marked
+
+[w:trPr] other settings of tables
+w:cnfStyle ~
+w:divId ~
+w:gridBefore w:val=0 : the look of cells
+w:gridAfter w:val=0 : the look of cells
+w:wBefore ~
+w:wAfter ~
+w:cantSplit .
+w:tblHeader .
+w:trHeight .
+w:tblCellSpacing w:w=0 w:type : the look of cells
+w:jc w:val=left|start : where tables stand
+w:hidden !w:val=OFF : hidden text
+w:ins .
+w:del .
+w:trPrChange ! : changes that were marked
+
+[w:tcPr] the look of cells
+w:cnfStyle ~
+w:tcW ~
+w:noWrap ~
+w:hideMark ~
+w:gridSpan .
+w:vMerge .
+w:hMerge ! : cells that are joined
+w:tcBorders .
+w:shd .
+w:tcMar .
+w:vAlign .
+w:textDirection .
+w:tcFitText !w:val=OFF
+w:cellIns ! : changes that were marked
+w:cellDel ! : changes that were marked
+w:cellMerge ! : changes that were marked
+w:tcPrChange ! : changes that were marked
+
+[w:sectPr] other settings of pages
+w:headerReference .
+w:footerReference .
+w:footnotePr ~
+w:endnotePr ~
+w:type w:val=nextPage|continuous|nextColumn : sections that start on an odd or an even page
+w:pgSz w:w w:h w:orient w:code
+w:pgMar w:top w:bottom w:left w:right w:header w:footer w:gutter=0|0pt : room for the binding of a book
+w:paperSrc w:first=0 w:other=0 : where a printer takes its paper from
+w:pgBorders .
+w:lnNumType .
+w:pgNumType w:fmt w:start : how pages are numbered
+w:cols .
+w:formProt ~
+w:vAlign .
+w:noEndnote ~
+w:titlePg .
+w:textDirection .
+w:bidi .
+w:rtlGutter ~
+w:docGrid .
+w:printerSettings ~
+w:sectPrChange ! : changes that were marked
+w15:footnoteColumns ~
+
+[w:pPr] other settings of paragraphs
+w:pStyle .
+w:keepNext .
+w:keepLines .
+w:pageBreakBefore .
+w:framePr .
+w:widowControl ~
+w:numPr
+w:suppressLineNumbers ~
+w:suppressAutoHyphens .
+w:pBdr .
+w:shd .
+w:tabs .
+w:kinsoku w:val=ON : fonts and settings for Asian, Arabic or Hebrew letters
+w:wordWrap w:val=ON : fonts and settings for Asian, Arabic or Hebrew letters
+w:overflowPunct w:val=ON : fonts and settings for Asian, Arabic or Hebrew letters
+w:topLinePunct !w:val=OFF : fonts and settings for Asian, Arabic or Hebrew letters
+w:autoSpaceDE w:val=ON : fonts and settings for Asian, Arabic or Hebrew letters
+w:autoSpaceDN w:val=ON : fonts and settings for Asian, Arabic or Hebrew letters
+w:adjustRightInd ~
+w:snapToGrid ~
+w:bidi .
+w:spacing w:before w:after w:line w:lineRule w:beforeAutospacing w:afterAutospacing w:beforeLines w:afterLines
+w:ind w:left w:start w:right w:end w:hanging w:firstLine w:leftChars w:startChars w:rightChars w:endChars w:hangingChars w:firstLineChars
+w:contextualSpacing .
+w:mirrorIndents !w:val=OFF : room for the binding of a book
+w:suppressOverlap ~
+w:jc w:val=left|start|center|right|end|both : text that is spread over whole lines
+w:textDirection !w:val=lrTb|lr : text from top to bottom
+w:textAlignment ~
+w:textboxTightWrap ~
+w:outlineLvl !w:val=9 : outline levels of paragraphs
+w:divId ~
+w:cnfStyle ~
+w:rPr .
+w:sectPr .
+w:pPrChange .
+
+[w:numPr] changes that were marked
+w:ilvl w:val
+w:numId w:val
+
+[w:rPr] wide letters and other effects
+w:rStyle .
+w:rFonts w:ascii w:hAnsi w:eastAsia w:cs w:asciiTheme w:hAnsiTheme w:eastAsiaTheme w:cstheme w:hint
+w:b .
+w:bCs .
+w:i .
+w:iCs .
+w:caps .
+w:smallCaps .
+w:strike .
+w:dstrike .
+w:outline !w:val=OFF
+w:shadow !w:val=OFF
+w:emboss !w:val=OFF
+w:imprint !w:val=OFF
+w:noProof ~
+w:snapToGrid ~
+w:vanish .
+w:webHidden ~
+w:color .
+w:spacing !w:val=0|0pt
+w:w !w:val=100|100%|0
+w:kern ~
+w:position !w:val=0|0pt
+w:sz .
+w:szCs .
+w:highlight .
+w:u .
+w:effect !w:val=none
+w:bdr !w:val=none|nil w:sz w:space w:color w:frame w:shadow w:themeColor w:themeTint w:themeShade
+w:shd .
+w:vertAlign .
+w:rtl .
+w:cs ~
+w:em !w:val=none
+w:lang .
+w:eastAsianLayout w:id : fonts and settings for Asian, Arabic or Hebrew letters
+w:specVanish !w:val=OFF : hidden text
+w:oMath ~
+w:rPrChange .
+w:ins .
+w:del .
+w:moveFrom .
+w:moveTo .
+w14:ligatures ~
+w14:cntxtAlts !w14:val=OFF
+w14:numForm !w14:val=default|lining
+w14:numSpacing !w14:val=default
+w14:stylisticSets
+w14:glow !w14:rad=0
+w14:shadow w14:blurRad=0 !w14:dist=0 w14:dir w14:sx w14:sy w14:kx w14:ky w14:algn
+w14:reflection w14:blurRad w14:stA=0 w14:stPos w14:endA=0 !w14:endPos=0 w14:dist w14:dir w14:fadeDir w14:sx w14:sy w14:kx w14:ky w14:algn
+w14:props3d !w14:extrusionH=0 !w14:contourW=0 w14:prstMaterial
+w14:textOutline .
+w16se:symEx ~
+
+[w14:stylisticSets] wide letters and other effects
+
+[w:drawing] drawings
+wp:inline *
+wp:anchor *
+
+[wp:inline wp:anchor] other settings of pictures
+wp:extent cx cy
+wp:effectExtent ~
+wp:docPr id name descr title hidden=OFF : hidden pictures and shapes
+wp:cNvGraphicFramePr ~
+wp:simplePos ~
+wp:positionH ~
+wp:positionV ~
+wp:wrapNone ~
+wp:wrapSquare ~
+wp:wrapTight ~
+wp:wrapThrough ~
+wp:wrapTopAndBottom ~
+wp14:sizeRelH ~
+wp14:sizeRelV ~
+a:graphic
+
+[wp:docPr pic:cNvPr] other settings of pictures
+a:hlinkClick r:id history tgtFrame tooltip= : notes that show at links
+a:extLst
+
+[a:extLst] other settings of pictures
+a:ext *
+
+[a:ext] other settings of pictures
+a14:useLocalDpi ~
+a14:compatExt ~
+a14:hiddenLine ~
+a14:hiddenFill ~
+a14:hiddenEffects ~
+a14:hiddenScene3d ~
+a14:hiddenSp3d ~
+a14:shadowObscured ~
+a16:creationId ~
+a14:imgProps ! : effects on pictures
+asvg:svgBlip ! : pictures in SVG, but for their copies in pixels
+adec:decorative val=OFF : that a picture is only for decoration
+a1611:picAttrSrcUrl ! : where pictures are from
+
+[a:graphic] drawings
+a:graphicData uri
+
+[a:graphicData] drawings
+pic:pic
+wps:wsp *
+wpg:wgp
+wpc:wpc .
+c:chart .
+dgm:relIds ! : drawings
+lc:lockedCanvas ! : drawings
+
+[wps:wsp] drawings
+wps:cNvPr ~
+wps:cNvSpPr ~
+wps:cNvCnPr ~
+wps:nvSpPr ~
+wps:spPr ~
+wps:style ~
+wps:bodyPr ~
+wps:extLst ~
+wps:linkedTxbx ~
+wps:txbx *
+
+[wps:txbx] drawings
+w:txbxContent
+wps:extLst ~
+
+[wpg:wgp wpg:grpSp] drawings
+wpg:cNvPr ~
+wpg:cNvGrpSpPr ~
+wpg:grpSpPr ~
+wpg:graphicFrame ~
+wpg:extLst ~
+wpg:grpSp
+wps:wsp *
+pic:pic
+
+[w:pict w:object v:group] drawings
+v:shapetype ~
+v:shape *
+v:rect *
+v:roundrect *
+v:oval *
+v:line *
+v:polyline *
+v:arc *
+v:curve *
+v:image *
+v:group *
+w10:wrap ~
+w10:anchorlock ~
+o:lock ~
+o:diagram ~
+o:OLEObject ! : files within it, but for their pictures
+w:control ! : form controls, but for their text
+w:movie ! : files within it, but for their pictures
+
+[v:shape v:rect v:roundrect v:oval v:line v:polyline v:arc v:curve v:image] drawings
+v:path ~
+v:formulas ~
+v:handles ~
+v:fill ~
+v:stroke ~
+v:shadow ~
+v:textpath ~
+v:wrap ~
+o:lock ~
+o:extrusion ~
+o:callout ~
+o:skew ~
+o:complex ~
+o:signatureline ! : lines to sign on
+w10:wrap ~
+w10:anchorlock ~
+w10:bordertop ! : frames and shadows of pictures
+w10:borderbottom ! : frames and shadows of pictures
+w10:borderleft ! : frames and shadows of pictures
+w10:borderright ! : frames and shadows of pictures
+v:imagedata detectmouseclick r:id r:embed r:href r:pict o:title o:href o:relid src cropleft croptop cropright cropbottom chromakey=none gain=1 blacklevel=0 gamma=1 grayscale=f|false bilevel=f|false : effects on pictures
+v:textbox *
+
+[v:textbox] drawings
+w:txbxContent
+div ~
+
+[pic:pic] other settings of pictures
+pic:nvPicPr
+pic:blipFill dpi rotWithShape
+pic:spPr bwMode
+pic:extLst
+
+[pic:extLst] other settings of pictures
+
+[pic:nvPicPr] other settings of pictures
+pic:cNvPr id name descr title hidden=OFF : hidden pictures and shapes
+pic:cNvPicPr ~
+
+[pic:blipFill] other settings of pictures
+a:blip r:embed cstate : where pictures are from
+a:srcRect .
+a:stretch
+
+[a:stretch] other settings of pictures
+a:fillRect l=0 t=0 r=0 b=0
+
+[a:blip] effects on pictures
+a:alphaModFix !amt=100000|100%
+a:lum bright=0|0% contrast=0|0%
+a:extLst
+
+[pic:spPr] frames and shadows of pictures
+a:xfrm .
+a:prstGeom .
+a:noFill ~
+a:ln .
+a:effectLst .
+a:extLst
+
+[w:settings] other settings of the file
+w:writeProtection ! : what protects it from changes
+w:view ~
+w:zoom ~
+w:removePersonalInformation .
+w:removeDateAndTime .
+w:doNotDisplayPageBoundaries ~
+w:displayBackgroundShape ~
+w:printPostScriptOverText ~
+w:printFractionalCharacterWidth ~
+w:printFormsData ~
+w:embedTrueTypeFonts !w:val=OFF : fonts that it brings along
+w:embedSystemFonts ~
+w:saveSubsetFonts ~
+w:saveFormsData ~
+w:mirrorMargins .
+w:alignBordersAndEdges ~
+w:bordersDoNotSurroundHeader ~
+w:bordersDoNotSurroundFooter ~
+w:gutterAtTop ~
+w:hideSpellingErrors ~
+w:hideGrammaticalErrors ~
+w:activeWritingStyle ~
+w:proofState ~
+w:formsDesign ~
+w:attachedTemplate .
+w:linkStyles ~
+w:stylePaneFormatFilter ~
+w:stylePaneSortMethod ~
+w:documentType ~
+w:mailMerge ! : what makes it a letter to many people
+w:revisionView ~
+w:trackRevisions .
+w:doNotTrackMoves ~
+w:doNotTrackFormatting ~
+w:documentProtection .
+w:autoFormatOverride ~
+w:styleLockTheme ~
+w:styleLockQFSet ~
+w:defaultTabStop .
+w:autoHyphenation .
+w:consecutiveHyphenLimit ~
+w:hyphenationZone ~
+w:doNotHyphenateCaps ~
+w:showEnvelope ~
+w:summaryLength ~
+w:clickAndTypeStyle ~
+w:defaultTableStyle ~
+w:evenAndOddHeaders .
+w:bookFoldRevPrinting !w:val=OFF : room for the binding of a book
+w:bookFoldPrinting !w:val=OFF : room for the binding of a book
+w:bookFoldPrintingSheets ~
+w:drawingGridHorizontalSpacing ~
+w:drawingGridVerticalSpacing ~
+w:displayHorizontalDrawingGridEvery ~
+w:displayVerticalDrawingGridEvery ~
+w:doNotUseMarginsForDrawingGridOrigin ~
+w:drawingGridHorizontalOrigin ~
+w:drawingGridVerticalOrigin ~
+w:doNotShadeFormData ~
+w:noPunctuationKerning ~
+w:characterSpacingControl ~
+w:printTwoOnOne !w:val=OFF
+w:strictFirstAndLastChars ~
+w:noLineBreaksAfter ~
+w:noLineBreaksBefore ~
+w:savePreviewPicture ~
+w:doNotValidateAgainstSchema ~
+w:saveInvalidXml ~
+w:ignoreMixedContent ~
+w:alwaysShowPlaceholderText ~
+w:doNotDemarcateInvalidXml ~
+w:showXMLTags ~
+w:alwaysMergeEmptyNamespace ~
+w:updateFields ~
+w:hdrShapeDefaults ~
+w:footnotePr ~
+w:endnotePr ~
+w:compat ~
+w:docVars
+w:rsids ~
+m:mathPr ~
+w:attachedSchema ! : data for other programs
+w:themeFontLang ~
+w:clrSchemeMapping ~
+w:doNotIncludeSubdocsInStats ~
+w:doNotAutoCompressPictures ~
+w:forceUpgrade ~
+w:captions ~
+w:readModeInkLockDown ~
+w:smartTagType ~
+sl:schemaLibrary ! : data for other programs
+w:shapeDefaults ~
+w:doNotEmbedSmartTags ~
+w:decimalSymbol ~
+w:listSeparator ~
+w:uiCompat97To2003 ~
+w14:docId ~
+w14:conflictMode ~
+w14:discardImageEditingData ~
+w14:defaultImageDpi ~
+w15:chartTrackingRefBased ~
+w15:docId ~
+
+[w:docVars] data for other programs
+w:docVar w:name=__Grammarly* w:val
+
+[w:lvl] other numbers and signs of lists
+w:start .
+w:numFmt w:val
+w:lvlRestart !
+w:pStyle ~
+w:isLgl !w:val=OFF
+w:suff !w:val=tab|Tab
+w:lvlText .
+w:lvlPicBulletId !
+w:legacy ~
+w:lvlJc ~
+w:pPr ~
+w:rPr .
+
+[cp:coreProperties] properties of its own
+dc:title .
+dc:creator .
+dc:subject .
+dc:description .
+dc:language .
+dc:identifier .
+cp:keywords .
+cp:category .
+cp:contentStatus .
+cp:version .
+dcterms:created .
+dcterms:modified ~
+cp:lastModifiedBy ~
+cp:lastPrinted ~
+cp:revision ~
+";
+
+/// Attributes that Word gives to anything, to find it again for itself.
+const ANYWHERE: [&str; 11] =
+    ["xmlns", "w:rsid", "w14:paraId", "w14:textId", "w14:noSpellErr", "w14:anchorId", "w16du:", "wp14:", "mc:", "xml:", "xsi:"];
+
+struct Attribute {
+    name: &'static str,
+    /// If there are none, any value is fine.
+    values: Vec<&'static str>,
+    has_to_be: bool,
+}
+
+struct Rule {
+    name: &'static str,
+    /// Whether the element isn't looked at here.
+    is_left: bool,
+    is_any: bool,
+    is_never: bool,
+    attributes: Vec<Attribute>,
+    /// What is told if it says something else.
+    words: &'static str,
+    /// The group of what may be in it.
+    inner: Option<usize>,
+}
+
+struct Group {
+    names: Vec<&'static str>,
+    words: &'static str,
+    rules: HashMap<&'static str, Rule>,
+}
+
+pub struct Known {
+    groups: Vec<Group>,
+}
+
+impl Rule {
+    fn read(line: &'static str, usual: &'static str) -> Rule {
+        let (says, words) = line.split_once(" : ").unwrap_or((line, usual));
+        let mut says = says.split_whitespace();
+        let name = says.next().unwrap_or("");
+        let mut rule = Rule { name, is_left: false, is_any: false, is_never: false, attributes: Vec::new(), words, inner: None };
+        for part in says {
+            match part {
+                "." | "~" => rule.is_left = true,
+                "*" => rule.is_any = true,
+                "!" => rule.is_never = true,
+                part => {
+                    let (name, values) = part.split_once('=').map_or((part, None), |(n, v)| (n, Some(v)));
+                    let mut all = Vec::new();
+                    for value in values.map_or(Vec::new(), |v| v.split('|').collect::<Vec<_>>()) {
+                        match value {
+                            "OFF" => all.extend(["0", "false", "off", "none", "f"]),
+                            "ON" => all.extend(["1", "true", "on"]),
+                            value => all.push(value),
+                        }
+                    }
+                    rule.attributes.push(Attribute { name: name.trim_start_matches('!'), values: all, has_to_be: name.starts_with('!') });
+                }
+            }
+        }
+        rule
+    }
+
+    /// Whether an element says nothing but what is known.
+    fn fits(&self, node: &Node) -> bool {
+        if self.is_never || self.is_any {
+            return self.is_any;
+        }
+        let is_fine = |name: &str, value: &str| {
+            self.attributes.iter().find(|a| a.name == name).map_or(false, |a| {
+                a.values.is_empty() || a.values.iter().any(|v| v.strip_suffix('*').map_or(*v == value, |start| value.starts_with(start)))
+            })
+        };
+        self.attributes.iter().all(|a| !a.has_to_be || node.get(a.name).is_some())
+            && node.attributes.iter().all(|(name, value)| is_fine(name, value) || ANYWHERE.iter().any(|a| name.starts_with(a)))
+    }
+}
+
+impl Known {
+    pub fn new() -> Known {
+        let mut groups: Vec<Group> = Vec::new();
+        for line in KNOWN.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            if let Some((names, words)) = line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+                groups.push(Group { names: names.split_whitespace().collect(), words, rules: HashMap::new() });
+            } else if let Some(group) = groups.last_mut() {
+                let rule = Rule::read(line, group.words);
+                group.rules.insert(rule.name, rule);
+            }
+        }
+        let places: HashMap<&'static str, usize> = groups.iter().enumerate().flat_map(|(i, g)| g.names.iter().map(move |n| (*n, i)).collect::<Vec<_>>()).collect();
+        for group in &mut groups {
+            for rule in group.rules.values_mut() {
+                rule.inner = places.get(rule.name).copied();
+            }
+        }
+        Known { groups }
+    }
+
+    fn group(&self, name: &str) -> Option<usize> {
+        self.groups.iter().position(|g| g.names.contains(&name))
+    }
+
+    /// Tells what is in an element, at any depth, that isn't known.
+    pub fn check<F: FnMut(&'static str)>(&self, node: &Node, mut tell: F) {
+        let Some(group) = self.group(&node.name) else {
+            return;
+        };
+        let mut open: Vec<(usize, &Node)> = vec![(group, node)];
+        while let Some((group, node)) = open.pop() {
+            let group_at = group;
+            let group = &self.groups[group];
+            for part in node.nodes() {
+                if part.name == "mc:AlternateContent" || part.name == "ve:AlternateContent" {
+                    // All that is in it says the same, for other programs. `docx_read` takes the first.
+                    open.extend(chosen(part).map(|choice| (group_at, choice)));
+                    continue;
+                }
+                let Some(rule) = group.rules.get(part.name.as_str()) else {
+                    tell(group.words);
+                    continue;
+                };
+                if rule.is_left {
+                    continue;
+                }
+                if !rule.fits(part) {
+                    tell(rule.words);
+                }
+                match rule.inner {
+                    Some(inner) => open.push((inner, part)),
+                    None if part.nodes().is_empty() => {}
+                    None => tell(rule.words),
+                }
+            }
+        }
+    }
+
+    /// What one property of a text or a paragraph asks for in vain, by its name here. One that `docx_read` sees to by
+    /// itself, or that no one misses, gives nothing.
+    pub fn asks(&self, of: &str, property: &Node) -> Option<(&'static str, Option<&'static str>)> {
+        let group = &self.groups[self.group(of)?];
+        let Some(rule) = group.rules.get(property.name.as_str()) else {
+            return if property.name == "mc:AlternateContent" { None } else { Some(("", Some(group.words))) };
+        };
+        if rule.is_left {
+            return None;
+        }
+        let mut lost = if rule.fits(property) { None } else { Some(rule.words) };
+        self.check(property, |what| lost = Some(what));
+        if rule.inner.is_none() && !property.nodes().is_empty() {
+            lost = Some(rule.words);
+        }
+        Some((rule.name, lost))
+    }
+}
+
+/// Which of several versions of the same is read.
+pub fn chosen(node: &Node) -> Option<&Node> {
+    node.child("mc:Choice").or(node.child("ve:Choice")).or(node.child("mc:Fallback")).or(node.child("ve:Fallback"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::docx_write::{ABOUT, SWITCHES};
+    use super::*;
+    use office::xml::parse;
+
+    fn told(xml: &str) -> Vec<&'static str> {
+        let mut all = Vec::new();
+        Known::new().check(&parse(xml).unwrap(), |what| all.push(what));
+        all
+    }
+
+    #[test]
+    fn what_is_not_known_is_told() {
+        assert_eq!(told("<w:body><w:p w:rsidR=\"1\"><w:r><w:t>a</w:t></w:r></w:p></w:body>"), Vec::<&str>::new());
+        // An element and an attribute that no one has thought of, and something in what has nothing in it.
+        assert_eq!(told("<w:body><w:p><w:r><w:hologram/></w:r></w:p></w:body>"), vec!["parts that Folio doesn't know"]);
+        assert_eq!(told("<w:body><w:p w:spin=\"1\"/></w:body>"), vec!["parts that Folio doesn't know"]);
+        assert_eq!(told("<w:body><w:p><w:r><w:t><w:hologram/></w:t></w:r></w:p></w:body>"), vec!["parts that Folio doesn't know"]);
+        assert_eq!(told("<w:sectPr><w:pgSz w:w=\"1\" w:tilt=\"3\"/></w:sectPr>"), vec!["other settings of pages"]);
+        // One of several values, one that has to be there, and the start of one.
+        let gutter = |v: &str| told(&format!("<w:sectPr><w:pgMar w:gutter=\"{v}\"/></w:sectPr>"));
+        assert_eq!((gutter("0"), gutter("0pt"), gutter("720")), (vec![], vec![], vec![BINDING]));
+        let visual = |v: &str| told(&format!("<w:tblPr><w:bidiVisual{v}/></w:tblPr>"));
+        assert_eq!((visual(" w:val=\"off\""), visual(" w:val=\"1\""), visual("")), (vec![], vec!["writing from right to left"], vec!["writing from right to left"]));
+        let variable = |v: &str| told(&format!("<w:settings><w:docVars><w:docVar w:name=\"{v}\" w:val=\"1\"/></w:docVars></w:settings>"));
+        assert_eq!((variable("__Grammarly_42"), variable("Client")), (vec![], vec![DATA]));
+        // Of two versions, only the one that is read counts.
+        let two = "<w:r><mc:AlternateContent><mc:Choice><w:cr/></mc:Choice><mc:Fallback><w:odd/></mc:Fallback></mc:AlternateContent></w:r>";
+        assert_eq!(told(two), Vec::<&str>::new());
+    }
+
+    /// Each line can be read, and what it says that `docx_read` sees to is there.
+    #[test]
+    fn the_list_is_whole() {
+        let known = Known::new();
+        // Within the program it would be too long to prove. Bazel doesn't have it here, but `brille/tools/test.sh` does.
+        let reader = std::fs::read_to_string("folio/src/docx_read.rt").ok();
+        let mut lines = 0;
+        for group in &known.groups {
+            assert!(!group.names.is_empty() && !group.words.is_empty() && !group.words.contains(['=', '[', ']']), "{}", group.words);
+            lines += group.rules.len();
+            for rule in group.rules.values() {
+                assert!(rule.name.contains(':') || rule.name == "div", "{}", rule.name);
+                assert!(!rule.words.contains([':', '=', '~']), "{}", rule.words);
+            }
+        }
+        // None is there twice, and none got lost.
+        assert_eq!(KNOWN.lines().filter(|l| !l.is_empty() && !l.starts_with('[')).count(), lines);
+        for line in KNOWN.lines().filter(|l| l.ends_with(" .")) {
+            let name = line.trim_end_matches(" .");
+            let is_there = reader.as_ref().map_or(true, |r| r.contains(&format!("\"{name}\""))) || ABOUT.contains(&name) || SWITCHES.contains(&name) || name == "dc:title";
+            assert!(is_there, "{name}");
+        }
+        for words in [CHANGES, FIELDS, CELLS, ASIAN, OUTLINE, PROTECTION, DATA, FRAMES, BINDING] {
+            assert!(KNOWN.contains(words), "{words}");
+        }
+    }
+}

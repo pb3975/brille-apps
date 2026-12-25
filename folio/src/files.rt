@@ -370,6 +370,7 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
     if kind == Kind::Word {
         return false;
     }
+    let doc = &doc.without_languages();
     let (setup, usual) = (&*doc.setup, Setup::default());
     let is_text = kind == Kind::Text;
     if (setup.page, &setup.styles, &setup.header, &setup.footer) != (usual.page, &usual.styles, &usual.header, &usual.footer) {
@@ -667,6 +668,10 @@ mod tests {
         setup.footer[1] = "{page}".to_string();
         assert!(loses(Kind::Text, &Document::from(Vec::new(), setup)));
         assert!(!loses(Kind::Text, &read_text("a\n1. b\n").0));
+        // Only a Word file says which language a text is in, and it shows nowhere.
+        let language = Some(super::super::doc::name("fr-FR"));
+        let french = Document::from(vec![Para::body("").with("x", Format { language, ..Format::default() })], Setup::default());
+        assert!(!loses(Kind::Text, &french) && !loses(Kind::Markdown, &french));
         let front = markdown::read("---\ntitle: a\n---\n\ntext\n", &|_| None);
         assert!(loses(Kind::Word, &front) && loses(Kind::Text, &front) && !loses(Kind::Markdown, &front));
     }

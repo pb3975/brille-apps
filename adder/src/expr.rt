@@ -230,8 +230,9 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
                 return Err(Problem { is_unfinished: true, ..problem("Digits are missing here", at(end)) });
             }
             let value = in_base(digits, base).ok_or(problem(&format!("“{digits}” isn't a number in base {base}"), at(i)))?;
-            out.push((Token::Number(value), at(start)));
-            i = end;
+            let has_dots = peek(end) == '…';
+            out.push((Token::Number(if has_dots { value.near() } else { value }), at(start)));
+            i = if has_dots { end + 1 } else { end };
             continue;
         }
         // In another base, letters can be digits. A word that has others in it is a name.
@@ -242,8 +243,9 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
             }
             let digits = &text[at(i)..at(end)];
             if let Some(value) = in_base(digits, reading.base) {
-                out.push((Token::Number(value), at(start)));
-                i = end;
+                let has_dots = peek(end) == '…';
+                out.push((Token::Number(if has_dots { value.near() } else { value }), at(start)));
+                i = if has_dots { end + 1 } else { end };
                 continue;
             }
             if c.is_ascii_digit() {
@@ -296,7 +298,7 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
             }
             // As in 1.4142…, which is how a result that isn't exact is written.
             if peek(i) == '…' {
-                value = Value::from_real(value.to_real()).map_err(|text| problem(&text, at(start)))?;
+                value = value.dotted();
                 i += 1;
             }
             out.push((Token::Number(value), at(start)));
@@ -399,10 +401,11 @@ fn tokens(text: &str, reading: &Reading) -> Result<Vec<(Token, usize)>, Problem>
 }
 
 /// A value in the digits of a base other than ten, and whether that is all of it. Only whole numbers can be written so, and
-/// the rest is dropped, as Bits does. `None` if it is too long.
+/// the rest is dropped, as Bits does. Dots say that it isn't exact, as in base ten. `None` if it is too long.
 pub fn in_digits(value: &Value, base: u32) -> Option<(String, bool)> {
-    let text = digits(value.to_whole()?.unsigned_abs(), base);
-    Some((if value.is_negative() { format!("−{text}") } else { text }, value.trunc().as_ref() == Ok(value)))
+    let whole = value.to_whole()?;
+    let (sign, dots) = (if whole < 0 { "−" } else { "" }, if value.is_exact() { "" } else { "…" });
+    Some((format!("{sign}{}{dots}", digits(whole.unsigned_abs(), base)), value.trunc().as_ref() == Ok(value)))
 }
 
 /// The same sum with its digits in another base, and whether no number lost anything by that. Those that say their own base

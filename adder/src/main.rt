@@ -112,7 +112,8 @@ fn look(value: Value, word: Option<Word>, base: u32) -> Answer {
         return Answer { text: shown.text, is_rounded: shown.is_rounded, fraction: value.fraction(), plain: value.plain(), value };
     };
     let number = word.cut(&value).unwrap_or(0);
-    Answer { value, text: word.write(number, base, true), is_rounded: false, fraction: None, plain: word.write(number, base, false) }
+    let (text, plain) = (word.write(number, base, true), word.write(number, base, false));
+    Answer { is_rounded: !value.is_exact(), value, text, fraction: None, plain }
 }
 
 impl State {
@@ -222,7 +223,7 @@ impl State {
         let what = match self.setting.word {
             // Too large for a processor, and 0 would be wrong.
             Some(word) if word.cut(value).is_err() => return,
-            Some(_) => tidy(&self.answer(value.clone()).plain),
+            Some(_) => format!("{}{}", tidy(&self.answer(value.clone()).plain), if value.is_exact() { "" } else { "…" }),
             None => value.written(false),
         };
         self.put_number(&if what.starts_with('−') || what.contains('÷') { format!("({what})") } else { what });

@@ -3,8 +3,8 @@
 //! A change puts paragraphs in the place of others and keeps both, so undoing it gives back the very same ones.
 
 use super::doc::{
-    Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, Marker, Name, OBJECT, Object, Para, Setup, Shape,
-    StyleId, Table, TableLook, name,
+    Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, Marker, Name, OBJECT, Object, Para, SOFT_HYPHEN, Setup,
+    Shape, StyleId, Table, TableLook, WHOLE_HYPHEN, name,
 };
 use super::layout::Pos;
 use super::type_::{Family, family};
@@ -124,7 +124,7 @@ pub struct Editor {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '’' || c == '\''
+    c.is_alphanumeric() || c == '_' || c == '’' || c == '\'' || c == SOFT_HYPHEN
 }
 
 /// A character's kind, for keys that go by words.
@@ -875,7 +875,7 @@ impl Editor {
         if tail.text.is_empty() {
             let next = para.style.next();
             // A heading's own look doesn't go on in the text below it.
-            let kept = if next == para.style { Format { link: None, ..format } } else { Format::default() };
+            let kept = if next == para.style { Format { link: None, ..format } } else { Format { language: format.language, ..Format::default() } };
             tail = Para { style: next, ..tail.emptied(kept) };
             if next != para.style {
                 tail.shape = Shape::default();
@@ -1069,9 +1069,11 @@ impl Editor {
         });
     }
 
-    /// Text goes back to what its style says. Links stay.
+    /// Text goes back to what its style says. Links and languages stay.
     pub fn clear_format(&mut self) {
-        self.format(|f, _, _| *f = Format { link: f.link.clone(), object: f.object.clone(), is_raw: f.is_raw, ..Format::default() });
+        self.format(|f, _, _| {
+            *f = Format { link: f.link.clone(), language: f.language.clone(), object: f.object.clone(), is_raw: f.is_raw, ..Format::default() }
+        });
     }
 
     /// The link that the caret is in, from its first letter to its last.
@@ -1731,16 +1733,17 @@ impl Query {
             }
             let mut end = at;
             let mut rest = text[at..].chars();
+            // One who searches a word doesn't know where it may be split.
             let fits = wanted.iter().all(|w| {
-                rest.next().map_or(false, |c| {
+                rest.find(|c| {
                     end += c.len_utf8();
-                    self.fold(c) == *w
-                })
+                    *c != SOFT_HYPHEN || *w == SOFT_HYPHEN
+                }).map_or(false, |c| self.fold(c) == *w)
             });
             if !fits {
                 continue;
             }
-            let is_letter = |c: Option<char>| c.map_or(false, |c| c.is_alphanumeric() || c == '_');
+            let is_letter = |c: Option<char>| c.map_or(false, |c| c.is_alphanumeric() || c == '_' || c == SOFT_HYPHEN);
             if self.whole_words && (is_letter(text[..at].chars().next_back()) || is_letter(text[end..].chars().next())) {
                 continue;
             }
@@ -1756,6 +1759,7 @@ impl Query {
             '’' | '‘' => '\'',
             '“' | '”' => '"',
             '\u{a0}' => ' ',
+            WHOLE_HYPHEN => '-',
             _ => c,
         };
         if self.by_case || c.is_ascii() { if self.by_case { c } else { c.to_ascii_lowercase() } } else { c.to_lowercase().next().unwrap_or(c) }
@@ -1779,6 +1783,31 @@ mod tests {
         for c in text.chars() {
             if c == '\n' { e.new_line() } else { e.type_char(c) }
         }
+    }
+
+    /// It says what the spelling is checked with, not how text looks.
+    #[test]
+    fn a_language_stays() {
+        let french = Some(super::super::doc::name("fr-FR"));
+        let mut head = Para { style: StyleId::Heading1, ..Para::body("Tête") };
+        head.format(0, 5, |f| *f = Format { bold: Some(true), language: french.clone(), ..Format::default() });
+        let mut e = Editor::new(Document::from(vec![head], Setup::default()));
+        e.select_all();
+        e.clear_format();
+        let own = |e: &Editor, i: usize| (e.para(i).runs[0].format.language.clone(), e.para(i).runs[0].format.bold);
+        assert_eq!(own(&e, 0), (french.clone(), None));
+        e.undo();
+        let end = e.end();
+        e.select(end, end);
+        typed(&mut e, "\nun");
+        assert_eq!((own(&e, 1), e.para(1).style), ((french, None), StyleId::Body));
+    }
+
+    #[test]
+    fn a_place_to_split_a_word_does_not_end_it() {
+        let e = editor(&["an auto\u{ad}matic one"]);
+        let at = |at: usize| Pos { para: 0, at };
+        assert_eq!((e.word_at(at(5)), e.word_left(at(14)), e.word_right(at(3)).at > 9), ((at(3), at(14)), at(3), true));
     }
 
     /// The whole text as one string, where a paragraph's end is a character like any other: as simple as an editor gets.
@@ -2144,6 +2173,11 @@ mod tests {
         assert_eq!(query("the", false, true).find(&text), vec![(0, 3), (16, 19)]);
         assert_eq!(query("don't", false, false).find("I don’t"), vec![(2, 9)]);
         assert!(query("", false, false).find(&text).is_empty());
+        // Where a word may be split, and hyphens that keep their word whole, are found by who doesn't know of them.
+        let soft = "a hy\u{ad}phen, e\u{2011}mail";
+        assert_eq!(query("hyphen", false, true).find(soft), vec![(2, 10)]);
+        assert_eq!(query("phen", false, true).find(soft), Vec::new());
+        assert_eq!((query("e-mail", false, false).find(soft), query("\u{ad}", false, false).find(soft)), (vec![(12, 20)], vec![(4, 6)]));
         let found: Vec<_> = query("the", false, true).find(&text).into_iter().map(|(a, b)| (0, a, b)).collect();
         e.replace_all(&found, "a long");
         assert_eq!(e.para(0).text, "a long theme, then a long end");
