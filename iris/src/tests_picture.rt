@@ -290,6 +290,17 @@ fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     }
 }
 
+/// The small pictures beside the names of the nodes are 24 pixels wide, and each shows what its node does.
+#[test]
+fn every_node_has_a_small_picture_that_can_be_seen() {
+    for (kind, picture) in super::palette::glimpses(&Assets::new(), 1.0) {
+        let pixels = picture.pixels().data();
+        let light = |p: &u32| (p >> 8 & 255) as i32;
+        let (least, most) = (pixels.iter().map(light).min().unwrap(), pixels.iter().map(light).max().unwrap());
+        assert!(kind == Kind::Color || most - least > 100, "{kind:?}: {least} to {most}");
+    }
+}
+
 #[test]
 fn a_polygon_is_full_and_a_deep_star_is_thin() {
     let (mut graph, ids) = chain(&[Kind::Shape]);
@@ -574,7 +585,7 @@ fn a_photo_with_16_bits_keeps_all_of_them() {
 /// Two by two pixels, whose numbers count up, in the order of the file: the first alone, then the one to its right, and
 /// then the row below.
 #[test]
-fn second_bytes_come_from_every_kind_of_file() {
+fn second_bytes_go_to_the_colors_that_they_belong_to() {
     let size = Size::new(2, 2);
     let photo = |kind: u8, is_interlaced: bool, raw: &[u8]| {
         let photo = super::make::Photo::decode(&deep_png(2, 2, kind, is_interlaced, raw)).expect("a photo");
@@ -592,6 +603,57 @@ fn second_bytes_come_from_every_kind_of_file() {
     assert_eq!(photo(2, false, &color)[1], [7, 8, 11, 12, 255, 255]);
     let both = [0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     assert_eq!(photo(6, false, &both)[0], [1, 2, 5, 6, 7, 8]);
+}
+
+/// Which pass of an interlaced PNG has each pixel of a block of 8 by 8, as the standard draws it.
+const ADAM7: [&[u8; 8]; 8] = [
+    b"16462646", b"77777777", b"56565656", b"77777777", b"36463646", b"77777777", b"56565656", b"77777777",
+];
+
+/// One picture for each kind of color, with every filter, in one go and interlaced. The narrow one has passes with nothing.
+#[test]
+fn second_bytes_are_right_under_every_filter() {
+    let mut state = 1u32;
+    for (kind, channels) in [(0, 1), (2, 3), (4, 2), (6, 4)] {
+        for (w, h, is_interlaced) in [(21, 19, false), (21, 19, true), (3, 5, true)] {
+            let bytes = channels * 2;
+            // Few different ones, so that the guess of the last filter often has to choose between two that are as near.
+            let data: Vec<u8> = (0..w * h * bytes).map(|i| {
+                state = super::noise::hash(state as i32, i as i32, 0, 0);
+                [10, 60, 110, 160][state as usize % 4]
+            }).collect();
+            let pixel = |x: usize, y: usize| &data[(y * w + x) * bytes..][..bytes];
+            let mut raw = Vec::new();
+            for pass in if is_interlaced { b'1'..=b'7' } else { b'0'..=b'0' } {
+                let mut above = vec![0; w * bytes];
+                for y in 0..h {
+                    let row: Vec<u8> = (0..w).filter(|x| pass == b'0' || ADAM7[y % 8][x % 8] == pass).flat_map(|x| pixel(x, y).to_vec()).collect();
+                    if row.is_empty() {
+                        continue;
+                    }
+                    let filter = (y / 2 + y) as u8 % 5;
+                    raw.push(filter);
+                    for (i, own) in row.iter().enumerate() {
+                        let (a, c) = if i >= bytes { (row[i - bytes] as i32, above[i - bytes] as i32) } else { (0, 0) };
+                        let b = above[i] as i32;
+                        // The nearest to a + b - c. Of two as near, the first of a, b and c.
+                        let paeth = [a, b, c].into_iter().min_by_key(|v| (a + b - c - v).abs()).unwrap();
+                        raw.push(own.wrapping_sub([0, a, b, (a + b) / 2, paeth][filter as usize] as u8));
+                    }
+                    above[..row.len()].copy_from_slice(&row);
+                }
+            }
+            let photo = super::make::Photo::decode(&deep_png(w as u32, h as u32, kind, is_interlaced, &raw)).expect("a photo");
+            assert_eq!((photo.pixels.len(), photo.seconds.len()), (w * h, w * h));
+            for (i, (first, second)) in photo.pixels.iter().zip(&photo.seconds).enumerate() {
+                let own = pixel(i % w, i / w);
+                let places: &[usize] = [&[0, 0, 0][..], &[], &[0, 1, 2], &[], &[0, 0, 0, 1], &[], &[0, 1, 2, 3]][kind as usize];
+                for (channel, from) in places.iter().enumerate() {
+                    assert_eq!([first[channel], second[channel]], own[from * 2..from * 2 + 2], "{kind} {is_interlaced} {i}");
+                }
+            }
+        }
+    }
 }
 
 /// Goes on until all that is wanted is there. On the way, each small picture has the channels that it says it has.
