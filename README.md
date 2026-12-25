@@ -7,7 +7,7 @@ Six apps made with [Brille](https://github.com/pb3975/brille), a native UI libra
 What to know first:
 
 - **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks.
-- **An AI wrote nearly all of it**, the tests and this text too: Claude, by Anthropic, who also make Rattle. A person chose what to build and directed it.
+- **AIs wrote nearly all of it**, the tests and this text too. It was mostly Claude, by Anthropic, who also make Rattle. OpenAI's GPT-6.3 Astra wrote the first version of Sidewinder, and Google's Gemini Neon that of Helix. Claude went on with both. A person chose what to build and directed it.
 - **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. Rattle itself is a research preview. [What is proved](#what-is-proved) says more.
 
 | | |

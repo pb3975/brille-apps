@@ -34,3 +34,5 @@ Run tests with `brille/tools/test.sh helix`. Use `--scenes` to list built-in sce
 - Charges aren't shown.
 - A file with more than 32 MB or 200,000 atoms isn't opened, nor is the CIF of a small crystal, which gives places in its cell, or a MOL file of version V3000.
 - Changed nucleotides show as `N` in the sequence.
+
+Google's Gemini Neon wrote the first version, and six of ten of today's lines are from it. The rest is by Claude.
