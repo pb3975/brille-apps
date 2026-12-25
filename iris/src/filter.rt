@@ -9,7 +9,7 @@ use super::work::Plan;
 // ---- Blur
 
 /// Half the size, across, down or both. Each pixel is the mean of those that it takes the place of.
-pub fn halved(plan: &mut Plan, image: Source, across: bool, down: bool) -> Source {
+fn halved(plan: &mut Plan, image: Source, across: bool, down: bool) -> Source {
     let old = image.image.size;
     let half = |length: usize, is_halved: bool| if is_halved { length.div_ceil(2) } else { length };
     let size = Size::new(half(old.w, across), half(old.h, down));
@@ -308,6 +308,52 @@ pub fn relief(set: &Settings, plan: &mut Plan, height: Source) -> Source {
 
 // ---- Blocks and grain
 
+/// The pixels of a length in each of `count` parts of it that are `side` pixels long, from the first on, and how much of
+/// the part each is.
+fn parts(length: usize, side: f32, count: usize) -> Vec<(usize, Vec<f32>)> {
+    (0..count)
+        .map(|i| {
+            let (start, end) = (i as f32 * side, ((i + 1) as f32 * side).min(length as f32));
+            let first = (start as usize).min(length - 1);
+            let last = (end.ceil() as usize).max(first + 1).min(length);
+            let inside = |pixel: usize| (end.min((pixel + 1) as f32) - start.max(pixel as f32)).max(0.0);
+            // A last part that only rounding made has nothing in it.
+            let whole = (first..last).map(inside).sum::<f32>().max(1e-6);
+            (first, (first..last).map(|pixel| inside(pixel) / whole).collect())
+        })
+        .collect()
+}
+
+/// A smaller picture with pixels that are so wide and so high, which may end within a pixel of the old one. Each is the
+/// mean of what it covers.
+fn means(plan: &mut Plan, image: Source, size: Size, wide: f32, high: f32) -> Source {
+    let (old, count) = (image.image.size, image.count);
+    let (columns, rows) = (parts(old.w, wide, size.w), parts(old.h, high, size.h));
+    plan.sized(size, count, vec![image], Box::new(move |from: &[View], to: &mut Part| {
+        let mut line = vec![0.0f32; old.w];
+        for channel in 0..to.channels {
+            for y in to.from..to.to {
+                line.fill(0.0);
+                let (top, weights) = &rows[y];
+                for (i, weight) in weights.iter().enumerate() {
+                    for (sum, level) in line.iter_mut().zip(from[0].row(channel, *top + i)) {
+                        *sum += *level * weight;
+                    }
+                }
+                for (out, (left, weights)) in to.row(channel, y).iter_mut().zip(&columns) {
+                    *out = line[*left..].iter().zip(weights).map(|(level, weight)| *level * weight).sum::<f32>();
+                }
+            }
+        }
+    }))
+}
+
+/// The same picture with fewer pixels.
+pub fn coarser(plan: &mut Plan, image: Source, size: Size) -> Source {
+    let old = image.image.size;
+    means(plan, image, size, old.w as f32 / size.w as f32, old.h as f32 / size.h as f32)
+}
+
 pub fn pixelate(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let size = plan.size;
     let count = set.number("count").max(1.0);
@@ -317,35 +363,19 @@ pub fn pixelate(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     }
     let (across, down) = ((size.w as f32 / side).ceil().max(1.0) as usize, (size.h as f32 / side).ceil().max(1.0) as usize);
     let channels = image.count;
-    let blocks = plan.sized(Size::new(across, down), channels, vec![image], Box::new(move |from: &[View], to: &mut Part| {
-        let span = |i: usize, length: usize| {
-            let start = ((i as f32 * side) as usize).min(length - 1);
-            (start, (((i + 1) as f32 * side) as usize).max(start + 1).min(length))
-        };
-        for channel in 0..to.channels {
-            for y in to.from..to.to {
-                let (top, bottom) = span(y, size.h);
-                for x in 0..across {
-                    let (left, right) = span(x, size.w);
-                    let mut sum = 0.0;
-                    for row in top..bottom {
-                        sum += from[0].row(channel, row)[left..right].iter().sum::<f32>();
-                    }
-                    to.row(channel, y)[x] = sum / ((right - left) * (bottom - top)) as f32;
-                }
-            }
-        }
-    }));
+    let blocks = means(plan, image, Size::new(across, down), side, side);
     let is_dots = set.choice("kind") == 1;
     plan.step(channels, vec![blocks], Box::new(move |from: &[View], to: &mut Part| {
         for y in to.from..to.to {
-            let row = ((y as f32 / side) as usize).min(down - 1);
-            let dy = (y as f32 + 0.5) / side - row as f32 - 0.5;
+            let v = (y as f32 + 0.5) / side;
+            let row = (v as usize).min(down - 1);
+            let dy = v - row as f32 - 0.5;
             for x in 0..size.w {
-                let column = ((x as f32 / side) as usize).min(across - 1);
+                let u = (x as f32 + 0.5) / side;
+                let column = (u as usize).min(across - 1);
                 let mut covered = 1.0;
                 if is_dots {
-                    let dx = (x as f32 + 0.5) / side - column as f32 - 0.5;
+                    let dx = u - column as f32 - 0.5;
                     let light = (0..channels).map(|c| from[0].row(c, row)[column]).fold(0.0f32, f32::max);
                     // The dot's area is as large as the block is light.
                     let radius = (light.max(0.0).min(1.0) / std::f32::consts::PI).sqrt() * 1.15;

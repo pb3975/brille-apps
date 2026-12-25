@@ -881,7 +881,7 @@ fn right_panel(s: &State, cx: &Cx, width: f32) -> El<State> {
             text(&format!("Model 1 of {} in this file", mol.models)).font(type_::CAPTION).color(t.muted).wrap()
         }))
         .maybe(mol.lacks_structure().then(|| {
-            text("No helices or strands in this file: Ribbon draws a plain tube").font(type_::CAPTION).color(t.muted).wrap()
+            text("No alpha helices or strands in this file: Ribbon draws a plain tube").font(type_::CAPTION).color(t.muted).wrap()
         }));
 
     let seq_chains: Vec<&molecule::ChainInfo> = mol.chains.iter().filter(|c| !c.sequence.is_empty()).collect();

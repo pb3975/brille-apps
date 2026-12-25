@@ -622,6 +622,52 @@ fn unusual_molecules_get_all_their_bonds() {
         ferrocene.push_str(&format!("; C {} {} {z}; H {} {} {z}", 1.21 * cos, 1.21 * sin, 2.29 * cos, 2.29 * sin));
     }
     assert_eq!(bonds_of(&ferrocene), 30);
+    // An oxygen between two calciums, whose bonds the file lists, keeps the one to its carbon.
+    let mut atoms = [(20, -0.5, 2.4), (20, -0.5, -2.4), (8, 0.0, 0.0), (6, 1.25, 0.0)].map(|(z, x, y)| Atom::simple(z, x, y, 0.0));
+    assert_eq!(perceive_bonds(&atoms, &[0, 1].map(|a| Bond { a, b: 2, order: 1 }))[2..], [Bond { a: 2, b: 3, order: 1 }]);
+    atoms.reverse();
+    assert_eq!(perceive_bonds(&atoms, &[2, 3].map(|b| Bond { a: 1, b, order: 1 }))[2..], [Bond { a: 0, b: 1, order: 1 }]);
+}
+
+#[test]
+fn only_what_is_there_at_the_same_time_is_bonded() {
+    // Barium is in two places, each beside a water of its own. The oxygen of a side chain in location A is where a water
+    // is in location B.
+    let atoms = [
+        ("BA", "BA", 1, 'A', "Ba", [0.0f32, 0.0, 0.0]),
+        ("BA", "BA", 1, 'B', "Ba", [3.0, 0.0, 0.0]),
+        ("O", "HOH", 2, ' ', "O", [5.7, 0.0, 0.0]),
+        ("O", "HOH", 3, ' ', "O", [-2.7, 0.0, 0.0]),
+        ("CG", "ASP", 4, 'A', "C", [20.0, 0.0, 0.0]),
+        ("OD1", "ASP", 4, 'A', "O", [21.25, 0.0, 0.0]),
+        ("O", "HOH", 5, 'B', "O", [21.25, 1.2, 0.0]),
+    ];
+    let mut pdb = String::new();
+    let mut cif = "data_x\nloop_\n".to_string();
+    for column in ["group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id", "auth_comp_id", "auth_asym_id", "auth_seq_id"] {
+        cif.push_str(&format!("_atom_site.{column}\n"));
+    }
+    cif.push_str("_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n");
+    for (i, (name, residue, number, alt, symbol, [x, y, z])) in atoms.iter().enumerate() {
+        let (serial, dot) = (i + 1, if *alt == ' ' { '.' } else { *alt });
+        pdb.push_str(&format!("HETATM{serial:>5} {name:^4}{alt}{residue:>3} A{number:>4}    {x:>8.3}{y:>8.3}{z:>8.3}{symbol:>24}\n"));
+        cif.push_str(&format!("HETATM {serial} {symbol} {name} {dot} {residue} A {number} {x} {y} {z}\n"));
+    }
+    pdb.push_str("CONECT    1    4\nCONECT    2    3\n");
+    cif.push_str("loop_\n_struct_conn.conn_type_id\n");
+    for end in [1, 2] {
+        for column in ["label_atom_id", "auth_asym_id", "auth_seq_id"] {
+            cif.push_str(&format!("_struct_conn.ptnr{end}_{column}\n"));
+        }
+        cif.push_str(&format!("_struct_conn.pdbx_ptnr{end}_label_alt_id\n"));
+    }
+    cif.push_str("metalc BA A 1 A O A 3 ?\nmetalc BA A 1 B O A 2 ?\nmetalc O A 2 ? BA A 1 B\n");
+    for (ext, text) in [("pdb", pdb), ("cif", cif)] {
+        let mol = parse_str("alt", &text, ext).unwrap();
+        assert_eq!(mol.formula, "CBaO4", "{ext}");
+        let bonds: Vec<(i32, i32)> = mol.bonds.iter().map(|b| (mol.atoms[b.a].res_seq, mol.atoms[b.b].res_seq)).collect();
+        assert_eq!(bonds, [(1, 3), (4, 4)], "{ext}");
+    }
 }
 
 #[test]
@@ -993,6 +1039,11 @@ loop_ _atom_site.Cartn_x _atom_site.Cartn_y _atom_site.Cartn_z 1 2 3
     ] {
         assert_eq!(parse_cif("x", &text.replace("HELX_P", kind)).unwrap().atoms[0].sec, is, "{kind}");
     }
+    // The files of the Protein Data Bank say it with a class of their own.
+    for (class, is) in [(1, molecule::SecStruct::Helix), (10, molecule::SecStruct::None)] {
+        let text = text.replace("LOOP_", &format!("_struct_conf.pdbx_PDB_helix_class {class}\nLOOP_"));
+        assert_eq!(parse_cif("x", &text).unwrap().atoms[0].sec, is, "{class}");
+    }
 }
 
 #[test]
@@ -1000,14 +1051,21 @@ fn a_damaged_mmcif_file_says_where() {
     let good = "data_x\n".to_string() + &to_cif(&small_helix(), |_, _| true);
     assert_eq!(parse_cif("good", &good).unwrap().atoms.len(), 64);
     let cut = &good[..good.find("ATOM 9 ").unwrap() + 20];
-    let crystal = "data_x\n_cell_length_a 5.6\nloop_\n_atom_site_label\n_atom_site_fract_x\nNa1 0.5\n";
+    // The columns of an entry of the Crystallography Open Database, and the names of the newest version.
+    let crystal = "data_x\n_cell_length_a 5.6\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n\
+        _atom_site_fract_y\n_atom_site_fract_z\n_atom_site_U_iso_or_equiv\n_atom_site_adp_type\n_atom_site_occupancy\n\
+        _atom_site_calc_flag\n_atom_site_refinement_flags\nNa1 Na 0.5 0.5 0.0 0.017(2) Uani 1 d S\n\
+        loop_\n_atom_type_symbol\n_atom_type_description\nNa Natrium\n";
+    let newest = "data_x\nloop_\n_atom_site.label\n_atom_site.fract_x\n_atom_site.fract_y\n_atom_site.fract_z\nNa1 0.5 0.5 0\n";
     for (text, says) in [
         (cut, "A row of _atom_site ends early on mmCIF line 32"),
         (&good.replace("ATOM 2 C CA", "ATOM 2 C 'CA"), "A quote isn't closed on mmCIF line 25"),
         (&good.replace("ATOM 2 C", "\n;ATOM 2 C"), "A text isn't closed; it begins on mmCIF line 26"),
         (&good.replace("Cartn_y", "y"), "Invalid Y coordinate on mmCIF line 24"),
         ("data_x\n_entry.id x\n", "No atoms found in the mmCIF file"),
+        ("data_x\n_atom_sites_solution_primary direct\n", "No atoms found in the mmCIF file"),
         (crystal, "This is the CIF of a crystal"),
+        (newest, "This is the CIF of a crystal"),
     ] {
         let err = parse_cif("bad", text).unwrap_err();
         assert!(err.starts_with(says), "{err}");
@@ -1127,6 +1185,9 @@ fn the_column_of_a_name_tells_a_carbon_from_calcium() {
     }
     let mol = parse_pdb("ligand", &text).unwrap();
     assert_eq!(mol.formula, "C4H3CaClN4NaOP3Zn");
+    // X in the column of the element is one that nobody knows, and not the uranium of its name.
+    let unknown = format!("HETATM    1 UNK  UNX A   1    {:>8.3}{:>8.3}{:>8.3}{:>24}\n", 0.0, 0.0, 0.0, "X");
+    assert_eq!(parse_pdb("unknown", &unknown).unwrap().atoms[0].z, 0);
     // An atom of a protein is what its letter says, wherever a program put the name.
     assert_eq!(molecule::element_from_pdb_name("CA  ", false), 6);
     assert_eq!(molecule::element_from_pdb_name("HG  ", false), 1);
@@ -1161,7 +1222,10 @@ fn the_only_alternate_location_is_kept_whatever_its_letter() {
     let text = to_pdb(&both, |_, _| true);
     let (first, second) = text.split_at(text.len() - 4 * (text.len() / both.len()));
     let first = first.replace(" ALA A  16", "BALA A  16");
-    let second = second.replace(" ALA A  16", "ASER A  16");
+    let mut second = second.replace(" ALA A  16", "ASER A  16");
+    // Also what only the second one has.
+    let own = second.lines().last().unwrap().replace(" O  ASER", " OG ASER");
+    second.push_str(&own);
     let mol = parse_pdb("alt", &format!("{first}{second}")).unwrap();
     assert_eq!(mol.atoms.len(), 64);
     assert_eq!(mol.chains[0].sequence, SMALL_HELIX_SEQUENCE);
@@ -1416,14 +1480,32 @@ fn helices_and_strands_are_those_that_the_file_names() {
     let record = "HELIX    1   1 ALA A    2  ALA A    6  1                                   5\n";
     let told = parse_pdb("told", &(record.to_string() + &to_pdb(&atoms, |_, _| true))).unwrap();
     assert!(!told.lacks_structure() && secs(&told).contains(&molecule::SecStruct::Helix));
+    // Collagen is no alpha helix.
+    let collagen = record.replace("  1    ", " 10    ");
+    let collagen = parse_pdb("collagen", &(collagen + &to_pdb(&atoms, |_, _| true))).unwrap();
+    assert!(collagen.lacks_structure());
 
     let mut r = Runtime::new(State::new(), view, (1160.0, 740.0), Env { is_dark: true, scale: 1.0 });
-    for (mol, says) in [(silent, true), (told, false)] {
+    for (mol, says) in [(silent, true), (told, false), (collagen, true)] {
         r.state.set_molecule(mol, "");
         r.touch();
         r.finish_motion();
-        assert!(r.shows("No helices or strands in this file") == says);
+        assert!(r.shows("No alpha helices or strands in this file") == says);
     }
+}
+
+#[test]
+fn a_residue_is_in_a_helix_if_any_of_several_that_overlap_holds_it() {
+    let line = |chain: char, first: i32, last: i32| format!("HELIX    1   1 ALA {chain} {first:>4}  ALA {chain} {last:>4}  1\n");
+    // The wrong way round, inside a long one, across its end, and in another chain. None is where it would be in order.
+    let records = line('A', 15, 14) + &line('A', 6, 7) + &line('B', 1, 2) + &line('A', 2, 9) + &line('A', 9, 11);
+    let atoms = small_helix();
+    let mut pdb = records + &to_pdb(&atoms, |_, _| true);
+    pdb.push_str(&to_pdb(&atoms, |_, _| true).replace(" A ", " B "));
+    let mol = parse_pdb("overlaps", &pdb).unwrap();
+    let is_helix = |a: &Atom| if a.sec == molecule::SecStruct::Helix { 'H' } else { '-' };
+    let secs: String = mol.atoms.iter().filter(|a| a.name == "CA").map(is_helix).collect();
+    assert_eq!(secs, "-HHHHHHHHHH--HH-HH--------------");
 }
 
 #[test]

@@ -23,6 +23,8 @@ const MAX_CROWD: u32 = 200;
 /// The longest name and description that are kept. A damaged file can have a line of many megabytes.
 const MAX_NAME: usize = 120;
 const MAX_DESCRIPTION: usize = 400;
+/// The class of a helix of polyproline, as in collagen. It is a stretched strand, and drawn as a tube.
+pub const POLYPROLINE: &str = "10";
 
 /// Opens a file from disk, checking size limits before reading.
 pub fn load_file(path: &str) -> Result<Molecule, String> {
@@ -210,13 +212,14 @@ pub struct Entry {
 impl Entry {
     /// Adds an atom and gives its index. Of the alternate locations of a residue, only the first in the file is shown.
     /// It needn't be A.
-    pub fn add(&mut self, atom: Atom, alt: &str) -> Result<Option<usize>, String> {
+    pub fn add(&mut self, atom: Atom) -> Result<Option<usize>, String> {
         if self.atoms.len() >= MAX_ATOMS {
             return Err(format!("Too many atoms (limit is {MAX_ATOMS})"));
         }
         let residue = (atom.chain.clone(), atom.res_seq, atom.icode);
-        let is_other = !alt.is_empty() && self.shown_alt.entry(residue.clone()).or_insert_with(|| alt.to_string()).as_str() != alt;
-        if is_other || (!self.kept.insert((residue, atom.name.clone())) && !alt.is_empty()) {
+        let has_alt = !atom.alt.is_empty();
+        let is_other = has_alt && *self.shown_alt.entry(residue.clone()).or_insert_with(|| atom.alt.clone()) != atom.alt;
+        if is_other || (!self.kept.insert((residue, atom.name.clone())) && has_alt) {
             return Ok(None);
         }
         self.atoms.push(atom);
@@ -305,7 +308,7 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                     title.push_str(part);
                 }
             }
-            "HELIX " => {
+            "HELIX " if cols(line, 39, 40).trim() != POLYPROLINE => {
                 if let (Some(first), Some(last)) = (place(line, 20, 22), place(line, 20, 34)) {
                     entry.helices.push((first, last));
                 }
@@ -340,10 +343,12 @@ pub fn parse_pdb(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 let elem_col = cols(line, 77, 78).trim();
                 let has_element = !elem_col.is_empty() && elem_col.chars().all(|c| c.is_ascii_alphabetic());
                 let found = if has_element { element_by_symbol(elem_col) } else { 0 };
-                let z = if found != 0 { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
+                // X is an atom of which nobody knows the element.
+                let z = if found != 0 || elem_col == "X" { found } else { element_from_pdb_name(cols(line, 13, 16), is_het) };
 
-                let atom = Atom { name: atom_name, res_name, res_seq, icode, chain, is_het, ..Atom::simple(z, x, y, z_pos) };
-                if let Some(idx) = entry.add(atom, cols(line, 17, 17).trim())? {
+                let alt = cols(line, 17, 17).trim().to_string();
+                let atom = Atom { name: atom_name, res_name, res_seq, icode, chain, alt, is_het, ..Atom::simple(z, x, y, z_pos) };
+                if let Some(idx) = entry.add(atom)? {
                     serial_to_idx.insert(serial, idx);
                 }
             }

@@ -2,26 +2,32 @@
 
 use super::evaluate::Settings;
 use super::filter;
-use super::image::{Beyond, Part, Source, View};
+use super::image::{Beyond, Part, Size, Source, View};
 use super::work::Plan;
 use std::f32::consts::{PI, TAU};
 
-/// Takes each pixel from where `find` says, in lengths from the middle. If the picture gets smaller by `shrinks`,
-/// it is made coarser first, so that no lines are lost.
-fn moved<F>(plan: &mut Plan, image: Source, beyond: Beyond, shrinks: f32, find: F) -> Source
+/// Takes each pixel from where `find` says, in lengths from the middle. If the picture gets smaller by `shrinks`, across
+/// and down, it is made coarser first, so that no lines are lost.
+fn moved<F>(plan: &mut Plan, image: Source, beyond: Beyond, shrinks: (f32, f32), find: F) -> Source
 where
     F: Fn(f32, f32) -> (f32, f32) + Send + Sync + 'static,
 {
     let count = image.count;
-    let mut coarse = image;
-    let mut scale = 1.0;
-    while shrinks * scale >= 1.8 && coarse.image.size.w > 2 && coarse.image.size.h > 2 {
-        coarse = filter::halved(plan, coarse, true, true);
-        scale *= 0.5;
-    }
     let size = plan.size;
+    let fewer = |length: usize, mut shrinks: f32| {
+        let mut count = length;
+        while shrinks >= 1.8 && count > 2 {
+            count = count.div_ceil(2);
+            shrinks *= 0.5;
+        }
+        count
+    };
+    let small = Size::new(fewer(size.w, shrinks.0), fewer(size.h, shrinks.1));
+    let coarse = if small == size { image } else { filter::coarser(plan, image, small) };
     let columns = size.columns();
-    let (unit, middle_x, middle_y) = (size.unit() * scale, size.w as f32 / 2.0 * scale - 0.5, size.h as f32 / 2.0 * scale - 0.5);
+    // Its pixels cover just the picture, so that it begins again or turns back where the picture ends.
+    let (wide, high) = (size.unit() * (small.w as f32 / size.w as f32), size.unit() * (small.h as f32 / size.h as f32));
+    let (middle_x, middle_y) = (small.w as f32 / 2.0 - 0.5, small.h as f32 / 2.0 - 0.5);
     plan.step(count, vec![coarse], Box::new(move |from: &[View], to: &mut Part| {
         let mut levels = [0.0; 3];
         let levels = &mut levels[..count];
@@ -29,7 +35,7 @@ where
             let v = size.y(y);
             for (x, u) in columns.iter().enumerate() {
                 let (u, v) = find(*u, v);
-                from[0].sample(u * unit + middle_x, v * unit + middle_y, beyond, levels);
+                from[0].sample(u * wide + middle_x, v * high + middle_y, beyond, levels);
                 to.put(x, y, levels);
             }
         }
@@ -40,7 +46,7 @@ pub fn transform(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (left, top, scale) = (set.number("x"), set.number("y"), set.number("scale").max(0.001));
     let angle = set.number("angle").to_radians();
     let (sin, cos) = (angle.sin() / scale, angle.cos() / scale);
-    moved(plan, image, Beyond::of(set.choice("edges")), 1.0 / scale, move |u, v| {
+    moved(plan, image, Beyond::of(set.choice("edges")), (1.0 / scale, 1.0 / scale), move |u, v| {
         let (u, v) = (u - left, v - top);
         (u * cos + v * sin, v * cos - u * sin)
     })
@@ -53,20 +59,26 @@ pub fn warp(set: &Settings, plan: &mut Plan, image: Source, by: Source) -> Sourc
     let is_slope = set.choice("kind") == 1;
     let size = plan.size;
     let unit = size.unit();
-    // The slope is taken over this many pixels, which is the same length at every size.
-    let reach = (unit / 256.0).max(1.0).round() as usize;
-    let steep = amount * unit / (2 * reach) as f32 * 0.1 * unit;
+    // The slope is taken over the same length at every size, so it ends between two pixels: this many away, and so far to
+    // the next.
+    let reach = unit / 256.0;
+    let (near, share) = (reach as usize, reach - reach.floor());
+    let steep = amount * unit / (2.0 * reach) * 0.1 * unit;
     let count = image.count;
     plan.step(count, vec![image, by], Box::new(move |from: &[View], to: &mut Part| {
         let mut levels = [0.0; 3];
         let levels = &mut levels[..count];
         for y in to.from..to.to {
             let row = from[1].row(0, y);
-            let (above, below) = (from[1].row(0, y.saturating_sub(reach)), from[1].row(0, (y + reach).min(size.h - 1)));
+            let above = |by: usize| from[1].row(0, y.saturating_sub(by));
+            let below = |by: usize| from[1].row(0, (y + by).min(size.h - 1));
+            let (above, above2, below, below2) = (above(near), above(near + 1), below(near), below(near + 1));
             for x in 0..size.w {
                 let (dx, dy) = if is_slope {
-                    let across = row[(x + reach).min(size.w - 1)] - row[x.saturating_sub(reach)];
-                    (across * steep, (below[x] - above[x]) * steep)
+                    let across = |by: usize| row[(x + by).min(size.w - 1)] - row[x.saturating_sub(by)];
+                    let across = across(near) + (across(near + 1) - across(near)) * share;
+                    let down = below[x] - above[x];
+                    (across * steep, (down + (below2[x] - above2[x] - down) * share) * steep)
                 } else {
                     let push = (row[x] - 0.5) * unit;
                     (push * right, push * down)
@@ -84,7 +96,7 @@ pub fn polar(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (wide, high) = (size.w as f32 / size.unit(), size.h as f32 / size.unit());
     if set.choice("kind") == 0 {
         // Up in the picture is outward, and across goes around.
-        return moved(plan, image, Beyond::Mirror, 1.0, move |u, v| {
+        return moved(plan, image, Beyond::Mirror, (1.0, 1.0), move |u, v| {
             let far = (u * u + v * v).sqrt() * 2.0;
             let turn = u.atan2(-v) / TAU + 0.5;
             let along = turn * repeat + shift;
@@ -92,7 +104,7 @@ pub fn polar(set: &Settings, plan: &mut Plan, image: Source) -> Source {
             (along * wide - wide / 2.0, (0.5 - far - pull) * high)
         });
     }
-    moved(plan, image, Beyond::Empty, 1.0, move |u, v| {
+    moved(plan, image, Beyond::Empty, (1.0, 1.0), move |u, v| {
         let turn = ((u / wide + 0.5 - shift) / repeat - 0.5) * TAU;
         let far = (0.5 - v / high - pull) * 0.5;
         (turn.sin() * far, -turn.cos() * far)
@@ -104,7 +116,9 @@ pub fn tile(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (shift, flip) = (set.number("shift"), set.choice("flip"));
     let size = plan.size;
     let (wide, high) = (size.w as f32 / size.unit(), size.h as f32 / size.unit());
-    moved(plan, image, Beyond::Repeat, across.min(down), move |u, v| {
+    // What lies beside a flipped one is the same side of the picture, and not its other end.
+    let beyond = if flip == 0 { Beyond::Repeat } else { Beyond::Mirror };
+    moved(plan, image, beyond, (across, down), move |u, v| {
         let row = (v / high + 0.5) * down;
         let line = row.floor();
         let column = (u / wide + 0.5) * across + (line * shift).rem_euclid(1.0);
@@ -123,7 +137,7 @@ pub fn tile(set: &Settings, plan: &mut Plan, image: Source) -> Source {
 
 pub fn mirror(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (kind, at) = (set.choice("kind"), set.number("at"));
-    moved(plan, image, Beyond::Mirror, 1.0, move |u, v| {
+    moved(plan, image, Beyond::Mirror, (1.0, 1.0), move |u, v| {
         let fold = |t: f32| at - (t - at).abs();
         (if kind != 1 { fold(u) } else { u }, if kind != 0 { fold(v) } else { v })
     })
@@ -134,7 +148,7 @@ pub fn kaleidoscope(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (angle, inside) = (set.number("angle").to_radians(), set.number("turn").to_radians());
     let (zoom, left, top) = (set.number("zoom").max(0.01), set.number("x"), set.number("y"));
     let slice = TAU / slices;
-    moved(plan, image, Beyond::Mirror, 1.0 / zoom, move |u, v| {
+    moved(plan, image, Beyond::Mirror, (1.0 / zoom, 1.0 / zoom), move |u, v| {
         let far = (u * u + v * v).sqrt() / zoom;
         let turn = (v.atan2(u) - angle) / slice;
         let part = turn - turn.floor();
@@ -146,7 +160,7 @@ pub fn kaleidoscope(set: &Settings, plan: &mut Plan, image: Source) -> Source {
 pub fn twirl(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     let (turns, radius) = (set.number("turns") * TAU, set.number("radius").max(0.001));
     let (left, top) = (set.number("x"), set.number("y"));
-    moved(plan, image, Beyond::of(set.choice("edges")), 1.0, move |u, v| {
+    moved(plan, image, Beyond::of(set.choice("edges")), (1.0, 1.0), move |u, v| {
         let (u, v) = (u - left, v - top);
         let near = (1.0 - (u * u + v * v).sqrt() / radius).max(0.0);
         let angle = turns * near * near;

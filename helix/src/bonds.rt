@@ -1,6 +1,6 @@
 //! Spatial-hash covalent bond perception from 3D coordinates.
 
-use crate::molecule::{Atom, Bond, element};
+use crate::molecule::{Atom, Bond, element, is_together};
 use std::collections::HashSet;
 
 const MIN_BOND_DIST: f32 = 0.4;
@@ -59,8 +59,10 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
             let (u, v) = if b.a < b.b { (b.a, b.b) } else { (b.b, b.a) };
             if seen.insert((u, v)) {
                 bonds.push(Bond { a: u, b: v, order: b.order.max(1).min(4) });
-                degree[u] = degree[u].saturating_add(1);
-                degree[v] = degree[v].saturating_add(1);
+                // An oxygen that holds two metals still has its carbon, which the file doesn't list.
+                let counts = |own: usize, other: usize| (is_metal(atoms[own].z) || !is_metal(atoms[other].z)) as u16;
+                degree[u] = degree[u].saturating_add(counts(u, v));
+                degree[v] = degree[v].saturating_add(counts(v, u));
             }
         }
     }
@@ -114,7 +116,8 @@ pub fn perceive_bonds(atoms: &[Atom], explicit: &[Bond]) -> Vec<Bond> {
                         }
                         let aj = &atoms[j];
                         let ej = element(aj.z);
-                        if ej.max_valence == 0 {
+                        // Water in one location can be where a side chain is in the other.
+                        if ej.max_valence == 0 || !is_together(&ai.alt, &aj.alt) {
                             continue;
                         }
                         let is_h2 = ai.z == 1 && aj.z == 1;

@@ -217,13 +217,14 @@ pub fn palette(s: &State, cx: &Cx, palette: &Palette) -> El<State> {
         .child(col().key("palette/list").p(6.0).shrink().scroll().children(rows))
 }
 
-/// The menu of the selected nodes.
-pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
-    let t = cx.theme;
+type Run = fn(&mut State, &mut Tx);
+
+/// What the menu of the selected nodes has: its names, their keys, whether each can be done now, and how. A line between
+/// two groups has no name.
+fn acts(s: &State) -> Vec<(&'static str, &'static str, bool, Run)> {
     let only = s.only();
     let is_output = only.is_some_and(|n| n.kind == Kind::Output);
     let can_show = only.is_some_and(|n| n.spec().is_picture());
-    type Run = fn(&mut State, &mut Tx);
     let mut items: Vec<(&str, &str, bool, Run)> = Vec::new();
     items.push(("Show in the preview", "E", can_show, |s, _| {
         if let Some(id) = s.only().map(|n| n.id) {
@@ -238,7 +239,18 @@ pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
     items.push(("Reset all settings", "", only.is_some(), |s, _| s.reset()));
     items.push(("", "", true, |_, _| {}));
     items.push(("Delete", "Del", !is_output, |s, _| s.delete()));
-    let names: Vec<String> = items.iter().filter(|i| !i.0.is_empty() && i.2).map(|i| format!("menu/{}", i.0)).collect();
+    items
+}
+
+/// The keys of the lines that can be chosen.
+pub fn menu_lines(s: &State) -> Vec<String> {
+    acts(s).iter().filter(|i| !i.0.is_empty() && i.2).map(|i| format!("menu/{}", i.0)).collect()
+}
+
+/// The menu of the selected nodes.
+pub fn menu(s: &State, cx: &Cx, at: super::state::Menu) -> El<State> {
+    let t = cx.theme;
+    let (items, names) = (acts(s), menu_lines(s));
     let first = names.first().cloned();
     let rows = items.into_iter().map(|(name, keys, is_on, run)| {
         if name.is_empty() {

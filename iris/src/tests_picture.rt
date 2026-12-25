@@ -262,6 +262,112 @@ fn every_node_looks_the_same_at_every_size() {
     }
 }
 
+/// How far a picture is on average from one with four times as many pixels each way, whose blocks of 16 are its pixels.
+fn differs(graph: &Graph, node: u32, size: Size) -> f32 {
+    let (small, large) = (draw(graph, node, size), draw(graph, node, Size::new(size.w * 4, size.h * 4)));
+    let (small, large) = (small.view(), large.view());
+    let mut sum = 0.0;
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let block = (0..16).map(|i| large.row(0, y * 4 + i / 4)[x * 4 + i % 4]).sum::<f32>() / 16.0;
+            sum += (block - small.row(0, y)[x]).abs();
+        }
+    }
+    sum / size.pixels() as f32
+}
+
+/// These sizes can't be halved evenly, so a coarser picture has pixels that aren't whole ones of the large.
+#[test]
+fn what_gets_much_smaller_is_in_the_same_place_at_every_size() {
+    let cases: [(Kind, &[(&str, f32)], &[(&str, usize)]); 4] = [
+        (Kind::Kaleidoscope, &[("zoom", 0.1)], &[]),
+        (Kind::Kaleidoscope, &[("zoom", 0.55)], &[]),
+        (Kind::Transform, &[("scale", 0.12)], &[("edges", 1)]),
+        (Kind::Transform, &[("scale", 0.12)], &[("edges", 2)]),
+    ];
+    for (kind, numbers, choices) in cases {
+        let (mut graph, ids) = chain(&[Kind::Cells, kind]);
+        for (id, value) in numbers {
+            number(&mut graph, ids[1], id, *value);
+        }
+        for (id, choice) in choices {
+            set(&mut graph, ids[1], id, Value::Choice(*choice));
+        }
+        let far = differs(&graph, ids[1], Size::new(371, 213));
+        assert!(far < 0.02, "{kind:?} {numbers:?} {choices:?}: {far}");
+    }
+}
+
+/// A picture that gets smaller only one way is made coarser that way.
+#[test]
+fn no_line_is_lost_when_many_tiles_are_beside_each_other() {
+    for (many, few) in [("across", "down"), ("down", "across")] {
+        let (mut graph, line) = line();
+        let is_across = many == "across";
+        if !is_across {
+            // The same line from left to right.
+            number(&mut graph, line, "stretch", 128.0f32.log2());
+        }
+        let tile = graph.add(Kind::Tile, 0.0, 0.0);
+        let _ = graph.connect(Tap { node: line, out: 0 }, End { node: tile, slot: 0 });
+        number(&mut graph, tile, many, 9.0);
+        number(&mut graph, tile, few, 1.0);
+        let picture = draw(&graph, tile, if is_across { Size::new(379, 200) } else { Size::new(200, 379) });
+        for i in 0..9 {
+            let places = (0..379).filter(|at| at * 9 / 379 == i);
+            let light = places.map(|at| if is_across { level(&picture, 0, at, 100) } else { level(&picture, 0, 100, at) }).sum::<f32>();
+            assert!((light - 0.35).abs() < 0.05, "{many} {i}: {light}");
+        }
+    }
+}
+
+/// Beside a flipped tile is the same side of the picture again, and beside a plain one its other end.
+#[test]
+fn a_flipped_tile_has_no_seam() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Tile]);
+    number(&mut graph, ids[1], "across", 4.0);
+    number(&mut graph, ids[1], "down", 1.0);
+    // The middle of pixel 62 lies on a seam, between white and black or white and white.
+    for (flip, seam) in [(0, 0.5), (1, 1.0), (2, 1.0)] {
+        set(&mut graph, ids[1], "flip", Value::Choice(flip));
+        let picture = draw(&graph, ids[1], Size::new(250, 100));
+        assert!(near(level(&picture, 0, 62, 50), seam), "{flip}: {}", level(&picture, 0, 62, 50));
+    }
+}
+
+/// A pixel shows the block that its middle is in, and a block is the mean of just what it covers.
+#[test]
+fn blocks_end_within_pixels() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Pixelate]);
+    number(&mut graph, ids[1], "count", 3.0);
+    for angle in [0.0, 90.0] {
+        number(&mut graph, ids[0], "angle", angle);
+        let size = if angle == 0.0 { Size::new(100, 40) } else { Size::new(40, 100) };
+        let line = |node: u32| {
+            let picture = draw(&graph, node, size);
+            (0..100).map(|i| if angle == 0.0 { level(&picture, 0, i, 3) } else { level(&picture, 0, 3, i) }).collect::<Vec<f32>>()
+        };
+        let (own, blocks) = (line(ids[0]), line(ids[1]));
+        // Each is 33 pixels and a third.
+        let first = (own[..33].iter().sum::<f32>() + own[33] / 3.0) * 0.03;
+        let middle = (own[33] * 2.0 / 3.0 + own[34..66].iter().sum::<f32>() + own[66] * 2.0 / 3.0) * 0.03;
+        assert!(blocks[..33].iter().all(|v| (v - first).abs() < 1e-4), "{first} {blocks:?}");
+        assert!(blocks[33..67].iter().all(|v| (v - middle).abs() < 1e-4), "{middle} {blocks:?}");
+    }
+}
+
+#[test]
+fn a_slope_pushes_as_far_at_every_size() {
+    let mut graph = Graph::new();
+    let (image, by, node) = (graph.add(Kind::Cells, 0.0, 0.0), graph.add(Kind::Noise, 0.0, 0.0), graph.add(Kind::Warp, 0.0, 0.0));
+    let _ = graph.connect(Tap { node: image, out: 0 }, End { node, slot: 0 });
+    let _ = graph.connect(Tap { node: by, out: 0 }, End { node, slot: 1 });
+    set(&mut graph, node, "kind", Value::Choice(1));
+    number(&mut graph, node, "amount", 0.3);
+    let far = differs(&graph, node, Size::new(379, 379));
+    assert!(far < 0.012, "{far}");
+}
+
 #[test]
 fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     let mut graph = Graph::new();
@@ -287,6 +393,17 @@ fn grain_is_as_strong_in_the_export_as_in_the_preview() {
         };
         let (small, large) = (seen(512), seen(1536));
         assert!((small / large - 1.0).abs() < 0.12, "{size}: {small} {large}");
+    }
+}
+
+/// The small pictures beside the names of the nodes are 24 pixels wide, and each shows what its node does.
+#[test]
+fn every_node_has_a_small_picture_that_can_be_seen() {
+    for (kind, picture) in super::palette::glimpses(&Assets::new(), 1.0) {
+        let pixels = picture.pixels().data();
+        let light = |p: &u32| (p >> 8 & 255) as i32;
+        let (least, most) = (pixels.iter().map(light).min().unwrap(), pixels.iter().map(light).max().unwrap());
+        assert!(kind == Kind::Color || most - least > 100, "{kind:?}: {least} to {most}");
     }
 }
 
@@ -574,7 +691,7 @@ fn a_photo_with_16_bits_keeps_all_of_them() {
 /// Two by two pixels, whose numbers count up, in the order of the file: the first alone, then the one to its right, and
 /// then the row below.
 #[test]
-fn second_bytes_come_from_every_kind_of_file() {
+fn second_bytes_go_to_the_colors_that_they_belong_to() {
     let size = Size::new(2, 2);
     let photo = |kind: u8, is_interlaced: bool, raw: &[u8]| {
         let photo = super::make::Photo::decode(&deep_png(2, 2, kind, is_interlaced, raw)).expect("a photo");
@@ -592,6 +709,57 @@ fn second_bytes_come_from_every_kind_of_file() {
     assert_eq!(photo(2, false, &color)[1], [7, 8, 11, 12, 255, 255]);
     let both = [0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
     assert_eq!(photo(6, false, &both)[0], [1, 2, 5, 6, 7, 8]);
+}
+
+/// Which pass of an interlaced PNG has each pixel of a block of 8 by 8, as the standard draws it.
+const ADAM7: [&[u8; 8]; 8] = [
+    b"16462646", b"77777777", b"56565656", b"77777777", b"36463646", b"77777777", b"56565656", b"77777777",
+];
+
+/// One picture for each kind of color, with every filter, in one go and interlaced. The narrow one has passes with nothing.
+#[test]
+fn second_bytes_are_right_under_every_filter() {
+    let mut state = 1u32;
+    for (kind, channels) in [(0, 1), (2, 3), (4, 2), (6, 4)] {
+        for (w, h, is_interlaced) in [(21, 19, false), (21, 19, true), (3, 5, true)] {
+            let bytes = channels * 2;
+            // Few different ones, so that the guess of the last filter often has to choose between two that are as near.
+            let data: Vec<u8> = (0..w * h * bytes).map(|i| {
+                state = super::noise::hash(state as i32, i as i32, 0, 0);
+                [10, 60, 110, 160][state as usize % 4]
+            }).collect();
+            let pixel = |x: usize, y: usize| &data[(y * w + x) * bytes..][..bytes];
+            let mut raw = Vec::new();
+            for pass in if is_interlaced { b'1'..=b'7' } else { b'0'..=b'0' } {
+                let mut above = vec![0; w * bytes];
+                for y in 0..h {
+                    let row: Vec<u8> = (0..w).filter(|x| pass == b'0' || ADAM7[y % 8][x % 8] == pass).flat_map(|x| pixel(x, y).to_vec()).collect();
+                    if row.is_empty() {
+                        continue;
+                    }
+                    let filter = (y / 2 + y) as u8 % 5;
+                    raw.push(filter);
+                    for (i, own) in row.iter().enumerate() {
+                        let (a, c) = if i >= bytes { (row[i - bytes] as i32, above[i - bytes] as i32) } else { (0, 0) };
+                        let b = above[i] as i32;
+                        // The nearest to a + b - c. Of two as near, the first of a, b and c.
+                        let paeth = [a, b, c].into_iter().min_by_key(|v| (a + b - c - v).abs()).unwrap();
+                        raw.push(own.wrapping_sub([0, a, b, (a + b) / 2, paeth][filter as usize] as u8));
+                    }
+                    above[..row.len()].copy_from_slice(&row);
+                }
+            }
+            let photo = super::make::Photo::decode(&deep_png(w as u32, h as u32, kind, is_interlaced, &raw)).expect("a photo");
+            assert_eq!((photo.pixels.len(), photo.seconds.len()), (w * h, w * h));
+            for (i, (first, second)) in photo.pixels.iter().zip(&photo.seconds).enumerate() {
+                let own = pixel(i % w, i / w);
+                let places: &[usize] = [&[0, 0, 0][..], &[], &[0, 1, 2], &[], &[0, 0, 0, 1], &[], &[0, 1, 2, 3]][kind as usize];
+                for (channel, from) in places.iter().enumerate() {
+                    assert_eq!([first[channel], second[channel]], own[from * 2..from * 2 + 2], "{kind} {is_interlaced} {i}");
+                }
+            }
+        }
+    }
 }
 
 /// Goes on until all that is wanted is there. On the way, each small picture has the channels that it says it has.
