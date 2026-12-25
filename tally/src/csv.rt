@@ -188,7 +188,11 @@ pub fn read(text: &str, between: char) -> Table<'_> {
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if is_quoted {
-            if c != '"' {
+            if c == '\r' {
+                // A new line in a cell is one sign, however the file writes it.
+                chars.next_if(|next| next.1 == '\n');
+                cell.push('\n');
+            } else if c != '"' {
                 cell.push(c);
             } else if chars.peek().is_some_and(|next| next.1 == '"') {
                 chars.next();

@@ -123,7 +123,7 @@ pub fn read(text: &str, form: &mut Form, name: &str) -> (Doc, Vec<&'static str>)
         for (col, text) in cells.iter().enumerate().take(COLUMNS as usize) {
             let at = At::new(row as u32, col as u32);
             let own = match quoted(row, col) {
-                Some(i) if table.is_open && i + 1 == table.quoted.len() => csv::in_quotes(text),
+                Some(i) if table.is_open && i + 1 == table.quoted.len() => format!("{}\"", table.quoted[i].2),
                 Some(i) => table.quoted[i].2.to_string(),
                 None => text.to_string(),
             };
@@ -406,7 +406,7 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
 
 /// Whether a cell still has what this text of a file gave it.
 fn is_as_read(doc: &Doc, cell: Option<&Cell>, own: &str, known: &mut Known) -> bool {
-    let text = csv::out_of_quotes(own);
+    let text = csv::out_of_quotes(own).replace("\r\n", "\n").replace('\r', "\n");
     let Some(cell) = cell.filter(|c| !c.is_blank()) else {
         return text.is_empty();
     };
@@ -571,6 +571,7 @@ mod tests {
             "a,b\r\n1,2\n3,4\r\n", "a,b\n1,2\r", "a\r\rb\n\r\n",
             "a,5\" pipe,\"x\"y\n6\" pipe,b,c\n",
             "\"x\"\"\" y\"z\",\"\"0\n",
+            "\"a\r\nb\",\"c\rd\",\"e\nf\"\r\n", "\"a\r\nb\" c\r\n", "\"a,\r\nb\"\t\"c\td\"\r\n",
         ] {
             assert_eq!(again(text, ','), text);
         }
@@ -592,6 +593,19 @@ mod tests {
                 assert_eq!(again(&text, between), text);
             }
         }
+    }
+
+    /// Files of Windows have two signs for a new line, in a cell as at the end of a row.
+    #[test]
+    fn a_new_line_in_a_cell_is_one_sign_and_stays_as_the_file_has_it() {
+        let text = "\"12 High St\r\nLeeds\",\"a\rb\",1\r\n";
+        let mut form = Form::of(text, ',', Letters::Utf8);
+        let (mut doc, _) = super::read(text, &mut form, "x");
+        assert_eq!(doc.now().cell(At::new(0, 0)).unwrap().value, Value::text("12 High St\nLeeds"));
+        assert_eq!(doc.now().cell(At::new(0, 1)).unwrap().value, Value::text("a\nb"));
+        doc.enter(Area::read("D1").unwrap().first(), "=LEN(A1)", &[]).unwrap();
+        doc.enter(Area::read("C1").unwrap().first(), "2", &[]).unwrap();
+        assert_eq!(write(&doc, doc.now(), &form), "\"12 High St\r\nLeeds\",\"a\rb\",2,16\r\n");
     }
 
     #[test]
