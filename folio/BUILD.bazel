@@ -4,6 +4,8 @@ rattle_binary(
     name = "folio",
     const_eval = True,
     o3 = True,
+    # Its proofs take more than the 3.5 GB that Rattle's rules reserve, and several at once don't fit into 16 GB.
+    proof_megabytes = 5000,
     deps = [
         "//office",
         "@brille//crates/brille",

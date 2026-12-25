@@ -4,6 +4,8 @@ rattle_binary(
     name = "tally",
     const_eval = True,
     o3 = True,
+    # Its proofs take up to 9 GB, so this has Bazel run nothing else beside the longest.
+    large = True,
     deps = [
         "//office",
         "@brille//crates/brille",
