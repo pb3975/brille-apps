@@ -329,9 +329,10 @@ fn pattern_like(text: &str) -> Option<String> {
 pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
     let last = sheet.last_in(Area::ALL).unwrap_or_default();
     let lines = sheet.lines.all();
-    // As many cells as a row has if all have as many.
-    let most = lines.iter().map(|line| line.2.cells).max().unwrap_or(1);
-    let wide = if (last.col + 1) as u64 * (last.row as u64 + 1) <= MOST_FILLED { most.max(last.col + 1) } else { most };
+    // As many cells as rows get if all have as many.
+    let wide = lines.iter().map(|line| line.2.cells).fold(last.col + 1, u32::max);
+    let rows = lines.last().map_or(0, |line| line.1).max(last.row + 1);
+    let wide = if wide as u64 * rows as u64 <= MOST_FILLED { wide } else { 0 };
     let mut known = Known::default();
     let mut put = |is_even: bool, quotes_more: bool| {
         let mut out = String::new();
@@ -356,12 +357,11 @@ pub fn write(doc: &Doc, sheet: &Sheet, form: &Form) -> String {
                 count = own + 1;
             }
             let least = match line {
-                // An empty line stays as it is. What somebody emptied is just as one between new rows.
-                Some(line) if count == 0 && line.is_empty => if is_even && line.cells > 1 { wide } else { line.cells },
-                _ if count == 0 => if form.fills_empty { wide } else { 0 },
-                _ if is_even => wide,
-                Some(line) => line.cells,
-                None => 0,
+                // What somebody emptied is as an empty one between new rows.
+                _ if count == 0 && !line.is_some_and(|line| line.is_empty) => if form.fills_empty { wide } else { 0 },
+                Some(line) if count == 0 && line.cells == 1 => 1,
+                Some(line) => if is_even { wide.max(line.cells) } else { line.cells },
+                None => if is_even { wide } else { 0 },
             };
             (count..least).for_each(|col| add(&mut out, At::new(row, col), None));
             ending = line.map_or(form.ending, |line| line.ending);
@@ -801,6 +801,11 @@ mod tests {
     fn rows_are_as_long_as_they_were() {
         let text = format!("{}\n{}x\n", "1\n".repeat(20_000).trim_end(), ",".repeat(16_000));
         assert_eq!(again(&text, ','), text);
+        // Even if this would be clearer with rows of one length, that is too much.
+        let mut own = Form::of(&format!("a,b\n{text}"), ',', Letters::Utf8);
+        let (mut doc, _) = super::read(&format!("a,b\n{text}"), &mut own, "x");
+        doc.change_lines(true, 0, 1, false).unwrap();
+        assert!(write(&doc, doc.now(), &own) == text);
         // Rows of different lengths stay so, unless another sign would pass for that between the cells.
         let mut form = form(',');
         let (mut doc, _) = super::read("a\n,b\n", &mut form, "x");
