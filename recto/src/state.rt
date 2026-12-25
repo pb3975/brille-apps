@@ -1528,16 +1528,19 @@ impl State {
         if self.has_dialog() || text.is_empty() {
             return;
         }
-        if text == self.copied.0 {
+        let has_room = if text == self.copied.0 {
             if !self.copied_here {
                 // Its lists have numbers that other lists have here.
                 self.copied.1.renumber_lists(&mut self.editor.last_list);
                 self.copied_here = true;
             }
             let fragment = self.copied.1.clone();
-            self.editor.paste(&fragment);
+            self.editor.paste(&fragment)
         } else {
-            self.editor.paste_text(text);
+            self.editor.paste_text(text)
+        };
+        if !has_room {
+            return self.say(Tone::Danger, "Can't paste this, as a document can't have more than 500,000 paragraphs");
         }
         self.follow();
         self.show_title(tx);

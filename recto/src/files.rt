@@ -1,6 +1,6 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Align, Document, Format, Image, Lines, MOST_PARAS, OBJECT, Object, Para, Setup, Shape, StyleId, TOO_MANY, TableLook, name};
+use super::doc::{Align, Document, Format, Image, LINE_BREAK, Lines, MOST_PARAS, OBJECT, Object, Para, Setup, Shape, StyleId, TOO_MANY, TableLook, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
@@ -439,16 +439,21 @@ pub struct Saved {
 /// that fails halfway.
 pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved, String> {
     // Whoever is told that it is saved wants to open it again.
-    let fits = |is_it: bool| match is_it {
+    let fits = |is_it: bool, most: &str| match is_it {
         true => Ok(()),
-        false => Err(format!("Can't save {}: it is too large for Recto to open it again", file_name(path))),
+        false => Err(format!("Can't save {}: it is too large for Recto to open it again, with more than {most}", file_name(path))),
     };
+    let (text_most, paras_most) = ("64 MB of text", "500,000 paragraphs and cells");
     let (bytes, form) = match kind {
         Kind::Markdown => {
             let stem = file_name(path).rsplit_once('.').map_or(file_name(path), |(s, _)| s);
             let mut pictures = Pictures { path, folder: format!("{stem}-pictures"), known: Vec::new(), new: Vec::new(), next: 1, there: None };
             let text = markdown::write(doc, &mut |image| pictures.address(image));
-            fits(text.len() <= MOST_TEXT && doc.paras.len() <= MOST_PARAS && text.lines().count() <= MOST_LINES)?;
+            // Each line of code is a paragraph there.
+            let count: usize = doc.paras.iter().map(|p| if p.style == StyleId::Code { p.text.split(LINE_BREAK).count() } else { 1 }).sum();
+            fits(count <= MOST_PARAS, paras_most)?;
+            fits(text.lines().count() <= MOST_LINES, "2,000,000 lines")?;
+            fits(text.len() <= MOST_TEXT, text_most)?;
             if !pictures.new.is_empty() {
                 let into = format!("{}{}", folder(path), pictures.folder);
                 fs::create_dir_all(&into).map_err(|e| format!("Can't make the folder {}: {}", pictures.folder, why(e)))?;
@@ -460,12 +465,17 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
         }
         Kind::Text => {
             let text = write_text(doc, form.ends_last);
-            fits(text.len() <= MOST_TEXT && text.lines().count() <= MOST_PARAS)?;
+            fits(text.lines().count() <= MOST_PARAS, "500,000 lines")?;
+            fits(text.len() <= MOST_TEXT, text_most)?;
             encode(&text, form)
         }
-        Kind::Word => (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form),
+        Kind::Word => {
+            fits(doc.paras.len() <= MOST_PARAS, paras_most)?;
+            (docx_write::write(doc).map_err(|e| format!("Can't save {}: {e}", file_name(path)))?, form)
+        }
     };
-    fits(bytes.len() as u64 <= MOST_BYTES && letters(doc) <= MOST_TEXT)?;
+    fits(letters(doc) <= MOST_TEXT, text_most)?;
+    fits(bytes.len() as u64 <= MOST_BYTES, "256 MB in its file")?;
     write(path, &bytes)?;
     Ok(Saved { form, print: Print::of(&bytes) })
 }
@@ -790,10 +800,14 @@ mod tests {
             assert!(open(&path(name)).is_err_and(|e| e.contains("more paragraphs and cells")), "{name} {:?}", &text[..9]);
         }
         let many = |count: usize| Document::from(vec![Para::body(""); count], Setup::default());
-        for name in ["a.md", "a.txt"] {
+        for name in ["a.md", "a.txt", "a.docx"] {
             assert!(keep(&path(name), &many(MOST_PARAS), Form::default()).is_ok() && open(&path(name)).is_ok(), "{name}");
-            assert!(keep(&path(name), &many(MOST_PARAS + 1), Form::default()).is_err_and(|e| e.contains("too large")), "{name}");
+            assert!(keep(&path(name), &many(MOST_PARAS + 1), Form::default()).is_err_and(|e| e.contains("too large") && e.contains("500,000")), "{name}");
         }
+        // A new line in code starts a paragraph in Markdown.
+        let code = |count: usize| Document::from(vec![Para::new(StyleId::Code, &LINE_BREAK.to_string().repeat(count - 1))], Setup::default());
+        assert!(keep(&path("a.md"), &code(MOST_PARAS), Form::default()).is_ok() && open(&path("a.md")).is_ok());
+        assert!(keep(&path("a.md"), &code(MOST_PARAS + 1), Form::default()).is_err_and(|e| e.contains("500,000 paragraphs")));
         fs::remove_dir_all(&at).unwrap();
     }
 }

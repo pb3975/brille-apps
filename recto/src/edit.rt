@@ -3,7 +3,7 @@
 //! A change puts paragraphs in the place of others and keeps both, so undoing it gives back the very same ones.
 
 use super::doc::{
-    Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, Marker, Name, OBJECT, Object, Para, SOFT_HYPHEN, Setup,
+    Align, Cell, DEEPEST_LIST, Document, Format, Grid, LINE_BREAK, Level, Lines, List, MOST_PARAS, Marker, Name, OBJECT, Object, Para, SOFT_HYPHEN, Setup,
     Shape, StyleId, Table, TableLook, WHOLE_HYPHEN, name,
 };
 use super::layout::Pos;
@@ -1533,9 +1533,18 @@ impl Editor {
         Fragment { paras }
     }
 
-    pub fn paste(&mut self, fragment: &Fragment) {
+    /// Puts a fragment in place of what is selected. `false` if a document has no room for as many paragraphs.
+    pub fn paste(&mut self, fragment: &Fragment) -> bool {
         if fragment.paras.is_empty() {
-            return;
+            return true;
+        }
+        let gone = match self.area() {
+            Area::Text { from, to } | Area::Rows { from, to } => to.para - from.para,
+            _ => 0,
+        };
+        // Its first and its last paragraph can become a part of what is there.
+        if self.doc.paras.len() - gone + fragment.paras.len() > MOST_PARAS + 1 {
+            return false;
         }
         self.begin();
         self.delete_area();
@@ -1583,6 +1592,7 @@ impl Editor {
         self.anchor = self.caret;
         self.typing = None;
         self.commit(Group::None);
+        true
     }
 
     /// Tables that are pasted are new ones.
@@ -1607,8 +1617,8 @@ impl Editor {
         }
     }
 
-    /// Pastes plain text: each line is a paragraph like the one that the caret is in.
-    pub fn paste_text(&mut self, text: &str) {
+    /// Pastes plain text: each line is a paragraph like the one that the caret is in. `false` if there are too many.
+    pub fn paste_text(&mut self, text: &str) -> bool {
         let format = self.next_format();
         let here = self.para(self.range().0.para);
         let mut paras = Vec::new();
@@ -1621,8 +1631,11 @@ impl Editor {
             }
             para.push(&clean, format.clone());
             paras.push(para);
+            if paras.len() > MOST_PARAS {
+                return false;
+            }
         }
-        self.paste(&Fragment { paras });
+        self.paste(&Fragment { paras })
     }
 
     // ---- Searching
@@ -1885,6 +1898,25 @@ mod tests {
         e.backspace(false);
         typed(&mut e, "1. ");
         assert_eq!((e.para(0).list.is_some(), e.para(0).sign_format()), (true, Format::default()));
+    }
+
+    /// Whoever pastes more than a file may have couldn't save it.
+    #[test]
+    fn a_paste_beyond_the_most_paragraphs_does_nothing() {
+        let mut e = editor(&["first", "last"]);
+        let end = e.end();
+        e.select(end, end);
+        assert!(!e.paste_text(&"\n".repeat(MOST_PARAS + 5)) && !e.paste_text(&"\n".repeat(MOST_PARAS - 1)));
+        assert_eq!(texts(&e), vec!["first", "last"]);
+        assert!(!e.can_undo());
+        assert!(e.paste_text(&"\n".repeat(MOST_PARAS - 2)));
+        assert_eq!(e.doc.paras.len(), MOST_PARAS);
+        // What it takes the place of doesn't count.
+        let whole = Fragment { paras: vec![Para::body("x"); MOST_PARAS] };
+        assert!(!e.paste(&whole));
+        e.select_all();
+        assert!(e.paste(&whole));
+        assert_eq!(e.doc.paras.len(), MOST_PARAS);
     }
 
     #[test]
