@@ -64,7 +64,7 @@ const BAND_LINKS: &str = "links in headers and footers";
 pub struct Opened {
     pub doc: Document,
     pub lost: Vec<&'static str>,
-    /// Whether it has pictures that Folio keeps, but can't show.
+    /// Whether it has pictures that Recto keeps, but can't show.
     pub has_unshown: bool,
 }
 
@@ -79,7 +79,7 @@ enum Height {
     AtLeast(f32),
 }
 
-/// What Folio can't show, and how that is told. Each of these may be asked for by a style, and taken back later.
+/// What Recto can't show, and how that is told. Each of these may be asked for by a style, and taken back later.
 const TABS: usize = 0;
 const KEEP_NEXT: usize = 1;
 const KEEP_LINES: usize = 2;
@@ -703,7 +703,7 @@ struct TableStyle {
     edges: Edges,
     room: [Option<f32>; 4],
     has_head: bool,
-    /// Whether the color behind its head is the one that Folio has there.
+    /// Whether the color behind its head is the one that Recto has there.
     has_ground: bool,
     /// Whether it gives cells a look that they can't have here, and which parts of a table have such in it.
     has_look: bool,
@@ -1236,7 +1236,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     let about = outer.of_kind("core-properties").and_then(|p| part_at(&archive, p, &mut lost));
     let text = archive.find_text(&main, MOST)?.ok_or("it has no text in it that can be read")?;
     let xml = parse(&text).map_err(|e| match is_too_large(&e) {
-        true => "it has more in it than Folio can hold".to_string(),
+        true => "it has more in it than Recto can hold".to_string(),
         false => format!("it is damaged: {e}"),
     })?;
     drop(text);
@@ -1301,7 +1301,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Opened, String> {
     reader.bands(&sections, asks("w:evenAndOddHeaders"));
     reader.blocks(body);
     if reader.made > MOST_PARAS {
-        return Err("it has more paragraphs and cells than Folio can hold".to_string());
+        return Err("it has more paragraphs and cells than Recto can hold".to_string());
     }
     known.check(&xml, |what| reader.lose(what));
     if let Some(settings) = &settings {
@@ -1445,7 +1445,7 @@ impl Reader<'_> {
             }
         }
         if is_so("w:trackRevisions") {
-            self.lose("marks on the changes that are made in Folio");
+            self.lose("marks on the changes that are made in Recto");
         }
         let is_enforced = |node: &Node| matches!(node.get("w:enforcement"), Some("1") | Some("true") | Some("on"));
         if settings.child("w:documentProtection").map_or(false, is_enforced) {
@@ -2778,7 +2778,7 @@ fn find_styles(node: &Node, all: &mut HashSet<String>) {
     }
 }
 
-/// A header or a footer: its three parts, how the text of the first looks, and what it has that Folio can't have there.
+/// A header or a footer: its three parts, how the text of the first looks, and what it has that Recto can't have there.
 #[derive(Clone, Default, PartialEq)]
 struct ReadBand {
     texts: Band,

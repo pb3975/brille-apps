@@ -568,7 +568,7 @@ fn what_is_held_may_be_undone() {
 
 #[test]
 fn work_is_saved_and_asked_for() {
-    let folder = std::env::temp_dir().join(format!("folio-window-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("recto-window-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("Note.docx").to_string_lossy().to_string();
     let mut d = Desk::with(&[""]);
@@ -586,7 +586,7 @@ fn work_is_saved_and_asked_for() {
     d.type_(&path);
     d.key(Key::Enter, PLAIN);
     assert!(d.r.state.editor.is_saved() && d.r.state.path.as_deref() == Some(path.as_str()));
-    assert_eq!(d.r.take_title().as_deref(), Some("Note.docx – Folio"));
+    assert_eq!(d.r.take_title().as_deref(), Some("Note.docx – Recto"));
     assert_eq!(d.focused(), "page");
     d.type_(" more");
     assert!(!d.r.may_close(ask));
@@ -622,7 +622,7 @@ impl Desk {
 
 #[test]
 fn what_another_program_wrote_is_asked_for() {
-    let folder = std::env::temp_dir().join(format!("folio-changed-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("recto-changed-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = |name: &str| folder.join(name).to_string_lossy().to_string();
     let read = |name: &str| fs::read_to_string(path(name)).unwrap_or_default();
@@ -665,7 +665,7 @@ fn what_another_program_wrote_is_asked_for() {
 
 #[test]
 fn a_file_that_would_lose_something_asks_once() {
-    let folder = std::env::temp_dir().join(format!("folio-lost-{}", std::process::id())).to_string_lossy().to_string();
+    let folder = std::env::temp_dir().join(format!("recto-lost-{}", std::process::id())).to_string_lossy().to_string();
     fs::create_dir_all(&folder).unwrap();
     let path = |name: &str| format!("{folder}/{name}");
     // Lines that end in two ways are written in one.
@@ -673,7 +673,7 @@ fn a_file_that_would_lose_something_asks_once() {
     fs::write(path("n.txt"), old).unwrap();
     let mut d = Desk::with(&[""]);
     d.r.state.open_path(&path("n.txt"));
-    let told = "Folio can't keep all of this file. A save would lose: lines that end in different ways.";
+    let told = "Recto can't keep all of this file. A save would lose: lines that end in different ways.";
     assert_eq!(d.note(), told);
     let reasons = |d: &Desk| match &d.r.state.dialog {
         Dialog::Doubts(_, reasons) => reasons.join(" "),
@@ -713,8 +713,8 @@ fn a_file_that_would_lose_something_asks_once() {
 
 #[test]
 fn a_picture_that_is_kept_is_not_told_as_lost() {
-    let path = std::env::temp_dir().join(format!("folio-kept-{}.docx", std::process::id())).to_string_lossy().to_string();
-    let image = Image { bytes: b"no picture that Folio reads".to_vec(), ending: "jpg".to_string(), picture: None, from: None };
+    let path = std::env::temp_dir().join(format!("recto-kept-{}.docx", std::process::id())).to_string_lossy().to_string();
+    let image = Image { bytes: b"no picture that Recto reads".to_vec(), ending: "jpg".to_string(), picture: None, from: None };
     let picture = Object::Picture { image: Rc::new(image), width: 30.0, height: 20.0, cut: [0.0; 4], about: name("") };
     let mut para = Para::body("");
     para.insert(0, &OBJECT.to_string(), Format { object: Some(picture), ..Format::default() });
@@ -727,7 +727,7 @@ fn a_picture_that_is_kept_is_not_told_as_lost() {
 
 #[test]
 fn a_file_stays_what_it_was_opened_as() {
-    let folder = std::env::temp_dir().join(format!("folio-stays-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("recto-stays-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = |name: &str| folder.join(name).to_string_lossy().to_string();
     let read = |name: &str| fs::read(path(name)).unwrap();
@@ -759,7 +759,7 @@ fn a_file_stays_what_it_was_opened_as() {
 
 #[test]
 fn what_a_kind_of_file_cannot_keep_is_told_once() {
-    let folder = std::env::temp_dir().join(format!("folio-kinds-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("recto-kinds-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("n.txt").to_string_lossy().to_string();
     fs::write(&path, "one\r\ntwo").unwrap();

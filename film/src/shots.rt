@@ -79,7 +79,7 @@ pub struct Film {
     places: Places,
     faces: Faces,
     program: String,
-    /// The letters of "Not found", and how far from its start Folio's small font puts each, in parts of an em.
+    /// The letters of "Not found", and how far from its start Recto's small font puts each, in parts of an em.
     not_found: Vec<(char, f32)>,
 }
 
@@ -598,7 +598,7 @@ impl Film {
     fn page(&self, s: &mut Stage, at: At) {
         let t = at.shown;
         let view = self.window(PAGE, at);
-        self.recording(s, "folio", 27.6, t, view, 0.0);
+        self.recording(s, "recto", 27.6, t, view, 0.0);
         if s.density() / s.base() > SHAPES && t > 31.5 {
             let text = self.places.found;
             let from = view.spot(text);

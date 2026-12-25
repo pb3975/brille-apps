@@ -1,7 +1,7 @@
-//! What Folio knows of the elements in a Word file.
+//! What Recto knows of the elements in a Word file.
 //!
-//! A file can have far more in it than Folio keeps. So this isn't a list of what is lost, but of what is understood, and
-//! whatever isn't in it is told as lost. A program that writes something new can't make Folio lose it without a word.
+//! A file can have far more in it than Recto keeps. So this isn't a list of what is lost, but of what is understood, and
+//! whatever isn't in it is told as lost. A program that writes something new can't make Recto lose it without a word.
 
 use office::xml::Node;
 use std::collections::HashMap;
@@ -28,14 +28,14 @@ pub const BINDING: &str = "room for the binding of a book";
 /// `*` is for any attributes. With a `.`, `docx_read` sees to all of the element: it keeps it, or tells of it. With a
 /// `~`, no one misses it, and the README lists such things.
 const KNOWN: &str = "
-[w:document] parts that Folio doesn't know
+[w:document] parts that Recto doesn't know
 w:body
 w:background w:color=FFFFFF|ffffff|auto w:themeColor=background1 : the color of pages
 
 [w:background] the color of pages
 v:background *
 
-[w:body w:hdr w:ftr w:p w:hyperlink w:fldSimple w:sdtContent w:ins w:moveTo w:smartTag w:customXml w:dir w:bdo w:rubyBase w:tbl w:tr w:tc w:txbxContent] parts that Folio doesn't know
+[w:body w:hdr w:ftr w:p w:hyperlink w:fldSimple w:sdtContent w:ins w:moveTo w:smartTag w:customXml w:dir w:bdo w:rubyBase w:tbl w:tr w:tc w:txbxContent] parts that Recto doesn't know
 w:p
 w:r
 w:tbl
@@ -90,7 +90,7 @@ w:sdtPr .
 w:sdtEndPr ~
 w:sdtContent
 
-[w:r] parts that Folio doesn't know
+[w:r] parts that Recto doesn't know
 w:rPr .
 w:t
 w:tab
@@ -798,9 +798,9 @@ mod tests {
     fn what_is_not_known_is_told() {
         assert_eq!(told("<w:body><w:p w:rsidR=\"1\"><w:r><w:t>a</w:t></w:r></w:p></w:body>"), Vec::<&str>::new());
         // An element and an attribute that no one has thought of, and something in what has nothing in it.
-        assert_eq!(told("<w:body><w:p><w:r><w:hologram/></w:r></w:p></w:body>"), vec!["parts that Folio doesn't know"]);
-        assert_eq!(told("<w:body><w:p w:spin=\"1\"/></w:body>"), vec!["parts that Folio doesn't know"]);
-        assert_eq!(told("<w:body><w:p><w:r><w:t><w:hologram/></w:t></w:r></w:p></w:body>"), vec!["parts that Folio doesn't know"]);
+        assert_eq!(told("<w:body><w:p><w:r><w:hologram/></w:r></w:p></w:body>"), vec!["parts that Recto doesn't know"]);
+        assert_eq!(told("<w:body><w:p w:spin=\"1\"/></w:body>"), vec!["parts that Recto doesn't know"]);
+        assert_eq!(told("<w:body><w:p><w:r><w:t><w:hologram/></w:t></w:r></w:p></w:body>"), vec!["parts that Recto doesn't know"]);
         assert_eq!(told("<w:sectPr><w:pgSz w:w=\"1\" w:tilt=\"3\"/></w:sectPr>"), vec!["other settings of pages"]);
         // One of several values, one that has to be there, and the start of one.
         let gutter = |v: &str| told(&format!("<w:sectPr><w:pgMar w:gutter=\"{v}\"/></w:sectPr>"));
@@ -819,7 +819,7 @@ mod tests {
     fn the_list_is_whole() {
         let known = Known::new();
         // Within the program it would be too long to prove. Bazel doesn't have it here, but `brille/tools/test.sh` does.
-        let reader = std::fs::read_to_string("folio/src/docx_read.rt").ok();
+        let reader = std::fs::read_to_string("recto/src/docx_read.rt").ok();
         let mut lines = 0;
         for group in &known.groups {
             assert!(!group.names.is_empty() && !group.words.is_empty() && !group.words.contains(['=', '[', ']']), "{}", group.words);

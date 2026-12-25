@@ -9,7 +9,7 @@ What the apps show are recordings of the real programs, which a script operates 
 - Helix and Iris show a coarser picture while something moves, to keep up. So whoever turns the ball of atoms in a window sees it coarser than here. In the film every frame is their finest one (the scenes `finest50k` and `whole-first`).
 - That ball isn't a real molecule. It is made up, of 254 ideal helices, to measure Helix with 50,000 atoms.
 - The apps were recorded with three to eight pixels for each point, so that they stay sharp when the camera comes close. Most screens have one or two.
-- Folio shows every `.rt` file in Brille's `crates/`, and has no "unsafe" in it. The proofs are other files, in `crates/*/proofs`, and are not in that document.
+- Recto shows every `.rt` file in Brille's `crates/`, and has no "unsafe" in it. The proofs are other files, in `crates/*/proofs`, and are not in that document.
 - The sounds are the film's. The apps make none.
 
 **What the film adds**
@@ -22,7 +22,7 @@ What the apps show are recordings of the real programs, which a script operates 
 - On the way back out, Iris runs backwards, and the recordings are dimmed, since so many bright and dark worlds in two seconds would flash.
 
 ```sh
-brille/tools/build.sh --o3 brille/examples/gallery tally folio helix sidewinder iris film/counter film
+brille/tools/build.sh --o3 brille/examples/gallery tally recto helix sidewinder iris film/counter film
 python3 -m venv build/film/py
 build/film/py/bin/pip install numpy scipy pillow soundfile fonttools imageio-ffmpeg
 ```
@@ -35,7 +35,7 @@ Then, each from the root of the repository and in this order:
 
 | Command | What it makes, in `build/film` |
 |---|---|
-| `python3 film/source/make.py` | the document that Folio shows, from the submodule `brille` as it is |
+| `python3 film/source/make.py` | the document that Recto shows, from the submodule `brille` as it is |
 | `film/source/export-eye.sh "$PWD/film/source/Snake eye without pupil.iris" "$PWD/build/film/clips/iris-plain.png"` | the eye, as Iris exports it |
 | `build/film/py/bin/python film/fonts.py` | the fonts, and the outlines of the letters that the camera flies through |
 | `build/film/py/bin/python film/takes.py` | the recordings, in about 10 minutes with 32 threads |

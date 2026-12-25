@@ -91,7 +91,7 @@ pub fn write(doc: &Document) -> Result<Vec<u8>, String> {
     let numbering = writer.numbering();
     // Whoever is told that it is saved wants to open it again.
     if !takes(&body, &numbering) {
-        return Err("it is too long for Folio to open it again as a Word file".to_string());
+        return Err("it is too long for Recto to open it again as a Word file".to_string());
     }
     let setup = &doc.setup;
     let has = |band: &super::doc::Band| band.iter().any(|b| !b.is_empty());
@@ -180,7 +180,7 @@ xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>{}</dc:title>{}</cp:coreProperties>",
         clean(&title), about(true)
     );
-    let app = format!("{HEAD}<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Folio</Application>{}</Properties>", about(false));
+    let app = format!("{HEAD}<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Recto</Application>{}</Properties>", about(false));
 
     let mut zip = Builder::new();
     zip.add("[Content_Types].xml", types.as_bytes());

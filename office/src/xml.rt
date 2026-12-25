@@ -72,7 +72,7 @@ impl Node {
 /// How deep elements may be inside each other.
 const DEEPEST: usize = 256;
 /// The most elements in one document. They take far more memory than a short tag does in a file. A cell of a table in Word
-/// has ten or more, and Folio takes half a million of those.
+/// has ten or more, and Recto takes half a million of those.
 const MOST_NODES: usize = 8_000_000;
 const TOO_MANY: &str = "the XML has too many elements";
 

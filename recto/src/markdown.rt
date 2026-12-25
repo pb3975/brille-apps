@@ -1,6 +1,6 @@
 //! Reads and writes Markdown: what CommonMark has, with tables and struck text, but no other HTML than a few marks.
 //!
-//! What Markdown files have and Folio doesn't, such as other HTML, formulas, footnotes and the lines at the start that
+//! What Markdown files have and Recto doesn't, such as other HTML, formulas, footnotes and the lines at the start that
 //! say things about the file, stays text as it is written there, and is written the same way again.
 
 use super::doc::{
@@ -22,7 +22,7 @@ pub const HIGHLIGHT: u32 = 0xfff2a8;
 /// Spaces that Markdown has around things. A space that must not break is part of the text.
 const BLANK: [char; 2] = [' ', '\t'];
 
-// What is told of a file when Folio can't write it again as it was.
+// What is told of a file when Recto can't write it again as it was.
 const IN_QUOTES: &str = "headings, code and tables in quotes";
 const DEEP_QUOTES: &str = "quotes within quotes";
 const LISTED: &str = "other numbers and signs of lists";
@@ -2435,7 +2435,7 @@ mod tests {
 
     /// What Markdown files have beyond text, as people write it. A save of each changes nothing.
     #[test]
-    fn what_folio_has_no_word_for_stays_as_it_is() {
+    fn what_recto_has_no_word_for_stays_as_it_is() {
         for text in [
             "---\ntitle: My post\ntags: [a, b]\n---\n\n# Hello\n",
             "+++\ntitle = \"x\"\n\n[params]\na_b = 1\n+++\n\ntext\n",

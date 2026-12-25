@@ -1,4 +1,4 @@
-folio a word processor, for .docx and Markdown
+recto a word processor, for .docx and Markdown
 tally a spreadsheet, for .xlsx and .csv
 adder a calculator that keeps fractions exact
 iris pictures made of nodes and wires

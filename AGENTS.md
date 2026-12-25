@@ -6,7 +6,7 @@ They are made with Brille, which is in `brille/` as a submodule. [Its guide](bri
 
 | Path | What it holds |
 |---|---|
-| `folio` | The word processor |
+| `recto` | The word processor |
 | `tally` | The spreadsheet |
 | `adder` | The calculator |
 | `iris` | The node editor for pictures |

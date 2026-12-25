@@ -1,4 +1,4 @@
-//! Folio, a word processor.
+//! Recto, a word processor.
 #![dialect(Rust)]
 
 mod dialogs;
@@ -29,7 +29,7 @@ use state::State;
 
 fn main() -> u8 {
     let fonts = type_::load();
-    App::new("Folio", (1240.0, 860.0), State::new(&fonts, doc::Document::new()), view::view)
+    App::new("Recto", (1240.0, 860.0), State::new(&fonts, doc::Document::new()), view::view)
         .min_size(560.0, 400.0)
         .light()
         .fonts(fonts)

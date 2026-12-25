@@ -1,4 +1,4 @@
-//! Tests of what Folio says that a save would lose, and of what it keeps or says nothing about.
+//! Tests of what Recto says that a save would lose, and of what it keeps or says nothing about.
 
 use super::doc::*;
 use super::docx_read::Opened;
@@ -38,7 +38,7 @@ fn table(own: &str, rows: &[(&str, &str)]) -> String {
 
 /// What no list of losses would have in it. Each is told by one name, and nothing else is.
 #[test]
-fn what_folio_does_not_keep_is_told() {
+fn what_recto_does_not_keep_is_told() {
     let control = |says: &str| format!("<w:p><w:sdt><w:sdtPr>{says}</w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>");
     let section = |says: &str| format!("{}<w:sectPr>{says}</w:sectPr>", line("", "", TEXT));
     let row = |says: &str| format!("<w:trPr>{says}</w:trPr>");
@@ -46,7 +46,7 @@ fn what_folio_does_not_keep_is_told() {
         // Something that no one has thought of, wherever it is.
         (line("", "<w:hologram/>", TEXT), EFFECTS),
         (line("<w:hologram/>", "", TEXT), "other settings of paragraphs"),
-        (line("", "", &format!("{TEXT}<w:hologram/>")), "parts that Folio doesn't know"),
+        (line("", "", &format!("{TEXT}<w:hologram/>")), "parts that Recto doesn't know"),
         (section("<w:hologram/>"), "other settings of pages"),
         (table("<w:hologram/>", &[("", "")]), "other settings of tables"),
         (table("", &[("", "<w:hologram/>")]), CELLS),
@@ -172,7 +172,7 @@ fn what_the_settings_ask_for_is_kept_or_told() {
         ("<w:mailMerge/>", "what makes it a letter to many people"),
         ("<w:bookFoldPrinting/>", BINDING),
         ("<w:docVars><w:docVar w:name=\"Client\" w:val=\"1\"/></w:docVars>", DATA),
-        ("<w:trackRevisions/>", "marks on the changes that are made in Folio"),
+        ("<w:trackRevisions/>", "marks on the changes that are made in Recto"),
         ("<w:hologram/>", "other settings of the file"),
     ] {
         assert_eq!(with_settings(says).lost, vec![words], "{says}");
@@ -195,7 +195,7 @@ fn what_the_settings_ask_for_is_kept_or_told() {
     assert_eq!(with_settings("<w:trackRevisions/>").doc.setup.switches, vec!["w:trackRevisions"]);
 }
 
-/// Folio splits no words. A file that asks for that still does so in Word, unless some paragraphs are left out.
+/// Recto splits no words. A file that asks for that still does so in Word, unless some paragraphs are left out.
 #[test]
 fn paragraphs_without_split_words() {
     let read = |body: &str| with_part(body, "settings", "<w:settings><w:autoHyphenation/></w:settings>");
@@ -206,7 +206,7 @@ fn paragraphs_without_split_words() {
     assert_eq!(says(read(&format!("{split}{whole}"))), (1, vec!["which words aren't split at the ends of lines"]));
 }
 
-/// Each part that a file has and Folio doesn't read, by what refers to it.
+/// Each part that a file has and Recto doesn't read, by what refers to it.
 #[test]
 fn other_parts_are_told() {
     let body = line("", "", TEXT);
@@ -429,7 +429,7 @@ fn what_headers_lose_is_told() {
         (format!("<w:p><w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>"), "text", vec![CONTROLS]),
         (format!("<w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>", line("", "", TEXT)), "text", vec![CONTROLS]),
         (format!("<w:sdt><w:sdtPr><w:docPartObj/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>", line("", "", TEXT)), "text", vec![]),
-        (format!("<w:p><w:hologram/><w:r>{TEXT}</w:r></w:p>"), "text", vec!["parts that Folio doesn't know"]),
+        (format!("<w:p><w:hologram/><w:r>{TEXT}</w:r></w:p>"), "text", vec!["parts that Recto doesn't know"]),
         (format!("<w:p><m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p>"), "1/2", vec!["formulas, but for their text"]),
         (line("", "", &format!("<w:t>{}</w:t><w:t>end</w:t>", "a".repeat(2001))), &"a".repeat(2001), vec!["the ends of long headers and footers"]),
     ] {

@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
-    name = "folio",
+    name = "recto",
     const_eval = True,
     o3 = True,
     # Its proofs take more than the 3.5 GB that Rattle's rules reserve, and several at once don't fit into 16 GB.
@@ -17,5 +17,5 @@ rattle_binary(
 
 rattle_test(
     name = "test",
-    crate = ":folio",
+    crate = ":recto",
 )

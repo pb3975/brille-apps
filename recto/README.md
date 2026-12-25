@@ -1,12 +1,12 @@
-# Folio
+# Recto
 
 A word processor, made with Brille. With Tally, the spreadsheet, it is an office suite.
 
-![A report in Folio](folio.png)
+![A report in Recto](recto.png)
 
 ```bash
-brille/tools/build.sh --o3 folio
-build/o3/folio "My report.docx"
+brille/tools/build.sh --o3 recto
+build/o3/recto "My report.docx"
 ```
 
 - **Pages** are A4 or Letter, upright or on their side, with a header, a footer and page numbers. They break as you type. The ruler moves indents, and the zoom goes from 50% to 200%.
@@ -14,7 +14,7 @@ build/o3/folio "My report.docx"
 - **Paragraphs** can be justified, spaced, indented and put in nested lists that number themselves.
 - **Tables** get rows and columns from their menu, and wider columns by dragging a line. **Pictures** are PNG files, and their corners resize them.
 - **Around it** are an outline that jumps to headings, find and replace, a word count, and undo for all of it.
-- **Files** are `.docx`, `.md` and `.txt`. When a file has something that Folio can't keep, such as the comments in a Word file, it says so when it opens it, and asks before it saves over it. Only [a few small things](#what-a-word-file-loses-without-a-word) go without a word. What Markdown has beyond text, such as HTML and formulas, stays as it is written. The rest of a Markdown file is written in one way: a paragraph is one line, lists have `-`, and a link has its address beside it. If another program changed the file meanwhile, Folio asks too.
+- **Files** are `.docx`, `.md` and `.txt`. When a file has something that Recto can't keep, such as the comments in a Word file, it says so when it opens it, and asks before it saves over it. Only [a few small things](#what-a-word-file-loses-without-a-word) go without a word. What Markdown has beyond text, such as HTML and formulas, stays as it is written. The rest of a Markdown file is written in one way: a paragraph is one line, lists have `-`, and a link has its address beside it. If another program changed the file meanwhile, Recto asks too.
 
 ## Keys
 
@@ -35,20 +35,20 @@ They are as in Word, and F1 lists them.
 ## What it doesn't do
 
 - It can't print or make a PDF, and doesn't check the spelling.
-- Comments, footnotes, columns, text boxes, charts, form controls and marked changes of a Word file aren't kept, and neither is much else that Word can do. Folio names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
-- A formula of a Word file becomes a line of text, such as `x=(-b±√(b^2-4ac))/(2a)`, and Folio says so.
+- Comments, footnotes, columns, text boxes, charts, form controls and marked changes of a Word file aren't kept, and neither is much else that Word can do. Recto names what a file has of these when it opens it. A part that is damaged is named too, and the rest opens without it.
+- A formula of a Word file becomes a line of text, such as `x=(-b±√(b^2-4ac))/(2a)`, and Recto says so.
 - Some things of a Word file do nothing here, but are kept for Word: the languages of its text, places where a word may be split, and the settings that split words at the ends of lines, swap the margins on every other page, mark changes, and leave names and times out of the file.
-- A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Folio doesn't open a longer one, and doesn't save one either.
+- A document can have at most 64 MB of text, and a Word file at most half a million paragraphs and cells. Recto doesn't open a longer one, and doesn't save one either.
 - Headers and footers stand about halfway into the margins, so those of a Word file can move a little. All text in one has the same size and color.
-- Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Folio says so.
+- Tables have the same lines everywhere, and only the head has a color behind it. A Word file whose cells differ in that loses it, and Recto says so.
 - The built-in fonts cover most languages of Europe, with Greek and Cyrillic letters. Others, such as Vietnamese, Hebrew or Chinese, show as boxes, but are kept.
 - Only pictures in PNG are shown, of up to 67 million pixels each and 268 million in a Word file. Others in a Word file are kept as they are. What a Word file cuts off at the sides of a picture stays hidden and is kept, but can't be changed here.
 - In Markdown, a few things come out another way when a file is saved: `<br>` becomes a line break, `1.` on every item becomes `1.`, `2.`, `3.`, and bold or an HTML tag around a picture goes.
-- It wasn't checked in Word itself, but with python-docx, with 3,000 real Markdown files, and with LibreOffice. That read about 1,500 test files of its own and of Apache POI before and after Folio had saved them, and their texts were compared, and for those of which Folio named no loss the pages too.
+- It wasn't checked in Word itself, but with python-docx, with 3,000 real Markdown files, and with LibreOffice. That read about 1,500 test files of its own and of Apache POI before and after Recto had saved them, and their texts were compared, and for those of which Recto named no loss the pages too.
 
 ## What a Word file loses without a word
 
-Folio has [a list](src/known.rt) of what it knows in a Word file, and names whatever isn't in it. So it also names what a later Word adds. These are the things in that list that it neither keeps nor names:
+Recto has [a list](src/known.rt) of what it knows in a Word file, and names whatever isn't in it. So it also names what a later Word adds. These are the things in that list that it neither keeps nor names:
 
 - What Word notes for itself: numbers of editing sessions, marks at spelling mistakes, bookmarks that it made and that no link leads to, tags that older versions gave to names and dates, the control that it puts around a table of contents or the number of a page, who saved the file last and when, how many words and pages it has, and a small picture of it.
 - What SharePoint, LibreOffice, WPS Office and Google Docs note for themselves in a file.
@@ -58,7 +58,7 @@ Folio has [a list](src/known.rt) of what it knows in a Word file, and names what
 - Signs of the fonts Symbol and Wingdings become the same signs of all fonts, and a pattern behind text becomes one color.
 - Of letters: joined ones and the room between pairs, up to a point more or less room between those of a style, how those of different heights stand on a line, and that the spelling of some text isn't checked.
 - Of paragraphs: that a single line may be left alone on a page, which it never is here, and the finer rules for how words are split and which signs a Chinese or Japanese line can't start with.
-- Of lists: how far each level is indented, and the size and the font of its signs and numbers. All lists look the same here, and Folio names other kinds of signs and numbers.
+- Of lists: how far each level is indented, and the size and the font of its signs and numbers. All lists look the same here, and Recto names other kinds of signs and numbers.
 - Of tables: whether Word may change the widths of the columns, rows that are up to 24 points high, and a few points of difference in where the table stands and in the room within its cells.
 - Of headers and footers: how far they are from the edge of the paper, and the language of their text.
 - Of links: which window they open in.

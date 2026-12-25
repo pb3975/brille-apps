@@ -1,4 +1,4 @@
-//! The parts that make Folio and Tally look like one suite.
+//! The parts that make Recto and Tally look like one suite.
 
 use brille::tok::{radius, type_};
 use brille::{Color, Cx, El, Font, Key, KeyPress, Mods, Tx, col, el, row, text};
@@ -13,7 +13,7 @@ pub const STATUS_BAR: f32 = 26.0;
 
 /// The same with the key that both apps give it. While no menu is open and a name in the bar has the focus, Left and Right
 /// go to the next one, and Down and Up open it. In an open menu, the kit does that for the lines that can be picked. If
-/// there is none, as in Folio's menu for tables, Left and Right still go on from here.
+/// there is none, as in Recto's menu for tables, Left and Right still go on from here.
 pub fn menu_bar<S: 'static, O, F>(cx: &Cx, menus: &[(&str, Vec<Item>)], open: Option<usize>, set_open: O, run: F) -> El<S>
 where
     O: Fn(&mut S, Option<usize>) + 'static,

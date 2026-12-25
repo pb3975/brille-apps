@@ -63,9 +63,9 @@ jobs:
       matrix:
         include:
           - app: adder
-          - { app: folio, and: //office/... }
           - app: helix
           - app: iris
+          - { app: recto, and: //office/... }
           - { app: sidewinder, and: //film/... }
           - app: tally
     steps:

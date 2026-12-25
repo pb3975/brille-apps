@@ -73,7 +73,7 @@ print("the 0 has a size of", round(size, 2))
 t = load("tally-close", 359)
 out.append("point %.3f %.3f %.3f" % round_thing(box(cover(t[0], (37, 125, 224), (255, 255, 255)), *t[1:], (913.05, 612.1, 921.45, 620.5))))
 
-f = load("folio-close", 287)
+f = load("recto-close", 287)
 b, o = box(cover(f[0], (200, 60, 54), (255, 255, 255)), *f[1:], (242, 92, 250, 105)), outline("medium", "N")
 print("the N has a size of", round((b[3] - b[1]) / (o[3] - o[1]), 2))
 out.append("found %.3f %.3f %.3f" % (b[0] - o[0] * 11.5, b[3] - o[3] * 11.5, 11.5))

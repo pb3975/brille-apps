@@ -1,6 +1,6 @@
 # Tally
 
-A spreadsheet, made with Brille. With Folio, the word processor, it is an office suite.
+A spreadsheet, made with Brille. With Recto, the word processor, it is an office suite.
 
 ![A budget in Tally](tally.png)
 

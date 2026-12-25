@@ -12,7 +12,7 @@ What to know first:
 
 | | |
 |---|---|
-| [Folio](#folio) | a word processor |
+| [Recto](#recto) | a word processor |
 | [Tally](#tally) | a spreadsheet |
 | [Adder](#adder) | a calculator |
 | [Iris](#iris) | pictures from nodes and wires |
@@ -54,13 +54,13 @@ Before the last one, `brille/tools/get-rattle.sh --proofs` gets what it needs, 0
 
 Every app can also run without a window: `--snap FILE.png` makes a picture, `--tree` prints what is shown, `--script FILE` clicks and types, and `--help` lists the rest.
 
-## Folio
+## Recto
 
-[![A report in Folio](folio/folio.png)](folio)
+[![A report in Recto](recto/recto.png)](recto)
 
-[Folio](folio) is a word processor. It lays out pages as you type, with styles, nested lists, tables, pictures, headers and page numbers, and opens and saves `.docx`, Markdown and plain text.
+[Recto](recto) is a word processor. It lays out pages as you type, with styles, nested lists, tables, pictures, headers and page numbers, and opens and saves `.docx`, Markdown and plain text.
 
-**How finished:** it can't print or make a PDF, and doesn't check the spelling. Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Folio names what a file has of these when it opens it, and asks before it saves over it. Only pictures in PNG are shown. It was checked with python-docx, with LibreOffice and with 3,000 real Markdown files, but not in Word itself.
+**How finished:** it can't print or make a PDF, and doesn't check the spelling. Comments, footnotes, columns, text boxes, charts and marked changes of a Word file aren't kept. Recto names what a file has of these when it opens it, and asks before it saves over it. Only pictures in PNG are shown. It was checked with python-docx, with LibreOffice and with 3,000 real Markdown files, but not in Word itself.
 
 ## Tally
 
@@ -112,7 +112,7 @@ What Brille can't do, the apps can't either: they need X11 or XWayland, know the
 
 ## What else is here
 
-- [office](office) is what Folio and Tally share: ZIP, XML, menus and tool bars.
+- [office](office) is what Recto and Tally share: ZIP, XML, menus and tool bars.
 - [film](film) is the source of the launch film. A program made with Brille's renderer draws every frame, from recordings of the apps. [Its README](film/README.md) says how to make it, and what in it isn't as in a window.
 
 The apps were in Brille's own repository at first. Their history came along, so some older commits speak of changes to the library, which are in [Brille's](https://github.com/pb3975/brille).
@@ -127,4 +127,4 @@ The apps are under the [Apache License 2.0](LICENSE), as Brille is. If you pass 
 
 Some parts follow the code of others: how letters become pixels and how compressed files are read, both in Brille, the binomial and the Poisson distribution and `ROMAN` in Tally, and three shapes in Iris. NOTICE names them, with their licenses.
 
-Every app embeds [Inter](fonts/OFL-Inter.txt) and [JetBrains Mono](fonts/OFL-JetBrainsMono.txt), and Folio [Literata](fonts/OFL-Literata.txt) too, all under the SIL Open Font License, which must go along with them. A program also contains Rattle's standard library, whose license and notices go along too. A release has all of these in its folder `licenses`.
+Every app embeds [Inter](fonts/OFL-Inter.txt) and [JetBrains Mono](fonts/OFL-JetBrainsMono.txt), and Recto [Literata](fonts/OFL-Literata.txt) too, all under the SIL Open Font License, which must go along with them. A program also contains Rattle's standard library, whose license and notices go along too. A release has all of these in its folder `licenses`.

@@ -283,7 +283,7 @@ pub struct State {
     kind: Kind,
     form: Form,
     print: Option<Print>,
-    /// What is in the file that Folio can't keep.
+    /// What is in the file that Recto can't keep.
     lost: Vec<&'static str>,
     /// Whether it was said already that such a file can't keep all that is in the document.
     has_told: bool,
@@ -346,7 +346,7 @@ pub const SPACINGS: [(&str, f32); 5] = [("Single", 1.0), ("1.15", 1.15), ("1.5",
 
 /// What a person has to know of a file before a save over it.
 fn would_lose(lost: &[&str]) -> String {
-    format!("Folio can't keep all of this file. A save would lose: {}.", lost.join("; "))
+    format!("Recto can't keep all of this file. A save would lose: {}.", lost.join("; "))
 }
 
 impl State {
@@ -650,7 +650,7 @@ impl State {
 
     /// Keeps the window's title true.
     pub fn show_title(&mut self, tx: &mut Tx) {
-        let title = format!("{}{} \u{2013} Folio", if self.editor.is_saved() { "" } else { "• " }, self.name());
+        let title = format!("{}{} \u{2013} Recto", if self.editor.is_saved() { "" } else { "• " }, self.name());
         if title != self.title {
             tx.title(&title);
             self.title = title;
@@ -986,7 +986,7 @@ impl State {
     fn save_over(&mut self, path: &str, tx: &mut Tx) -> bool {
         let mut reasons = Vec::new();
         if self.print.map_or(false, |print| files::has_changed(path, print)) {
-            reasons.push("Another program has changed this file since Folio last read it. Those changes would be lost.".to_string());
+            reasons.push("Another program has changed this file since Recto last read it. Those changes would be lost.".to_string());
         }
         if !self.lost.is_empty() {
             reasons.push(would_lose(&self.lost));

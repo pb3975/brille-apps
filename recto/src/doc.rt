@@ -87,10 +87,10 @@ pub struct Format {
     pub color: Option<Color>,
     pub highlight: Option<Color>,
     pub link: Option<Name>,
-    /// What it is written in, as in `fr-FR`, if that isn't the language of the document. Folio only keeps it.
+    /// What it is written in, as in `fr-FR`, if that isn't the language of the document. Recto only keeps it.
     pub language: Option<Name>,
     pub object: Option<Object>,
-    /// Whether it is what Markdown has and Folio doesn't, such as HTML or a formula. It is shown and saved as it is written.
+    /// Whether it is what Markdown has and Recto doesn't, such as HTML or a formula. It is shown and saved as it is written.
     pub is_raw: bool,
 }
 
@@ -277,7 +277,7 @@ pub struct Para {
     pub shape: Shape,
     pub list: Option<List>,
     pub cell: Option<Cell>,
-    /// What Markdown says of it and Folio doesn't show: the language of a block of code, at its first line, or the signs
+    /// What Markdown says of it and Recto doesn't show: the language of a block of code, at its first line, or the signs
     /// of a heading below the third level.
     pub source: Option<Name>,
 }

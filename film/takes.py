@@ -79,8 +79,8 @@ def tally(scale):
     return t.at(25.2).step("key Enter").at(27.6)
 
 
-def folio(scale):
-    t = Shot(27.6, "folio", "folio", (1280, 720), scale, theme="light", files=[SOURCE], start=(1100, 420)).settle()
+def recto(scale):
+    t = Shot(27.6, "recto", "recto", (1280, 720), scale, theme="light", files=[SOURCE], start=(1100, 420)).settle()
     t.at(29.4).step("key ctrl+f")
     for second, letter in zip((30.0, 30.3, 30.6, 30.9, 31.2, 31.5), "unsafe"):
         t.at(second).step(f"type {letter}")
@@ -141,11 +141,11 @@ def save_tally():
     tally(8).last((597, 436, 640, 360), "tally-close")
 
 
-def save_folio():
-    t = folio(4)
+def save_recto():
+    t = recto(4)
     t.save(24, (0, t.number(30.2)))
-    t = folio(8)
-    t.save(24, (t.number(29.4), len(t.track)), (0, 0, 480, 360), "folio-close")
+    t = recto(8)
+    t.save(24, (t.number(29.4), len(t.track)), (0, 0, 480, 360), "recto-close")
 
 
 def save_helix():
@@ -167,7 +167,7 @@ def save_iris():
     iris(3).save(4)
 
 
-EVERY = ("poster", "gallery", "counter", "tally", "folio", "sidewinder", "helix", "helix_close", "iris")
+EVERY = ("poster", "gallery", "counter", "tally", "recto", "sidewinder", "helix", "helix_close", "iris")
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or EVERY:

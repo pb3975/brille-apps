@@ -91,7 +91,7 @@ pub fn read_picture(path: &str) -> Result<Image, String> {
     let bytes = read_bytes(path)?;
     match png::decode(&bytes, Color::WHITE).map(Picture::new) {
         Some(picture) => Ok(Image { picture: Some(picture), bytes, ending: "png".to_string(), from: None }),
-        None => Err(format!("{} isn't a PNG that Folio can read", file_name(path))),
+        None => Err(format!("{} isn't a PNG that Recto can read", file_name(path))),
     }
 }
 
@@ -160,7 +160,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
     let print = Print::of(&bytes);
     let is_word = is_word(&bytes);
     let fits = |letters: usize| match letters > MOST_TEXT {
-        true => Err(format!("Can't open {}: it has more text in it than Folio can hold", file_name(path))),
+        true => Err(format!("Can't open {}: it has more text in it than Recto can hold", file_name(path))),
         false => Ok(()),
     };
     let word = |bytes: Vec<u8>| {
@@ -193,7 +193,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
         _ if is_word => word(bytes),
         // A file with many zeros is no text in any encoding that is known here.
         _ if bytes.iter().take(4000).filter(|b| **b == 0).count() > 0 && !has_wide_mark(&bytes) => {
-            Err(format!("{} isn't a file that Folio can read", file_name(path)))
+            Err(format!("{} isn't a file that Recto can read", file_name(path)))
         }
         _ => {
             let (text, form, mut lost) = decode(&bytes);
@@ -207,7 +207,7 @@ pub fn open(path: &str) -> Result<Opened, String> {
     }
 }
 
-/// The endings of pictures that others can show, and Folio keeps.
+/// The endings of pictures that others can show, and Recto keeps.
 const OTHER_PICTURES: [&str; 8] = ["jpg", "jpeg", "gif", "svg", "webp", "bmp", "tif", "tiff"];
 
 /// The file that an address in a Markdown file names, if that isn't above the document's own folder.
@@ -434,7 +434,7 @@ pub fn save(path: &str, doc: &Document, kind: Kind, form: Form) -> Result<Saved,
     // Whoever is told that it is saved wants to open it again.
     let fits = |is_it: bool| match is_it {
         true => Ok(()),
-        false => Err(format!("Can't save {}: it is too large for Folio to open it again", file_name(path))),
+        false => Err(format!("Can't save {}: it is too large for Recto to open it again", file_name(path))),
     };
     let (bytes, form) = match kind {
         Kind::Markdown => {
@@ -538,7 +538,7 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("Can't save {}: the file is read-only. Save it under another name.", file_name(path)));
     }
     // Its name is short, as that of the file may be as long as names can be.
-    let beside = (0..100).map(|i| format!("{}.folio-{}-{i}.part", folder(&whole), std::process::id()))
+    let beside = (0..100).map(|i| format!("{}.recto-{}-{i}.part", folder(&whole), std::process::id()))
         .find(|p| fs::symlink_metadata(p).is_err()).unwrap_or(format!("{whole}.part"));
     let written = fs::OpenOptions::new().write(true).create_new(true).open(&beside).and_then(|mut file| {
         // Before there is anything in it that others may not read.
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_file_that_must_not_be_written_stays_as_it_is() {
-        let at = std::env::temp_dir().join(format!("folio-locked-{}", std::process::id()));
+        let at = std::env::temp_dir().join(format!("recto-locked-{}", std::process::id()));
         fs::create_dir_all(&at).unwrap();
         let path = format!("{}/{}.txt", at.to_string_lossy(), "n".repeat(251));
         let doc = read_text("new\n").0;
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_picture_never_takes_the_place_of_another() {
-        let at = std::env::temp_dir().join(format!("folio-pictures-{}", std::process::id()));
+        let at = std::env::temp_dir().join(format!("recto-pictures-{}", std::process::id()));
         fs::create_dir_all(at.join("n-pictures")).unwrap();
         fs::create_dir_all(at.join("img")).unwrap();
         let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
@@ -690,7 +690,7 @@ mod tests {
         // The files that somebody else put there, one with the picture that the text names.
         fs::write(path("n-pictures/1.png"), "mine").unwrap();
         fs::write(path("img/a b.png"), bytes(one.clone())).unwrap();
-        fs::write(path("img/c.jpg"), "no picture that Folio reads").unwrap();
+        fs::write(path("img/c.jpg"), "no picture that Recto reads").unwrap();
         let text = "![A](img/a%20b.png) ![B](img/c.jpg) ![C](https://a.org/c.png) ![D](gone.png)\n";
         fs::write(path("n.md"), text).unwrap();
         let opened = open(&path("n.md")).unwrap();
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn saves_and_opens() {
-        let at = std::env::temp_dir().join(format!("folio-test-{}", std::process::id()));
+        let at = std::env::temp_dir().join(format!("recto-test-{}", std::process::id()));
         fs::create_dir_all(&at).unwrap();
         let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
         let doc = markdown::read("# Head\n\nText **bold**\n", &|_| None);
@@ -757,8 +757,8 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_no_longer_than_folio_can_hold() {
-        let at = std::env::temp_dir().join(format!("folio-long-{}", std::process::id()));
+    fn a_text_is_no_longer_than_recto_can_hold() {
+        let at = std::env::temp_dir().join(format!("recto-long-{}", std::process::id()));
         fs::create_dir_all(&at).unwrap();
         let path = |name: &str| format!("{}/{name}", at.to_string_lossy());
         let mut long = Document::from(vec![Para::body(&"a".repeat(MOST_TEXT / 4)); 4], Setup::default());

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts every .rt file of brille/crates/ into one document for Folio, unchanged, each below its name. Run it from the root of the repository."""
+"""Puts every .rt file of brille/crates/ into one document for Recto, unchanged, each below its name. Run it from the root of the repository."""
 import subprocess
 from pathlib import Path
 brille = Path("brille")
