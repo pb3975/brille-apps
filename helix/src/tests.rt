@@ -1382,6 +1382,43 @@ fn camera_pan_arcball_momentum_and_centering() {
 }
 
 #[test]
+fn a_molecule_coasts_as_fast_as_it_was_turned_and_not_after_a_rest() {
+    let (w, h) = (640.0f32, 480.0f32);
+    let nav = NavKeys::default();
+    // A pointer that goes through the middle at 300 points a second, on screens of all speeds.
+    let turn = |fps: f32| {
+        let mut cam = Camera::new();
+        cam.frame(Vec3::ZERO, 8.0);
+        cam.begin_drag(DragKind::Rotate, 275.0, 240.0);
+        for i in 1..=(fps * 0.3) as usize {
+            cam.drag_to(275.0 + 300.0 * i as f32 / fps, 240.0, w, h);
+            assert!(!cam.step(1.0 / fps, &nav, w, h), "only the drag turns it");
+        }
+        cam
+    };
+    // The radius of the ball is 216 points.
+    let expected = 300.0 / 216.0 * 1.45;
+    for fps in [30.0, 60.0, 120.0, 144.0, 240.0] {
+        let mut cam = turn(fps);
+        assert!(cam.end_drag());
+        let speed = cam.ang_vel.len();
+        assert!((speed - expected).abs() < expected * 0.05, "{speed} instead of {expected} at {fps} frames a second");
+        let before = cam.rot;
+        assert!(cam.step(1.0 / fps, &nav, w, h) && cam.rot != before);
+
+        let mut cam = turn(fps);
+        assert!(cam.is_moving(&nav));
+        for _ in 0..(fps * 0.2) as usize {
+            cam.step(1.0 / fps, &nav, w, h);
+        }
+        assert!(!cam.is_moving(&nav), "a hand that rests needs no frames");
+        assert!(cam.end_drag());
+        let before = cam.rot;
+        assert!(!cam.step(1.0 / fps, &nav, w, h) && cam.rot == before, "it turned on after a rest");
+    }
+}
+
+#[test]
 fn a_tall_view_shows_the_whole_molecule() {
     for id in ["caffeine", "buckyball", "dna"] {
         let mol = build_sample(id, DEFAULT_DNA_SEQ);

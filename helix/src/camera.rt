@@ -149,8 +149,16 @@ pub struct Camera {
     pub drag_start: (f32, f32),
     pub drag_last: (f32, f32),
     pub drag_moved: bool,
+    /// How far a drag has turned it since the last `step`: the axis, as long as the angle.
+    turned: Vec3,
     anim: Option<CamAnim>,
 }
+
+/// The most radians a second that a drag leaves it with.
+const FASTEST: f32 = 10.0;
+
+/// Below this many radians a second it stands still.
+const STILL: f32 = 0.015;
 
 impl Camera {
     pub fn new() -> Camera {
@@ -171,6 +179,7 @@ impl Camera {
             drag_start: (0.0, 0.0),
             drag_last: (0.0, 0.0),
             drag_moved: false,
+            turned: Vec3::ZERO,
             anim: None,
         }
     }
@@ -237,6 +246,7 @@ impl Camera {
         self.drag_last = (x, y);
         self.drag_moved = false;
         self.ang_vel = Vec3::ZERO;
+        self.turned = Vec3::ZERO;
         self.anim = None;
     }
 
@@ -264,13 +274,9 @@ impl Camera {
                 if axis_len > 1e-6 {
                     let dot = va.dot(vb).max(-1.0).min(1.0);
                     let angle = dot.acos() * 1.45;
-                    let dq = Quat::from_axis_angle(axis.scale(1.0 / axis_len), angle);
-                    self.rot = dq.mul(self.rot).norm();
-                    // Smooth angular velocity estimate for release momentum.
-                    let sample_vel = axis.scale(angle / (axis_len * (1.0 / 60.0)));
-                    let speed = sample_vel.len();
-                    let capped = if speed > 10.0 { sample_vel.scale(10.0 / speed) } else { sample_vel };
-                    self.ang_vel = self.ang_vel.scale(0.45).add(capped.scale(0.55));
+                    let axis = axis.scale(1.0 / axis_len);
+                    self.rot = Quat::from_axis_angle(axis, angle).mul(self.rot).norm();
+                    self.turned = self.turned.add(axis.scale(angle));
                 }
             }
             DragKind::Pan => {
@@ -280,11 +286,26 @@ impl Camera {
         true
     }
 
+    /// Takes how fast the drag turned it in the last `dt` seconds into its speed, which goes on after the drag. The
+    /// speed follows within about 20 milliseconds, so a hand that rests before it lets go leaves none.
+    fn follow_drag(&mut self, dt: f32) {
+        let now = self.turned.scale(1.0 / dt);
+        let speed = now.len();
+        let now = if speed > FASTEST { now.scale(FASTEST / speed) } else { now };
+        let keep = (-48.0 * dt).exp();
+        self.ang_vel = self.ang_vel.scale(keep).add(now.scale(1.0 - keep));
+        self.turned = Vec3::ZERO;
+    }
+
     pub fn end_drag(&mut self) -> bool {
         let moved = self.drag_moved;
         if self.drag != Some(DragKind::Rotate) || !moved {
             self.ang_vel = Vec3::ZERO;
+        } else if self.ang_vel == Vec3::ZERO {
+            // So quick that no frame came between.
+            self.follow_drag(1.0 / 60.0);
         }
+        self.turned = Vec3::ZERO;
         self.drag = None;
         moved
     }
@@ -400,9 +421,12 @@ impl Camera {
             }
         }
 
+        if self.drag == Some(DragKind::Rotate) && dt > 0.0 {
+            self.follow_drag(dt);
+        }
         if self.drag.is_none() {
             let speed = self.ang_vel.len();
-            if speed > 0.015 {
+            if speed > STILL {
                 let axis = self.ang_vel.scale(1.0 / speed);
                 let dq = Quat::from_axis_angle(axis, speed * dt);
                 self.rot = dq.mul(self.rot).norm();
@@ -424,7 +448,7 @@ impl Camera {
     }
 
     pub fn is_moving(&self, nav: &NavKeys) -> bool {
-        self.anim.is_some() || self.ang_vel.len() > 0.015 || (self.auto_spin && self.drag.is_none()) || nav.any()
+        self.anim.is_some() || self.ang_vel.len() > STILL || (self.auto_spin && self.drag.is_none()) || nav.any()
     }
 }
 
