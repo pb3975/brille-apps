@@ -13,11 +13,14 @@ pub struct Ratio {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
+    /// Nothing that led to it was rounded. It is made from other fractions and never from a float.
     Exact(Ratio),
+    /// One that a float led to, such as what Bits keeps of √2, or 0 × √2. The right one may be another.
+    Near(Ratio),
     Real(f64),
 }
 
-/// A whole number with more bits than this becomes a float. That is some 12,000 digits.
+/// A whole number with more bits than this isn't kept. That is some 12,000 digits.
 const MOST_BITS: usize = 40_000;
 /// The same for the shorter half of a fraction. The time to put one in its lowest terms grows with that.
 const MOST_FRACTION_BITS: usize = 4_000;
@@ -46,6 +49,10 @@ impl Ratio {
 
     pub fn is_whole(&self) -> bool {
         self.bottom.is_one()
+    }
+
+    fn is_one(&self) -> bool {
+        !self.is_negative && self.top.is_one() && self.bottom.is_one()
     }
 
     pub fn to_i128(&self) -> Option<i128> {
@@ -89,39 +96,99 @@ impl Ratio {
         Ratio { is_negative, top: self.top.times(&other.bottom), bottom: self.bottom.times(&other.top) }
     }
 
+    fn is_short(&self) -> bool {
+        self.top.bits().max(self.bottom.bits()) <= MOST_BITS
+    }
+
     /// The value in its lowest terms, or as a float if that would take too long.
     fn settle(self) -> Result<Value, String> {
         let (top, bottom) = (self.top.bits(), self.bottom.bits());
-        if top.min(bottom) <= MOST_FRACTION_BITS && top.max(bottom) <= 2 * MOST_BITS {
-            return Ok(Value::Exact(Ratio::new(self.is_negative, self.top, self.bottom)));
-        }
-        if top.max(bottom) <= 2 * MOST_BITS {
+        let exact = if top.max(bottom) > 2 * MOST_BITS {
+            None
+        } else if top.min(bottom) <= MOST_FRACTION_BITS {
+            Some(Ratio::new(self.is_negative, self.top.clone(), self.bottom.clone()))
+        } else {
             let (whole, rest) = self.top.divide(&self.bottom);
-            if rest.is_zero() {
-                return Ok(Value::Exact(Ratio { is_negative: self.is_negative, top: whole, bottom: Whole::from(1) }));
-            }
+            rest.is_zero().then(|| Ratio { is_negative: self.is_negative, top: whole, bottom: Whole::from(1) })
+        };
+        match exact.filter(|exact| exact.is_short()) {
+            Some(exact) => Ok(Value::Exact(exact)),
+            None => scaled(self.wide()),
         }
-        scaled(self.wide())
     }
 
-    /// A power that is too long to be exact, or whose exponent isn't whole. `this` is the value of the base.
+    /// The same, or one divided by it if it is below 1.
+    fn upright(&self) -> Ratio {
+        let is_low = self.top.compare(&self.bottom) == Ordering::Less;
+        let (top, bottom) = if is_low { (&self.bottom, &self.top) } else { (&self.top, &self.bottom) };
+        Ratio { is_negative: false, top: top.clone(), bottom: bottom.clone() }
+    }
+
+    /// How many times it can be divided by the other one so that both halves stay whole, and what is left then.
+    fn taken_out(&self, by: &Ratio) -> (u64, Ratio) {
+        let mut powers = vec![by.clone()];
+        while let Some(last) = powers.last().filter(|p| 2 * p.top.bits() <= self.top.bits() + 2 && 2 * p.bottom.bits() <= self.bottom.bits() + 2) {
+            let next = Ratio { is_negative: false, top: last.top.times(&last.top), bottom: last.bottom.times(&last.bottom) };
+            powers.push(next);
+        }
+        let (mut count, mut left) = (0, self.clone());
+        for (i, power) in powers.iter().enumerate().rev() {
+            loop {
+                let ((top, a), (bottom, b)) = (left.top.divide(&power.top), left.bottom.divide(&power.bottom));
+                if !a.is_zero() || !b.is_zero() {
+                    break;
+                }
+                count += 1 << i;
+                left = Ratio { is_negative: false, top, bottom };
+            }
+        }
+        (count, left)
+    }
+
+    /// The logarithm to a base, if it is a fraction. Both are above 0, and the base isn't 1.
+    ///
+    /// Then both are powers of one number, and Euclid's algorithm finds how often it is in each: the shorter one is taken
+    /// out of the longer one until nothing is left. All of it is done with whole numbers, so what it finds is exact.
+    pub fn log(&self, base: &Ratio) -> Option<Ratio> {
+        if self.is_one() {
+            return Some(Ratio::whole(0));
+        }
+        let is_low = |r: &Ratio| r.top.compare(&r.bottom) == Ordering::Less;
+        let is_negative = is_low(self) != is_low(base);
+        let (mut long, mut short) = (self.upright(), base.upright());
+        let mut counts = Vec::new();
+        loop {
+            let (count, left) = long.taken_out(&short);
+            if count == 0 && !counts.is_empty() {
+                return None;
+            }
+            counts.push(count as u128);
+            if left.is_one() {
+                break;
+            }
+            (long, short) = (short, left);
+        }
+        let (top, bottom) = counts.iter().rev().fold((1, 0), |(top, bottom), count| (count * top + bottom, top));
+        Some(Ratio::new(is_negative, Whole::from(top), Whole::from(bottom)))
+    }
+
+    /// A power that is too long to be exact, or whose exponent isn't whole. This is above 0, and `this` is its value.
     fn long_power(&self, this: &Value, times: &Value) -> Result<Value, String> {
         // The whole part of the exponent goes step by step from the exact base. A float of the base is a bit off, and a
         // thousandth power is off a thousand times as much.
         let whole = times.floor()?;
         let rest = times.minus(&whole)?;
         let count = match &whole {
-            Value::Exact(r) => r.to_i128(),
             Value::Real(x) => (x.abs() < 1e30).then(|| *x as i128),
+            Value::Exact(r) | Value::Near(r) => r.to_i128(),
         }.filter(|count| count.unsigned_abs() < 1 << 100);
-        let Some(count) = count.filter(|_| rest.is_zero() || !self.is_negative) else {
-            let value = this.to_real().powf(times.to_real());
-            return if value == 0.0 { Err(TOO_SMALL.to_string()) } else { real(value) };
+        let Some(count) = count else {
+            // Only a base next to 1 has such a power in the range of floats. Its logarithm is how far it is from 1.
+            return times.times(&this.minus(&Value::whole(1))?)?.exp();
         };
         let (top, bottom) = if count < 0 { (&self.bottom, &self.top) } else { (&self.top, &self.bottom) };
         let ((top, i), (bottom, j)) = (top.front_of_power(count.unsigned_abs()), bottom.front_of_power(count.unsigned_abs()));
-        let is_negative = self.is_negative && count % 2 != 0;
-        let (part, twice) = Ratio { is_negative, top, bottom }.wide();
+        let (part, twice) = Ratio { is_negative: false, top, bottom }.wide();
         let (more, by) = if rest.is_zero() { (1.0, 0) } else { this.part_of_power(&rest)? };
         // Far beyond any float, one more doubling doesn't matter.
         scaled((part * more, (twice as i128 + by as i128 + i - j).max(-100_000).min(100_000) as i32))
@@ -187,56 +254,79 @@ impl Value {
         matches!(self, Value::Exact(_))
     }
 
+    /// The same, but only close to the right one.
+    pub fn near(self) -> Value {
+        match self {
+            Value::Exact(r) => Value::Near(r),
+            other => other,
+        }
+    }
+
+    /// This as what was worked out from these. It is exact only if all of them are.
+    ///
+    /// What works something out doesn't say so itself. Whoever asks for a value puts it through this, so that nothing that
+    /// a float led to can look exact.
+    pub fn after(self, from: &[Value]) -> Value {
+        if from.iter().all(|value| value.is_exact()) { self } else { self.near() }
+    }
+
+    /// The fraction, unless it is a float.
+    pub fn ratio(&self) -> Option<&Ratio> {
+        match self {
+            Value::Exact(r) | Value::Near(r) => Some(r),
+            Value::Real(_) => None,
+        }
+    }
+
     pub fn is_zero(&self) -> bool {
         match self {
-            Value::Exact(r) => r.top.is_zero(),
+            Value::Exact(r) | Value::Near(r) => r.top.is_zero(),
             Value::Real(x) => *x == 0.0,
         }
     }
 
     pub fn is_negative(&self) -> bool {
         match self {
-            Value::Exact(r) => r.is_negative,
+            Value::Exact(r) | Value::Near(r) => r.is_negative,
             Value::Real(x) => *x < 0.0,
         }
     }
 
     pub fn to_real(&self) -> f64 {
-        match self {
-            Value::Exact(r) => scale(r.wide()),
-            Value::Real(x) => *x,
-        }
+        scale(self.wide())
     }
 
     fn wide(&self) -> (f64, i32) {
         match self {
-            Value::Exact(r) => r.wide(),
+            Value::Exact(r) | Value::Near(r) => r.wide(),
             Value::Real(x) => (*x, 0),
         }
     }
 
     pub fn to_i128(&self) -> Option<i128> {
-        match self {
-            Value::Exact(r) => r.to_i128(),
-            Value::Real(_) => None,
-        }
+        self.ratio()?.to_i128()
     }
 
     /// The whole part, if it isn't too long.
     pub fn to_whole(&self) -> Option<i128> {
         match self.trunc().ok()? {
-            Value::Exact(r) => r.to_i128(),
+            Value::Exact(r) | Value::Near(r) => r.to_i128(),
             Value::Real(x) => (x.abs() < 1e37).then(|| x as i128),
         }
     }
 
-    /// The exact fraction, if both are exact and not too long.
+    /// Whether it is odd, or `None` if it isn't whole or if a float has lost its last digit.
+    fn is_odd(&self) -> Option<bool> {
+        match self {
+            Value::Exact(r) | Value::Near(r) => r.is_whole().then(|| !r.top.is_even()),
+            Value::Real(x) => (x.fract() == 0.0 && x.abs() < 2f64.powi(53)).then(|| x % 2.0 != 0.0),
+        }
+    }
+
+    /// What two fractions give, if they aren't too long.
     fn join<F: Fn(&Ratio, &Ratio) -> Ratio>(&self, other: &Value, exact: F) -> Option<Result<Value, String>> {
-        let (Value::Exact(a), Value::Exact(b)) = (self, other) else {
-            return None;
-        };
-        let longest = a.top.bits().max(a.bottom.bits()).max(b.top.bits()).max(b.bottom.bits());
-        (longest <= MOST_BITS).then(|| exact(a, b).settle())
+        let (a, b) = (self.ratio()?, other.ratio()?);
+        (a.is_short() && b.is_short()).then(|| exact(a, b).settle())
     }
 
     pub fn plus(&self, other: &Value) -> Result<Value, String> {
@@ -255,10 +345,8 @@ impl Value {
         if let Some(exact) = self.join(other, |a, b| a.times(b)) {
             return exact;
         }
-        // A float may only be close to 0.
-        let zeros = [self, other].into_iter().filter(|v| v.is_zero()).collect::<Vec<&Value>>();
-        if let Some(zero) = zeros.iter().find(|v| v.is_exact()).or(zeros.first()) {
-            return Ok((*zero).clone());
+        if self.is_zero() || other.is_zero() {
+            return Ok(Value::whole(0));
         }
         let ((a, i), (b, j)) = (self.wide(), other.wide());
         scaled((a * b, i + j))
@@ -281,12 +369,18 @@ impl Value {
     /// What is left after division, with the divisor's sign.
     pub fn modulo(&self, other: &Value) -> Result<Value, String> {
         let times = self.over(other)?.floor()?;
+        // All digits of a float are in how often it fits, and none are left for the rest.
+        if times.ratio().is_none() && times.to_real().abs() >= 1e15 {
+            return Err("That is too large for mod".to_string());
+        }
         self.minus(&times.times(other)?)
     }
 
     pub fn negated(&self) -> Value {
+        let turned = |r: &Ratio| Ratio { is_negative: !r.is_negative && !r.top.is_zero(), ..r.clone() };
         match self {
-            Value::Exact(r) => Value::Exact(Ratio { is_negative: !r.is_negative && !r.top.is_zero(), ..r.clone() }),
+            Value::Exact(r) => Value::Exact(turned(r)),
+            Value::Near(r) => Value::Near(turned(r)),
             Value::Real(x) => Value::Real(0.0 - x),
         }
     }
@@ -294,6 +388,7 @@ impl Value {
     pub fn floor(&self) -> Result<Value, String> {
         match self {
             Value::Exact(r) => Ok(Value::Exact(r.floor())),
+            Value::Near(r) => Ok(Value::Near(r.floor())),
             Value::Real(x) => real(x.floor()),
         }
     }
@@ -313,7 +408,7 @@ impl Value {
 
     /// Euler's number to the power of this.
     pub fn exp(&self) -> Result<Value, String> {
-        if self.is_exact() && self.to_real().abs() < 1000.0 {
+        if self.ratio().is_some() && self.to_real().abs() < 1000.0 {
             // As a power of two, and what is left of it.
             let (twice, rest) = self.split(&Value::read(LN_2).ok_or(NOT_REAL)?)?;
             if let Some(twice) = twice.to_i128() {
@@ -326,7 +421,7 @@ impl Value {
     /// The logarithm of a number above 0. `float` gives it for a float, and `unit` is the natural logarithm of its base.
     pub fn log<F: Fn(f64) -> f64>(&self, float: F, unit: f64) -> f64 {
         let x = self.to_real();
-        let Value::Exact(r) = self else {
+        let Some(r) = self.ratio() else {
             return float(x);
         };
         // Close to 1, what a float drops is most of what counts.
@@ -356,34 +451,42 @@ impl Value {
     }
 
     pub fn power(&self, other: &Value) -> Result<Value, String> {
-        if other.is_exact() && other.is_zero() {
+        if other.is_zero() {
             return Ok(Value::whole(1));
         }
         if self.is_zero() {
-            return if other.is_negative() { Err(BY_ZERO.to_string()) } else if other.is_zero() { Ok(Value::Real(1.0)) } else { Ok(self.clone()) };
+            return if other.is_negative() { Err(BY_ZERO.to_string()) } else { Ok(self.clone()) };
         }
-        if let (Value::Exact(base), Value::Exact(times)) = (self, other) {
+        if self.is_negative() {
+            let is_odd = other.is_odd().ok_or(NOT_REAL)?;
+            let size = self.negated().power(other)?;
+            return Ok(if is_odd { size.negated() } else { size });
+        }
+        if let (Some(base), Some(times)) = (self.ratio(), other.ratio()) {
+            if base.is_one() {
+                return Ok(self.clone());
+            }
             if let Some(count) = times.top.to_u128().filter(|c| times.is_whole() && *c <= MOST_BITS as u128) {
-                let longest = base.top.bits().max(base.bottom.bits()) as u128;
-                if longest * count <= MOST_BITS as u128 {
-                    let count = count as u32;
-                    let (top, bottom) = (base.top.power(count), base.bottom.power(count));
-                    let is_negative = base.is_negative && count % 2 == 1;
-                    return Ok(Value::Exact(if times.is_negative {
-                        Ratio::new(is_negative, bottom, top)
-                    } else {
-                        Ratio::new(is_negative, top, bottom)
-                    }));
+                // The power of a number with so many bits has at least so many.
+                let least = (base.top.bits().max(base.bottom.bits()) as u128 - 1) * count;
+                if least <= MOST_BITS as u128 {
+                    // In its lowest terms, as the base is.
+                    let (top, bottom) = (base.top.power(count as u32), base.bottom.power(count as u32));
+                    let (top, bottom) = if times.is_negative { (bottom, top) } else { (top, bottom) };
+                    let power = Ratio { is_negative: false, top, bottom };
+                    if power.is_short() {
+                        return Ok(Value::Exact(power));
+                    }
                 }
             }
-            if let Some(n) = times.bottom.to_u128().filter(|n| *n > 1 && *n <= MOST_BITS as u128 && !base.is_negative) {
+            if let Some(n) = times.bottom.to_u128().filter(|n| *n > 1 && *n <= MOST_BITS as u128) {
                 if let Some(root) = base.exact_root(n as u32) {
                     return Value::Exact(root).power(&Value::Exact(Ratio { bottom: Whole::from(1), ..times.clone() }));
                 }
             }
         }
         match self {
-            Value::Exact(base) => base.long_power(self, other),
+            Value::Exact(base) | Value::Near(base) => base.long_power(self, other),
             Value::Real(x) if *x == std::f64::consts::E => other.exp(),
             Value::Real(x) => {
                 let value = x.powf(other.to_real());
@@ -397,10 +500,8 @@ impl Value {
         if self.is_negative() {
             return Err(NOT_REAL.to_string());
         }
-        if let Value::Exact(r) = self {
-            if let Some(root) = r.exact_root(2) {
-                return Ok(Value::Exact(root));
-            }
+        if let Some(root) = self.ratio().and_then(|r| r.exact_root(2)) {
+            return Ok(Value::Exact(root));
         }
         let x = self.to_real();
         if x.is_normal() || self.is_zero() { real(x.sqrt()) } else { scaled(self.part_of_power(&Value::whole(1).over(&Value::whole(2))?)?) }
@@ -409,14 +510,14 @@ impl Value {
     /// The product of all whole numbers up to this one.
     pub fn factorial(&self) -> Result<Value, String> {
         let count = self.to_i128().filter(|n| *n >= 0).ok_or("! needs a whole number from 0 up")?;
-        if count > 3000 {
-            return Err(TOO_LARGE.to_string());
-        }
         let mut product = Whole::from(1);
-        for i in 2..count + 1 {
+        for i in 2..count.saturating_add(1) {
             product = product.times(&Whole::from(i as u128));
+            if product.bits() > MOST_BITS {
+                return Err(TOO_LARGE.to_string());
+            }
         }
-        Ok(Value::Exact(Ratio::new(false, product, Whole::from(1))))
+        Value::from_whole(product)
     }
 
     /// Reads a number such as `12.50`.
@@ -540,6 +641,7 @@ fn decimals(r: &Ratio, most: usize) -> Option<usize> {
 impl Value {
     pub fn show(&self) -> Shown {
         match self {
+            Value::Near(r) => Shown { is_rounded: true, ..Value::Exact(r.clone()).show() },
             Value::Exact(r) => {
                 if r.top.is_zero() {
                     return Shown { text: "0".to_string(), is_rounded: false };
@@ -582,27 +684,33 @@ impl Value {
         Some(format!("{}{}/{}", if r.is_negative { "−" } else { "" }, r.top.write(), r.bottom.write()))
     }
 
-    /// As it can stand in a sum: digits, or a fraction where they aren't all of it. Dots behind the digits say that more
-    /// follow, so that √2 is read as the same float again, and not as an exact number that is close to it.
+    /// As it can stand in a sum: digits, or a fraction where they aren't all of it. Dots behind the digits say that they
+    /// are only close, so that √2 is read as the same float again, and not as an exact number. See `dotted`.
     ///
     /// A fraction that is long to read only stands there if `is_exact` asks for it.
     pub fn written(&self, is_exact: bool) -> String {
         let text = match self {
-            Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && (is_exact || self.fraction().is_some()) => {
+            Value::Exact(r) if r.is_whole() || decimals(r, 60).is_some() => self.plain(),
+            Value::Exact(r) if is_exact || self.fraction().is_some() => {
                 format!("{}{}÷{}", if r.is_negative { "−" } else { "" }, r.top.write(), r.bottom.write())
             }
-            // Without the dots, the first digits of a long one would be all of it. Beyond a float there are none to read.
-            Value::Exact(r) if !r.is_whole() && decimals(r, 60).is_none() && self.to_real().is_normal() => format!("{}…", self.plain()),
-            Value::Real(_) => format!("{}…", self.plain()),
-            _ => self.plain(),
+            _ => format!("{}…", self.plain()),
         };
         text.replace('-', "−")
+    }
+
+    /// What digits with dots behind them stand for: the float that is written so, or else a fraction that isn't exact.
+    pub fn dotted(self) -> Value {
+        match Value::from_real(self.to_real()) {
+            Ok(float) if Value::read(&float.plain()).as_ref() == Some(&self) => float,
+            _ => self.near(),
+        }
     }
 
     /// Every digit that there is, for the clipboard, with nothing but digits, a sign and a point. It has a power of ten, as
     /// in 3.3e399, where a float can't hold it.
     pub fn plain(&self) -> String {
-        if let Value::Exact(r) = self {
+        if let Some(r) = self.ratio() {
             let sign = if r.is_negative { "-" } else { "" };
             if r.is_whole() {
                 return format!("{sign}{}", r.top.write());
