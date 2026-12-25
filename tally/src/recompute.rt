@@ -8,6 +8,7 @@ use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
 use crate::eval::{Arg, Cache, Digest, Machine, spread};
 use crate::formula::{Array, Formula, HERE, Op, Two};
 use crate::functions;
+use crate::habits::{Habits, is_clock};
 use crate::sheet::{ARRAY, Book, Cell, DIRTY, SPILLED, same_value};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -158,6 +159,8 @@ struct Graph {
     ranges: HashMap<u32, Ranges>,
     /// Formulas whose results can change by themselves.
     volatile: Vec<Place>,
+    /// Those of them that change without any change of a cell, as `NOW()` does.
+    clocks: Rc<Vec<Place>>,
     /// Formulas that leave out hidden rows.
     totals: Vec<Place>,
 }
@@ -165,15 +168,30 @@ struct Graph {
 impl Graph {
     /// Adds what a formula reads, also by its names.
     fn add(&mut self, book: &Book, place: Place, formula: &Formula) {
+        let (sheet, host) = (place.sheet(), place.at());
         self.add_own(book, place, formula);
-        for name in book.named(formula, place.sheet()) {
-            self.add_own(book, place, &name);
+        let names = book.named_at(formula, sheet, host);
+        for name in &names {
+            self.add_own(book, place, name);
+        }
+        if !book.can_compute(formula, sheet) {
+            let habits = Habits::of(book, formula, &names, sheet, host);
+            if habits.is_volatile() {
+                self.volatile.push(place);
+            }
+            if habits.is_clock {
+                Rc::make_mut(&mut self.clocks).push(place);
+            }
         }
     }
 
     fn add_own(&mut self, book: &Book, place: Place, formula: &Formula) {
         let host = place.at();
-        let mut is_volatile = formula.is_volatile || book.lacks_name(formula, place.sheet());
+        let mut is_volatile = formula.is_volatile;
+        match book.stretched(formula, place.sheet(), host) {
+            Some(areas) => areas.into_iter().for_each(|(sheet, area)| self.reads(place, sheet, area)),
+            None => is_volatile = true,
+        }
         for op in &formula.ops {
             let (sheet, area) = match op {
                 Op::Cell(sheet, spot) => match spot.at(host) {
@@ -201,6 +219,9 @@ impl Graph {
                     let name = functions::get(*id).name;
                     if name == "SUBTOTAL" || name == "AGGREGATE" {
                         self.totals.push(place);
+                    }
+                    if is_clock(name) {
+                        Rc::make_mut(&mut self.clocks).push(place);
                     }
                     continue;
                 }
@@ -294,6 +315,7 @@ impl Engine {
     /// Keeps the results that formulas have which can't be computed here: those that can't be read, and those with
     /// functions or names that aren't known.
     pub fn remember(&mut self, book: &Book) {
+        self.cache.clocks = self.graph.clocks.clone();
         let mut found = Vec::new();
         for sheet in &book.sheets {
             sheet.each(Area::ALL, |at, cell| {
@@ -301,11 +323,11 @@ impl Engine {
                     return;
                 };
                 let result = match sheet.spill(at) {
-                    Some(all) => {
+                    Some(all) if cell.value != Value::Error(Error::Name) => {
                         let data = cells(all).map(|at| sheet.value(at).clone()).collect();
                         Arg::Array(Rc::new(Array { rows: all.rows(), cols: all.cols(), data }))
                     }
-                    None => Arg::Value(cell.value.clone()),
+                    _ => Arg::Value(cell.value.clone()),
                 };
                 found.push((formula.clone(), Place::new(sheet.id, at), result, cell.flags & ARRAY != 0));
             });
@@ -314,7 +336,9 @@ impl Engine {
         let is_unknown = |result: &Arg| *result == Arg::Value(Value::Error(Error::Name));
         found.sort_by_key(|f| is_unknown(&f.2));
         for (formula, place, result, is_array) in found {
-            let (own, any) = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at());
+            let Some((own, any)) = Machine::new(book, &mut self.cache, &mut self.seed, 0.0).digest(&formula, place.sheet(), place.at()) else {
+                continue;
+            };
             let known = Some((result.clone(), is_array));
             if !is_unknown(&result) {
                 self.known.insert(own, known.clone());
@@ -379,8 +403,12 @@ impl Engine {
         for place in &queue {
             // What it filled before is no longer its own, even if there is another formula now.
             self.fill(book, *place, None);
+        }
+        let clocks = self.mark_clocks(book);
+        for place in &queue {
             self.mark(book, *place);
         }
+        queue.extend(clocks);
         for place in self.graph.volatile.clone().iter().chain(&std::mem::take(&mut self.crowded)) {
             if self.mark(book, *place) {
                 queue.push(*place);
@@ -435,6 +463,7 @@ impl Engine {
     fn run_these(&mut self, book: &mut Book, all: &[Place], now: f64) {
         self.start();
         self.crowded.clear();
+        self.mark_clocks(book);
         for place in all {
             self.mark(book, *place);
         }
@@ -452,6 +481,12 @@ impl Engine {
         self.has_freed = false;
         self.circle = None;
         self.work.clear();
+    }
+
+    /// Marks those that change by themselves, to be computed before all others.
+    fn mark_clocks(&mut self, book: &mut Book) -> Vec<Place> {
+        self.cache.clocks = self.graph.clocks.clone();
+        self.graph.clocks.clone().iter().copied().filter(|place| self.mark(book, *place)).collect()
     }
 
     /// Marks a formula, with the cells that it fills. `false` if there is none or it is marked already.
@@ -529,10 +564,11 @@ impl Engine {
                 let mut machine = Machine::new(book, &mut self.cache, &mut self.seed, now);
                 let mut known = None;
                 if !self.known.is_empty() && !book.can_compute(&formula, place.sheet()) {
-                    let (own, any) = machine.digest(&formula, place.sheet(), place.at());
+                    let digests = machine.digest(&formula, place.sheet(), place.at());
                     let find = |digest: &Digest| self.known.get(digest).and_then(|k| k.as_ref());
-                    let own = find(&own);
-                    known = own.filter(|k| had_room(&k.0)).or(any.as_ref().and_then(find)).or(own).cloned();
+                    let own = digests.as_ref().and_then(|d| find(&d.0));
+                    let any = digests.as_ref().and_then(|d| d.1.as_ref()).and_then(find);
+                    known = own.filter(|k| had_room(&k.0)).or(any).or(own).cloned();
                 }
                 let mut result = match known {
                     _ if machine.is_blocked() => Arg::Missing,

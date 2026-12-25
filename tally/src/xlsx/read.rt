@@ -4,7 +4,7 @@
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
 use super::table::Tables;
-use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, to_width, units, usual_colors};
+use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, mark, to_width, units, usual_colors};
 use crate::axis::{Axis, FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
@@ -12,6 +12,7 @@ use crate::doc::Selection;
 use crate::eval;
 use crate::filter::{Filter, Pick};
 use crate::formula::{Formula, HERE, Sheets, Written};
+use crate::habits::Habits;
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
 use crate::sheet::{ARRAY, Book, Cell, Name, SPILLED};
 use crate::style::{Across, Down, Edge, Line, Style, Styles};
@@ -142,6 +143,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     let start = file.linked(&file.links(""), "officeDocument").unwrap_or("xl/workbook.xml".to_string());
     let text = file.text(&start, MOST_SMALL).ok_or("This isn't an Excel file, or it is damaged.")?;
     let links = file.links(&start);
+    let is_own = text.rfind("<!--").is_some_and(|end| text[end..] == mark(file.archive.sum(&start), &text[..end]));
 
     let mut reader = Reader {
         selections: Vec::new(),
@@ -158,7 +160,10 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         has_unknown: false,
         unread: 0,
         is_1904: false,
-        computes_all: false,
+        is_old: false,
+        was_manual: false,
+        has_old_tables: false,
+        has_circles: false,
         count: 0,
         charts: 0,
         rule_areas: 0,
@@ -177,8 +182,12 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
             Part::Open("workbookPr", a, _) => reader.is_1904 |= flag(a, "date1904", false),
             Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
             Part::Open("calcPr", a, _) => {
-                reader.computes_all = flag(a, "fullCalcOnLoad", false);
-                if flag(a, "iterate", false) || raw(a, "calcMode") == Some("manual") || !flag(a, "fullPrecision", true) {
+                let mode = raw(a, "calcMode").unwrap_or("auto");
+                reader.was_manual = mode == "manual" || !flag(a, "calcCompleted", true);
+                reader.is_old = reader.was_manual || (flag(a, "fullCalcOnLoad", false) && !is_own);
+                reader.has_old_tables = mode != "auto";
+                reader.has_circles = flag(a, "iterate", false);
+                if reader.has_circles || mode != "auto" || !flag(a, "fullPrecision", true) {
                     reader.lose("settings for computing");
                 }
             }
@@ -315,6 +324,21 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         lost: reader.lost,
         damaged: reader.damaged,
         has_unknown: reader.has_unknown,
+        was_old: reader.was_manual,
+    })
+}
+
+/// A what-if table's formula, as Excel shows it: with the cell that the values of its first row go into, and the one for
+/// its first column.
+fn what_if(a: &str) -> Option<String> {
+    let cell = |name: &str, gone: &str| raw(a, name).filter(|cell| read_at(cell).is_some() && !flag(a, gone, false));
+    let first = cell("r1", "del1")?;
+    Some(if flag(a, "dt2D", false) {
+        format!("TABLE({first},{})", cell("r2", "del2")?)
+    } else if flag(a, "dtr", false) {
+        format!("TABLE({first},)")
+    } else {
+        format!("TABLE(,{first})")
     })
 }
 
@@ -354,8 +378,14 @@ struct Reader {
     /// How many formulas couldn't be read.
     unread: u32,
     is_1904: bool,
-    /// Whether the program that wrote the file left it to others to compute it.
-    computes_all: bool,
+    /// Whether the results may be from before the last changes: the program that wrote the file left it to others to compute
+    /// it, or somebody has to ask for that.
+    is_old: bool,
+    was_manual: bool,
+    /// The same only for what-if tables.
+    has_old_tables: bool,
+    /// Whether formulas that depend on themselves have results.
+    has_circles: bool,
     count: usize,
     charts: usize,
     rule_areas: usize,
@@ -992,9 +1022,7 @@ impl Reader {
                     if cell.formula.is_none() && raw(a, "vm").is_some() {
                         self.lose("pictures and linked data in cells");
                     }
-                    // Others keep the results that the file has.
-                    let is_old = cell.formula.as_ref().is_some_and(|f| !has_value || (self.computes_all && self.book.can_compute(f, id)));
-                    if is_old {
+                    if cell.formula.is_some() && !has_value {
                         self.missing.push(Place::new(id, at));
                     }
                     let sheet = self.book.sheet(place);
@@ -1050,11 +1078,11 @@ impl Reader {
         sheet.spills = Rc::new(spills);
     }
 
-    /// What is in a `c` element. It says whether there is a value.
+    /// What is in a `c` element. It says whether there is a value that can stay.
     fn read_cell(
         &mut self, scan: &mut Scan, sheet: u32, at: Option<At>, kind: &str, cell: &mut Cell, shared: &mut HashMap<u32, Rc<Formula>>, filled: &mut Vec<Area>,
     ) -> bool {
-        let mut has_value = false;
+        let (mut has_value, mut is_asked, mut is_table) = (false, false, false);
         while let Some(part) = scan.next() {
             match part {
                 Part::Close("c") => break,
@@ -1103,9 +1131,19 @@ impl Reader {
                     let index = whole(a, "si");
                     let is_shared = raw(a, "t") == Some("shared");
                     if raw(a, "t") == Some("dataTable") {
-                        self.lose("what-if tables");
+                        is_table = true;
+                        let area = raw(a, "ref").and_then(Area::read).filter(|r| r.first() == at && r.count() <= eval::MOST);
+                        let Some((area, text)) = area.zip(what_if(a)) else {
+                            self.lose("what-if tables");
+                            continue;
+                        };
+                        let formula = Formula::unread(&text, self.next_unread(), at, &self.book);
+                        cell.formula = Some(Rc::new(Formula { fills: Some((area.rows(), area.cols())), ..formula }));
+                        cell.flags |= ARRAY;
+                        filled.extend(Some(area).filter(|a| !a.is_one()));
                         continue;
                     }
+                    is_asked = flag(a, "ca", false);
                     if text.trim().is_empty() {
                         // It is the same as in another cell, some way from there.
                         match index.filter(|_| is_shared).and_then(|i| shared.get(&i)) {
@@ -1148,19 +1186,23 @@ impl Reader {
         // Results that say that something was in the way may be out of date. Files also have no other words for that and
         // for some newer errors.
         let is_unsure = matches!(cell.value, Value::Error(error) if cell.flags & ARRAY != 0 || error == Error::Value);
-        if cell.formula.as_ref().is_some_and(|f| self.book.is_linked(f, sheet)) {
+        let (Some(formula), Some(at)) = (&cell.formula, at) else {
+            return has_value;
+        };
+        if self.book.is_linked(formula, sheet) {
             self.lose("formulas that use tables or other files");
         }
-        if cell.formula.as_ref().is_some_and(|f| f.is_unread()) {
-            // It can't be computed, so what the file says stays.
-            if !has_value {
-                cell.value = Value::Error(Error::Name);
-            }
-            self.has_unknown = true;
-            return true;
+        if self.book.can_compute(formula, sheet) {
+            // Those that depend on themselves are computed each time too, and would lose their results here.
+            return has_value && !is_unsure && !self.is_old && (!is_asked || self.has_circles);
         }
-        self.has_unknown |= cell.formula.as_ref().is_some_and(|f| f.has_unknown());
-        has_value && !is_unsure
+        // It can't be computed, so what the file says stays, if nothing speaks against it.
+        self.has_unknown = true;
+        let is_old = self.is_old || (is_table && self.has_old_tables) || (is_asked && !Habits::of(&self.book, formula, &self.book.named_at(formula, sheet, at), sheet, at).is_restless());
+        if !has_value || is_old {
+            cell.value = Value::Error(Error::Name);
+        }
+        has_value && !is_old && !is_unsure
     }
 
     // ---- Conditional formats

@@ -123,7 +123,7 @@ fn assert_same(a: &Doc, b: &Opened) {
         let list = |book: &Book, sheet: &crate::sheet::Sheet, styles: &Styles| {
             let mut all: Vec<String> = Vec::new();
             for (at, cell) in sheet.list(Area::ALL) {
-                let value = if cell.value == Value::Error(crate::cell::Error::Circle) { Value::Number(0.0) } else { cell.value.clone() };
+                let value = if cell.value == Value::Error(Error::Circle) { Value::Empty } else { cell.value.clone() };
                 all.push(format!("{} {value:?} {:?} {} {}", at.name(), cell.formula.map(|f| f.write(at, book, false)), style(styles, cell.style), cell.flags));
             }
             all
@@ -198,7 +198,10 @@ fn damaged_files() {
             let mut part = archive.get(name, 1 << 24).unwrap();
             if i == round % names.len() {
                 for _ in 0..1 + next(6) {
-                    let at = next(part.len());
+                    let at = next(part.len().max(1));
+                    if part.is_empty() {
+                        break;
+                    }
                     match next(4) {
                         0 => part[at] = b"<>/\"'&=0-9A"[next(11)],
                         1 => part.truncate(at + 1),
@@ -312,7 +315,7 @@ fn what_is_lost_is_said() {
         ("<sheetData><row r='1' outlineLevel='1'/></sheetData>", "groups of rows and columns"), ("<cols><col min='1' max='2' outlineLevel='2'/></cols>", "groups of rows and columns"),
         ("<sheetData><row><c t='inlineStr'><is><r><rPr><b/></rPr><t>a</t></r></is></c></row></sheetData>", "looks of single words in cells"),
         ("<sheetData><row><c t='e' vm='1'><v>#VALUE!</v></c></row></sheetData>", "pictures and linked data in cells"),
-        ("<sheetData><row><c><f t='dataTable' ref='A1:A2' r1='B1'/><v>1</v></c></row></sheetData>", "what-if tables"), ("<scenarios><scenario name='a'/></scenarios>", "scenarios"),
+        ("<sheetData><row><c><f t='dataTable' ref='A1:A2' r1='B1' del1='1'/><v>1</v></c></row></sheetData>", "what-if tables"), ("<scenarios><scenario name='a'/></scenarios>", "scenarios"),
         ("<extLst><ext><x14:sparklineGroups><x14:sparklineGroup/></x14:sparklineGroups></ext></extLst>", "sparklines"), ("<legacyDrawing r:id='x'/>", "buttons and other controls"),
         ("<extLst><ext><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type='dataBar'/></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>", "details of bars in cells"),
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='colorScale'><colorScale><cfvo type='formula' val='A1'/><cfvo type='max'/><color rgb='FF000000'/><color rgb='FFFFFFFF'/></colorScale></cfRule></conditionalFormatting>", "some conditional formats"),
@@ -762,9 +765,184 @@ fn files_that_ask_for_it_are_computed() {
         let doc = with_parts(&[("xl/s.xml", cells), ("xl/workbook.xml", &format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets>{book}</workbook>"))]).unwrap().doc();
         [1, 2, 3].map(|col| doc.now().value(At::new(0, col)).clone())
     };
-    // Some programs that write files can't compute, and put a zero everywhere.
-    assert_eq!(value("<calcPr fullCalcOnLoad='1'/>"), [10.0, 7.0, 17.0].map(Value::Number));
-    assert_eq!(value("<calcPr/>"), [0.0, 7.0, 0.0].map(Value::Number));
+    // Some programs that write files can't compute, and put a zero everywhere, also for what isn't known here.
+    let (computed, stays) = ([Value::Number(10.0), Value::Error(Error::Name), Value::Error(Error::Name)], [0.0, 7.0, 7.0].map(Value::Number));
+    for all in ["fullCalcOnLoad='1'", "calcMode='manual'", "calcCompleted='0'"] {
+        assert_eq!(value(&format!("<calcPr {all}/>")), computed, "{all}");
+    }
+    assert_eq!(value("<calcPr/>"), stays);
+    // What waits for the next computation isn't right yet, whoever wrote it.
+    let asked = |formula: &str| with_sheet(&format!("<sheetData><row><c><v>5</v></c><c><f ca='1'>{formula}</f><v>7</v></c></row></sheetData>")).doc().now().value(At::new(0, 1)).clone();
+    assert_eq!((asked("A1*2"), asked("NEWER(A1)"), asked("_xlfn.LET(_xlpm.x,A1,_xlpm.x)")), (Value::Number(10.0), Value::Error(Error::Name), Value::Error(Error::Name)));
+    assert_eq!((asked("_xlfn.LET(_xlpm.x,OFFSET(A1,0,0),_xlpm.x+2)"), asked("CELL(\"width\",A1)")), (Value::Number(7.0), Value::Number(7.0)));
+}
+
+/// It says that others should compute it, as Tally can't compute all of it. What still holds isn't lost by that.
+#[test]
+fn results_that_hold_are_still_there_in_a_saved_file() {
+    let source = "<sheetData><row><c><v>5</v></c><c><f>_xlfn.LET(_xlpm.x,A1,_xlpm.x+2)</f><v>7</v></c><c><f>_xlfn.LET(_xlpm.x,A2,_xlpm.x+2)</f><v>8</v></c></row><row><c><v>6</v></c></row></sheetData>";
+    let mut doc = with_sheet(source).doc();
+    doc.enter(At::new(1, 0), "60", &[]).unwrap();
+    let results = |doc: Doc| [1, 2].map(|col| doc.now().value(At::new(0, col)).clone());
+    let bytes = write(&doc, false).unwrap();
+    assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+    let opened = read(&bytes).unwrap();
+    assert!(!opened.was_old);
+    assert_eq!(results(opened.doc()), [Value::Number(7.0), Value::Error(Error::Name)]);
+    // Another program puts something else into a cell, or into a name, and leaves all results as they are.
+    let archive = office::zip::Archive::read(bytes).unwrap();
+    for (name, from, to) in [("xl/worksheets/sheet1.xml", "<v>5</v>", "<v>50</v>"), ("xl/workbook.xml", "Sheet1", "Sheet2"), ("xl/workbook.xml", "\"A\"", "\"B\"")] {
+        let mut zip = office::zip::Builder::new();
+        let mut has_changed = false;
+        for own in archive.names() {
+            let text = archive.text(own, 1 << 20).unwrap();
+            let new = if own == name { text.replace(from, to) } else { text.clone() };
+            has_changed |= new != text;
+            zip.add(own, new.as_bytes());
+        }
+        let found = results(read(&zip.finish().unwrap()).unwrap().doc());
+        assert_eq!(found, if has_changed { [Value::Error(Error::Name), Value::Error(Error::Name)] } else { [Value::Number(7.0), Value::Error(Error::Name)] }, "{to}");
+    }
+}
+
+/// Excel has a 0 there, and says that it found a circle only while it computes.
+#[test]
+fn a_circle_has_no_result_in_a_file() {
+    let mut doc = Doc::new();
+    for (row, text) in ["=A2+1", "=A1", "=IFERROR(A1,5)"].into_iter().enumerate() {
+        doc.enter(At::new(row as u32, 0), text, &[]).unwrap();
+    }
+    let sheet = part(&doc, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("<c r=\"A1\"><f>A2+1</f></c>") && sheet.contains("<c r=\"A2\"><f>A1</f></c>"), "{sheet}");
+    assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+    let again = read(&write(&doc, false).unwrap()).unwrap().doc();
+    assert_eq!([0, 1, 2].map(|row| again.now().value(At::new(row, 0)).clone()), [Value::Error(Error::Circle), Value::Error(Error::Circle), Value::Number(5.0)]);
+    // With several rounds it has a result, which only Excel can find.
+    let book = "<workbook><sheets><sheet name='A' r:id='a'/></sheets><calcPr iterate='1'/></workbook>";
+    let opened = with_parts(&[("xl/workbook.xml", book), ("xl/s.xml", "<worksheet><sheetData><row><c><f ca='1'>A1/2+1</f><v>2</v></c></row></sheetData></worksheet>")]).unwrap();
+    assert_eq!((opened.lost.clone(), opened.doc().now().value(At::default())), (vec!["settings for computing"], &Value::Number(2.0)));
+}
+
+/// What Tally can't compute keeps its result only as long as nothing has changed that it may read, in whichever way.
+#[test]
+fn no_result_stays_that_may_be_an_old_one() {
+    let names = "<definedName name='MyFee'>_xlfn.LAMBDA(_xlpm.x,_xlpm.x*A!$C$1)</definedName><definedName name='Outer'>_xlfn.LAMBDA(_xlpm.y,MyFee(_xlpm.y))</definedName>\
+        <definedName name='Größe'>_xlfn.LAMBDA(_xlpm.x,_xlpm.x*A!$C$1)</definedName><definedName name='above'>A!A1048576</definedName><definedName name='first'>A!$C$1</definedName>";
+    let open = |formula: &str| {
+        let book = format!("<workbook><sheets><sheet name='A' r:id='a'/><sheet name='B' r:id='b'/></sheets><definedNames>{names}</definedNames></workbook>");
+        // The clock is in E5, and its result in the file is from long ago.
+        let sheet = format!(
+            "<worksheet><sheetData><row r='1'><c r='A1'><v>1</v></c><c r='B1'><v>10</v></c><c r='C1'><v>5</v></c><c r='D1'><f>C1*1</f><v>5</v></c></row><row r='2'><c r='A2'><v>2</v></c><c r='B2'><v>20</v></c></row>\
+            <row r='3'><c r='A3'><v>3</v></c><c r='B3'><v>30</v></c></row><row r='5'><c r='E5'><f>TODAY()</f><v>30000</v></c></row><row r='9'><c r='C9'><f>{formula}</f><v>600</v></c><c r='D9'><f>C9+0</f><v>600</v></c></row></sheetData></worksheet>"
+        );
+        let links = "<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/><Relationship Id='b' Type='x/worksheet' Target='b.xml'/></Relationships>";
+        with_parts(&[("xl/workbook.xml", &book), ("xl/_rels/workbook.xml.rels", links), ("xl/s.xml", &sheet), ("xl/b.xml", "<worksheet/>")]).unwrap().doc()
+    };
+    let enter = |name: &'static str, text: &'static str| move |doc: &mut Doc| doc.enter(read_at(name).unwrap(), text, &[]).unwrap();
+    let far = enter("H40", "1");
+    let hide = |doc: &mut Doc| {
+        doc.selection = Selection::area(area("2:2"));
+        doc.hide(true, true);
+    };
+    let nothing = |doc: &mut Doc| doc.recalculate();
+    let rename = |doc: &mut Doc| doc.rename_sheet(1, "Other");
+    let define = |doc: &mut Doc| doc.define("first", "A!$B$1").unwrap();
+    let below = |doc: &mut Doc| doc.change_lines(true, 20, 1, true).unwrap();
+    let cases: [(&str, &dyn Fn(&mut Doc), bool); 48] = [
+        // A name can be a function too, and can use another one.
+        ("MyFee(5)", &enter("C1", "6"), false), ("MyFee(5)", &far, true), ("Outer(5)", &enter("C1", "6"), false), ("Outer(5)", &far, true), ("Größe(5)", &enter("C1", "6"), false),
+        ("GRÖSSE(5)+größe(5)", &enter("C1", "6"), false), ("_xlfn.MAP(A1:A3,_xleta.ABS)", &enter("A2", "6"), false), ("_xlfn.MAP(A1:A3,_xleta.ABS)", &far, true),
+        // What was typed is another value also if only the last digit of it is.
+        ("_xlfn.LET(_xlpm.x,A1,_xlpm.x)", &enter("A1", "1.00000000000001"), false), ("_xlfn.LET(_xlpm.x,A1,_xlpm.x)", &enter("A1", "1"), true), ("_xlfn.LET(_xlpm.x,D1,_xlpm.x)", &enter("C1", "7"), false),
+        // Time goes on without any change.
+        ("_xlfn.LET(_xlpm.x,TODAY(),_xlpm.x)", &|_| {}, false), ("_xlfn.LET(_xlpm.x,E5,_xlpm.x)", &|_| {}, false), ("_xlfn.LET(_xlpm.x,RAND(),_xlpm.x)", &|_| {}, false),
+        ("_xlfn.LET(_xlpm.x,OFFSET(E4,1,0),_xlpm.x)", &|_| {}, false), ("_xlfn.LET(_xlpm.x,1,_xlpm.x+INFO(\"numfile\"))", &|_| {}, false),
+        // Nobody knows which cells it finds, so it can be any. What is in a name can be too.
+        ("_xlfn.LET(_xlpm.x,INDIRECT(\"A\"&amp;2),_xlpm.x)", &far, false), ("_xlfn.LET(_xlpm.x,INDIRECT(\"first\"),_xlpm.x)", &define, false), ("_xlfn.LET(_xlpm.x,INDIRECT(\"B!A1\"),_xlpm.x)", &rename, false),
+        ("SUM((A1,A2):B1)", &far, false), ("_xlfn.LET(_xlpm.x,INDEX(A1:A3,2):B3,SUM(_xlpm.x))", &enter("B2", "21"), false),
+        // Somebody's own function can read all of it, and also how it looks.
+        ("MACRO(A1)", &nothing, true), ("MACRO(A1)", &far, false), ("MACRO(A1)", &rename, false), ("MACRO(A1)", &define, false), ("MACRO(A1)", &hide, false), ("MACRO(A1)", &enter("E9", "=1"), false),
+        ("_xlfn.LET(_xlpm.x,A1,_xlpm.x)", &rename, true), ("_xlfn.LET(_xlpm.x,A1,_xlpm.x)", &define, true), ("_xlfn.LET(_xlpm.x,A1:A3,SUM(_xlpm.x))", &hide, true),
+        // The formula of a cell, and not only its result.
+        ("_xlfn.LET(_xlpm.x,_xlfn.FORMULATEXT(D1),_xlpm.x)", &enter("D1", "=C1*1+0"), false), ("_xlfn.LET(_xlpm.x,_xlfn.ISFORMULA(D1),_xlpm.x)", &enter("D1", "5"), false), ("_xlfn.LET(_xlpm.x,_xlfn.FORMULATEXT(D1),_xlpm.x)", &far, true),
+        // It leaves out hidden rows.
+        ("_xlfn.LET(_xlpm.x,1,SUBTOTAL(109,A1:A3))", &hide, false), ("_xlfn.LET(_xlpm.x,1,_xlfn.AGGREGATE(9,5,A1:A3))", &hide, false), ("_xlfn.LET(_xlpm.x,1,SUBTOTAL(109,A1:A3))", &far, true),
+        // The last range is as large as the first.
+        ("_xlfn.LET(_xlpm.x,SUMIF(A1:A3,&quot;&gt;0&quot;,B1),_xlpm.x)", &enter("B3", "31"), false), ("_xlfn.LET(_xlpm.x,SUMIF(A1:A3,&quot;&gt;0&quot;,B1),_xlpm.x)", &far, true),
+        ("_xlfn.LET(_xlpm.x,LOOKUP(3,A1:A3,B1),_xlpm.x)", &enter("B3", "31"), false), ("SUMIF((A1:A3),&quot;&gt;0&quot;,B1)+SUM((A1,A2))", &enter("B3", "31"), false),
+        // One row above the first is the last one of the sheet.
+        ("_xlfn.LET(_xlpm.x,above,_xlpm.x)", &enter("C8", "7"), false), ("_xlfn.LET(_xlpm.x,above,_xlpm.x)", &enter("C7", "7"), true), ("SUM((A1:A3,B1))", &below, true),
+        ("SUM((A1:A3,B1))", &enter("A2", "7"), false), ("_xlfn.LET(_xlpm.x,_xlfn.SHEETS(),_xlpm.x)", &|doc: &mut Doc| drop(doc.add_sheet()), false), ("_xlfn.LET(_xlpm.x,_xlfn.ANCHORARRAY(A1),SUM(_xlpm.x))", &enter("A1", "=SEQUENCE(2)"), false),
+        ("_xlfn.LET(_xlpm.x,first,_xlpm.x)", &define, false), ("unheard*2", &enter("C1", "1"), false),
+    ];
+    for (formula, change, stays) in cases {
+        let mut doc = open(formula);
+        change(&mut doc);
+        let sheet = &doc.book.sheets[0];
+        let wanted = if stays { Value::Number(600.0) } else { Value::Error(Error::Name) };
+        assert_eq!((sheet.value(At::new(8, 2)), sheet.value(At::new(8, 3))), (&wanted, &wanted), "{formula}");
+        // Excel finds the formula as it was, and is told to compute it.
+        let (sheet, book) = (part(&doc, "xl/worksheets/sheet1.xml"), part(&doc, "xl/workbook.xml"));
+        let source = formula.replace("&quot;", "\"").replace('"', "&quot;");
+        assert!(sheet.contains(&format!("<f>{source}</f>")) && book.contains("fullCalcOnLoad"), "{formula} {sheet}");
+    }
+}
+
+/// `SUMIF` reads as many cells as its first range has, also where the last one names only the first of them.
+#[test]
+fn a_shorter_last_range_counts_as_far_as_it_is_read() {
+    let sheet = "<sheetData><row><c><v>1</v></c><c><v>10</v></c><c><f>SUMIF(A1:A3,\"&gt;0\",B1)</f><v>60</v></c><c><f>AVERAGEIF(A1:A3,\"&gt;0\",B1)</f><v>20</v></c><c><f>SUMIF(OFFSET(A1,0,0,3,1),\"&gt;0\",B1)</f><v>60</v></c></row>\
+        <row><c><v>2</v></c><c><v>20</v></c></row><row><c><v>3</v></c><c><v>30</v></c></row></sheetData>";
+    let mut doc = with_sheet(sheet).doc();
+    doc.enter(At::new(2, 1), "330", &[]).unwrap();
+    assert_eq!([2, 3, 4].map(|col| doc.now().value(At::new(0, col)).clone()), [360.0, 120.0, 360.0].map(Value::Number));
+}
+
+/// Tally can't compute them, but a file keeps them, and what they gave stays as long as nothing changes.
+#[test]
+fn what_if_tables_are_kept() {
+    let open = |table: &str| {
+        with_sheet(&format!(
+            "<sheetData><row r='1'><c r='A1'><v>2</v></c><c r='B1'><v>3</v></c></row><row r='5'><c r='B5'><f>A1*B1</f><v>6</v></c><c r='C5'><v>1</v></c><c r='D5'><v>2</v></c></row>\
+            <row r='6'><c r='B6'><v>7</v></c><c r='C6'><f t='dataTable' {table}/><v>7</v></c><c r='D6'><v>14</v></c></row><row r='7'><c r='B7'><v>8</v></c><c r='C7'><v>8</v></c><c r='D7'><v>16</v></c></row></sheetData>"
+        ))
+    };
+    let results = |doc: &Doc, cells: &str| {
+        let shown = |at: At| crate::eval::to_text(doc.now().value(at)).map_or_else(|e| e.name().to_string(), |t| t.to_string());
+        crate::recompute::cells(area(cells)).map(shown).collect::<Vec<String>>().join(" ")
+    };
+    for (table, shown) in [
+        ("ref='C6:D7' dt2D='1' dtr='1' r1='A1' r2='B1'", "TABLE(A1,B1)"), ("ref='C6:D7' dtr='1' r1='A1'", "TABLE(A1,)"), ("ref='C6:D7' dt2D='0' r1='B1' ca='1'", "TABLE(,B1)"),
+    ] {
+        let opened = open(table);
+        assert_eq!((opened.lost.len(), opened.has_unknown), (0, true));
+        let mut doc = opened.doc();
+        doc.recalculate();
+        assert_eq!((results(&doc, "C6:D7"), doc.now().formula(At::new(5, 2)).unwrap().write(At::new(5, 2), &doc.book, false)), ("7 14 8 16".to_string(), shown.to_string()));
+        let element = |doc: &Doc| part(doc, "xl/worksheets/sheet1.xml").split("<f t=\"dataTable\"").nth(1).unwrap().split("<c r=\"C7\"").next().unwrap().to_string();
+        let same = format!(" {}/><v>7</v></c><c r=\"D6\"><v>14</v></c></row><row r=\"7\"><c r=\"B7\"><v>8</v></c>", table.replace(" ca='1'", "").replace(" dt2D='0'", "").replace('\'', "\""));
+        assert_eq!(element(&doc), same);
+        // It follows its cells.
+        doc.change_lines(true, 0, 2, true).unwrap();
+        assert!(element(&doc).starts_with(&same.split("/>").next().unwrap().replace("C6:D7", "C8:D9").replace("1\"", "3\"").replace("=\"3\"", "=\"1\"")), "{}", element(&doc));
+        assert!(part(&doc, "xl/workbook.xml").contains("fullCalcOnLoad"));
+        doc.undo();
+        doc.enter(At::new(0, 0), "4", &[]).unwrap();
+        assert_eq!(results(&doc, "B5:D7"), "12 1 2 7 #NAME? #NAME? 8 #NAME? #NAME?");
+        assert!(crate::files::no_place_for(&doc, false).is_empty());
+        // No file has a place for it if one of its cells is gone.
+        doc.change_lines(true, 0, 1, false).unwrap();
+        assert_eq!(crate::files::no_place_for(&doc, false), vec!["what-if tables that miss one of their cells"]);
+        assert!(!part(&doc, "xl/worksheets/sheet1.xml").contains("TABLE"));
+    }
+    // Excel leaves those old if somebody wants that.
+    let book = "<workbook><sheets><sheet name='A' r:id='a'/></sheets><calcPr calcMode='autoNoTable'/></workbook>";
+    let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c><f t='dataTable' ref='B1:B2' r1='A1'/><v>1</v></c><c><f>LET(x,A1,x)</f><v>1</v></c></row><row><c r='B2'><v>2</v></c></row></sheetData></worksheet>";
+    let opened = with_parts(&[("xl/workbook.xml", book), ("xl/s.xml", sheet)]).unwrap();
+    assert_eq!(opened.lost, vec!["settings for computing"]);
+    assert_eq!(results(&opened.doc(), "A1:C2"), "1 #NAME? 1  #NAME? ");
+    let problem = Formula::read("TABLE(A1,B1)", At::default(), &Doc::new().book).unwrap_err();
+    assert!(problem.what.contains("what-if"));
 }
 
 /// Many sheets are filled down with `=A:A*2`, and each cell means the one of its own row.

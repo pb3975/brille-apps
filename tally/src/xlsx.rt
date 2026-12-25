@@ -15,6 +15,7 @@ use crate::axis::Axis;
 use crate::doc::{Doc, Selection};
 use crate::sheet::Book;
 use crate::style::{Line, Styles};
+use brille_paint::flate;
 
 /// What a file had in it.
 pub struct Opened {
@@ -32,6 +33,8 @@ pub struct Opened {
     pub damaged: Vec<&'static str>,
     /// Whether some formulas can't be computed here. They keep their results as long as they can.
     pub has_unknown: bool,
+    /// Whether the last changes may have come after the results, which are computed again then.
+    pub was_old: bool,
 }
 
 impl Opened {
@@ -48,6 +51,12 @@ impl Opened {
         doc.finish();
         doc
     }
+}
+
+/// What is at the end of a workbook of Tally that asks for others to compute it. If nobody has changed it since, all
+/// results in it still hold.
+fn mark(files: u32, workbook: &str) -> String {
+    format!("<!--Tally {files:08x} {:08x}-->", flate::crc32(&[workbook.as_bytes()]))
 }
 
 /// Number formats that have a number of their own in files.

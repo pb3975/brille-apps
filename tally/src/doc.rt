@@ -10,7 +10,7 @@ use crate::formula::{Formula, HERE, Op, Problem, Two, Written, quoted};
 use crate::functions;
 use crate::input;
 use crate::recompute::Engine;
-use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, Name, Sheet};
+use crate::sheet::{Bands, Book, Cell, LONGEST_NAME, Name, Sheet, is_same_name};
 use crate::style::{BOTTOM, Edge, LEFT, RIGHT, Style, Styles, TOP};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1052,7 +1052,7 @@ impl Doc {
         let formula = Rc::new(Formula::read(text, At::default(), &self.book).map_err(|p| p.what)?);
         self.begin("Naming cells");
         let mut names = self.book.names.to_vec();
-        names.retain(|n| n.sheet != HERE || !n.name.eq_ignore_ascii_case(name));
+        names.retain(|n| n.sheet != HERE || !is_same_name(&n.name, name));
         names.push(Name { name: name.to_string(), sheet: HERE, formula });
         names.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.book.names = Rc::new(names);

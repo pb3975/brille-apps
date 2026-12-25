@@ -1,0 +1,141 @@
+//! What a formula depends on besides the cells that it names.
+//!
+//! Tally computes a formula again when something that it reads has changed. One that it can't compute has only the result
+//! of its file, which must go as soon as it may be wrong. So a function counts as harmless only if it is known to be, and
+//! what isn't known may read the whole workbook.
+
+use crate::cell::At;
+use crate::formula::{Formula, Op, Two, without_prefix};
+use crate::functions;
+use crate::sheet::Book;
+use std::rc::Rc;
+
+/// Functions of Excel that Tally hasn't got, and whose results come from their arguments alone. Those that aren't here ask
+/// the world outside or look at more than they are given, or somebody made them.
+const HARMLESS: &str = " LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY ISOMITTED GROUPBY PIVOTBY PERCENTOF \
+    AREAS EXPAND WRAPCOLS WRAPROWS TRIMRANGE _TRO_ALL _TRO_LEADING _TRO_TRAILING \
+    ACOT ACOTH CEILING.PRECISE COTH CSCH FLOOR.PRECISE ISO.CEILING MULTINOMIAL SECH SERIESSUM \
+    BETA.DIST BETA.INV BETADIST BETAINV BINOM.DIST.RANGE BINOM.INV BINOMDIST CHIDIST CHIINV CHISQ.DIST CHISQ.DIST.RT CHISQ.INV \
+    CHISQ.INV.RT CHISQ.TEST CHITEST CONFIDENCE CONFIDENCE.T CRITBINOM EXPONDIST F.DIST F.DIST.RT F.INV F.INV.RT F.TEST FDIST FINV \
+    FISHER FISHERINV FORECAST.ETS FORECAST.ETS.CONFINT FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FTEST GAMMA GAMMA.DIST \
+    GAMMA.INV GAMMADIST GAMMAINV GAMMALN GAMMALN.PRECISE GAUSS GROWTH HYPGEOM.DIST HYPGEOMDIST LINEST LOGEST LOGINV LOGNORM.DIST \
+    LOGNORM.INV LOGNORMDIST MODE.MULT NEGBINOM.DIST NEGBINOMDIST PERCENTRANK.EXC PERMUTATIONA PHI POISSON PROB SKEW.P STDEVA \
+    STDEVPA T.DIST T.DIST.2T T.DIST.RT T.INV T.INV.2T T.TEST TDIST TINV TTEST VARA VARPA WEIBULL WEIBULL.DIST Z.TEST ZTEST \
+    BESSELI BESSELJ BESSELK BESSELY BIN2HEX BIN2OCT COMPLEX CONVERT DEC2OCT DELTA ERF ERF.PRECISE ERFC ERFC.PRECISE GESTEP HEX2BIN \
+    HEX2OCT IMABS IMAGINARY IMARGUMENT IMCONJUGATE IMCOS IMCOSH IMCOT IMCSC IMCSCH IMDIV IMEXP IMLN IMLOG10 IMLOG2 IMPOWER \
+    IMPRODUCT IMREAL IMSEC IMSECH IMSIN IMSINH IMSQRT IMSUB IMSUM IMTAN OCT2BIN OCT2DEC OCT2HEX \
+    ACCRINT ACCRINTM AMORDEGRC AMORLINC COUPDAYBS COUPDAYS COUPDAYSNC COUPNCD COUPNUM COUPPCD DISC DOLLARDE DOLLARFR DURATION \
+    INTRATE MDURATION ODDFPRICE ODDFYIELD ODDLPRICE ODDLYIELD PRICE PRICEDISC PRICEMAT RECEIVED TBILLEQ TBILLPRICE TBILLYIELD VDB \
+    YIELD YIELDDISC YIELDMAT \
+    DAVERAGE DCOUNT DCOUNTA DGET DMAX DMIN DPRODUCT DSTDEV DSTDEVP DSUM DVAR DVARP \
+    ARRAYTOTEXT ASC BAHTTEXT DBCS ENCODEURL FILTERXML FINDB LEFTB LENB MIDB REGEXEXTRACT REGEXREPLACE REGEXTEST REPLACEB RIGHTB \
+    SEARCHB VALUETOTEXT ";
+
+/// Whether a function gives something else as time goes on, or each time.
+pub fn is_clock(function: &str) -> bool {
+    matches!(function, "NOW" | "TODAY" | "RAND" | "RANDARRAY" | "RANDBETWEEN" | "INFO")
+}
+
+/// What has to be the same as it was for a formula to give the same again, besides its text and the cells in it.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Habits {
+    /// Nothing says so: it changes by itself.
+    pub is_clock: bool,
+    /// Nobody here knows all that it reads.
+    pub is_unknown: bool,
+    /// All that somebody put into any cell, since it may read each of them.
+    pub is_anywhere: bool,
+    /// Also the results of formulas that change by themselves.
+    pub finds_cells: bool,
+    /// Which rows are hidden, and what the formulas are in the cells that it reads.
+    pub looks_closer: bool,
+    /// How its cells look, and how wide they are.
+    pub sees_looks: bool,
+    /// The names and the order of the sheets.
+    pub names_sheets: bool,
+    /// All names for cells and formulas, and not only those that it uses.
+    pub sees_names: bool,
+    /// Where it is itself.
+    pub is_bound: bool,
+}
+
+impl Habits {
+    /// Those of a formula in a cell, together with the names that it uses.
+    pub fn of(book: &Book, formula: &Formula, names: &[Rc<Formula>], sheet: u32, host: At) -> Habits {
+        let mut all = Habits::default();
+        for formula in names.iter().map(|name| &**name).chain([formula]) {
+            // What couldn't be read of it can be anything.
+            if formula.is_unread() && formula.is_volatile {
+                (all.finds_cells, all.names_sheets, all.sees_names) = (true, true, true);
+            }
+            all.finds_cells |= !formula.fits(host) || book.stretched(formula, sheet, host).is_none();
+            for op in &formula.ops {
+                match op {
+                    Op::Call(id, _) => all.add(functions::get(*id).name, true),
+                    Op::Unknown(name, count) => {
+                        let name = without_prefix(name);
+                        if is_parameter(name) || book.name(name, sheet).is_some() {
+                            continue;
+                        }
+                        // Without a cell it is about the one that was changed last.
+                        if *count == 2 && name.eq_ignore_ascii_case("CELL") {
+                            (all.sees_looks, all.names_sheets, all.is_bound) = (true, true, true);
+                            continue;
+                        }
+                        all.add(&name.to_uppercase(), false);
+                    }
+                    // Such as `_xleta.SUM`, which is a function that another one gets.
+                    Op::Name(name) if name.starts_with("_xleta.") => {
+                        let name = name[7..].to_uppercase();
+                        all.add(&name, functions::find(&name).is_some());
+                    }
+                    Op::Name(name) => all.finds_cells |= !is_parameter(name) && book.name(name, sheet).is_none(),
+                    Op::Two(Two::Range) => all.finds_cells = true,
+                    Op::Single => all.is_bound = true,
+                    _ => {}
+                }
+            }
+        }
+        all.looks_closer |= all.is_unknown;
+        all.names_sheets |= all.is_unknown;
+        all.sees_names |= all.is_unknown;
+        all.is_anywhere |= all.finds_cells || all.is_unknown;
+        all
+    }
+
+    fn add(&mut self, function: &str, is_known: bool) {
+        match function {
+            "INDIRECT" => (self.finds_cells, self.names_sheets, self.sees_names) = (true, true, true),
+            // The second is how files write `A1#`, and the third how they write `@A1:A9`.
+            "OFFSET" | "ANCHORARRAY" => self.finds_cells = true,
+            "SINGLE" | "ROW" | "COLUMN" => self.is_bound = true,
+            "SHEET" | "SHEETS" => (self.names_sheets, self.is_bound) = (true, true),
+            "FORMULATEXT" | "ISFORMULA" => (self.names_sheets, self.is_bound, self.looks_closer) = (true, true, true),
+            // They leave out hidden rows, and cells that have the same function.
+            "SUBTOTAL" | "AGGREGATE" => self.looks_closer = true,
+            _ if is_clock(function) => self.is_clock = true,
+            _ if is_known || HARMLESS.split_ascii_whitespace().any(|name| name == function) => {}
+            _ => {
+                // The one of a what-if table is what all its formulas give with other values in some cells.
+                self.finds_cells |= function == "TABLE";
+                self.is_unknown = true;
+            }
+        }
+    }
+
+    /// Whether these are a reason to compute it each time, as files say of some formulas. Without one there is another
+    /// that nobody knows.
+    pub fn is_restless(&self) -> bool {
+        !self.is_unknown && (self.is_clock || self.finds_cells || self.sees_looks)
+    }
+
+    /// Whether what it reads can change without a change of the cells that it names.
+    pub fn is_volatile(&self) -> bool {
+        self.is_clock || self.is_anywhere || self.sees_looks
+    }
+}
+
+/// Whether a name is that of a value in a `LET` or a `LAMBDA`, which has a sign in files.
+fn is_parameter(name: &str) -> bool {
+    name.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("_xlpm."))
+}

@@ -4,10 +4,11 @@
 //! costs almost nothing, and that is what the history keeps.
 
 use crate::axis::Axis;
-use crate::cell::{Area, At, COLUMNS, Place, ROWS, Value};
+use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value};
 use crate::chart::Chart;
 use crate::filter::Filter;
-use crate::formula::{Formula, Op, Sheets};
+use crate::formula::{Formula, HERE, Op, Sheets, without_prefix};
+use crate::functions;
 use crate::rules::Rule;
 use std::rc::Rc;
 
@@ -882,6 +883,11 @@ pub struct Name {
     pub formula: Rc<Formula>,
 }
 
+/// Names are the same with capital and small letters.
+pub fn is_same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase() == b.to_lowercase())
+}
+
 #[derive(Clone, Debug)]
 pub struct Book {
     pub sheets: Vec<Rc<Sheet>>,
@@ -954,10 +960,58 @@ impl Book {
         formula.ops.iter().all(is_there) && self.named(formula, sheet).iter().all(|f| f.ops.iter().all(is_there))
     }
 
-    /// Whether a formula has a name that isn't there, such as that of a table. Then nobody knows what it reads. Those of
-    /// the values in a `LET` or a `LAMBDA` have a sign in files.
-    pub fn lacks_name(&self, formula: &Formula, sheet: u32) -> bool {
-        formula.ops.iter().any(|op| matches!(op, Op::Name(name) if !name.starts_with("_xlpm.") && self.name(name, sheet).is_none()))
+    /// The cells that a formula reads beyond those that it names, since `SUMIF` and its like make the last range as large
+    /// as the first. `None` if nobody knows them before it runs.
+    pub fn stretched(&self, formula: &Formula, sheet: u32, host: At) -> Option<Vec<(u32, Area)>> {
+        let mut found = Vec::new();
+        for (i, op) in formula.ops.iter().enumerate() {
+            let Op::Call(id, count) = op else {
+                continue;
+            };
+            let first = match functions::get(*id).name {
+                "SUMIF" | "AVERAGEIF" => 0,
+                "LOOKUP" => 1,
+                _ => continue,
+            };
+            if formula.is_unread() {
+                return None;
+            }
+            if *count < 3 {
+                continue;
+            }
+            let arguments = formula.arguments(i, 3);
+            let (_, like) = self.cells_of(arguments[first], sheet, host)?;
+            let (own, last) = self.cells_of(arguments[2], sheet, host)?;
+            if last.rows() < like.rows() || last.cols() < like.cols() {
+                let end = last.first().step(like.rows().max(last.rows()) as i64 - 1, like.cols().max(last.cols()) as i64 - 1);
+                found.push((own, Area::between(last.first(), end)));
+            }
+        }
+        Some(found)
+    }
+
+    /// What a step stands for if that is only cells, also by a name.
+    fn cells_of(&self, op: Option<&Op>, sheet: u32, host: At) -> Option<(u32, Area)> {
+        let named;
+        let op = match op? {
+            Op::Name(name) => {
+                named = Formula::of_name(&self.name(name, sheet)?.formula, host);
+                Some(&named.ops[..]).filter(|ops| ops.len() == 1)?.first()?
+            }
+            other => other,
+        };
+        let (own, area) = match op {
+            Op::Cell(own, spot) => (*own, Area::one(spot.at(host)?)),
+            Op::Area(own, from, to) => (*own, Area::between(from.at(host)?, to.at(host)?)),
+            _ => return None,
+        };
+        Some((if own == HERE { sheet } else { own }, area))
+    }
+
+    /// The formula of a cell, if files have a place for it. Excel would put a what-if table over what is in its way.
+    pub fn kept_formula<'a>(&self, cell: &'a Cell, sheet: u32, at: At) -> Option<&'a Rc<Formula>> {
+        let is_whole = |f: &Formula| f.what_if(at).is_some() && cell.value != Value::Error(Error::Spill);
+        cell.formula.as_ref().filter(|f| if f.is_what_if() { is_whole(f) } else { !self.is_linked(f, sheet) })
     }
 
     /// Whether a formula needs a table or another file, itself or by one of its names. No file has room for one.
@@ -977,7 +1031,7 @@ impl Book {
     pub fn name(&self, name: &str, sheet: u32) -> Option<&Name> {
         let mut found: Option<&Name> = None;
         for known in self.names.iter() {
-            if (known.sheet == sheet || known.sheet == 0) && known.name.eq_ignore_ascii_case(name) {
+            if (known.sheet == sheet || known.sheet == HERE) && is_same_name(&known.name, name) {
                 if known.sheet == sheet {
                     return Some(known);
                 }
@@ -987,15 +1041,22 @@ impl Book {
         found
     }
 
-    /// The formulas of all names that a formula uses, and of those that these use.
+    /// The same as they are for a cell.
+    pub fn named_at(&self, formula: &Formula, sheet: u32, host: At) -> Vec<Rc<Formula>> {
+        self.named(formula, sheet).iter().map(|own| Formula::of_name(own, host)).collect()
+    }
+
+    /// The formulas of all names that a formula uses or calls, and of those that these use.
     pub fn named(&self, formula: &Formula, sheet: u32) -> Vec<Rc<Formula>> {
         let mut all: Vec<Rc<Formula>> = Vec::new();
         let mut next: Option<Rc<Formula>> = None;
         let mut i = 0;
         loop {
             for op in &next.as_deref().unwrap_or(formula).ops {
-                let Op::Name(name) = op else {
-                    continue;
+                let name = match op {
+                    Op::Name(name) => name.as_str(),
+                    Op::Unknown(name, _) => without_prefix(name),
+                    _ => continue,
                 };
                 if let Some(found) = self.name(name, sheet).filter(|n| !all.iter().any(|a| Rc::ptr_eq(a, &n.formula))) {
                     all.push(found.formula.clone());
