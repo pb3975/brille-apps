@@ -55,6 +55,7 @@ const LINK_NOTES: &str = "notes that show at links";
 const PAGE_NUMBERS: &str = "how pages are numbered";
 const HEIGHTS: &str = "heights of lines in points";
 const COUNTED: &str = "room that is counted in letters and lines";
+const BEYOND: &str = "sizes and distances that are too large or too small here";
 const BAND_PICTURES: &str = "pictures and tables in headers and footers";
 const BAND_LOOK: &str = "the look of headers and footers";
 const BAND_LINKS: &str = "links in headers and footers";
@@ -207,6 +208,11 @@ fn within(value: f32, from: f32, to: f32) -> f32 {
     value.max(from).min(to)
 }
 
+/// Whether a length differs from what a file says by more than anyone sees.
+fn is_other(own: f32, said: f32) -> bool {
+    (own - said).abs() > 1.0
+}
+
 /// How much of a picture is cut off at each side, as shares of `whole`. With an f behind it, a number is one of 65536
 /// parts.
 fn cut_of(sides: [Option<&str>; 4], whole: f32) -> [f32; 4] {
@@ -281,7 +287,7 @@ fn edges_of(borders: &Node) -> Edges {
 
 /// The room that a table or a cell says there is at each side of a text, in the order of `Edges`.
 fn room_of(margins: &Node) -> [Option<f32>; 4] {
-    [TOP, LEFT, BOTTOM, RIGHT].map(|side| side_of(margins, side).and_then(|n| length(n.get("w:w"))).map(|v| within(v, 0.0, 36.0)))
+    [TOP, LEFT, BOTTOM, RIGHT].map(|side| side_of(margins, side).and_then(|n| length(n.get("w:w"))))
 }
 
 /// What a cell of a table starts at and goes over, with what is in the file for it.
@@ -450,19 +456,32 @@ impl ParaSays {
                     }
                 }
                 "w:spacing" => {
-                    let room = |own: Option<&str>, auto: Option<&str>| match auto {
+                    let mut is_beyond = false;
+                    let mut within = |said: f32, from: f32, to: f32| {
+                        let own = within(said, from, to);
+                        is_beyond |= is_other(own, said);
+                        own
+                    };
+                    let mut room = |own: Option<&str>, auto: Option<&str>| match auto {
                         // As a browser does.
                         Some("1") | Some("true") | Some("on") => Some(14.0),
                         _ => length(own).map(|v| within(v, 0.0, 1000.0)),
                     };
                     self.before = room(part.get("w:before"), part.get("w:beforeAutospacing")).or(self.before);
                     self.after = room(part.get("w:after"), part.get("w:afterAutospacing")).or(self.after);
-                    if let Some(line) = part.get("w:line").and_then(|l| l.parse::<f32>().ok()).filter(|l| l.is_finite() && *l > 0.0) {
-                        self.line = Some(match part.get("w:lineRule") {
-                            Some("exact") => Height::Points(within(line / 20.0, 1.0, 800.0)),
-                            Some("atLeast") => Height::AtLeast(within(line / 20.0, 1.0, 800.0)),
-                            _ => Height::Times(within(line / 240.0, 0.4, 8.0)),
-                        });
+                    if let Some(line) = part.get("w:line").and_then(|l| l.parse::<f32>().ok()).filter(|l| l.is_finite()) {
+                        let points = line / 20.0;
+                        self.line = match part.get("w:lineRule") {
+                            Some("atLeast") => Some(Height::AtLeast(within(points.max(0.0), 1.0, 800.0))),
+                            // One below 0 is as high as it says, as in the format that Word had before.
+                            rule if rule == Some("exact") || line < 0.0 => Some(Height::Points(within(points.abs(), 1.0, 800.0))),
+                            // A usual line has 12 points of these.
+                            _ if line > 0.0 => Some(Height::Times(within(points, 4.8, 96.0) / 12.0)),
+                            _ => self.line,
+                        };
+                    }
+                    if is_beyond {
+                        self.vain.set("w:spacing", Some(BEYOND));
                     }
                     let is_lost = |counted: &str, own: &str| part.get(own).is_none() && part.get(counted).map_or(false, |v| v != "0");
                     if is_lost("w:beforeLines", "w:before") || is_lost("w:afterLines", "w:after") {
@@ -470,13 +489,22 @@ impl ParaSays {
                     }
                 }
                 "w:ind" => {
-                    let side = |a: &str, b: &str| length(part.get(a).or(part.get(b))).map(|v| within(v, -1000.0, 1000.0));
+                    let mut is_beyond = false;
+                    let mut within = |said: f32| {
+                        let own = within(said, -1000.0, 1000.0);
+                        is_beyond |= is_other(own, said);
+                        own
+                    };
+                    let mut side = |a: &str, b: &str| length(part.get(a).or(part.get(b))).map(&mut within);
                     self.left = side("w:left", "w:start").or(self.left);
                     self.right = side("w:right", "w:end").or(self.right);
                     if let Some(out) = length(part.get("w:hanging")) {
-                        self.first = Some(-within(out, 0.0, 1000.0));
+                        self.first = Some(-within(out));
                     } else if let Some(first) = length(part.get("w:firstLine")) {
-                        self.first = Some(within(first, 0.0, 1000.0));
+                        self.first = Some(within(first));
+                    }
+                    if is_beyond {
+                        self.vain.set("w:ind", Some(BEYOND));
                     }
                     let is_lost = |counted: &[&str], own: &[&str]| {
                         own.iter().all(|o| part.get(o).is_none()) && counted.iter().any(|c| part.get(c).map_or(false, |v| v != "0"))
@@ -601,7 +629,13 @@ impl RunSays {
                         self.font = Some(name(own));
                     }
                 }
-                "w:sz" => self.size = size(part).or(self.size),
+                "w:sz" => {
+                    self.size = size(part).or(self.size);
+                    let is_beyond = value(part).and_then(|v| v.parse::<f32>().ok()).map_or(false, |v| v > 1000.0);
+                    if is_beyond || !self.vain.0.is_empty() {
+                        self.vain.set("w:sz", Some(BEYOND).filter(|_| is_beyond));
+                    }
+                }
                 "w:szCs" => self.others.size = size(part).or(self.others.size),
                 "w:b" => self.bold = Some(is_on(part)),
                 "w:bCs" => self.others.bold = Some(is_on(part)),
@@ -1525,6 +1559,14 @@ impl Reader<'_> {
         };
         let page = page_of(last, Page::new(LETTER));
         self.setup.page = page;
+        let says_other = |part: &str, side: &str, own: f32| last.child(part).and_then(|p| length(p.get(side))).map_or(false, |said| is_other(own, said.abs()));
+        let all = [
+            ("w:pgSz", "w:w", page.width), ("w:pgSz", "w:h", page.height), ("w:pgMar", "w:left", page.left), ("w:pgMar", "w:right", page.right),
+            ("w:pgMar", "w:top", page.top), ("w:pgMar", "w:bottom", page.bottom),
+        ];
+        if all.into_iter().any(|(part, side, own)| says_other(part, side, own)) {
+            self.lose(BEYOND);
+        }
         for (i, section) in sections.iter().enumerate() {
             let own = page_of(section, page);
             let sides = [own.width - page.width, own.height - page.height, own.left - page.left, own.right - page.right, own.top - page.top, own.bottom - page.bottom];
@@ -2289,6 +2331,9 @@ impl Reader<'_> {
         let own = image.picture.as_ref().map_or((160.0, 120.0), |p| (p.size().0 as f32 * 0.75, p.size().1 as f32 * 0.75));
         let (width, height) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0).unwrap_or(own);
         let round = |v: f32| (within(v, 2.0, 4000.0) * 100.0).round() / 100.0;
+        if is_other(width.max(height).max(4000.0), 4000.0) {
+            self.lose(BEYOND);
+        }
         self.has_unshown |= image.picture.is_none();
         let object = Object::Picture { image, width: round(width), height: round(height), cut, about: name(about) };
         let format = Format { object: Some(object), link: link.cloned(), ..Format::default() };
@@ -2313,9 +2358,10 @@ impl Reader<'_> {
         }
         // What Word takes if a file says nothing.
         let room = [room[TOP].unwrap_or(0.0), room[LEFT].unwrap_or(5.4), room[BOTTOM].unwrap_or(0.0), room[RIGHT].unwrap_or(5.4)];
-        let middle = |a: usize, b: usize| ((room[a] + room[b]) * 50.0).round() / 100.0;
+        let middle = |a: usize, b: usize| (within((room[a] + room[b]) / 2.0, 0.0, 36.0) * 100.0).round() / 100.0;
         let is_uneven = (room[LEFT] - room[RIGHT]).abs() > 2.0 || (room[TOP] - room[BOTTOM]).abs() > 2.0;
         let pad = (middle(LEFT, RIGHT), middle(TOP, BOTTOM));
+        let has_room = !is_uneven && !is_other(pad.0, room[LEFT]) && !is_other(pad.1, room[TOP]);
         let parts = parts_of(own.and_then(|o| o.child("w:tblLook")));
         let style_has_head = known.map_or(false, |t| t.has_head) && parts & HEAD_ROW != 0;
         let mut has_ground = style_has_head && known.map_or(false, |t| t.has_ground);
@@ -2328,7 +2374,7 @@ impl Reader<'_> {
         if is_placed {
             self.lose("where tables stand");
         }
-        if has_look || is_uneven || own.map_or(false, has_fill) {
+        if has_look || !has_room || own.map_or(false, has_fill) {
             self.lose(CELLS);
         }
 
@@ -2774,11 +2820,19 @@ fn band(xml: &Node, styles: &Styles, known: &Known) -> ReadBand {
     };
     let body = sum(styles.usual).1;
     let mut lines = 0;
-    if has_any_of(xml, &["w:tbl", "w:drawing", "w:pict", "w:object"]) {
-        lost.push(BAND_PICTURES);
-    }
-    if has_any_of(xml, &["w:framePr"]) {
-        lost.push(BAND_LOOK);
+    // These can be around paragraphs, and between them.
+    let mut open: Vec<&Node> = vec![xml];
+    while let Some(part) = open.pop() {
+        match part.name.as_str() {
+            "w:tbl" | "w:drawing" | "w:pict" | "w:object" => note(&mut lost, BAND_PICTURES),
+            "w:framePr" => note(&mut lost, BAND_LOOK),
+            "w:hyperlink" => note(&mut lost, BAND_LINKS),
+            "w:ins" | "w:moveTo" => note(&mut lost, CHANGES),
+            "w:sdt" if is_control(part) => note(&mut lost, CONTROLS),
+            "w:bookmarkStart" if !part.get("w:name").map_or(true, |n| n.starts_with('_')) => note(&mut lost, "bookmarks"),
+            _ => {}
+        }
+        open.extend(part.nodes());
     }
     let mut paras: Vec<&Node> = Vec::new();
     find_all(xml, "w:p", &mut paras);
@@ -2884,14 +2938,7 @@ fn band(xml: &Node, styles: &Styles, known: &Known) -> ReadBand {
                     }
                     _ => {}
                 },
-                name => {
-                    match name {
-                        "w:hyperlink" => note(&mut lost, BAND_LINKS),
-                        "w:ins" | "w:moveTo" => note(&mut lost, CHANGES),
-                        "w:sdt" if is_control(part) => note(&mut lost, CONTROLS),
-                        "w:bookmarkStart" if !part.get("w:name").map_or(true, |n| n.starts_with('_')) => note(&mut lost, "bookmarks"),
-                        _ => {}
-                    }
+                _ => {
                     let mut inner = part.nodes();
                     inner.reverse();
                     open.extend(inner);

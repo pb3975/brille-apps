@@ -304,8 +304,8 @@ fn breaks_fields_and_changes() {
     let link = |i: usize, r: usize| doc.paras[i].runs[r].format.link.as_ref().map(|l| l.to_string());
     assert_eq!((link(4, 0), link(4, 1), link(6, 0)), (Some("https://a.org".to_string()), None, Some("#x".to_string())));
     assert!(doc.paras[7].is_rule());
-    let over = "text that lies over the header or the footer";
-    assert_eq!(all.lost, vec![over, "changes that were marked", "hidden text", "the look of capitals", "footnotes"]);
+    let (far, over) = ("sizes and distances that are too large or too small here", "text that lies over the header or the footer");
+    assert_eq!(all.lost, vec![far, over, "changes that were marked", "hidden text", "the look of capitals", "footnotes"]);
     let page = &doc.setup.page;
     assert!(page.width == 792.0 && page.top == 72.0 && page.left <= 378.0 && page.inner_width() > 30.0);
 }

@@ -1785,6 +1785,31 @@ mod tests {
         }
     }
 
+    /// It says what the spelling is checked with, not how text looks.
+    #[test]
+    fn a_language_stays() {
+        let french = Some(super::super::doc::name("fr-FR"));
+        let mut head = Para { style: StyleId::Heading1, ..Para::body("Tête") };
+        head.format(0, 5, |f| *f = Format { bold: Some(true), language: french.clone(), ..Format::default() });
+        let mut e = Editor::new(Document::from(vec![head], Setup::default()));
+        e.select_all();
+        e.clear_format();
+        let own = |e: &Editor, i: usize| (e.para(i).runs[0].format.language.clone(), e.para(i).runs[0].format.bold);
+        assert_eq!(own(&e, 0), (french.clone(), None));
+        e.undo();
+        let end = e.end();
+        e.select(end, end);
+        typed(&mut e, "\nun");
+        assert_eq!((own(&e, 1), e.para(1).style), ((french, None), StyleId::Body));
+    }
+
+    #[test]
+    fn a_place_to_split_a_word_does_not_end_it() {
+        let e = editor(&["an auto\u{ad}matic one"]);
+        let at = |at: usize| Pos { para: 0, at };
+        assert_eq!((e.word_at(at(5)), e.word_left(at(14)), e.word_right(at(3)).at > 9), ((at(3), at(14)), at(3), true));
+    }
+
     /// The whole text as one string, where a paragraph's end is a character like any other: as simple as an editor gets.
     #[test]
     fn an_editor_does_as_its_model_does() {

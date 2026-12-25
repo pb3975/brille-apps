@@ -12,6 +12,7 @@ const FROM_RIGHT: &str = "writing from right to left";
 const EFFECTS: &str = "wide letters and other effects";
 const STANDS: &str = "sections that start on an odd or an even page";
 const KEEPS: &str = "what keeps paragraphs on one page";
+const BEYOND: &str = "sizes and distances that are too large or too small here";
 
 fn relation(kind: &str) -> String {
     format!("<Relationship Id=\"{kind}\" Type=\"x/{kind}\" Target=\"{kind}.xml\"/>")
@@ -68,6 +69,16 @@ fn what_folio_does_not_keep_is_told() {
         (line("<w:outlineLvl w:val=\"1\"/>", "", TEXT), "outline levels of paragraphs"),
         (line("<w:mirrorIndents/>", "", TEXT), BINDING),
         (line("", "", &format!("{TEXT}<w:ptab w:alignment=\"right\"/>{TEXT}")), "tab stops"),
+        // What goes beyond what there is here.
+        (line("<w:spacing w:after=\"30000\"/>", "", TEXT), BEYOND),
+        (line("<w:spacing w:line=\"31680\"/>", "", TEXT), BEYOND),
+        (line("<w:spacing w:line=\"55\"/>", "", TEXT), BEYOND),
+        (line("<w:ind w:left=\"30000\"/>", "", TEXT), BEYOND),
+        (line("<w:ind w:hanging=\"30000\"/>", "", TEXT), BEYOND),
+        (line("", "<w:sz w:val=\"1200\"/>", TEXT), BEYOND),
+        (section("<w:pgSz w:w=\"90000\" w:h=\"15840\"/>"), BEYOND),
+        (section("<w:pgMar w:left=\"7000\"/>"), BEYOND),
+        (table("<w:tblCellMar><w:left w:w=\"1000\"/><w:right w:w=\"1000\"/></w:tblCellMar>", &[("", "")]), CELLS),
         // How letters look.
         (line("", "<w:bdr w:val=\"single\"/>", TEXT), EFFECTS),
         (line("", "<w:position w:val=\"6\"/>", TEXT), EFFECTS),
@@ -127,6 +138,12 @@ fn a_line_is_never_lower_than_its_letters() {
     let ((higher, _), (exact, _)) = (read("atLeast", 40), read("exact", 40));
     assert!(higher == exact && higher.unwrap() > 2.0);
     assert!(read("exact", 6).0.unwrap() < 0.6);
+    // Word writes this for a line that is as high as its letters, whatever the style says.
+    assert_eq!(read("atLeast", 0), (Some(1.0), true));
+    let below = opened(file(&line("<w:spacing w:line=\"-800\"/>", "", TEXT), STYLED, &[])).doc;
+    assert_eq!(below.paras[0].shape.line, exact);
+    let first = opened(file(&line("<w:ind w:hanging=\"-500\"/>", "", TEXT), STYLED, &[])).doc;
+    assert_eq!(first.paras[0].shape.first, Some(25.0));
 }
 
 /// A title and headings stay with what comes after them here, so it is no loss where a file asks for that. Google Docs
@@ -309,7 +326,15 @@ fn languages_are_kept() {
     assert!(all.lost.is_empty());
     // Markdown can't say it, so it splits no words there.
     assert_eq!(all.doc.without_languages().paras[0].runs.len(), 1);
-    assert_eq!(super::markdown::write(&all.doc, &mut |_: &std::rc::Rc<Image>| String::new()), "einsdeuxx\n");
+    let markdown = |doc: &Document| super::markdown::write(doc, &mut |_: &std::rc::Rc<Image>| String::new());
+    assert_eq!(markdown(&all.doc), "einsdeuxx\n");
+    for (own, written) in [("<w:b/>", "**einsdeux**\n"), ("<w:i/>", "*einsdeux*\n"), ("<w:strike/>", "~~einsdeux~~\n"), ("<w:rFonts w:ascii=\"Courier New\"/>", "`einsdeux`\n")] {
+        let run = |language: &str, text: &str| run(language, text).replace("<w:rPr>", &format!("<w:rPr>{own}"));
+        let doc = opened(file(&format!("<w:p>{}{}</w:p>", run("de-DE", "eins"), run("fr-FR", "deux")), styles, &[])).doc;
+        assert_eq!((markdown(&doc), doc.paras[0].runs.len()), (written.to_string(), 2));
+    }
+    let body = format!("<w:p><w:hyperlink w:anchor=\"a\">{}{}</w:hyperlink></w:p>", run("de-DE", "eins"), run("fr-FR", "deux"));
+    assert_eq!(markdown(&opened(file(&body, styles, &[])).doc), "[einsdeux](#a)\n");
 }
 
 /// Text may start left of the margin, as a heading does in many files.
@@ -400,7 +425,11 @@ fn what_headers_lose_is_told() {
         (line("", "<w:hologram/>", TEXT), "text", vec![look]),
         (format!("<w:p><w:hyperlink r:id=\"x\"><w:r>{TEXT}</w:r></w:hyperlink></w:p>"), "text", vec!["links in headers and footers"]),
         (format!("<w:p><w:ins><w:r>{TEXT}</w:r></w:ins><w:del><w:r><w:delText>old</w:delText></w:r></w:del></w:p>"), "text", vec!["changes that were marked"]),
+        (format!("<w:p><w:ins><w:r>{TEXT}</w:r></w:ins></w:p>"), "text", vec!["changes that were marked"]),
         (format!("<w:p><w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent><w:r>{TEXT}</w:r></w:sdtContent></w:sdt></w:p>"), "text", vec![CONTROLS]),
+        (format!("<w:sdt><w:sdtPr><w:text/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>", line("", "", TEXT)), "text", vec![CONTROLS]),
+        (format!("<w:sdt><w:sdtPr><w:docPartObj/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>", line("", "", TEXT)), "text", vec![]),
+        (format!("<w:p><w:hologram/><w:r>{TEXT}</w:r></w:p>"), "text", vec!["parts that Folio doesn't know"]),
         (format!("<w:p><m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></w:p>"), "1/2", vec!["formulas, but for their text"]),
         (line("", "", &format!("<w:t>{}</w:t><w:t>end</w:t>", "a".repeat(2001))), &"a".repeat(2001), vec!["the ends of long headers and footers"]),
     ] {
@@ -423,6 +452,8 @@ fn what_pictures_lose_is_told() {
         format!("<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"127000\" cy=\"127000\"/><wp:docPr id=\"1\" name=\"P\" {outer}<a:graphic><a:graphicData uri=\"p\"><pic:pic>\
 <pic:nvPicPr><pic:cNvPr id=\"0\" name=\"P\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"one\">{blip}</a:blip><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>{own}</pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>")
     };
+    let large = with_picture(&picture("/>", "", "").replace("cx=\"127000\"", "cx=\"90000000\""));
+    assert_eq!(large.lost, vec![BEYOND]);
     let extra = |inner: &str| format!("<a:extLst><a:ext uri=\"u\">{inner}</a:ext></a:extLst>");
     let effects = "effects on pictures";
     for (outer, blip, words) in [
