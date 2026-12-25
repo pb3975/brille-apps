@@ -104,6 +104,8 @@ pub struct Styles {
     pattern_index: HashMap<String, u32>,
     /// The name of the font of all cells. Tally shows its own, so only files need it.
     pub font: String,
+    /// The twelve colors of the theme that the file came with, which other programs give to its charts.
+    pub theme: Option<Vec<u32>>,
 }
 
 /// More than any file needs. Beyond it, cells get the usual style.
@@ -111,7 +113,7 @@ const MOST: usize = 200_000;
 
 impl Styles {
     pub fn new() -> Styles {
-        let mut styles = Styles { all: Vec::new(), index: HashMap::new(), patterns: Vec::new(), pattern_index: HashMap::new(), font: "Calibri".to_string() };
+        let mut styles = Styles { all: Vec::new(), index: HashMap::new(), patterns: Vec::new(), pattern_index: HashMap::new(), font: "Calibri".to_string(), theme: None };
         styles.format("General");
         styles.add(Style::default());
         styles

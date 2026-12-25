@@ -1,14 +1,16 @@
 //! Writes Excel's files, in the order in which Excel wants every part.
 
 use super::single::{Ranges, singled, unsingled};
-use super::{FORMATS, LINES, LONGEST, is_local, is_too_long, to_height, to_points, to_width};
+use super::{FORMATS, LINES, LONGEST, THEME, is_local, is_too_long, to_height, to_points, to_width, units, usual_colors};
+use crate::axis::Axis;
 use crate::cell::{Area, At, Error, ROWS, Value, column_name};
 use crate::chart::{Cells, Chart, Shape};
 use crate::doc::{Doc, fixed};
 use crate::filter::{Filter, Pick};
 use crate::formula::{HERE, quoted};
+use crate::plot::LIGHT;
 use crate::rules::{Compare, Look, Rule, Stop, Test, Words, frame};
-use crate::sheet::{ARRAY, Book, Cell, Sheet, shortened};
+use crate::sheet::{ARRAY, Book, COLUMN, Cell, Sheet, shortened};
 use crate::style::{Across, BOTTOM, Down, LEFT, Line, RIGHT, SIZE, Style, Styles, TOP};
 use office::xml::escape;
 use office::zip::Builder;
@@ -31,6 +33,31 @@ const METADATA: &str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spre
     <futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\">\
     <xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>\
     <cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
+
+/// The colors, letters and lines that everything has which names none. LibreOffice doesn't draw the series of a chart without
+/// them. Those of a new workbook are as in Tally.
+fn theme(styles: &Styles) -> String {
+    let mut colors = styles.theme.clone().unwrap_or_else(|| {
+        let mut colors = usual_colors();
+        colors[4..10].copy_from_slice(&LIGHT[..6]);
+        colors
+    });
+    // The order here isn't that of the numbers.
+    colors.swap(0, 1);
+    colors.swap(2, 3);
+    let names = ["dk1", "lt1", "dk2", "lt2"].iter().chain(&THEME[4..]);
+    let scheme: String = names.zip(&colors).map(|(name, rgb)| format!("<a:{name}><a:srgbClr val=\"{rgb:06X}\"/></a:{name}>")).collect();
+    let font = format!("<a:latin typeface=\"{}\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/>", escape(&styles.font));
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";
+    let (fills, line) = (fill.repeat(3), format!("<a:ln w=\"9525\">{fill}</a:ln>").repeat(3));
+    let effects = "<a:effectStyle><a:effectLst/></a:effectStyle>".repeat(3);
+    format!(
+        "{HEAD}<a:theme xmlns:a=\"{DRAWING}/main\" name=\"Office\"><a:themeElements><a:clrScheme name=\"Office\">{scheme}</a:clrScheme>\
+        <a:fontScheme name=\"Office\"><a:majorFont>{font}</a:majorFont><a:minorFont>{font}</a:minorFont></a:fontScheme>\
+        <a:fmtScheme name=\"Office\"><a:fillStyleLst>{fills}</a:fillStyleLst><a:lnStyleLst>{line}</a:lnStyleLst>\
+        <a:effectStyleLst>{effects}</a:effectStyleLst><a:bgFillStyleLst>{fills}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+    )
+}
 
 /// More parts than these aren't written. The archive has room for 65,535.
 const MOST_PARTS: usize = 20_000;
@@ -128,7 +155,8 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         "{HEAD}<Types xmlns=\"{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
         <Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{main}\"/>\
         <Override PartName=\"/xl/styles.xml\" ContentType=\"{KIND}.spreadsheetml.styles+xml\"/>\
-        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>"
+        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{KIND}.spreadsheetml.sharedStrings+xml\"/>\
+        <Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"{KIND}.theme+xml\"/>"
     );
     let mut links = String::new();
     let link = |id: usize, kind: &str, target: &str| format!("<Relationship Id=\"rId{id}\" Type=\"{LINKS}/{kind}\" Target=\"{target}\"/>");
@@ -157,13 +185,14 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     let count = book.sheets.len();
     links.push_str(&link(count + 1, "styles", "styles.xml"));
     links.push_str(&link(count + 2, "sharedStrings", "sharedStrings.xml"));
+    links.push_str(&link(count + 3, "theme", "theme/theme1.xml"));
     if w.has_arrays {
-        links.push_str(&link(count + 3, "sheetMetadata", "metadata.xml"));
+        links.push_str(&link(count + 4, "sheetMetadata", "metadata.xml"));
         let _ = write!(types, "<Override PartName=\"/xl/metadata.xml\" ContentType=\"{KIND}.spreadsheetml.sheetMetadata+xml\"/>");
         files.push(("xl/metadata.xml".to_string(), format!("{HEAD}{METADATA}")));
     }
     types.push_str("</Types>");
-    if files.len() + 6 > MOST_PARTS {
+    if files.len() + 7 > MOST_PARTS {
         return Err("This workbook has too many charts for a file.".to_string());
     }
 
@@ -175,6 +204,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
     for (name, contents) in &files {
         zip.add(name, contents.as_bytes());
     }
+    zip.add("xl/theme/theme1.xml", theme(styles).as_bytes());
     zip.add("xl/styles.xml", w.style_sheet().as_bytes());
     let strings = format!(
         "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">{}</sst>", w.strings_used, w.strings.len(), w.strings_text
@@ -383,9 +413,11 @@ impl<'a> Writer<'a> {
         }
         out.push_str("</sheetView></sheetViews>");
         let hides = if shown_rows(sheet).is_some() { " zeroHeight=\"1\"" } else { "" };
+        // Other programs have their own usual width, which is about as wide.
+        let width = if sheet.cols.usual == COLUMN { String::new() } else { format!(" defaultColWidth=\"{}\"", number(to_width(sheet.cols.usual))) };
         let _ = write!(
-            out, "<sheetFormatPr defaultColWidth=\"{}\" defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
-            number(to_width(sheet.cols.usual)), number(to_height(sheet.rows.usual))
+            out, "<sheetFormatPr{width} defaultRowHeight=\"{}\" customHeight=\"1\"{hides}/>",
+            number(to_height(sheet.rows.usual))
         );
         self.columns(sheet, &mut out);
         out.push_str("<sheetData>");
@@ -624,16 +656,25 @@ impl<'a> Writer<'a> {
 
     fn drawing(&self, sheet: &Sheet) -> String {
         let mut out = format!("{HEAD}<xdr:wsDr xmlns:xdr=\"{DRAWING}/spreadsheetDrawing\" xmlns:a=\"{DRAWING}/main\">");
-        let units = |size: f32| (size as f64 * 9525.0).round() as i64;
+        // A place is a row or a column and how far into it. So a chart covers the same cells, whatever size they have.
+        let place = |axis: &Axis, at: f64, is_row: bool| {
+            let i = axis.at(at);
+            let part = if axis.size(i) > 0.0 { ((at - axis.start(i)) / axis.size(i) as f64).max(0.0).min(1.0) } else { 0.0 };
+            (i, (part * units(axis, i, is_row)).round() as i64)
+        };
+        let corner = |name: &str, x: f64, y: f64| {
+            let ((col, dx), (row, dy)) = (place(&sheet.cols, x, false), place(&sheet.rows, y, true));
+            format!("<xdr:{name}><xdr:col>{col}</xdr:col><xdr:colOff>{dx}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{dy}</xdr:rowOff></xdr:{name}>")
+        };
         for (i, chart) in sheet.charts.iter().enumerate() {
             let n = i + 1;
+            let (x, y) = (sheet.cols.start(chart.at.col) + chart.dx as f64, sheet.rows.start(chart.at.row) + chart.dy as f64);
             let _ = write!(
                 out,
-                "<xdr:oneCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
-                <xdr:ext cx=\"{}\" cy=\"{}\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {n}\"/><xdr:cNvGraphicFramePr/>\
+                "<xdr:twoCellAnchor editAs=\"oneCell\">{}{}<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {n}\"/><xdr:cNvGraphicFramePr/>\
                 </xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{DRAWING}/chart\">\
-                <c:chart xmlns:c=\"{DRAWING}/chart\" xmlns:r=\"{LINKS}\" r:id=\"rId{n}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>",
-                chart.at.col, units(chart.dx), chart.at.row, units(chart.dy), units(chart.w), units(chart.h), n + 1
+                <c:chart xmlns:c=\"{DRAWING}/chart\" xmlns:r=\"{LINKS}\" r:id=\"rId{n}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>",
+                corner("from", x, y), corner("to", x + chart.w as f64, y + chart.h as f64), n + 1
             );
         }
         out.push_str("</xdr:wsDr>");
@@ -666,6 +707,10 @@ impl<'a> Writer<'a> {
             if chart.shape == Shape::Line {
                 series.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
             }
+            // Without it, some programs turn the bars of negative numbers around, or leave them white.
+            if matches!(chart.shape, Shape::Column | Shape::Bar) {
+                series.push_str("<c:invertIfNegative val=\"0\"/>");
+            }
             if let Some(labels) = &chart.labels {
                 let (name, kind) = if is_scatter { ("xVal", "numRef") } else { ("cat", if self.has_numbers(labels) { "numRef" } else { "strRef" }) };
                 let _ = write!(series, "<c:{name}><c:{kind}><c:f>{}</c:f></c:{kind}></c:{name}>", escape(&self.cells(labels)));
@@ -677,22 +722,30 @@ impl<'a> Writer<'a> {
         let has_axes = chart.shape != Shape::Pie;
         let (across, down) = if chart.shape == Shape::Bar { ("l", "b") } else { ("b", "l") };
         let is_turned = chart.shape == Shape::Bar && !chart.is_upward;
+        // The numbers of an axis look like the first of those that it has.
+        let pattern = |cells: Option<&Cells>| {
+            let style = cells.and_then(|c| Some(self.book.by_id(c.0)?.style(c.1.first()))).unwrap_or(0);
+            escape(self.styles.pattern(self.styles.get(style).format))
+        };
+        let (labels_pattern, pattern) = (pattern(chart.labels.as_ref()), pattern(chart.series.first().map(|s| &s.values)));
         let axis = |name: &str, id: u32, other: u32, place: &str, more: &str, grid: bool| {
             format!(
                 "<c:{name}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"{}\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{place}\"/>{}\
-                <c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
+                <c:numFmt formatCode=\"{}\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>\
                 <c:crossAx val=\"{other}\"/><c:crosses val=\"{}\"/>{more}</c:{name}>",
                 if is_turned && name == "catAx" { "maxMin" } else { "minMax" },
-                if grid { "<c:majorGridlines/>" } else { "" },
+                if grid { "<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"D9D9D9\"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>" } else { "" },
+                if grid { &pattern } else { &labels_pattern },
                 if is_turned && name == "valAx" { "max" } else { "autoZero" },
             )
         };
+        let between = format!("<c:crossBetween val=\"{}\"/>", if is_scatter || chart.shape == Shape::Area { "midCat" } else { "between" });
         let axes = if !has_axes {
             String::new()
         } else if is_scatter {
-            format!("{}{}", axis("valAx", 1001, 1002, across, "", false), axis("valAx", 1002, 1001, down, "", true))
+            format!("{}{}", axis("valAx", 1001, 1002, across, &between, false), axis("valAx", 1002, 1001, down, &between, true))
         } else {
-            format!("{}{}", axis("catAx", 1001, 1002, across, "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>", false), axis("valAx", 1002, 1001, down, "", true))
+            format!("{}{}", axis("catAx", 1001, 1002, across, "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>", false), axis("valAx", 1002, 1001, down, &between, true))
         };
         let ids = if has_axes { "<c:axId val=\"1001\"/><c:axId val=\"1002\"/>" } else { "" };
         let title = if chart.title.is_empty() {

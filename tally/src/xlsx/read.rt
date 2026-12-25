@@ -4,8 +4,8 @@
 use super::scan::{Part, Scan, attribute, flag, number, raw, whole};
 use super::single::{Ranges, singled};
 use super::table::Tables;
-use super::{FORMATS, LINES, Opened, from_height, from_points, from_width};
-use crate::axis::{FILTERED, HIDDEN};
+use super::{FORMATS, LINES, Opened, THEME, from_height, from_points, from_width, to_width, units, usual_colors};
+use crate::axis::{Axis, FILTERED, HIDDEN};
 use crate::cell::{Area, At, COLUMNS, Error, Place, ROWS, Value, read_at};
 use crate::chart::{Cells, Chart, Series, Shape};
 use crate::doc::Selection;
@@ -412,11 +412,6 @@ impl FileRows {
     }
 }
 
-/// Those of Office since 2013: background, text, both again, and six accents, then links.
-fn usual_colors() -> Vec<u32> {
-    vec![0xffffff, 0x000000, 0xe7e6e6, 0x44546a, 0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47, 0x0563c1, 0x954f72]
-}
-
 /// The 64 colors of old files, which may bring others.
 const INDEXED: [u32; 64] = [
     0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff, 0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff,
@@ -495,12 +490,13 @@ impl Reader {
         let Some(scheme) = tree.find(&["themeElements", "clrScheme"]) else {
             return;
         };
-        for (i, name) in ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"].iter().enumerate() {
+        for (i, name) in THEME.iter().enumerate() {
             let color = scheme.child(name).and_then(|n| n.nodes().first().copied()).and_then(|n| n.get("lastClr").or(n.get("val"))).and_then(hex);
             if let Some(color) = color {
                 self.colors[i] = color;
             }
         }
+        self.styles.theme = Some(self.colors.clone());
     }
 
     // ---- Looks
@@ -1285,24 +1281,31 @@ impl Reader {
         };
         for anchor in tree.nodes() {
             let value = |node: &Node, name: &str| node.child(name).and_then(|n| n.text().trim().parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
-            let corner = |name: &str| {
-                anchor.child(name).map(|n| {
-                    let at = At::new((value(n, "row") as u32).min(ROWS - 1), (value(n, "col") as u32).min(COLUMNS - 1));
-                    (at, (value(n, "colOff") / 9525.0).min(4000.0) as f32, (value(n, "rowOff") / 9525.0).min(4000.0) as f32)
-                })
-            };
-            let (at, dx, dy) = corner("from").unwrap_or((At::new(1, 1), 0.0, 0.0));
             let Some(sheet) = self.book.by_id(id) else {
                 continue;
             };
+            // How far into a row or a column it is, which has another size here.
+            let inside = |axis: &Axis, i: u32, far: f64, is_row: bool| {
+                let all = units(axis, i, is_row);
+                if all > 0.0 { ((far / all).min(1.0) * axis.size(i) as f64).round() as f32 } else { 0.0 }
+            };
+            let corner = |name: &str| {
+                anchor.child(name).map(|n| {
+                    let at = At::new((value(n, "row") as u32).min(ROWS - 1), (value(n, "col") as u32).min(COLUMNS - 1));
+                    (at, inside(&sheet.cols, at.col, value(n, "colOff"), false), inside(&sheet.rows, at.row, value(n, "rowOff"), true))
+                })
+            };
+            let (at, dx, dy) = corner("from").unwrap_or((At::new(1, 1), 0.0, 0.0));
             let (w, h) = match (corner("to"), anchor.child("ext")) {
                 (Some((to, tx, ty)), _) => (
                     (sheet.cols.start(to.col) - sheet.cols.start(at.col)) as f32 + tx - dx,
                     (sheet.rows.start(to.row) - sheet.rows.start(at.row)) as f32 + ty - dy,
                 ),
                 (None, Some(ext)) => {
-                    let side = |name: &str| ext.get(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as f32 / 9525.0;
-                    (side("cx"), side("cy"))
+                    let side = |name: &str| ext.get(name).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                    // It covers as many cells as in Excel if these have the usual size.
+                    let wide = sheet.cols.usual as f64 / (to_width(sheet.cols.usual).max(0.1) * 7.0 * 9525.0);
+                    ((side("cx") * wide).round() as f32, from_height(side("cy") / 12700.0))
                 }
                 _ => (480.0, 288.0),
             };
@@ -1433,6 +1436,7 @@ fn has_details(plot: &Node) -> bool {
                     return true;
                 }
             }
+            "ser" if is_on("invertIfNegative") => return true,
             "ser" | "dPt" if node.child("spPr").is_some_and(|look| has_own_color(look)) => return true,
             _ => {}
         }

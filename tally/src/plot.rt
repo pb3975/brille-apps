@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 /// The colors of the series, in this order. It is the default palette of Claude's dataviz skill, which was checked for color
 /// blindness.
-const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
+pub const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
 const DARK: [u32; 8] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263];
 
 pub fn color(i: usize, t: &Theme) -> Color {
