@@ -1042,7 +1042,8 @@ impl Reader {
                     }
                     // This says that an array formula takes as many cells as it needs.
                     if let Some(formula) = cell.formula.as_mut().filter(|f| f.fills.is_some() && whole(a, "cm").is_some_and(|m| m > 0)) {
-                        Rc::make_mut(formula).fills = None;
+                        let formula = Rc::make_mut(formula);
+                        formula.filled = formula.fills.take();
                     }
                     let Some(at) = at else {
                         continue;

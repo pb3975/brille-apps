@@ -1396,7 +1396,12 @@ impl State {
                 self.doc.join(steps);
             }
             Do::FilterAgain => self.doc.filter_again(),
-            Do::Recalculate => self.doc.recalculate(),
+            Do::Recalculate => {
+                self.doc.recalculate();
+                if self.doc.engine.kept > 0 {
+                    self.say(Tone::Neutral, "Some formulas can't be computed here. They keep the results that their file has.");
+                }
+            }
             Do::Keys => self.dialog = Some(Dialog::Keys),
             Do::AddSheet => self.doc.add_sheet(),
             Do::RenameSheet => {

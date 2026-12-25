@@ -2021,3 +2021,22 @@ fn the_tab_of_a_sheet_gets_a_color() {
     app.state.doc.undo();
     assert_eq!(app.state.doc.now().color, None);
 }
+
+/// What can't be computed here may be old even after F9, so that says so.
+#[test]
+fn computing_everything_names_what_stays_as_it_was() {
+    let file = |formula: &str| {
+        let mut zip = office::zip::Builder::new();
+        zip.add("xl/workbook.xml", b"<workbook><sheets><sheet name='A' r:id='a'/></sheets><calcPr/></workbook>");
+        zip.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='a' Type='x/worksheet' Target='s.xml'/></Relationships>");
+        zip.add("xl/s.xml", format!("<worksheet><sheetData><row><c><v>1</v></c><c><f>{formula}</f><v>98</v></c><c><f>A1+1</f><v>99</v></c></row></sheetData></worksheet>").as_bytes());
+        zip.finish().unwrap()
+    };
+    for (formula, result, says) in [("A1*3", "3", false), ("_xlfn.LET(_xlpm.x,A1,_xlpm.x*3)", "98", true)] {
+        let mut app = with(crate::xlsx::read(&file(formula)).unwrap().doc());
+        assert_eq!((shown(&app, "B1"), shown(&app, "C1")), ("98".to_string(), "99".to_string()));
+        key(&mut app, Key::F(9), Mods::NONE);
+        assert_eq!((shown(&app, "B1"), shown(&app, "C1")), (result.to_string(), "2".to_string()));
+        assert_eq!(app.state.note.as_ref().is_some_and(|note| note.1.contains("can't be computed here")), says, "{formula}");
+    }
+}

@@ -570,7 +570,7 @@ impl<'a> Writer<'a> {
         let formula = self.book.kept_formula(cell, sheet.id, at);
         // What could fill several cells is an array for Excel, even if it gives only one value now.
         let is_range = |name: &Rc<String>| self.ranges.has(name, sheet.id);
-        let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || singled(f, is_range).is_some());
+        let is_array = formula.is_some_and(|f| cell.flags & ARRAY != 0 || f.fills.or(f.filled).is_some() || singled(f, is_range).is_some());
         if is_array && formula.is_some_and(|f| f.fills.is_none()) {
             self.has_arrays = true;
             out.push_str(" cm=\"1\"");
