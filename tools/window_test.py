@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Opens each app in a private X11 window, checks that it looks just as it does with no window, and closes it.
+
+It needs the apps in build/dev, and Xvfb and xdotool. What it calls is in Brille's own test of a window, which also tries
+the pointer, the keyboard and the clipboard, for all apps at once.
+"""
+
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HOME / "brille/tools"))
+import window_test as brille
+
+# A game never stands still until it is over.
+SCENES = {"sidewinder": ["--scene", "over"]}
+
+
+def programs():
+    """The folder of each app has a picture that is named like it."""
+    return sorted(path.parent.name for path in HOME.glob("*/*.png") if path.stem == path.parent.name)
+
+
+def opens(name, folder, other):
+    program = HOME / "build/dev" / name
+    command = [program, *SCENES.get(name, [])]
+    if not program.exists():
+        sys.exit(f"{program} isn't there. brille/tools/build.sh {name} makes it")
+    # Neither what somebody saved nor the settings of a desktop are in a picture.
+    env = os.environ | {"DISPLAY": brille.DISPLAY, "BRILLE_SCALE": "1", "HOME": str(folder), "XDG_DATA_HOME": str(folder)}
+    subprocess.run([*command, "--snap", folder / "want.png"], env=env, check=True)
+    window = subprocess.Popen(command, env=env)
+    try:
+        shown = brille.run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(window.pid)).split()[0]
+        brille.run("xdotool", "windowfocus", "--sync", shown)
+        is_same = brille.same(name, folder, brille.picture(folder / "want.png"))
+        other.send_message(int(shown), "WM_DELETE_WINDOW")
+        other.atom("sent")
+        status = window.wait(5)
+        if status:
+            print(f"FAILED  closing {name}: status {status}")
+        return is_same and status == 0
+    finally:
+        if window.poll() is None:
+            window.kill()
+
+
+def main():
+    folder = pathlib.Path(tempfile.mkdtemp(prefix="brille-window-"))
+    server = brille.serve(folder, "1600x1200")
+    try:
+        other = brille.Other()
+        # Out of all windows, since the pointer is in the picture.
+        brille.run("xdotool", "mousemove", "1590", "1190")
+        sys.exit(0 if all([opens(name, folder, other) for name in sys.argv[1:] or programs()]) else 1)
+    finally:
+        server.terminate()
+        server.wait()
+        shutil.rmtree(folder)
+
+
+if __name__ == "__main__":
+    main()
