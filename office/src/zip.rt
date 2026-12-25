@@ -142,6 +142,16 @@ impl Archive {
         self.entries.iter().map(|e| e.name.as_str()).collect()
     }
 
+    /// What `Builder::sum` gave for the same files, one of which is left out here.
+    pub fn sum(&self, but: &str) -> u32 {
+        let mut list = Vec::new();
+        for entry in self.entries.iter().filter(|e| e.name != but) {
+            put(&mut list, &halves(entry.crc));
+            list.extend_from_slice(entry.name.as_bytes());
+        }
+        flate::crc32(&[&list])
+    }
+
     /// A file's contents, or `None` if there is no such file.
     ///
     /// One that is there but can't be read is an error, which says why. Whoever goes on without it has to tell the
@@ -200,6 +210,8 @@ impl Archive {
 /// A ZIP file that is being made.
 #[derive(Default)]
 pub struct Builder {
+    /// The checksums and the names of all files.
+    sums: Vec<u8>,
     data: Vec<u8>,
     list: Vec<u8>,
     count: usize,
@@ -224,10 +236,13 @@ impl Builder {
     pub fn add(&mut self, name: &str, contents: &[u8]) {
         let packed = flate::deflate(contents);
         let at = halves(self.data.len());
+        let sum = flate::crc32(&[contents]) as usize;
+        put(&mut self.sums, &halves(sum));
+        self.sums.extend_from_slice(name.as_bytes());
         // The version that reads this, the flag that names are UTF-8, the method, and midnight of 1980's first day.
         let mut head = Vec::new();
         put(&mut head, &[20, 0x800, 8, 0, 0x21]);
-        for value in [flate::crc32(&[contents]) as usize, packed.len(), contents.len()] {
+        for value in [sum, packed.len(), contents.len()] {
             put(&mut head, &halves(value));
         }
         put(&mut head, &[name.len() as u16, 0]);
@@ -243,6 +258,11 @@ impl Builder {
         put(&mut self.list, &[0, 0, 0, 0, 0, at[0], at[1]]);
         self.list.extend_from_slice(name.as_bytes());
         self.count += 1;
+    }
+
+    /// A number for all files so far, which is another one if any of them changes.
+    pub fn sum(&self) -> u32 {
+        flate::crc32(&[&self.sums])
     }
 
     /// The whole file. It is an error if there is more in it than such a file can count.
@@ -280,6 +300,21 @@ mod tests {
         assert_eq!(archive.get("empty", 10), Some(Vec::new()));
         assert_eq!(archive.get("a/long.txt", 100), None);
         assert_eq!(archive.get("missing", 100), None);
+    }
+
+    #[test]
+    fn the_sum_is_that_of_these_files() {
+        let sum = |files: [(&str, &str); 3]| {
+            let mut builder = Builder::new();
+            files[..2].iter().for_each(|f| builder.add(f.0, f.1.as_bytes()));
+            let sum = builder.sum();
+            builder.add(files[2].0, files[2].1.as_bytes());
+            assert_eq!(Archive::read(builder.finish().unwrap()).unwrap().sum(files[2].0), sum);
+            sum
+        };
+        let first = sum([("a", "1"), ("b", "2"), ("c", "3")]);
+        assert_eq!(first, sum([("a", "1"), ("b", "2"), ("c", "4")]));
+        assert!([[("a", "1"), ("b", "3")], [("a", "1"), ("d", "2")]].iter().all(|f| sum([f[0], f[1], ("c", "3")]) != first));
     }
 
     #[test]
