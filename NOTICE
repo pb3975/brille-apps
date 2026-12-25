@@ -1,15 +1,74 @@
 Brille apps: Folio, Tally, Adder, Iris, Helix and Sidewinder
 Copyright 2026 Will Metz (pb3975)
 
-These apps include Brille, a UI library for Rattle, made by Will Metz (pb3975):
+Each app includes Brille, a UI library for Rattle, made by Will Metz (pb3975):
 https://github.com/pb3975/brille
 
-Brille embeds two fonts, and so does each app, under the SIL Open Font License 1.1:
+Every app contains these parts of Brille, which follow the work of others:
+
+brille/crates/paint/src/outline.rt turns outlines into pixels. It follows raster.rs of font-rs, under the Apache License
+2.0, was changed, and says how. The main author of font-rs is Raph Levien:
+font-rs, Copyright 2015 Google Inc. All rights reserved. (https://github.com/raphlinus/font-rs)
+
+brille/crates/paint/src/flate.rt reads Huffman codes. It follows puff.c, is an altered version of it, and not the original
+software (https://github.com/madler/zlib/tree/master/contrib/puff), whose notice is:
+
+Copyright (C) 2002-2013 Mark Adler, all rights reserved
+version 2.3, 21 Jan 2013
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the author be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+Mark Adler    madler@alumni.caltech.edu
+
+Brille embeds two fonts, and so does each app, under the SIL Open Font License 1.1, which is in the folder fonts:
 Inter, Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 JetBrains Mono, Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 Tally embeds more faces of Inter. Folio embeds more faces of these two and a third font, under the same license:
 Literata, Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+
+Tally computes the binomial and the Poisson distribution in tally/src/functions/stats.rt after dbinom.c by Catherine Loader,
+changed and ported to Rattle. Its notice is:
+
+The author of this software is Catherine Loader,
+catherine@research.bell-labs.com.
+Copyright (c) 1999-2000 Lucent Technologies, Bell Laboratories.
+Permission to use, copy, modify, and distribute this software for any
+purpose without fee is hereby granted, with the exceptions noted below,
+and provided that this entire notice is included in all copies of any
+software which is or includes a copy or modification of this software
+and in all copies of the supporting documentation for such software.
+THIS SOFTWARE IS BEING PROVIDED "AS IS", WITHOUT ANY EXPRESS OR IMPLIED
+WARRANTY.  IN PARTICULAR, NEITHER THE AUTHOR NOR LUCENT TECHNOLOGIES
+MAKE ANY REPRESENTATION OR WARRANTY OF ANY KIND CONCERNING THE
+MERCHANTABILITY OF THIS SOFTWARE OR ITS FITNESS FOR ANY PARTICULAR PURPOSE.
+
+Tally writes Roman numerals in tally/src/functions/math.rt after ScInterpreter::ScRoman of Apache OpenOffice, changed and
+ported to Rattle, under the Apache License 2.0. Of its notice, this pertains to it:
+
+Apache OpenOffice (https://www.openoffice.org)
+Copyright 2011-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (https://www.apache.org/).
+
+Portions of this software copyright (c) 2000-2011, Oracle and/or its affiliates <https://www.oracle.com/>.
+
+Portions of this software (C) Copyright IBM Corporation 2003, 2012. All Rights Reserved.
 
 Helix shows crambin with the coordinates of entry 1CRN of the Protein Data Bank (https://www.rcsb.org/structure/1CRN),
 by M. M. Teeter, PNAS 81, 6014, 1984. The data of that bank are in the public domain, under CC0 1.0.
