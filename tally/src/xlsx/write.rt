@@ -119,6 +119,11 @@ fn number(n: f64) -> String {
 
 /// The file of a workbook. Excel wants one that may have macros to say so, and opens it only if its name agrees.
 pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
+    write_up_to(doc, has_macros, MOST_CELLS)
+}
+
+/// The same with a limit for its cells.
+pub fn write_up_to(doc: &Doc, has_macros: bool, most_cells: usize) -> Result<Vec<u8>, String> {
     let main = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml".to_string() } else { format!("{KIND}.spreadsheetml.sheet.main+xml") };
     let (book, styles, shown) = (&doc.book, &doc.styles, doc.sheet);
     let mut w = Writer {
@@ -211,7 +216,7 @@ pub fn write(doc: &Doc, has_macros: bool) -> Result<Vec<u8>, String> {
         zip.add(name, text.as_bytes());
         Ok(())
     };
-    if w.cells > MOST_CELLS {
+    if w.cells > most_cells {
         return Err("This workbook has more cells than Tally can open again from a file.".to_string());
     }
     add(&mut zip, "[Content_Types].xml", &types)?;
@@ -790,9 +795,10 @@ impl<'a> Writer<'a> {
         };
         let legend = if chart.has_legend { format!("<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>", chart.legend_side) } else { String::new() };
         format!(
-            "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\"><c:roundedCorners val=\"0\"/><c:chart>{title}\
+            "{HEAD}<c:chartSpace xmlns:c=\"{DRAWING}/chart\" xmlns:a=\"{DRAWING}/main\" xmlns:r=\"{LINKS}\">{}<c:roundedCorners val=\"0\"/><c:chart>{title}\
             <c:plotArea><c:layout/><c:{group}>{before}{series}{after}{ids}</c:{group}>{axes}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/>\
-            <c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>"
+            <c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>",
+            if self.book.first_day == 0.0 { "" } else { "<c:date1904 val=\"1\"/>" }
         )
     }
 

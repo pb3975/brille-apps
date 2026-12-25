@@ -1,6 +1,7 @@
 //! Files that are written and read again, and files that are damaged.
 
 use super::read::MOST_SMALL;
+use super::write::write_up_to;
 use super::*;
 use crate::cell::{Area, At, COLUMNS, Error, ROWS, Value, read_at};
 use crate::chart::{Chart, Series, Shape};
@@ -1292,6 +1293,11 @@ fn narrow_columns_stay_as_narrow() {
     for size in 0..2001 {
         assert_eq!(super::from_width(super::to_width(size as f32)), size as f32);
     }
+    // Other programs have a usual width of their own, unless the file came with one.
+    let sheet = "xl/worksheets/sheet1.xml";
+    assert!(!part(&Doc::new(), sheet).contains("defaultColWidth"));
+    let doc = with_sheet("<sheetFormatPr defaultColWidth='20'/>").doc();
+    assert!(part(&doc, sheet).contains(" defaultColWidth=\"20\""));
 }
 
 #[test]
@@ -1416,6 +1422,30 @@ fn bars_of_negative_numbers_go_down() {
 }
 
 #[test]
+fn axes_are_the_same_in_other_programs() {
+    let mut doc = full();
+    doc.show_sheet(0);
+    doc.selection = Selection::area(area("A2:A4"));
+    doc.set_pattern("0.0%");
+    // The numbers of the first series and those of its labels, which are the cells B2 and A2.
+    let axis = |doc: &Doc, chart: u32| {
+        let text = part(doc, &format!("xl/charts/chart{chart}.xml"));
+        let all = |from: &str| text.split(from).skip(1).map(|rest| rest.split('"').nth(1).unwrap().to_string()).collect::<Vec<String>>();
+        assert_eq!(text.matches("<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"D9D9D9\"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>").count(), 1);
+        (all("<c:numFmt formatCode"), all("<c:crossBetween val"), text.contains("<c:date1904 val=\"1\"/>"))
+    };
+    let formats = vec!["0.0%".to_string(), "0.000&quot; kg&quot;".to_string()];
+    assert_eq!(axis(&doc, 1), (formats.clone(), vec!["between".to_string()], false));
+    // Points and areas reach the sides.
+    assert_eq!(axis(&doc, 2), (formats.clone(), vec!["midCat".to_string(), "midCat".to_string()], false));
+    let mut charts: Vec<Chart> = doc.now().charts.to_vec();
+    charts[0].shape = Shape::Area;
+    doc.book.sheet(0).charts = Rc::new(charts);
+    doc.book.first_day = crate::dates::LATER;
+    assert_eq!(axis(&doc, 1), (formats, vec!["midCat".to_string()], true));
+}
+
+#[test]
 fn a_file_that_may_have_macros_says_so() {
     let kinds = |has_macros: bool| office::zip::Archive::read(write(&Doc::new(), has_macros).unwrap()).unwrap().text("[Content_Types].xml", 1 << 20).unwrap();
     assert!(kinds(true).contains("vnd.ms-excel.sheet.macroEnabled.main+xml") && !kinds(false).contains("macroEnabled"));
@@ -1434,6 +1464,9 @@ fn what_is_too_large_to_open_is_not_saved() {
     charts[0].title = "a".repeat(MOST_SMALL);
     doc.book.sheet(0).charts = Rc::new(charts);
     assert!(write(&doc, false).is_err_and(|e| e.contains("too large")));
+    let mut doc = Doc::new();
+    doc.enter(At::default(), "=SEQUENCE(4)", &[]).unwrap();
+    assert!(write_up_to(&doc, false, 4).is_ok() && write_up_to(&doc, false, 3).is_err_and(|e| e.contains("more cells")));
 }
 
 /// A small file can name one part again and again, or fill cells that it hasn't got.
