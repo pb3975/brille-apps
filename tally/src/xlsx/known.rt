@@ -54,11 +54,18 @@ fn part(node: &Node, parent: &str) -> Part {
         "style" => only(&["2", "102"]),
         "numFmt" => if_so(node.get("sourceLinked") != Some("0") || node.get("formatCode") == Some("General")),
         // Numbers and names at the points. All of them can be off, and then the rest says nothing.
-        "dLbls" => if_so(["showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize", "showLegendKey"].iter().all(|n| is_on(node, n) != Some(true)) && node.child("dLbl").is_none()),
+        // LibreOffice writes them for each piece of a pie.
+        "dLbls" => if_so(shows_nothing(node) && node.all("dLbl").iter().all(|label| shows_nothing(label) && label.child("tx").is_none())),
+        // And it writes these for lines, without a color.
+        "hiLowLines" => if_so(node.find(&["spPr", "ln", "noFill"]).is_some()),
         // What Excel adds to charts that have nothing special.
         "uniqueId" | "invertSolidFillFmt" | "dataDisplayOptions16" | "pivotOptions" | "pivotOptions16" => Part::Fine,
         _ => Part::Lost,
     }
+}
+
+fn shows_nothing(labels: &Node) -> bool {
+    ["showVal", "showCatName", "showSerName", "showPercent", "showBubbleSize", "showLegendKey"].iter().all(|name| is_on(labels, name) != Some(true))
 }
 
 /// Whether a chart has something that Tally neither keeps nor passes over as a small thing, such as trend lines, numbers
