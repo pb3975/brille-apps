@@ -1,6 +1,6 @@
 //! Reads and writes documents, by the ending of the file's name.
 
-use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, name};
+use super::doc::{Align, Document, Format, Image, Lines, OBJECT, Object, Para, Setup, Shape, StyleId, TableLook, name};
 use super::edit::Fragment;
 use super::layout::{count_items, marker_text};
 use super::type_::{self, Family};
@@ -382,7 +382,7 @@ pub fn loses(kind: Kind, doc: &Document) -> bool {
         if let (Some(cell), false) = (&para.cell, is_text) {
             // A cell is a line of plain text there.
             let side = para.shape.align.filter(|a| *a != Align::Left);
-            let is_plain = para.style == StyleId::Body && para.list.is_none() && cell.table.lines == Lines::Rows;
+            let is_plain = para.style == StyleId::Body && para.list.is_none() && cell.table.lines == Lines::Rows && cell.table.look == TableLook::default();
             if !is_plain || *sides.entry((cell.table.id, cell.col)).or_insert(side) != side {
                 return true;
             }
@@ -656,6 +656,8 @@ mod tests {
             loses(Kind::Markdown, &doc)
         };
         assert!(!changed(0, &|_| {}) && changed(2, &|p| p.shape.align = Some(Align::Center)) && changed(1, &|p| p.shape.align = None));
+        let black = |p: &mut Para| Rc::make_mut(&mut p.cell.as_mut().unwrap().table).look.ink = Some((rgb(0), 4));
+        assert!(changed(0, &black));
         assert!(changed(3, &|p| p.style = StyleId::Heading2) && changed(4, &|p| p.style = StyleId::Code));
         let mut para = Para::body("x");
         para.shape.starts_page = true;

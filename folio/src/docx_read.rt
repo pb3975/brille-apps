@@ -8,10 +8,10 @@
 //! usual value.
 
 use super::doc::{
-    Align, Band, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object,
-    Page, Para, Run, STYLES, Setup, StyleId, Table, look, name,
+    Align, Band, BandLook, Cell, DEEPEST_LIST, Document, Format, Image, LETTER, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name,
+    OBJECT, Object, Page, Para, Run, STYLES, Setup, StyleId, Table, TableLook, look, name,
 };
-use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, NUMBERS};
+use super::docx_write::{ABOUT, HEAD_FILL, HIGHLIGHTS, LINE_INKS, LINE_THICK, NUMBERS};
 use super::layout::INK;
 use super::type_;
 use brille::{Color, Picture, rgb};
@@ -85,7 +85,7 @@ const ASKS: [&str; 9] = [
 ];
 type Asks = [Option<bool>; ASKS.len()];
 
-fn merge_asks(own: &mut Asks, from: &Asks) {
+fn merge_sides<T: Copy, const N: usize>(own: &mut [Option<T>; N], from: &[Option<T>; N]) {
     for (own, from) in own.iter_mut().zip(from) {
         *own = from.or(*own);
     }
@@ -170,9 +170,150 @@ fn cut_of(sides: [Option<&str>; 4], whole: f32) -> [f32; 4] {
     if cut[0] + cut[2] > 0.999 || cut[1] + cut[3] > 0.999 { [0.0; 4] } else { cut }
 }
 
-/// Whether a border is there.
-fn has_border(borders: &Node, side: &str) -> bool {
-    borders.child(side).map_or(false, |b| !matches!(value(b), None | Some("nil") | Some("none")))
+/// A size in points, from one in parts of 1/12700.
+fn extent(node: &Node) -> Option<(f32, f32)> {
+    let side = |name: &str| node.get(name).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v / 12700.0);
+    side("cx").zip(side("cy"))
+}
+
+/// Whether there is more to a picture than itself: a line around it, a shadow, or another form than a rectangle.
+fn has_frame(node: &Node) -> bool {
+    let fills = ["a:solidFill", "a:gradFill", "a:pattFill"];
+    node.child("a:ln").map_or(false, |l| fills.iter().any(|f| l.child(f).is_some())) || node.child("a:effectLst").map_or(false, |e| !e.nodes().is_empty())
+        || node.child("a:prstGeom").and_then(|g| g.get("prst")).map_or(false, |g| g != "rect")
+}
+
+/// The line at a side of a cell or a table.
+#[derive(Clone, Copy, PartialEq)]
+struct Edge {
+    is_there: bool,
+    /// Whether it is one line, and not two or dots.
+    is_plain: bool,
+    ink: Color,
+    thick: u8,
+}
+
+/// What is said of the sides at the top, the left, the bottom and the right, between rows, and between columns.
+type Edges = [Option<Edge>; 6];
+const TOP: usize = 0;
+const LEFT: usize = 1;
+const BOTTOM: usize = 2;
+const RIGHT: usize = 3;
+const ACROSS: usize = 4;
+const DOWN: usize = 5;
+
+/// The part that says something of a side, which has another name in newer files.
+fn side_of<'a>(node: &'a Node, side: usize) -> Option<&'a Node> {
+    let names = [["w:top"; 2], ["w:left", "w:start"], ["w:bottom"; 2], ["w:right", "w:end"], ["w:insideH"; 2], ["w:insideV"; 2]];
+    names[side].iter().find_map(|name| node.child(name))
+}
+
+fn edges_of(borders: &Node) -> Edges {
+    let mut edges = Edges::default();
+    for (side, edge) in edges.iter_mut().enumerate() {
+        *edge = side_of(borders, side).map(|node| {
+            let kind = value(node).unwrap_or("none");
+            let thick = node.get("w:sz").and_then(|v| v.parse::<f32>().ok()).unwrap_or(LINE_THICK as f32);
+            Edge {
+                is_there: kind != "none" && kind != "nil",
+                is_plain: kind == "single" || kind == "thick",
+                ink: color_of(node.get("w:color")).flatten().unwrap_or(INK),
+                thick: within(thick, 2.0, 96.0) as u8,
+            }
+        });
+    }
+    edges
+}
+
+/// The room that a table or a cell says there is at each side of a text, in the order of `Edges`.
+fn room_of(margins: &Node) -> [Option<f32>; 4] {
+    [TOP, LEFT, BOTTOM, RIGHT].map(|side| side_of(margins, side).and_then(|n| length(n.get("w:w"))).map(|v| within(v, 0.0, 36.0)))
+}
+
+/// What a cell of a table starts at and goes over, with what is in the file for it.
+type Place<'a> = (usize, usize, &'a Node);
+
+/// The lines of a table and their look, from what is said of its own sides and of those of its cells. And whether that
+/// is the same everywhere.
+fn lines_of(cells: &[Vec<Place>], table: &Edges) -> (Lines, Option<(Color, u8)>, bool) {
+    let own: Vec<Vec<Edges>> =
+        cells.iter().map(|row| row.iter().map(|c| c.2.find(&["w:tcPr", "w:tcBorders"]).map_or(Edges::default(), edges_of)).collect()).collect();
+    let edge = |row: usize, i: usize, side: usize, is_outer: bool| {
+        let inner = if side == TOP || side == BOTTOM { ACROSS } else { DOWN };
+        own[row][i][side].or(table[if is_outer { side } else { inner }]).filter(|e| e.is_there)
+    };
+    let (mut across, mut down): (Vec<Option<Edge>>, Vec<Option<Edge>>) = (Vec::new(), Vec::new());
+    for (r, row) in cells.iter().enumerate() {
+        for (i, (at, _, node)) in row.iter().enumerate() {
+            // A line between two cells is there if one of them has it.
+            let above = if r == 0 { None } else { cells[r - 1].iter().position(|c| c.0 <= *at && *at < c.0 + c.1) };
+            if !is_joined(node) {
+                across.push(edge(r, i, TOP, r == 0).or(above.and_then(|a| edge(r - 1, a, BOTTOM, false))));
+            }
+            if r + 1 == cells.len() {
+                across.push(edge(r, i, BOTTOM, true));
+            }
+            down.push(edge(r, i, LEFT, i == 0).or(if i == 0 { None } else { edge(r, i - 1, RIGHT, false) }));
+            if i + 1 == row.len() {
+                down.push(edge(r, i, RIGHT, true));
+            }
+        }
+    }
+    let lines = match (across.iter().any(|e| e.is_some()), down.iter().any(|e| e.is_some())) {
+        (_, true) => Lines::All,
+        (true, false) => Lines::Rows,
+        (false, false) => Lines::None,
+    };
+    let wanted = across.iter().chain(if lines == Lines::All { &down[..] } else { &[] });
+    let is_whole = lines == Lines::None || wanted.clone().all(|e| e.is_some());
+    let mut there = wanted.flatten();
+    let Some(first) = there.clone().next() else {
+        return (lines, None, true);
+    };
+    let is_usual = |e: &Edge| e.is_plain && e.thick == LINE_THICK && LINE_INKS.contains(&e.ink);
+    if there.clone().all(is_usual) {
+        return (lines, None, is_whole);
+    }
+    (lines, Some((first.ink, first.thick)), is_whole && there.all(|e| e == first && e.is_plain))
+}
+
+/// Whether a cell goes on with the one above it.
+fn is_joined(cell: &Node) -> bool {
+    cell.find(&["w:tcPr", "w:vMerge"]).map_or(false, |m| value(m) != Some("restart"))
+}
+
+/// The parts of a table that its style can have looks for, as the bits that ask for them. The last two ask that there
+/// be none, for every other row and every other column.
+const HEAD_ROW: u32 = 0x20;
+const PARTS: [(&str, u32); 6] =
+    [("w:firstRow", HEAD_ROW), ("w:lastRow", 0x40), ("w:firstColumn", 0x80), ("w:lastColumn", 0x100), ("w:noHBand", 0x200), ("w:noVBand", 0x400)];
+const BANDS: u32 = 0x600;
+
+/// Which of these a table has.
+fn parts_of(look: Option<&Node>) -> u32 {
+    let Some(look) = look else {
+        return !0;
+    };
+    let mut bits = look.get("w:val").and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0) ^ BANDS;
+    for (name, bit) in PARTS {
+        if let Some(is_on) = look.get(name).map(|v| v == "1" || v == "true" || v == "on") {
+            bits = if is_on != (bit & BANDS != 0) { bits | bit } else { bits & !bit };
+        }
+    }
+    bits
+}
+
+/// The bit of the part that a style has a look for. 0 is the whole table.
+fn part_of(kind: &str) -> u32 {
+    match kind {
+        "firstRow" | "neCell" | "nwCell" => HEAD_ROW,
+        "lastRow" | "seCell" | "swCell" => 0x40,
+        "firstCol" => 0x80,
+        "lastCol" => 0x100,
+        "band1Horz" | "band2Horz" => 0x200,
+        "band1Vert" | "band2Vert" => 0x400,
+        _ => 0,
+    }
 }
 
 /// Whether something has a color behind it that isn't that of the paper.
@@ -241,7 +382,7 @@ impl ParaSays {
                 "w:pageBreakBefore" => self.starts_page = Some(is_on(part)),
                 "w:contextualSpacing" => self.is_close = Some(is_on(part)),
                 "w:pBdr" => {
-                    let has = |side: &str| has_border(part, side);
+                    let has = |side: &str| part.child(side).map_or(false, |b| !matches!(value(b), None | Some("nil") | Some("none")));
                     let across = has("w:bottom") || has("w:top") || has("w:between");
                     self.has_line = Some(across && !has("w:left"));
                     self.has_side = Some(has("w:left") && !across && !has("w:right"));
@@ -273,7 +414,7 @@ impl ParaSays {
         self.is_close = from.is_close.or(self.is_close);
         self.has_line = from.has_line.or(self.has_line);
         self.has_side = from.has_side.or(self.has_side);
-        merge_asks(&mut self.asks, &from.asks);
+        merge_sides(&mut self.asks, &from.asks);
     }
 }
 
@@ -289,7 +430,7 @@ impl RunSays {
         self.color = from.color.or(self.color);
         self.highlight = from.highlight.or(self.highlight);
         self.level = from.level.or(self.level);
-        merge_asks(&mut self.asks, &from.asks);
+        merge_sides(&mut self.asks, &from.asks);
     }
 
     /// Takes over what a `w:rPr` says.
@@ -373,11 +514,15 @@ struct StyleEntry {
     node: usize,
 }
 
-struct TableLook {
-    lines: Lines,
+struct TableStyle {
+    edges: Edges,
+    room: [Option<f32>; 4],
     has_head: bool,
-    /// Whether it gives cells colors of their own.
-    has_colors: bool,
+    /// Whether the color behind its head is the one that Folio has there.
+    has_ground: bool,
+    /// Whether it gives cells a look that they can't have here, and which parts of a table have such in it.
+    has_look: bool,
+    parts: u32,
     /// What it says of the text in all cells, and in those of the head.
     para: ParaSays,
     run: RunSays,
@@ -399,7 +544,9 @@ struct Styles {
     run: RunSays,
     /// What each style and those that it is based on say together, in the order of `entries`.
     sums: Vec<(ParaSays, RunSays)>,
-    tables: HashMap<String, TableLook>,
+    tables: HashMap<String, TableStyle>,
+    /// The key of the style that tables have if they name none.
+    usual_table: Option<String>,
 }
 
 /// Which of the eight a style's name means.
@@ -418,18 +565,6 @@ fn style_id(name: &str) -> Option<StyleId> {
     })
 }
 
-/// The lines that borders make around cells.
-fn lines_of(borders: &Node) -> Lines {
-    let has = |side: &str| has_border(borders, side);
-    if has("w:insideV") || (has("w:left") && has("w:right")) {
-        Lines::All
-    } else if has("w:insideH") || has("w:top") || has("w:bottom") {
-        Lines::Rows
-    } else {
-        Lines::None
-    }
-}
-
 impl Styles {
     fn read(xml: Option<&Node>, theme: (Name, Name)) -> Styles {
         let mut styles = Styles {
@@ -443,6 +578,7 @@ impl Styles {
             kinds: Vec::new(),
             sums: Vec::new(),
             tables: HashMap::new(),
+            usual_table: None,
         };
         let Some(xml) = xml else {
             return styles;
@@ -472,7 +608,8 @@ impl Styles {
             let known = chain.iter().rev().find_map(|at| style_id(&styles.entries[*at].name).map(|id| (id, styles.entries[*at].name.clone())));
             styles.kinds.push(known.unwrap_or((StyleId::Body, String::new())));
             let (mut para, mut run) = (ParaSays::default(), RunSays::default());
-            let (mut lines, mut has_head, mut head, mut has_colors) = (Lines::None, false, RunSays::default(), false);
+            let (mut edges, mut room, mut head) = (Edges::default(), [None; 4], RunSays::default());
+            let (mut has_head, mut has_ground, mut has_look, mut parts) = (false, false, false, 0);
             for at in chain {
                 let node = nodes[styles.entries[at].node];
                 if let Some(says) = node.child("w:pPr") {
@@ -482,26 +619,39 @@ impl Styles {
                     run.add(says, &styles.theme);
                 }
                 if let Some(borders) = node.find(&["w:tblPr", "w:tblBorders"]) {
-                    lines = lines_of(borders);
+                    merge_sides(&mut edges, &edges_of(borders));
                 }
-                has_colors |= node.child("w:tcPr").map_or(false, has_fill);
+                if let Some(margins) = node.find(&["w:tblPr", "w:tblCellMar"]) {
+                    merge_sides(&mut room, &room_of(margins));
+                }
+                has_look |= node.child("w:tcPr").map_or(false, has_fill);
                 for part in node.all("w:tblStylePr") {
-                    // The head has a color here too, and it is always the same.
-                    let is_head = part.get("w:type") == Some("firstRow");
+                    let kind = part.get("w:type").unwrap_or("");
+                    let is_head = kind == "firstRow";
                     let is_own = is_head && part.find(&["w:tcPr", "w:shd"]).and_then(|s| s.get("w:fill")) == Some(HEAD_FILL);
-                    has_colors |= part.child("w:tcPr").map_or(false, has_fill) && !is_own;
+                    let has_text = ["w:rPr", "w:pPr"].iter().any(|n| part.child(n).map_or(false, |p| !p.nodes().is_empty()));
+                    let has_cells = part.child("w:tcPr").map_or(false, |p| has_fill(p) || p.child("w:tcBorders").is_some());
+                    if (has_cells && !is_own) || (has_text && !is_head) {
+                        parts |= part_of(kind);
+                        has_look |= part_of(kind) == 0;
+                    }
                     if !is_head {
                         continue;
                     }
                     has_head = true;
+                    has_ground = is_own;
                     if let Some(says) = part.child("w:rPr") {
                         head.add(says, &styles.theme);
                     }
                 }
             }
             if styles.entries[i].kind == "table" {
-                let look = TableLook { lines, has_head, has_colors, para: para.clone(), run: run.clone(), head };
-                styles.tables.entry(styles.entries[i].key.clone()).or_insert(look);
+                let style = TableStyle { edges, room, has_head, has_ground, has_look, parts, para: para.clone(), run: run.clone(), head };
+                let key = styles.entries[i].key.clone();
+                if nodes[i].get("w:default").map_or(false, |v| v == "1" || v == "true") {
+                    styles.usual_table = Some(key.clone());
+                }
+                styles.tables.entry(key).or_insert(style);
             }
             styles.sums.push((para, run));
         }
@@ -1016,9 +1166,10 @@ impl Reader<'_> {
     /// All pages have the size of the last ones.
     fn pages(&mut self, sections: &[&Node]) {
         let Some(last) = sections.last() else {
+            self.setup.page = Page::new(LETTER);
             return;
         };
-        let page = page_of(last, self.setup.page);
+        let page = page_of(last, Page::new(LETTER));
         self.setup.page = page;
         for section in sections {
             let own = page_of(section, page);
@@ -1035,6 +1186,7 @@ impl Reader<'_> {
                     "w:pgNumType" if number("w:start").unwrap_or(1) != 1 || part.get("w:fmt").map_or(false, |f| f != "decimal") => {
                         self.lose("how pages are numbered");
                     }
+                    "w:textDirection" if !matches!(value(part), None | Some("lrTb")) => self.lose("text from top to bottom"),
                     "w:vAlign" if !matches!(value(part), None | Some("top")) => self.lose("text in the middle of a page"),
                     "w:bidi" if is_on(part) => self.lose(ASKS[FROM_RIGHT]),
                     _ => {}
@@ -1074,19 +1226,19 @@ impl Reader<'_> {
                 }
             }
         }
-        let mut read: HashMap<String, (Band, Vec<&'static str>)> = HashMap::new();
+        let mut read: HashMap<String, ReadBand> = HashMap::new();
         let mut band_at = |path: &Option<String>| match path {
             Some(path) => {
-                let found = || part_at(self.archive, path, &mut self.lost).map(|xml| band(&xml)).unwrap_or_default();
+                let found = || part_at(self.archive, path, &mut self.lost).map(|xml| band(&xml, &self.styles)).unwrap_or_default();
                 read.entry(path.clone()).or_insert_with(found).clone()
             }
-            None => Default::default(),
+            None => ReadBand::default(),
         };
         let mut last = [band_at(&named[0]), band_at(&named[1])];
         let mut lost: Vec<&'static str> = Vec::new();
         if let Some((header, footer)) = first {
             let own = [band_at(&header), band_at(&footer)];
-            self.setup.is_first_plain = own.iter().all(|b| b.0.iter().all(|t| t.is_empty()) && b.1.is_empty());
+            self.setup.is_first_plain = own.iter().all(|b| b.texts.iter().all(|t| t.is_empty()) && b.lost.is_empty());
             if !self.setup.is_first_plain && own != last {
                 lost.push("another header on the first page");
             }
@@ -1102,10 +1254,18 @@ impl Reader<'_> {
                 last[side] = band_at(&named[side + 2]);
             }
         }
-        let [(header, in_header), (footer, in_footer)] = last;
-        self.setup.header = header;
-        self.setup.footer = footer;
-        for what in lost.into_iter().chain(in_header).chain(in_footer) {
+        let margins = [self.setup.page.top, self.setup.page.bottom];
+        for (side, band) in last.into_iter().enumerate() {
+            // One that is higher than its margin moves the text of the page in Word, but would be over it here.
+            match band.look {
+                Some(look) if look.height() < margins[side] => self.setup.band_looks[side] = look,
+                Some(_) => lost.push(BAND_LOOK),
+                None => {}
+            }
+            *[&mut self.setup.header, &mut self.setup.footer][side] = band.texts;
+            lost.extend(band.lost);
+        }
+        for what in lost {
             self.lose(what);
         }
     }
@@ -1557,6 +1717,8 @@ impl Reader<'_> {
         let mut is_placed = false;
         let mut cut = [0.0; 4];
         let mut is_grouped = false;
+        // Whether it is one of several in a drawing, and how large a point of that is on paper.
+        let (mut is_inside, mut unit) = (false, 1.0);
         while let Some(part) = open.pop() {
             // The shapes of older files say this in a style. Within a group, lengths are in a unit of the group.
             if part.name.starts_with("v:") {
@@ -1578,10 +1740,7 @@ impl Reader<'_> {
                 }
             }
             match part.name.as_str() {
-                "wp:extent" => {
-                    let side = |name: &str| part.get(name).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v / 12700.0);
-                    size = side("cx").zip(side("cy"));
-                }
+                "wp:extent" => size = extent(part),
                 "wp:docPr" => {
                     about = part.get("descr").filter(|d| !d.is_empty()).or(part.get("title")).unwrap_or("").chars().take(400).collect();
                     let target = part.child("a:hlinkClick").and_then(|n| n.get("r:id")).and_then(|i| self.relations.target(i));
@@ -1638,6 +1797,20 @@ impl Reader<'_> {
                     if part.name == "wp:anchor" {
                         is_placed = true;
                     }
+                    if part.name == "wpc:wpc" || part.name == "wpg:wgp" {
+                        self.lose("drawings");
+                        let sides = |name: &str| part.find(&["wpg:grpSpPr", "a:xfrm", name]).and_then(extent);
+                        unit = sides("a:ext").zip(sides("a:chExt")).map_or(1.0, |(on_paper, inside)| on_paper.0 / inside.0.max(0.01));
+                        is_inside = true;
+                    }
+                    if part.name == "pic:pic" {
+                        if is_inside {
+                            size = part.find(&["pic:spPr", "a:xfrm", "a:ext"]).and_then(extent).map(|(w, h)| (w * unit, h * unit)).or(size);
+                        }
+                        if part.child("pic:spPr").map_or(false, has_frame) {
+                            self.lose("frames and shadows of pictures");
+                        }
+                    }
                     if part.name.ends_with(":blipFill") {
                         let rect = part.child("a:srcRect");
                         cut = cut_of(["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.get(side))), 100000.0);
@@ -1693,27 +1866,32 @@ impl Reader<'_> {
     fn table(&mut self, node: &Node) {
         let own = node.child("w:tblPr");
         let style = own.and_then(|o| o.child("w:tblStyle")).and_then(value);
-        let known = style.and_then(|key| self.styles.tables.get(key));
+        let known = style.or(self.styles.usual_table.as_deref()).and_then(|key| self.styles.tables.get(key));
         let says = known.map_or(Default::default(), |t| (t.para.clone(), t.run.clone(), t.head.clone()));
-        let mut lines = known.map_or(Lines::None, |t| t.lines);
+        let (mut edges, mut room) = known.map_or((Edges::default(), [None; 4]), |t| (t.edges, t.room));
         if let Some(borders) = own.and_then(|o| o.child("w:tblBorders")) {
-            lines = lines_of(borders);
+            merge_sides(&mut edges, &edges_of(borders));
         }
-        let style_has_head = known.map_or(false, |t| t.has_head);
-        let look = own.and_then(|o| o.child("w:tblLook"));
-        let asks_head = look.map_or(true, |l| match l.get("w:firstRow") {
-            Some(is_on) => is_on == "1" || is_on == "true",
-            None => l.get("w:val").and_then(|v| u32::from_str_radix(v, 16).ok()).map_or(true, |v| v & 0x20 != 0),
-        });
+        if let Some(margins) = own.and_then(|o| o.child("w:tblCellMar")) {
+            merge_sides(&mut room, &room_of(margins));
+        }
+        // What Word takes if a file says nothing.
+        let room = [room[TOP].unwrap_or(0.0), room[LEFT].unwrap_or(5.4), room[BOTTOM].unwrap_or(0.0), room[RIGHT].unwrap_or(5.4)];
+        let middle = |a: usize, b: usize| ((room[a] + room[b]) * 50.0).round() / 100.0;
+        let pad = (middle(LEFT, RIGHT), middle(TOP, BOTTOM));
+        let parts = parts_of(own.and_then(|o| o.child("w:tblLook")));
+        let style_has_head = known.map_or(false, |t| t.has_head) && parts & HEAD_ROW != 0;
+        let mut has_ground = style_has_head && known.map_or(false, |t| t.has_ground);
 
         let is_placed = own.map_or(false, |o| {
             o.child("w:tblpPr").is_some() || o.child("w:jc").and_then(value).map_or(false, |v| v != "left" && v != "start")
+                || o.child("w:tblInd").and_then(|n| length(n.get("w:w"))).map_or(false, |v| v.abs() > 8.0)
         });
-        let has_colors = known.map_or(false, |t| t.has_colors);
+        let has_look = known.map_or(false, |t| t.has_look || t.parts & parts != 0);
         if is_placed {
             self.lose("where tables stand");
         }
-        if has_colors {
+        if has_look || own.map_or(false, |o| o.child("w:tblCellSpacing").is_some()) {
             self.lose(CELLS);
         }
 
@@ -1731,7 +1909,7 @@ impl Reader<'_> {
             g.all("w:gridCol").iter().map(|c| length(c.get("w:w")).map_or(0.0, |w| within(w, 0.0, 4000.0))).collect()
         });
         // Each cell with the column that it starts in and how many it goes over.
-        let mut cells: Vec<Vec<(usize, usize, &Node)>> = Vec::new();
+        let mut cells: Vec<Vec<Place>> = Vec::new();
         for row in &rows {
             let count = |name: &str| {
                 let found = row.child("w:trPr").and_then(|p| p.child(name)).and_then(value).and_then(|v| v.parse::<usize>().ok());
@@ -1752,14 +1930,12 @@ impl Reader<'_> {
             }
             cells.push(line);
         }
-        // Some programs give the lines of a table only with its cells.
-        let own_lines: Vec<Option<Lines>> = cells.iter().flatten().map(|c| c.2.find(&["w:tcPr", "w:tcBorders"]).map(lines_of)).collect();
-        if let Some(Some(first)) = own_lines.first() {
-            if own_lines.iter().all(|l| *l == Some(*first)) {
-                lines = *first;
-            }
-        }
-        if own_lines.iter().any(|l| l.map_or(false, |l| l != lines)) || cells.iter().flatten().any(|c| c.2.child("w:tcPr").map_or(false, has_cell_look)) {
+        let (lines, ink, is_same) = lines_of(&cells, &edges);
+        let differs = |cell: &Node| {
+            let own = cell.child("w:tcMar").map_or([None; 4], room_of);
+            own.iter().zip(&room).any(|(own, usual)| own.map_or(false, |v| (v - usual).abs() > 2.0))
+        };
+        if !is_same || cells.iter().flatten().any(|c| c.2.child("w:tcPr").map_or(false, |p| has_cell_look(p) || differs(p))) {
             self.lose(CELLS);
         }
         let across = cells.iter().flat_map(|row| row.iter().map(|c| c.0 + 1)).max().unwrap_or(0).max(widths.len().min(MOST_COLUMNS));
@@ -1799,13 +1975,16 @@ impl Reader<'_> {
         }
         let named_head = rows[0].child("w:trPr").and_then(|p| p.child("w:tblHeader")).map_or(false, is_on);
         let keeps_rows = rows.iter().all(|r| r.child("w:trPr").and_then(|p| p.child("w:cantSplit")).map_or(false, is_on));
-        let table = Rc::new(Table { id: self.tables + 1, widths, has_head: named_head || (style_has_head && asks_head), keeps_rows, lines });
+        let has_head = named_head || style_has_head;
+        has_ground &= cells[0].iter().all(|c| c.2.find(&["w:tcPr", "w:shd"]).is_none());
+        let look = TableLook { ink, pad, has_ground: has_ground || !has_head };
+        let table = Rc::new(Table { id: self.tables + 1, widths, has_head, keeps_rows, lines, look });
         self.tables += 1;
 
         let outer = std::mem::take(&mut self.paras);
         let outer_says = self.table_says.take();
         let had_ground = self.had_ground;
-        self.had_ground |= has_colors;
+        self.had_ground |= has_look;
         let breaks = std::mem::replace(&mut self.breaks, false);
         let mut all: Vec<Para> = Vec::new();
         for (row, line) in cells.iter().enumerate() {
@@ -1825,8 +2004,7 @@ impl Reader<'_> {
                     all.push(empty(next));
                     next += 1;
                 }
-                let joined = node.find(&["w:tcPr", "w:vMerge"]).map_or(false, |m| value(m) != Some("restart"));
-                if *wide > 1 || joined {
+                if *wide > 1 || is_joined(node) {
                     self.lose("cells that are joined");
                 }
                 self.cell(node, &Cell { table: table.clone(), row, col: *at }, &mut all);
@@ -2003,16 +2181,34 @@ fn has_any_of(node: &Node, wanted: &[&str]) -> bool {
     false
 }
 
-/// Whether a run in a header says more of its look than its style does.
-fn has_look(node: &Node) -> bool {
-    let kinds = ["w:b", "w:i", "w:u", "w:strike", "w:caps", "w:smallCaps", "w:color", "w:sz", "w:highlight", "w:shd"];
-    node.child("w:rPr").map_or(false, |p| p.nodes().iter().any(|n| kinds.contains(&n.name.as_str()) && is_on(n)))
+/// A header or a footer: its three parts, how the text of the first looks, and what it has that Folio can't have there.
+#[derive(Clone, Default, PartialEq)]
+struct ReadBand {
+    texts: Band,
+    look: Option<BandLook>,
+    lost: Vec<&'static str>,
 }
 
-/// The three parts of a header or a footer, and what it has that they can't hold.
-fn band(xml: &Node) -> (Band, Vec<&'static str>) {
-    let mut band: Band = Default::default();
+/// How a run in a header looks, and whether that is all that there is to it.
+fn band_look(says: &RunSays, body: &RunSays) -> (BandLook, bool) {
+    let family = |says: &RunSays| type_::family(says.font.as_ref().map_or(type_::SERIF, |f| f));
+    let has_more = [says.bold, says.italic, says.underline, says.strike, says.asks[CAPITALS]].contains(&Some(true))
+        || says.highlight.flatten().is_some() || says.level.map_or(false, |l| l != Level::Base) || family(says) != family(body);
+    (BandLook { size: says.size.unwrap_or(20), ink: says.color.flatten().unwrap_or(INK) }, !has_more)
+}
+
+fn band(xml: &Node, styles: &Styles) -> ReadBand {
+    let mut band = ReadBand::default();
     let mut lost: Vec<&'static str> = Vec::new();
+    let sum = |style: Option<usize>| {
+        let (mut para, mut run) = (styles.para.clone(), styles.run.clone());
+        if let Some((own_para, own_run)) = style.and_then(|i| styles.sums.get(i)) {
+            para.merge(own_para);
+            run.merge(own_run);
+        }
+        (para, run)
+    };
+    let body = sum(styles.usual).1;
     let mut lines = 0;
     if has_any_of(xml, &["w:tbl", "w:drawing", "w:pict", "w:object"]) {
         lost.push(BAND_PICTURES);
@@ -2023,6 +2219,14 @@ fn band(xml: &Node) -> (Band, Vec<&'static str>) {
     let mut paras: Vec<&Node> = Vec::new();
     find_all(xml, "w:p", &mut paras);
     for node in paras {
+        let own = node.child("w:pPr");
+        let named = own.and_then(|o| o.child("w:pStyle")).and_then(value).and_then(|key| styles.position(key));
+        let (mut para, base) = sum(named.or(styles.usual));
+        if let Some(own) = own {
+            para.add(own);
+        }
+        let mut has_look = para.asks[BORDERS] == Some(true) || para.asks[FILL] == Some(true);
+        let mut runs: Vec<&Node> = Vec::new();
         let mut text = String::new();
         let mut says: Option<String> = None;
         let mut hides = false;
@@ -2037,21 +2241,24 @@ fn band(xml: &Node) -> (Band, Vec<&'static str>) {
             })
         };
         while let Some(part) = open.pop() {
-            if part.name == "w:r" && has_look(part) && !lost.contains(&BAND_LOOK) {
-                lost.push(BAND_LOOK);
+            if part.name == "w:r" {
+                runs.push(part);
             }
             match part.name.as_str() {
                 "w:t" if !hides => text.push_str(&tidy(&part.text())),
                 "w:tab" if part.get("w:pos").is_none() => text.push('\t'),
                 "w:ptab" => text.push('\t'),
                 "w:pPr" | "w:rPr" | "w:del" | "mc:Fallback" => {}
-                "w:fldSimple" => match field(part.get("w:instr").unwrap_or("")) {
-                    Some(sign) => text.push_str(sign),
-                    None => {
-                        lost.push(FIELDS);
-                        text.push_str(&tidy(&part.text()));
+                "w:fldSimple" => {
+                    find_all(part, "w:r", &mut runs);
+                    match field(part.get("w:instr").unwrap_or("")) {
+                        Some(sign) => text.push_str(sign),
+                        None => {
+                            lost.push(FIELDS);
+                            text.push_str(&tidy(&part.text()));
+                        }
                     }
-                },
+                }
                 "w:instrText" => {
                     if let Some(says) = &mut says {
                         says.push_str(&part.text());
@@ -2087,18 +2294,34 @@ fn band(xml: &Node) -> (Band, Vec<&'static str>) {
                 break;
             }
         }
+        for run in runs {
+            if run.child("w:t").map_or(true, |t| trim(&t.text()).is_empty()) {
+                continue;
+            }
+            let mut says = base.clone();
+            if let Some(own) = run.child("w:rPr") {
+                if let Some(i) = own.child("w:rStyle").and_then(value).and_then(|key| styles.position(key)) {
+                    says.merge(&styles.sums[i].1);
+                }
+                says.add(own, &styles.theme);
+            }
+            let (look, is_all) = band_look(&says, &body);
+            has_look |= look != *band.look.get_or_insert(look) || !is_all;
+        }
+        if has_look && !lost.contains(&BAND_LOOK) {
+            lost.push(BAND_LOOK);
+        }
         if trim(&text).is_empty() {
             continue;
         }
         lines += 1;
-        let align = node.find(&["w:pPr", "w:jc"]).and_then(value).unwrap_or("left");
-        let first = match align {
-            "center" => 1,
-            "right" | "end" => 2,
+        let first = match para.align {
+            Some(Align::Center) => 1,
+            Some(Align::Right) => 2,
             _ => 0,
         };
         for (i, part) in text.split('\t').enumerate() {
-            let place = &mut band[(first + i).min(2)];
+            let place = &mut band.texts[(first + i).min(2)];
             if !trim(part).is_empty() {
                 if !place.is_empty() {
                     place.push(' ');
@@ -2110,5 +2333,6 @@ fn band(xml: &Node) -> (Band, Vec<&'static str>) {
     if lines > 1 && !lost.contains(&BAND_LOOK) {
         lost.push(BAND_LOOK);
     }
-    (band, lost)
+    band.lost = lost;
+    band
 }

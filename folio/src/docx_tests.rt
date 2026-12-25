@@ -4,6 +4,7 @@ use super::doc::tests::Dice;
 use super::doc::*;
 use super::docx_read::{DAMAGED, DAMAGED_PICTURES, Opened, read};
 use super::docx_write;
+use super::layout::INK;
 use super::sample;
 use super::type_;
 use brille::{Picture, Pixmap, rgb};
@@ -21,7 +22,7 @@ fn told(doc: &Document) -> Vec<String> {
             all.len() - 1
         }
     };
-    let mut lines = vec![format!("{:?} {:?} {:?} {}", doc.setup.page, doc.setup.header, doc.setup.footer, doc.setup.is_first_plain)];
+    let mut lines = vec![format!("{:?} {:?} {:?} {:?}", doc.setup.page, doc.setup.header, doc.setup.footer, (doc.setup.band_looks, doc.setup.is_first_plain))];
     lines.extend(doc.setup.styles.iter().map(|s| format!("{s:?}")));
     for p in &doc.paras {
         let mut line = format!("{:?} {:?}", p.style, p.shape);
@@ -30,7 +31,7 @@ fn told(doc: &Document) -> Vec<String> {
         }
         if let Some(cell) = &p.cell {
             let t = &cell.table;
-            line.push_str(&format!(" cell {},{} of {} {:?} {} {:?}", cell.row, cell.col, count(&mut tables, t.id), t.widths, t.has_head, t.lines));
+            line.push_str(&format!(" cell {},{} of {} {:?} {} {:?} {:?}", cell.row, cell.col, count(&mut tables, t.id), t.widths, t.has_head, t.lines, t.look));
         }
         let mut start = 0;
         for run in &p.runs {
@@ -161,7 +162,11 @@ fn some_document(seed: u32) -> Document {
                 let (rows, cols) = (dice.below(4) + 1, dice.below(4) + 1);
                 let widths = (0..cols).map(|_| length(&mut dice, 60) + 30.0).collect();
                 let lines = [Lines::All, Lines::Rows, Lines::None][dice.below(3)];
-                let table = Rc::new(Table { id: part as u32 + 70, widths, has_head: dice.below(2) == 0, keeps_rows: dice.below(2) == 0, lines });
+                let has_head = dice.below(2) == 0;
+                let ink = [None, Some((INK, 4)), Some((rgb(0xcc3300), 12))][if lines == Lines::None { 0 } else { dice.below(3) }];
+                let pad = [TableLook::default().pad, (5.4, 0.0), (10.0, 2.0)][dice.below(3)];
+                let look = TableLook { ink, pad, has_ground: !has_head || dice.below(2) == 0 };
+                let table = Rc::new(Table { id: part as u32 + 70, widths, has_head, keeps_rows: dice.below(2) == 0, lines, look });
                 for row in 0..rows {
                     for col in 0..cols {
                         for _ in 0..dice.below(2) + 1 {
@@ -191,6 +196,9 @@ fn some_document(seed: u32) -> Document {
         setup.header = ["Left & <so>".to_string(), String::new(), "{page} of {pages}".to_string()];
         setup.footer = [String::new(), "{title}: {page}".to_string(), String::new()];
         setup.is_first_plain = dice.below(2) == 0;
+        if dice.below(2) == 0 {
+            setup.band_looks[1] = BandLook { size: 23, ink: rgb(0x804000) };
+        }
     }
     Document::from(paras, setup)
 }
@@ -243,7 +251,8 @@ const STYLED: &str = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme
 <w:style w:type=\"paragraph\" w:styleId=\"pool\"><w:name w:val=\"Pool\"/><w:basedOn w:val=\"loop\"/></w:style>\
 <w:style w:type=\"character\" w:styleId=\"strong\"><w:name w:val=\"Strong\"/><w:rPr><w:b/></w:rPr></w:style>\
 <w:style w:type=\"table\" w:styleId=\"grid\"><w:name w:val=\"Table Grid\"/><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr>\
-<w:tblPr><w:tblBorders><w:left w:val=\"single\"/><w:insideV w:val=\"single\"/></w:tblBorders></w:tblPr></w:style>";
+<w:tblPr><w:tblBorders><w:top w:val=\"single\"/><w:left w:val=\"single\"/><w:bottom w:val=\"single\"/><w:right w:val=\"single\"/>\
+<w:insideH w:val=\"single\"/><w:insideV w:val=\"single\"/></w:tblBorders></w:tblPr></w:style>";
 
 #[test]
 fn styles_add_up() {
@@ -325,6 +334,10 @@ fn a_section_has_the_header_of_the_one_before() {
     let framed = "<w:hdr><w:p><w:pPr><w:framePr w:x=\"900\"/></w:pPr><w:r><w:t>Top</w:t></w:r></w:p></w:hdr>";
     let all = opened(file("<w:p/><w:sectPr><w:headerReference r:id=\"h1\"/></w:sectPr>", "", &[("@", &relations), ("word/h1.xml", framed)]));
     assert_eq!((all.doc.setup.header[0].as_str(), all.lost), ("Top", vec!["the look of headers and footers"]));
+    // Text from top to bottom is told, and paper is Letter where nothing says how large it is, as in Word.
+    let all = opened(file("<w:p/><w:sectPr><w:textDirection w:val=\"tbRl\"/></w:sectPr>", "", &[]));
+    assert_eq!((all.doc.setup.page, all.lost), (Page::new(LETTER), vec!["text from top to bottom"]));
+    assert_eq!(opened(file("<w:p/>", "", &[])).doc.setup.page, Page::new(LETTER));
     let two = format!("<w:p><w:pPr><w:sectPr>{sizes}</w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr>");
     let all = opened(file(&two, "", &[]));
     assert_eq!(all.lost, vec!["other sizes and margins of some pages", "columns", "how pages are numbered"]);
@@ -407,6 +420,11 @@ fn what_is_lost_is_told() {
         (line("", "", &format!("{text}<w:br w:type=\"column\"/>{text}")), "columns"),
         (table("<w:jc w:val=\"center\"/>", "", ""), "where tables stand"),
         (table("<w:tblStyle w:val=\"bands\"/>", "", ""), "the look of cells"),
+        (table("<w:tblInd w:w=\"600\" w:type=\"dxa\"/>", "", ""), "where tables stand"),
+        (table("<w:tblStyle w:val=\"grid\"/>", "", "<w:tcBorders><w:top w:val=\"nil\"/></w:tcBorders>"), "the look of cells"),
+        (table("<w:tblStyle w:val=\"grid\"/>", "", "<w:tcBorders><w:top w:val=\"single\" w:sz=\"24\"/></w:tcBorders>"), "the look of cells"),
+        (table("<w:tblBorders><w:top w:val=\"double\"/><w:bottom w:val=\"double\"/></w:tblBorders>", "", ""), "the look of cells"),
+        (table("", "", "<w:tcMar><w:left w:w=\"300\" w:type=\"dxa\"/></w:tcMar>"), "the look of cells"),
         (table("", "<w:trHeight w:val=\"900\"/>", ""), "the heights of rows"),
         (table("", "", "<w:shd w:fill=\"00FF00\"/>"), "the look of cells"),
         (table("", "", "<w:vAlign w:val=\"center\"/>"), "the look of cells"),
@@ -422,6 +440,8 @@ fn what_is_lost_is_told() {
         line("<w:pStyle w:val=\"a\"/><w:keepNext w:val=\"0\"/><w:shd w:val=\"clear\" w:fill=\"auto\"/>", "<w:u w:val=\"single\"/><w:caps w:val=\"0\"/><w:spacing w:val=\"0\"/>", text),
         line("<w:pStyle w:val=\"h1\"/><w:keepNext/>", "<w:rStyle w:val=\"strong\"/>", &field("HYPERLINK \"https://a.org\"")),
         table("<w:tblStyle w:val=\"grid\"/>", "<w:trHeight w:val=\"300\"/>", "<w:tcBorders><w:top w:val=\"single\"/><w:left w:val=\"single\"/></w:tcBorders>"),
+        table("<w:tblStyle w:val=\"bands\"/><w:tblLook w:val=\"0600\"/>", "", ""),
+        table("<w:tblInd w:w=\"-108\" w:type=\"dxa\"/>", "", "<w:tcMar><w:left w:w=\"108\" w:type=\"dxa\"/></w:tcMar>"),
         "<w:p><w:bookmarkStart w:name=\"_GoBack\"/></w:p>".to_string(),
     ];
     for body in fine {
@@ -496,7 +516,6 @@ fn a_cut_picture_stays_cut() {
     }
 }
 
-/// Files that were made long ago have their pictures and boxes in shapes of another kind.
 /// Pictures of a single color are small in a file, however large they are.
 #[test]
 fn not_every_picture_is_shown_if_they_are_very_large() {
@@ -514,6 +533,30 @@ fn not_every_picture_is_shown_if_they_are_very_large() {
     assert_eq!((all.doc.paras.len(), shown, all.has_unshown), (10, 8, true));
 }
 
+/// What a drawing has around its pictures is told, and each has its own size.
+#[test]
+fn a_picture_has_no_frame() {
+    let size = |w: u32, h: u32| format!("cx=\"{}\" cy=\"{}\"", w * 12700, h * 12700);
+    let picture = |own: &str| format!("<pic:pic><pic:blipFill><a:blip r:embed=\"one\"/></pic:blipFill><pic:spPr><a:xfrm><a:ext {}/></a:xfrm>{own}</pic:spPr></pic:pic>", size(40, 20));
+    let drawing = |inner: &str| format!("<w:p><w:r><w:drawing><wp:inline><wp:extent {}/><a:graphic><a:graphicData>{inner}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>", size(200, 100));
+    let group = format!("<wpg:grpSpPr><a:xfrm><a:ext {}/><a:chExt {}/></a:xfrm></wpg:grpSpPr>", size(200, 100), size(400, 200));
+    let (frame, drawings) = (vec!["frames and shadows of pictures"], vec!["drawings"]);
+    for (body, wanted, lost) in [
+        (picture("<a:prstGeom prst=\"rect\"/><a:ln w=\"9525\"><a:noFill/></a:ln><a:effectLst/>"), (200.0, 100.0), vec![]),
+        (picture("<a:ln w=\"9525\"><a:solidFill/></a:ln>"), (200.0, 100.0), frame.clone()),
+        (picture("<a:effectLst><a:outerShdw/></a:effectLst>"), (200.0, 100.0), frame.clone()),
+        (picture("<a:prstGeom prst=\"ellipse\"/>"), (200.0, 100.0), frame),
+        (format!("<wpc:wpc>{}</wpc:wpc>", picture("")), (40.0, 20.0), drawings.clone()),
+        (format!("<wpg:wgp>{group}{}</wpg:wgp>", picture("")), (20.0, 10.0), drawings),
+    ] {
+        let all = with_picture(&drawing(&body));
+        let found = all.doc.paras[0].runs[0].format.object.clone();
+        assert!(matches!(found, Some(Object::Picture { width, height, .. }) if (width, height) == wanted), "{body}");
+        assert_eq!(all.lost, lost, "{body}");
+    }
+}
+
+/// Files that were made long ago have their pictures and boxes in shapes of another kind.
 #[test]
 fn older_shapes_keep_their_text_and_pictures() {
     let read = |shape: &str| {
@@ -647,6 +690,77 @@ fn tables_of_word() {
     assert!(table.lines == Lines::All && !table.has_head && table.widths.iter().sum::<f32>() <= doc.setup.page.inner_width() + 0.1);
     // The style of the table takes the room between lines away that the whole file asks for.
     assert_eq!(doc.paras[0].shape, Shape { line: Some(1.0), ..Shape::default() });
+}
+
+/// Tables of Word have black lines and no room above their text, and a head only looks like one if it says so.
+#[test]
+fn a_table_of_a_file_keeps_its_look() {
+    let row = |own: &str, cells: &[&str]| {
+        let cells: String = cells.iter().map(|c| format!("<w:tc><w:tcPr>{c}</w:tcPr><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc>")).collect();
+        format!("<w:tr><w:trPr>{own}</w:trPr>{cells}</w:tr>")
+    };
+    let table = |own: &str, rows: &str| format!("<w:tbl><w:tblPr>{own}</w:tblPr>{rows}</w:tbl>");
+    let grid = "<w:tblStyle w:val=\"grid\"/>";
+    let line = |side: &str, says: &str| format!("<w:{side} w:val=\"single\" {says}/>");
+    let (red, red_ink) = ("w:sz=\"12\" w:color=\"CC0000\"", Some((rgb(0xcc0000), 12)));
+    let across = format!("<w:tblBorders>{}{}{}</w:tblBorders>", line("top", red), line("bottom", red), line("insideH", red));
+    let plain = row("", &["", ""]);
+    // Some programs give each cell only the lines that no other one has.
+    let start = |right: &str| format!("<w:tcBorders>{}{}{}{right}</w:tcBorders>", line("top", red), line("start", red), line("bottom", red));
+    let of_cells = row("", &[&start(""), &start(&line("end", red))]);
+    let usual = TableLook { ink: None, pad: (5.4, 0.0), has_ground: true };
+    let black = TableLook { ink: Some((INK, 4)), ..usual };
+    let room = "<w:tblCellMar><w:top w:w=\"40\" w:type=\"dxa\"/><w:left w:w=\"200\" w:type=\"dxa\"/><w:bottom w:w=\"40\" w:type=\"dxa\"/><w:right w:w=\"200\" w:type=\"dxa\"/></w:tblCellMar>";
+    for (body, lines, look) in [
+        (table("", &plain), Lines::None, usual),
+        (table(grid, &plain.repeat(2)), Lines::All, black),
+        (table(&across, &plain.repeat(3)), Lines::Rows, TableLook { ink: red_ink, ..usual }),
+        (table("", &of_cells), Lines::All, TableLook { ink: red_ink, ..usual }),
+        (table(&format!("{grid}{room}"), &plain), Lines::All, TableLook { pad: (10.0, 2.0), ..black }),
+        (table(grid, &(row("<w:tblHeader/>", &["", ""]) + &plain)), Lines::All, TableLook { has_ground: false, ..black }),
+    ] {
+        let all = opened(file(&body, STYLED, &[]));
+        let again = opened(write(&all.doc)).doc;
+        for doc in [&all.doc, &again] {
+            let table = &doc.paras[0].cell.as_ref().unwrap().table;
+            assert_eq!((table.lines, table.look), (lines, look), "{body}");
+        }
+        assert_eq!(all.lost, Vec::<&str>::new(), "{body}");
+        same(&again, &all.doc, &body);
+    }
+}
+
+/// Headers and footers have the size and the color that they had, if all of their text has the same.
+#[test]
+fn a_header_keeps_its_size_and_color() {
+    let styles = format!("{STYLED}<w:style w:type=\"paragraph\" w:styleId=\"top\"><w:name w:val=\"header\"/><w:basedOn w:val=\"a\"/><w:pPr><w:jc w:val=\"center\"/></w:pPr>\
+<w:rPr><w:color w:val=\"CC0000\"/></w:rPr></w:style>");
+    let relation = part_of("h1") + &part_of("f1").replace("header\"", "footer\"");
+    let read = |head: &str, foot: &str| {
+        let parts = [("@", relation.as_str()), ("word/h1.xml", &format!("<w:hdr>{head}</w:hdr>")), ("word/f1.xml", &format!("<w:ftr>{foot}</w:ftr>"))];
+        let all = opened(file("<w:p/><w:sectPr><w:headerReference r:id=\"h1\"/><w:footerReference r:id=\"f1\"/></w:sectPr>", &styles, &parts));
+        same(&opened(write(&all.doc)).doc, &all.doc, head);
+        (all.doc.setup.header.clone(), all.doc.setup.band_looks, all.lost)
+    };
+    let text = "<w:t>Top</w:t>";
+    let foot = format!("{}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t> </w:t></w:r></w:p>", line("", "<w:sz w:val=\"16\"/>", "<w:t>End</w:t>"));
+    let (red, small) = (BandLook { size: 22, ink: rgb(0xcc0000) }, BandLook { size: 16, ink: INK });
+    let middle = [String::new(), "Top".to_string(), String::new()];
+    assert_eq!(read(&line("<w:pStyle w:val=\"top\"/>", "", text), &foot), (middle, [red, small], vec![]));
+    // What only a part of it has can't be kept, and a header without text has no look.
+    let usual = BandLook::default();
+    let lost = vec!["the look of headers and footers"];
+    for (head, look, lost) in [
+        (line("", "<w:b/>", text), BandLook { size: 22, ink: INK }, lost.clone()),
+        (line("", "<w:rFonts w:ascii=\"Georgia\"/>", text), BandLook { size: 22, ink: INK }, lost.clone()),
+        (line("", "", text).replace("</w:p>", "<w:r><w:rPr><w:sz w:val=\"30\"/></w:rPr><w:t>more</w:t></w:r></w:p>"), BandLook { size: 22, ink: INK }, lost.clone()),
+        (line("<w:pBdr><w:bottom w:val=\"single\"/></w:pBdr>", "", ""), usual, lost.clone()),
+        (line("", "<w:sz w:val=\"200\"/>", text), usual, lost),
+        ("<w:p/>".to_string(), usual, vec![]),
+    ] {
+        let (_, looks, told) = read(&head, "");
+        assert_eq!((looks, told), ([look, usual], lost), "{head}");
+    }
 }
 
 /// A table that is made here has whole rows on every page, in Word too. One of a file stays as it was there.

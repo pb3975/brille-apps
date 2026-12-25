@@ -1,6 +1,7 @@
 //! Draws the pages, the ruler above them and the outline beside them. Only what shows is drawn.
 
 use super::doc::{Align as Lay, Cell, Format, LIST_HANG, Lines, Marker, OBJECT, Object, StyleId, Table};
+use super::docx_write::LINE_INKS;
 use super::edit::Area;
 use super::layout::{Item, Laid, Layout, Line, Row, count_as, ink};
 use super::state::{BAR, Drag, Over, State, Tab};
@@ -15,12 +16,12 @@ fn desk(cx: &Cx) -> Color {
 }
 
 /// The colors on paper. They are the same in both themes, as a page is always white.
-const LINE: Color = rgb(0xb4bcc5);
-const SOFT_LINE: Color = rgb(0xd3d9df);
+const LINE: Color = LINE_INKS[0];
+const SOFT_LINE: Color = LINE_INKS[1];
 const HEAD_FILL: Color = rgb(0xf0f3f6);
 const CODE_FILL: Color = rgb(0xf4f6f8);
 const QUOTE_BAR: Color = rgb(0xc5ced7);
-const BAND_INK: Color = rgb(0x6d7680);
+const LABEL_INK: Color = rgb(0x6d7680);
 const CARET: Color = rgb(0x0f1113);
 const FOUND: Color = Color { r: 255, g: 216, b: 77, a: 140 };
 const FOUND_NOW: Color = Color { r: 255, g: 150, b: 50, a: 190 };
@@ -221,13 +222,15 @@ fn band(sheet: &Sheet, p: &mut Painter, number: usize) {
     let page = &setup.page;
     let title = sheet.s.editor.doc.title();
     let family = type_::family(&setup.style(StyleId::Body).font);
-    let font = Font::new(type_::face(family, false, false), 9.0, 12.0).scale(sheet.scale);
-    let tops = [(page.top * 0.5 - 6.0).min(36.0).max(4.0), page.height - (page.bottom * 0.5 + 6.0).min(48.0).max(16.0)];
-    for (texts, top) in [(&setup.header, tops[0]), (&setup.footer, tops[1])] {
+    for (i, texts) in [&setup.header, &setup.footer].into_iter().enumerate() {
+        let look = &setup.band_looks[i];
+        let height = look.height();
+        let font = Font::new(type_::face(family, false, false), look.size as f32 / 2.0, height).scale(sheet.scale);
+        let top = if i == 0 { look.away(page.top) } else { page.height - look.away(page.bottom) - height };
         for (text, align) in texts.iter().zip([Align::Start, Align::Center, Align::End]) {
             if !text.is_empty() {
                 let text = fill_in(text, number + 1, sheet.layout.sheets.len(), &title);
-                p.text_in(font, &text, sheet.rect(page.left, top, page.inner_width(), 12.0), align, BAND_INK);
+                p.text_in(font, &text, sheet.rect(page.left, top, page.inner_width(), height), align, look.ink);
             }
         }
     }
@@ -248,7 +251,7 @@ fn table_row(sheet: &Sheet, p: &mut Painter, row: &Row) {
     };
     let table: &Rc<Table> = &cell.table;
     let width: f32 = table.widths.iter().sum();
-    if table.has_head && row.row == 0 {
+    if table.has_head && table.look.has_ground && row.row == 0 {
         p.rect(sheet.rect(row.x, row.y, width, row.height), HEAD_FILL);
     }
     if let Area::Cells { first, rows, cols, .. } = sheet.s.editor.area() {
@@ -258,30 +261,40 @@ fn table_row(sheet: &Sheet, p: &mut Painter, row: &Row) {
             p.rect(sheet.rect(row.x + left, row.y, wide, row.height), sheet.selection);
         }
     }
+    let (line, soft, thick) = match table.look.ink {
+        Some((ink, eighths)) => (ink, ink, (eighths as f32 / 8.0 * sheet.scale).max(1.0)),
+        None => (LINE, SOFT_LINE, 1.0),
+    };
+    // Thicker ones have their middle where the thin ones are.
+    let before = (thick - 1.0) / 2.0;
     let thin = |x: f32, y: f32, w: f32, h: f32| {
         let mut rect = sheet.rect(x, y, w, h);
-        rect.w = if w == 0.0 { 1.0 } else { rect.w + 1.0 };
-        rect.h = if h == 0.0 { 1.0 } else { rect.h };
+        rect.x -= before;
+        rect.w = if w == 0.0 { thick } else { rect.w + thick };
+        if h == 0.0 {
+            rect.y -= before;
+            rect.h = thick;
+        }
         rect
     };
     let is_top = row.row == 0 || row.is_echo;
     match table.lines {
         Lines::All => {
-            p.rect(thin(row.x, row.y, width, 0.0), LINE);
-            p.rect(thin(row.x, row.y + row.height, width, 0.0), LINE);
+            p.rect(thin(row.x, row.y, width, 0.0), line);
+            p.rect(thin(row.x, row.y + row.height, width, 0.0), line);
             let mut x = row.x;
-            p.rect(thin(x, row.y, 0.0, row.height), LINE);
+            p.rect(thin(x, row.y, 0.0, row.height), line);
             for w in &table.widths {
                 x += w;
-                p.rect(thin(x, row.y, 0.0, row.height), LINE);
+                p.rect(thin(x, row.y, 0.0, row.height), line);
             }
         }
         Lines::Rows => {
             if is_top {
-                p.rect(thin(row.x, row.y, width, 0.0), LINE);
+                p.rect(thin(row.x, row.y, width, 0.0), line);
             }
             let is_strong = row.is_last || (table.has_head && row.row == 0);
-            p.rect(thin(row.x, row.y + row.height, width, 0.0), if is_strong { LINE } else { SOFT_LINE });
+            p.rect(thin(row.x, row.y + row.height, width, 0.0), if is_strong { line } else { soft });
         }
         Lines::None => {}
     }
@@ -296,7 +309,7 @@ fn grounds(sheet: &Sheet, p: &mut Painter, item: &Item, laid: &Laid, next: Optio
     let (first, last) = (&laid.lines[item.from], &laid.lines[item.to - 1]);
     let (top, bottom) = (item.y + first.top, item.y + last.top + last.height);
     let width = match &laid.para.cell {
-        Some(cell) => cell.table.widths[cell.col] - 12.0,
+        Some(cell) => cell.table.widths[cell.col] - cell.table.look.pad.0 * 2.0,
         None => sheet.s.editor.doc.setup.page.inner_width(),
     };
     let below = next.filter(|n| {
@@ -435,7 +448,7 @@ fn thing(p: &mut Painter, object: &Object, place: Rect, scale: f32) {
                 p.rect(place, HEAD_FILL);
                 p.border(place, 0.0, 1.0, LINE);
                 let label = if about.is_empty() { format!("Picture ({})", image.ending) } else { about.to_string() };
-                p.text_in(ui::SMALL.scale(scale * 0.75), &label, place.grow(-6.0), Align::Center, BAND_INK);
+                p.text_in(ui::SMALL.scale(scale * 0.75), &label, place.grow(-6.0), Align::Center, LABEL_INK);
             }
         },
     }

@@ -5,7 +5,7 @@
 
 use super::doc::{
     Align, Cell, DEEPEST_LIST, Document, Format, Image, LINE_BREAK, LIST_STEP, Level, Lines, List, Marker, Name, OBJECT, Object, Para,
-    Setup, StyleId, Table, name,
+    Setup, StyleId, Table, TableLook, name,
 };
 use super::layout::Pos;
 use super::type_::{self, Family};
@@ -930,6 +930,7 @@ impl<'a> Reader<'a> {
             has_head,
             keeps_rows: true,
             lines: Lines::Rows,
+            look: TableLook::default(),
         });
         self.next_table += 1;
         if self.paras.last().map_or(false, |p| p.cell.is_some()) {

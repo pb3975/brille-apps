@@ -219,6 +219,27 @@ pub struct Table {
     /// Whether no row of it may be split at the end of a page in other programs. Here only one that fills a page is.
     pub keeps_rows: bool,
     pub lines: Lines,
+    pub look: TableLook,
+}
+
+/// The room beside the text of a cell, and that above and below it.
+pub const CELL_X: f32 = 6.0;
+pub const CELL_Y: f32 = 3.5;
+
+/// How a table of a Word file looks. New ones have the usual look.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TableLook {
+    /// The color of its lines, and how thick they are in eighths of a point. The usual ones are thin and gray.
+    pub ink: Option<(Color, u8)>,
+    pub pad: (f32, f32),
+    /// Whether there is a color behind the head.
+    pub has_ground: bool,
+}
+
+impl Default for TableLook {
+    fn default() -> TableLook {
+        TableLook { ink: None, pad: (CELL_X, CELL_Y), has_ground: true }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -591,6 +612,8 @@ pub struct Setup {
     pub styles: Vec<Style>,
     pub header: Band,
     pub footer: Band,
+    /// How the header and the footer look.
+    pub band_looks: [BandLook; 2],
     /// Whether the first page has neither of them.
     pub is_first_plain: bool,
     /// The title that its file has for it, if that isn't what the text itself says.
@@ -599,6 +622,30 @@ pub struct Setup {
     pub about: Vec<(&'static str, String)>,
     /// The lines at the start of a Markdown file that say things about it, as they are.
     pub front: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BandLook {
+    /// In half points.
+    pub size: u16,
+    pub ink: Color,
+}
+
+impl Default for BandLook {
+    fn default() -> BandLook {
+        BandLook { size: 18, ink: rgb(0x6d7680) }
+    }
+}
+
+impl BandLook {
+    pub fn height(&self) -> f32 {
+        self.size as f32 * 2.0 / 3.0
+    }
+
+    /// How far it is from the edge of the paper, where the margin has this width.
+    pub fn away(&self, margin: f32) -> f32 {
+        ((margin - self.height()) / 2.0).min(36.0).max(4.0)
+    }
 }
 
 impl Setup {
@@ -751,7 +798,17 @@ pub fn look(which: usize) -> Vec<Style> {
 impl Default for Setup {
     fn default() -> Setup {
         let empty = || [String::new(), String::new(), String::new()];
-        Setup { page: Page::new(A4), styles: look(0), header: empty(), footer: empty(), is_first_plain: false, title: None, about: Vec::new(), front: String::new() }
+        Setup {
+            page: Page::new(A4),
+            styles: look(0),
+            header: empty(),
+            footer: empty(),
+            band_looks: Default::default(),
+            is_first_plain: false,
+            title: None,
+            about: Vec::new(),
+            front: String::new(),
+        }
     }
 }
 
@@ -995,7 +1052,7 @@ pub mod tests {
 
     #[test]
     fn a_table_comes_apart_and_together() {
-        let table = Table { id: 3, widths: vec![50.0, 60.0], has_head: true, keeps_rows: true, lines: Lines::All };
+        let table = Table { id: 3, widths: vec![50.0, 60.0], has_head: true, keeps_rows: true, lines: Lines::All, look: TableLook::default() };
         let mut grid = Grid::new(table, 2);
         grid.rows[1][0] = vec![Para::body("one"), Para::body("two")];
         let doc = Document::from(grid.paras(), Setup::default());
