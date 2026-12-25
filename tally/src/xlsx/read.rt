@@ -145,7 +145,6 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     let start = file.linked(&file.links(""), "officeDocument").unwrap_or("xl/workbook.xml".to_string());
     let text = file.text(&start, MOST_SMALL).ok_or("This isn't an Excel file, or it is damaged.")?;
     let links = file.links(&start);
-    let is_own = text.rfind("<!--").is_some_and(|end| text[end..] == mark(file.archive.sum(&start), &text[..end]));
 
     let mut reader = Reader {
         selections: Vec::new(),
@@ -163,6 +162,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         unread: 0,
         is_old: false,
         was_manual: false,
+        is_own: false,
         has_old_tables: false,
         has_circles: false,
         count: 0,
@@ -171,9 +171,10 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         ranges: Ranges::default(),
         tables: Tables::default(),
     };
+    reader.is_own = text.rfind("<!--").is_some_and(|end| text[end..] == mark(file.archive.sum(&start), &text[..end]));
     let mut paths: Vec<(u32, String)> = Vec::new();
     let mut names: Vec<(String, Option<usize>, String)> = Vec::new();
-    let mut shown = 0;
+    let mut shown = None;
     // Which of ours each of the file's sheets is. Those that aren't kept count too where the file gives a number.
     let mut places: Vec<Option<usize>> = Vec::new();
     let mut scan = Scan::new(&text);
@@ -185,11 +186,18 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
                     (reader.book.first_day, reader.styles.first_day) = (dates::LATER, dates::LATER);
                 }
             }
-            Part::Open("workbookView", a, _) => shown = whole(a, "activeTab").unwrap_or(0) as usize,
+            // Others are of more windows, which the sheets can have parts for too.
+            Part::Open("workbookView", a, _) => shown = shown.or(whole(a, "activeTab")),
+            Part::Open("fileSharing", a, _) => {
+                if flag(a, "readOnlyRecommended", false) || raw(a, "reservationPassword").is_some() || raw(a, "hashValue").is_some() {
+                    reader.lose("protection");
+                }
+            }
+            Part::Open("customWorkbookView", ..) => reader.lose("custom views"),
             Part::Open("calcPr", a, _) => {
                 let mode = raw(a, "calcMode").unwrap_or("auto");
                 reader.was_manual = mode == "manual" || !flag(a, "calcCompleted", true);
-                reader.is_old = reader.was_manual || (flag(a, "fullCalcOnLoad", false) && !is_own);
+                reader.is_old = reader.was_manual || (flag(a, "fullCalcOnLoad", false) && !reader.is_own);
                 reader.has_old_tables = mode != "auto";
                 reader.has_circles = flag(a, "iterate", false);
                 if reader.has_circles || mode != "auto" || !flag(a, "fullPrecision", true) {
@@ -230,6 +238,9 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
             }
             Part::Open("definedName", a, false) => {
                 let (name, sheet) = (attribute(a, "name").unwrap_or_default(), whole(a, "localSheetId").map(|i| i as usize));
+                if ["comment", "description"].iter().any(|own| raw(a, own).is_some_and(|text| !text.trim().is_empty())) {
+                    reader.lose("notes of names");
+                }
                 names.push((name, sheet, scan.text("definedName")));
             }
             _ => {}
@@ -253,7 +264,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         let strings = file.text(&path, MOST).ok_or("The text in this file is damaged or too large.")?;
         reader.read_strings(&strings);
     }
-    for (kind, what) in [("vbaProject", "macros"), ("externalLink", "links to other files"), ("connections", "connections to data")] {
+    for (kind, what) in [("vbaProject", "macros"), ("externalLink", "links to other files"), ("connections", "connections to data"), ("powerPivotData", "connections to data")] {
         if links.values().any(|l| l.0 == kind) {
             reader.lose(what);
         }
@@ -268,14 +279,20 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     }
     let mut found: Vec<Name> = Vec::new();
     for (name, sheet, text) in names {
-        // Those of Excel itself are about printing and filters.
-        if let Some(own) = name.strip_prefix("_xlnm.") {
-            if own.starts_with("Print_") {
-                reader.lose("print settings");
+        // Excel's own ones. Formulas can use those for its database functions, and the filter's is written with that.
+        match name.strip_prefix("_xlnm.") {
+            None | Some("Criteria" | "Extract" | "Database" | "Consolidate_Area") => {}
+            Some(own) => {
+                if own.starts_with("Print_") {
+                    reader.lose("print settings");
+                } else if own != "_FilterDatabase" {
+                    reader.lose("macros");
+                }
+                continue;
             }
-            continue;
         }
-        if name.starts_with("_xleta.") || name.starts_with("_xlpm.") {
+        // Neither are these, nor those that custom views have.
+        if name.starts_with("_xleta.") || name.starts_with("_xlpm.") || (name.starts_with("Z_") && name.contains("_.wvu.")) {
             continue;
         }
         let sheet = match sheet {
@@ -307,7 +324,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
     if reader.book.sheets.iter().all(|s| s.is_hidden) {
         reader.book.sheet(0).is_hidden = false;
     }
-    let mut sheet = places.get(shown).copied().flatten().unwrap_or(0);
+    let mut sheet = places.get(shown.unwrap_or(0) as usize).copied().flatten().unwrap_or(0);
     if reader.book.sheets[sheet].is_hidden {
         sheet = reader.book.sheets.iter().position(|s| !s.is_hidden).unwrap_or(0);
     }
@@ -386,6 +403,8 @@ struct Reader {
     /// it, or somebody has to ask for that.
     is_old: bool,
     was_manual: bool,
+    /// Whether nobody has changed the file since Tally made it.
+    is_own: bool,
     /// The same only for what-if tables.
     has_old_tables: bool,
     /// Whether formulas that depend on themselves have results.
@@ -489,6 +508,9 @@ impl Reader {
     /// What people write about a file. Who made it and when isn't worth a warning.
     fn properties(&mut self, file: &File) {
         let links = file.links("");
+        if links.values().any(|l| l.0 == "origin") {
+            self.lose("signatures");
+        }
         let core = file.linked(&links, "core-properties").and_then(|p| file.tree(&p));
         let is_said = |name: &str| core.as_ref().and_then(|c| c.child(name)).is_some_and(|n| !n.text().trim().is_empty());
         if ["title", "subject", "keywords", "description", "category"].iter().any(|name| is_said(name)) || links.values().any(|l| l.0 == "custom-properties") {
@@ -740,7 +762,7 @@ impl Reader {
         let mut filtered_areas: Vec<Area> = Vec::new();
         let mut rules: Vec<(u32, Rule)> = Vec::new();
         let mut merges: Vec<Area> = Vec::new();
-        let mut cols = 0;
+        let (mut cols, mut views) = (0, 0);
         let mut drawing = None;
         let mut has_old_drawing = false;
         let mut pane = "topLeft".to_string();
@@ -766,7 +788,13 @@ impl Reader {
                     let color = self.color_in(a);
                     self.book.sheet(place).color = color;
                 }
+                // One for each window. Those that somebody kept under a name have a filter and frozen rows of their own.
+                "sheetView" | "customSheetViews" if views > 0 || name != "sheetView" => {
+                    self.lose(if name == "sheetView" { "other windows" } else { "custom views" });
+                    while !is_empty && scan.next().is_some_and(|part| !matches!(part, Part::Close(end) if end == name)) {}
+                }
                 "sheetView" => {
+                    views += 1;
                     self.book.sheet(place).shows_grid = flag(a, "showGridLines", true);
                     if flag(a, "rightToLeft", false) {
                         self.lose("the order from right to left");
@@ -807,6 +835,9 @@ impl Reader {
                     self.read_col(place, a);
                 }
                 "sheetData" if !is_empty => self.read_cells(place, id, &mut scan, &mut rows)?,
+                "sheetCalcPr" if flag(a, "fullCalcOnLoad", false) && !self.is_own => self.forget_results(place, id),
+                // As Lotus 1-2-3 did it, where text counts as 0.
+                "sheetPr" if flag(a, "transitionEvaluation", false) => self.lose("settings for computing"),
                 "mergeCell" => {
                     if let Some(area) = raw(a, "ref").and_then(Area::read).filter(|m| !m.is_one()) {
                         if merges.len() < MOST_MERGES {
@@ -840,6 +871,8 @@ impl Reader {
                 "slicer" | "timelineRef" => self.lose("slicers"),
                 "control" => self.lose("buttons and other controls"),
                 "oleObject" => self.lose("embedded files"),
+                "cellWatch" => self.lose("watched cells"),
+                "dataRef" => self.lose("sources that a sheet was put together from"),
                 "brk" => self.lose("print settings"),
                 "oddHeader" | "oddFooter" | "evenHeader" | "evenFooter" | "firstHeader" | "firstFooter" if !is_empty => {
                     let words = scan.text(name);
@@ -1038,6 +1071,20 @@ impl Reader {
         sheet.rows.set_sizes(&in_order(std::mem::take(&mut rows.sizes)));
         self.mark_filled(place, id, filled);
         Ok(())
+    }
+
+    /// Has everything on a sheet computed, if its results are from before the last changes.
+    fn forget_results(&mut self, place: usize, id: u32) {
+        let sheet = self.book.sheets[place].clone();
+        sheet.each(Area::ALL, |at, cell| {
+            let Some(formula) = &cell.formula else {
+                return;
+            };
+            self.missing.push(Place::new(id, at));
+            if !self.book.can_compute(formula, id) {
+                self.book.sheet(place).change(at, |cell| cell.value = Value::Error(Error::Name));
+            }
+        });
     }
 
     fn next_unread(&mut self) -> u32 {
@@ -1372,6 +1419,9 @@ impl Reader {
         let own_side = legend.and_then(|l| l.child("legendPos")).and_then(|p| p.get("val"));
         // Whether there is more to it than Tally keeps.
         let mut has_more = has_details(plot) || tree.child("style").is_some_and(|s| s.get("val") != Some("2"));
+        let says = |name: &str, usual: &str| chart.child(name).is_some_and(|n| n.get("val") != Some(usual));
+        has_more |= says("dispBlanksAs", "gap") || is_on(chart, "plotVisOnly") == Some(false) || legend.is_some_and(|l| l.child("legendEntry").is_some());
+        has_more |= [plot, tree].iter().any(|n| n.child("spPr").is_some_and(has_background));
         for group in plot.nodes() {
             let value = |name: &str| group.child(name).and_then(|n| n.get("val")).unwrap_or("");
             let shape = match group.name.as_str() {
@@ -1388,6 +1438,7 @@ impl Reader {
             let is_stacked = value("grouping").contains("tacked");
             has_more |= found.is_some() || value("grouping") == "percentStacked" || (is_stacked && shape == Shape::Line);
             has_more |= !matches!(group.name.as_str(), "barChart" | "lineChart" | "areaChart" | "pieChart" | "scatterChart");
+            has_more |= shape != Shape::Pie && is_on(group, "varyColors") == Some(true) && group.all("ser").len() == 1;
             let own = found.get_or_insert(Chart {
                 shape,
                 title: String::new(),
@@ -1413,6 +1464,7 @@ impl Reader {
                     has_more = true;
                     continue;
                 };
+                has_more |= has_own_look(series, shape, own.series.len());
                 let name = source(["tx", "tx"]);
                 let labels = source(["cat", "xVal"]);
                 // Names and labels can be there as text, without cells that have them.
@@ -1455,25 +1507,33 @@ fn words_of(paragraph: &Node) -> String {
     runs.map(|run| if run.name == "br" { " ".to_string() } else { run.child("t").map_or(String::new(), |t| t.text()) }).collect()
 }
 
-/// Whether a chart has something that people add to it: other colors, trend lines, numbers at its points, names of axes, or
-/// axes that are hidden or have their own ends.
+/// What a part of a chart says about something that is on or off.
+fn is_on(node: &Node, name: &str) -> Option<bool> {
+    node.child(name).map(|n| !matches!(n.get("val"), Some("0" | "false")))
+}
+
+/// Whether a chart has something that people add to it: trend lines, numbers at its points, names of axes, or axes that are
+/// hidden or have their own ends, steps and number formats.
 fn has_details(plot: &Node) -> bool {
     let mut open = vec![plot];
     let mut axes = 0;
     while let Some(node) = open.pop() {
-        let is_on = |name: &str| node.child(name).is_some_and(|n| !matches!(n.get("val"), Some("0" | "false")));
+        let has = |name: &str| is_on(node, name) == Some(true);
         match node.name.as_str() {
             "trendline" | "errBars" | "upDownBars" | "hiLowLines" | "dropLines" | "dTable" => return true,
-            "dLbls" if ["showVal", "showCatName", "showSerName", "showPercent"].iter().any(|n| is_on(n)) => return true,
+            // Series that a filter of the chart leaves out.
+            name if name.starts_with("filtered") => return true,
+            "dLbls" if ["showVal", "showCatName", "showSerName", "showPercent"].iter().any(|n| has(n)) => return true,
             "scaling" if ["min", "max", "logBase"].iter().any(|n| node.child(n).is_some()) => return true,
             "catAx" | "valAx" | "dateAx" | "serAx" => {
                 axes += 1;
-                if node.child("title").is_some() || is_on("delete") || axes > 2 {
+                let has_format = node.child("numFmt").is_some_and(|n| n.get("sourceLinked") == Some("0") && n.get("formatCode") != Some("General"));
+                if has_format || ["title", "majorUnit", "minorUnit", "dispUnits"].iter().any(|n| node.child(n).is_some()) || has("delete") || axes > 2 {
                     return true;
                 }
             }
-            "ser" if is_on("invertIfNegative") => return true,
-            "ser" | "dPt" if node.child("spPr").is_some_and(|look| has_own_color(look)) => return true,
+            "ser" if has("invertIfNegative") || has("smooth") || has("explosion") => return true,
+            "pieChart" if has("firstSliceAng") => return true,
             _ => {}
         }
         open.extend(node.nodes());
@@ -1481,8 +1541,44 @@ fn has_details(plot: &Node) -> bool {
     false
 }
 
-fn has_own_color(look: &Node) -> bool {
-    look.find(&["solidFill", "srgbClr"]).or(look.find(&["ln", "solidFill", "srgbClr"])).is_some() || look.child("gradFill").is_some() || look.child("pattFill").is_some()
+/// Whether somebody chose how a series or one of its points looks. Excel also writes the looks that they have anyway: the
+/// colors of the theme in their order, and white lines around the pieces of a pie.
+fn has_own_look(series: &Node, shape: Shape, place: usize) -> bool {
+    let is_own = |node: &Node, place: usize| {
+        let Some(look) = node.child("spPr") else {
+            return false;
+        };
+        let has_color = |node: &Node, usual: &[&str]| {
+            let color = node.child("solidFill").and_then(|fill| fill.nodes().into_iter().next());
+            color.is_some_and(|color| color.name != "schemeClr" || !usual.iter().any(|own| color.get("val") == Some(own)))
+        };
+        let accent = format!("accent{}", place % 6 + 1);
+        let line = look.child("ln");
+        let has_line = |name: &str| line.is_some_and(|l| l.child(name).is_some());
+        ["gradFill", "pattFill", "blipFill"].iter().any(|n| look.child(n).is_some())
+            || has_color(look, &[&accent])
+            || line.is_some_and(|l| has_color(l, &[&accent, "lt1", "bg1"]))
+            || line.and_then(|l| l.child("prstDash")).is_some_and(|dash| dash.get("val") != Some("solid"))
+            || match shape {
+                Shape::Line => has_line("noFill"),
+                // Tally draws points without a line, and the others filled.
+                Shape::Scatter => has_line("solidFill"),
+                _ => look.child("noFill").is_some(),
+            }
+    };
+    let place_of = |point: &Node| point.child("idx").and_then(|i| i.get("val")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let sign = series.child("marker").and_then(|m| m.child("symbol")).and_then(|s| s.get("val"));
+    is_own(series, place)
+        || series.all("dPt").iter().any(|point| is_own(point, if shape == Shape::Pie { place_of(point) } else { place }))
+        || (shape == Shape::Line && sign.is_some_and(|sign| sign != "none"))
+        || (shape == Shape::Scatter && sign == Some("none"))
+}
+
+/// Whether what is behind a chart has another color than white.
+fn has_background(look: &Node) -> bool {
+    let color = look.child("solidFill").and_then(|fill| fill.nodes().into_iter().next()).and_then(|color| color.get("val").or(color.get("lastClr")));
+    let is_white = color.map_or(true, |color| ["lt1", "bg1", "window"].contains(&color) || color.eq_ignore_ascii_case("ffffff"));
+    !is_white || ["gradFill", "pattFill", "blipFill"].iter().any(|n| look.child(n).is_some())
 }
 
 /// What something on a sheet is that isn't a chart Tally knows.

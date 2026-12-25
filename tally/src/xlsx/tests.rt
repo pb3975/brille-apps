@@ -325,6 +325,8 @@ fn what_is_lost_is_said() {
         ("<extLst><ext><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type='dataBar'/></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>", "details of bars in cells"),
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='colorScale'><colorScale><cfvo type='formula' val='A1'/><cfvo type='max'/><color rgb='FF000000'/><color rgb='FFFFFFFF'/></colorScale></cfRule></conditionalFormatting>", "some conditional formats"),
         ("<conditionalFormatting sqref='A1:A3'><cfRule type='aboveAverage' stdDev='1'/></conditionalFormatting>", "some conditional formats"),
+        ("<cellWatches><cellWatch r='A1'/></cellWatches>", "watched cells"), ("<sheetPr transitionEvaluation='1'/>", "settings for computing"),
+        ("<dataConsolidate><dataRefs><dataRef ref='A1:B2' sheet='B'/></dataRefs></dataConsolidate>", "sources that a sheet was put together from"),
     ] {
         assert_eq!(flaws(&with_sheet(sheet)), (vec![lost], vec![]), "{sheet}");
     }
@@ -1122,6 +1124,59 @@ fn colors_are_lighter_and_darker_as_in_excel() {
 }
 
 #[test]
+fn what_a_workbook_loses_is_said() {
+    for (inner, lost) in [
+        ("<fileSharing readOnlyRecommended='1'/>", "protection"), ("<fileSharing userName='Eve' reservationPassword='CC1A'/>", "protection"), ("<customWorkbookViews><customWorkbookView name='x'/></customWorkbookViews>", "custom views"),
+        ("<definedNames><definedName name='rate' comment='for 2026'>5</definedName></definedNames>", "notes of names"), ("<definedNames><definedName name='rate'>[1]Costs!$A$1</definedName></definedNames>", "names for tables and other files"),
+        ("<definedNames><definedName name='amounts'>Sales[Amount]</definedName></definedNames>", "names for tables and other files"), ("<definedNames><definedName name='_xlnm.Auto_Open'>A!$A$1</definedName></definedNames>", "macros"),
+        ("<definedNames><definedName name='_xlnm.Print_Area' localSheetId='0'>A!$A$1</definedName></definedNames>", "print settings"),
+    ] {
+        let opened = with_parts(&[("xl/workbook.xml", &format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets>{inner}</workbook>"))]).unwrap();
+        assert_eq!(flaws(&opened), (vec![lost], vec![]), "{inner}");
+    }
+    // Excel has names of its own that its database functions use, and hides some.
+    let names = "<definedName name=\"_xlnm.Criteria\" localSheetId=\"0\">A!$A$1:$A$2</definedName><definedName name=\"rate\">5</definedName>";
+    let more = "<definedName name='Z_5A8D_.wvu.FilterData' localSheetId='0' hidden='1'>A!$A$1</definedName><definedName name='_xlnm._FilterDatabase' localSheetId='0' hidden='1'>A!$A$1</definedName>";
+    let book = format!("<workbook><fileSharing userName='Eve'/><sheets><sheet name='A' r:id='a'/></sheets><definedNames>{names}{more}</definedNames></workbook>");
+    let sheet = "<worksheet><sheetData><row><c><v>1</v></c><c><f>SUM(_xlnm.Criteria)</f><v>0</v></c></row></sheetData></worksheet>";
+    let opened = with_parts(&[("xl/workbook.xml", &book), ("xl/s.xml", sheet)]).unwrap();
+    assert_eq!((flaws(&opened), opened.has_unknown), ((vec![], vec![]), false));
+    let mut doc = opened.doc();
+    doc.enter(At::new(1, 0), "2", &[]).unwrap();
+    assert_eq!(doc.now().value(At::new(0, 1)), &Value::Number(3.0));
+    assert!(part(&doc, "xl/workbook.xml").contains(&format!("<definedNames>{names}</definedNames>")) && part(&doc, "xl/worksheets/sheet1.xml").contains("<f>SUM(_xlnm.Criteria)</f>"));
+}
+
+/// Somebody can keep other ways to see a sheet under names, and open it in several windows.
+#[test]
+fn a_custom_view_doesnt_take_the_place_of_the_sheets_own() {
+    let filter = "<autoFilter ref=\"A1:C7\"><filterColumn colId=\"0\"><filters><filter val=\"3\"/></filters></filterColumn></autoFilter>";
+    let view = |id: u32, rows: u32, cell: &str| {
+        format!("<sheetView workbookViewId='{id}'><pane ySplit='{rows}' topLeftCell='A{}' activePane='bottomLeft' state='frozen'/><selection pane='bottomLeft' activeCell='{cell}' sqref='{cell}'/></sheetView>", rows + 1)
+    };
+    let custom = "<customSheetViews><customSheetView guid='{A1}' scale='50'><pane xSplit='1' ySplit='4' topLeftCell='B5' activePane='bottomRight' state='frozen'/><selection pane='bottomRight' activeCell='C6' sqref='C6'/>\
+        <rowBreaks><brk id='3'/></rowBreaks><pageSetup orientation='landscape'/><autoFilter ref='A1:B7'/></customSheetView></customSheetViews>";
+    let sheet = format!("<sheetViews>{}{}</sheetViews><sheetData><row r='1'/><row r='2' hidden='1'/></sheetData>{filter}{custom}<mergeCells><mergeCell ref='E1:F1'/></mergeCells>", view(0, 1, "B3"), view(1, 2, "B9"));
+    let book = "<workbook><bookViews><workbookView activeTab='0'/><workbookView activeTab='1'/></bookViews><sheets><sheet name='A' r:id='a'/><sheet name='B' r:id='a'/></sheets></workbook>";
+    let opened = with_parts(&[("xl/workbook.xml", book), ("xl/s.xml", &format!("<worksheet>{sheet}</worksheet>"))]).unwrap();
+    assert_eq!(flaws(&opened), (vec!["other windows", "custom views"], vec![]));
+    let doc = opened.doc();
+    assert_eq!((doc.sheet, doc.now().frozen, doc.cursor(), doc.now().merges.len()), (0, (1, 0), At::new(2, 1), 1));
+    assert!(part(&doc, "xl/worksheets/sheet1.xml").contains(filter));
+}
+
+#[test]
+fn a_sheet_can_ask_for_new_results_too() {
+    let sheet = |more: &str| {
+        let opened = with_sheet(&format!("<sheetData><row><c><v>5</v></c><c><f>A1*2</f><v>0</v></c><c><f>_xlfn.LET(_xlpm.x,A1,_xlpm.x)</f><v>0</v></c></row></sheetData>{more}"));
+        let doc = opened.doc();
+        [1, 2].map(|col| doc.now().value(At::new(0, col)).clone())
+    };
+    assert_eq!(sheet("<sheetCalcPr fullCalcOnLoad='1'/>"), [Value::Number(10.0), Value::Error(Error::Name)]);
+    assert_eq!(sheet("<sheetCalcPr/>"), [Value::Number(0.0), Value::Number(0.0)]);
+}
+
+#[test]
 fn charts_have_colors_in_other_programs() {
     let doc = full();
     assert!(part(&doc, "xl/_rels/workbook.xml.rels").contains("/theme\" Target=\"theme/theme1.xml\""));
@@ -1175,6 +1230,30 @@ fn charts_say_what_they_lose() {
         turned("col", "valAx", "maxMin"), turned("bar", "valAx", "maxMin"),
     ] {
         assert_eq!(chart(&inner).lost, vec!["details of charts"], "{inner}");
+    }
+    // Excel writes the usual looks too, so only others count: here for the second series and the third point.
+    let look = |fill: &str, line: &str| format!("<c:spPr>{fill}<a:ln w='9525'>{line}</a:ln></c:spPr>");
+    let color = |name: &str| format!("<a:solidFill><a:schemeClr val='{name}'/></a:solidFill>");
+    let own = |group: &str, more: &str| format!("<c:{group}>{}{}</c:{group}>", series(""), series(more));
+    let point = |look: String| format!("<c:dPt><c:idx val='2'/>{look}</c:dPt>");
+    for (inner, is_usual) in [
+        (own("barChart", &look(&color("accent2"), "<a:noFill/>")), true), (own("barChart", &look(&color("accent1"), "")), false), (own("barChart", &look(&color("tx1"), "")), false),
+        (own("barChart", &look("<a:noFill/>", "")), false), (own("barChart", &look("<a:gradFill/>", "")), false), (own("barChart", &look("", &color("tx1"))), false),
+        (own("lineChart", &look("", &format!("{}<a:round/>", color("accent2")))), true), (own("lineChart", &look("", &color("accent3"))), false), (own("lineChart", &look("", "<a:prstDash val='dash'/>")), false),
+        (own("lineChart", &look("", "<a:prstDash val='solid'/>")), true), (own("lineChart", &look("", "<a:noFill/>")), false), (own("lineChart", "<c:smooth val='1'/>"), false), (own("lineChart", "<c:smooth val='0'/>"), true),
+        (own("lineChart", "<c:marker><c:symbol val='none'/></c:marker>"), true), (own("lineChart", "<c:marker><c:symbol val='circle'/></c:marker>"), false),
+        (own("scatterChart", &look("", "<a:noFill/>")), true), (own("scatterChart", &look("", &color("accent2"))), false), (own("scatterChart", "<c:marker><c:symbol val='none'/></c:marker>"), false),
+        (own("pieChart", &point(look(&color("accent3"), &color("lt1")))), true), (own("pieChart", &point(look(&color("accent2"), &color("lt1")))), false), (own("pieChart", "<c:explosion val='9'/>"), false),
+        (own("barChart", &point(look(&color("accent3"), ""))), false), (format!("<c:pieChart>{}<c:firstSliceAng val='90'/></c:pieChart>", series("")), false),
+        (format!("<c:pieChart><c:varyColors val='1'/>{}<c:firstSliceAng val='0'/></c:pieChart>", series("")), true), (format!("<c:barChart><c:varyColors val='1'/>{}</c:barChart>", series("")), false),
+        (format!("{}<c:valAx><c:majorUnit val='2'/></c:valAx>", own("barChart", "")), false), (format!("{}<c:valAx><c:numFmt formatCode='0%' sourceLinked='0'/></c:valAx>", own("barChart", "")), false),
+        (format!("{}<c:valAx><c:numFmt formatCode='0%' sourceLinked='1'/></c:valAx>", own("barChart", "")), true),
+        (own("barChart", "<c:extLst><c:ext><c15:filteredBarSeries/></c:ext></c:extLst>"), false), (format!("{}{}", own("barChart", ""), look(&color("bg1"), "")), true),
+        (format!("{}{}", own("barChart", ""), look(&color("accent4"), "")), false), (format!("{}</c:plotArea><c:dispBlanksAs val='zero'/><c:plotArea>", own("barChart", "")), false),
+        (format!("{}</c:plotArea><c:dispBlanksAs val='gap'/><c:plotVisOnly val='1'/><c:plotArea>", own("barChart", "")), true), (format!("{}</c:plotArea><c:plotVisOnly val='0'/><c:plotArea>", own("barChart", "")), false),
+        (format!("{}</c:plotArea><c:legend><c:legendEntry/></c:legend><c:plotArea>", own("barChart", "")), false),
+    ] {
+        assert_eq!(chart(&inner).lost.is_empty(), is_usual, "{inner}");
     }
     assert_eq!(chart("<c:radarChart/>").lost, vec!["some charts"]);
     // Which end the bars start from and where the names are stays.
