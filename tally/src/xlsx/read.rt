@@ -160,7 +160,8 @@ pub fn read(bytes: &[u8]) -> Result<Opened, String> {
         damaged: Vec::new(),
         has_unknown: false,
         unread: 0,
-        is_old: false,
+        // What has computed a file says how in `calcPr`. Without that, results are often only zeros.
+        is_old: true,
         was_manual: false,
         is_own: false,
         has_old_tables: false,

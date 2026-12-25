@@ -161,7 +161,7 @@ pub static ALL: &'static [Function] = &[
             _ => value,
         };
         if pattern.is_empty() {
-            return text("");
+            return text(if let Value::Text(text) = &value { text } else { "" });
         }
         let shown = format.value(&value, 40);
         if shown.is_too_long { Err(Error::Value) } else { text(&shown.text) }

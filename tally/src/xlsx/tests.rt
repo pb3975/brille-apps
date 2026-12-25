@@ -232,7 +232,7 @@ fn damaged_files() {
 fn with_parts(parts: &[(&str, &str)]) -> Result<Opened, String> {
     let mut zip = office::zip::Builder::new();
     let usual = [
-        ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets></workbook>"),
+        ("xl/workbook.xml", "<workbook><sheets><sheet name='A' r:id='a'/></sheets><calcPr/></workbook>"),
         (
             "xl/_rels/workbook.xml.rels",
             "<Relationships><Relationship Id='a' Type='x/worksheet' Target='/xl/s.xml'/><Relationship Id='b' Type='x/styles' Target='styles.xml'/>\
@@ -562,7 +562,7 @@ fn results_that_cant_be_computed_here_stay_as_long_as_they_hold() {
 fn no_old_result_stays_when_what_it_reads_changes() {
     let open = |formula: &str| {
         let book = "<workbook><sheets><sheet name='All' r:id='a'/><sheet name='Jan' r:id='b'/><sheet name='Feb' r:id='c'/><sheet name='Mar 1' r:id='d'/></sheets>\
-            <definedNames><definedName name='both'>Jan!$B$2,Feb!$B$2</definedName><definedName name='other'>[1]Costs!$B$2</definedName></definedNames></workbook>";
+            <definedNames><definedName name='both'>Jan!$B$2,Feb!$B$2</definedName><definedName name='other'>[1]Costs!$B$2</definedName></definedNames><calcPr/></workbook>";
         let links = ["a", "b", "c", "d"].map(|id| format!("<Relationship Id='{id}' Type='x/worksheet' Target='{id}.xml'/>")).concat();
         let cells = format!(
             "<worksheet><sheetData><row><c><f>{formula}</f><v>600</v></c><c><f>IFERROR(A1,0)*2</f><v>1200</v></c><c r='C1'><v>1</v></c></row><row><c><v>1</v></c></row></sheetData></worksheet>"
@@ -685,7 +685,7 @@ fn results_that_cant_be_computed_here_stay_in_their_own_cells() {
         <row><c><v>3</v></c><c><f>_xlfn.LET(_xlpm.x,A:A,SUM(_xlfn.DROP(_xlpm.x,1)))</f><v>5</v></c><c><f>_xlfn.LET(_xlpm.x,OFFSET(A1,5,0),_xlpm.x)</f><v>0</v></c>\
         <c><f>_xlfn.LET(_xlpm.x,1,SUBTOTAL(109,A1:A3))</f><v>6</v></c></row><row><c r='B4'><f>most+1</f><v>5</v></c></row></sheetData></worksheet>";
     let name = "<definedName name='most'>_xlfn.LET(_xlpm.x,A!$A$2,_xlpm.x*2)</definedName>";
-    let book = format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames>{name}</definedNames></workbook>");
+    let book = format!("<workbook><sheets><sheet name='A' r:id='a'/></sheets><definedNames>{name}</definedNames><calcPr/></workbook>");
     let mut doc = with_parts(&[("xl/workbook.xml", &book), ("xl/s.xml", sheet)]).unwrap().doc();
     let all = |doc: &Doc| {
         let mut all = String::new();
@@ -839,7 +839,7 @@ fn files_that_ask_for_it_are_computed() {
     for all in ["fullCalcOnLoad='1'", "calcMode='manual'", "calcCompleted='0'"] {
         assert_eq!(value(&format!("<calcPr {all}/>")), computed, "{all}");
     }
-    assert_eq!(value("<calcPr/>"), stays);
+    assert_eq!((value(""), value("<calcPr/>")), (computed, stays));
     // What waits for the next computation isn't right yet, whoever wrote it.
     let asked = |formula: &str| with_sheet(&format!("<sheetData><row><c><v>5</v></c><c><f ca='1'>{formula}</f><v>7</v></c></row></sheetData>")).doc().now().value(At::new(0, 1)).clone();
     assert_eq!((asked("A1*2"), asked("NEWER(A1)"), asked("_xlfn.LET(_xlpm.x,A1,_xlpm.x)")), (Value::Number(10.0), Value::Error(Error::Name), Value::Error(Error::Name)));
@@ -898,7 +898,7 @@ fn no_result_stays_that_may_be_an_old_one() {
     let names = "<definedName name='MyFee'>_xlfn.LAMBDA(_xlpm.x,_xlpm.x*A!$C$1)</definedName><definedName name='Outer'>_xlfn.LAMBDA(_xlpm.y,MyFee(_xlpm.y))</definedName>\
         <definedName name='Größe'>_xlfn.LAMBDA(_xlpm.x,_xlpm.x*A!$C$1)</definedName><definedName name='above'>A!A1048576</definedName><definedName name='first'>A!$C$1</definedName>";
     let open = |formula: &str| {
-        let book = format!("<workbook><sheets><sheet name='A' r:id='a'/><sheet name='B' r:id='b'/></sheets><definedNames>{names}</definedNames></workbook>");
+        let book = format!("<workbook><sheets><sheet name='A' r:id='a'/><sheet name='B' r:id='b'/></sheets><definedNames>{names}</definedNames><calcPr/></workbook>");
         // The clock is in E5, and its result in the file is from long ago.
         let sheet = format!(
             "<worksheet><sheetData><row r='1'><c r='A1'><v>1</v></c><c r='B1'><v>10</v></c><c r='C1'><v>5</v></c><c r='D1'><f>C1*1</f><v>5</v></c></row><row r='2'><c r='A2'><v>2</v></c><c r='B2'><v>20</v></c></row>\
