@@ -399,6 +399,8 @@ pub struct Atom {
     pub icode: char,
     /// Empty if the file gives it none.
     pub chain: String,
+    /// Which alternate location of its residue this is, such as `B`. Empty for most.
+    pub alt: String,
     /// Not part of a chain: a ligand, an ion or water.
     pub is_het: bool,
     pub sec: SecStruct,
@@ -406,6 +408,11 @@ pub struct Atom {
     pub chain_t: f32,
     /// Chain ordinal index, filled during `finalize`.
     pub chain_idx: usize,
+}
+
+/// Whether atoms of these two alternate locations can be there at the same time.
+pub fn is_together(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a == b
 }
 
 impl Atom {
@@ -418,6 +425,7 @@ impl Atom {
             res_seq: 1,
             icode: ' ',
             chain: "A".to_string(),
+            alt: String::new(),
             is_het: false,
             sec: SecStruct::None,
             chain_t: 0.0,

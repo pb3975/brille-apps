@@ -4,7 +4,7 @@
 //! <https://mmcif.wwpdb.org/dictionaries/mmcif_pdbx_v50.dic/Index/>. Of these the atoms, the helices, the strands, the
 //! bonds between residues and the title are read. As in `parse`, a damaged file returns a clear error and never panics.
 
-use crate::molecule::{Atom, Bond, Molecule, element_by_symbol};
+use crate::molecule::{Atom, Bond, Molecule, element_by_symbol, is_together};
 use crate::parse::{Entry, MAX_BONDS, POLYPROLINE, Place, valid_coord};
 use std::collections::{HashMap, HashSet};
 
@@ -208,8 +208,8 @@ pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
     let mut entry = Entry::default();
     let mut title = String::new();
     let mut is_crystal = false;
-    // Bonds between residues, by the names of their atoms.
-    let mut links: Vec<[(Place, &str); 2]> = Vec::new();
+    // Bonds between residues, by the names of their atoms and the alternate locations of these.
+    let mut links: Vec<[(Place, &str, &str); 2]> = Vec::new();
     let mut tables = Tables::new(text)?;
     let mut row: Vec<&str> = Vec::new();
 
@@ -244,15 +244,15 @@ pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
                 let kind = table.column(&["conn_type_id"]);
                 let ends = ["ptnr1_", "ptnr2_"].map(|end| {
                     let [name, copy] = ["label_atom_id", "symmetry"].map(|column| table.column(&[&format!("{end}{column}")]));
-                    (residue_columns(&table, end), name, copy)
+                    (residue_columns(&table, end), name, table.column(&[&format!("pdbx_{end}label_alt_id")]), copy)
                 });
                 while tables.next_row(&mut table, &mut row)? {
                     // Hydrogen bonds are here too, and bonds to a neighbor in the crystal, which isn't shown.
                     let is_bond = ["covale", "disulf", "metalc"].iter().any(|k| value(&row, kind).starts_with(k));
-                    if is_bond && value(&row, ends[0].2) == value(&row, ends[1].2) && links.len() < MAX_BONDS {
-                        let [a, b] = ends.map(|(residue, name, _)| (place(&row, residue), value(&row, name)));
-                        if let ((Some(a), a_name), (Some(b), b_name)) = (a, b) {
-                            links.push([(a, a_name), (b, b_name)]);
+                    if is_bond && value(&row, ends[0].3) == value(&row, ends[1].3) && links.len() < MAX_BONDS {
+                        let [a, b] = ends.map(|(residue, name, alt, _)| (place(&row, residue), value(&row, name), value(&row, alt)));
+                        if let ((Some(a), a_name, a_alt), (Some(b), b_name, b_alt)) = (a, b) {
+                            links.push([(a, a_name, a_alt), (b, b_name, b_alt)]);
                         }
                     }
                 }
@@ -277,7 +277,11 @@ pub fn parse_cif(fallback_name: &str, text: &str) -> Result<Molecule, String> {
         for (i, a) in entry.atoms.iter().enumerate() {
             at.entry((&a.chain, a.res_seq, a.icode, &a.name)).or_insert(i);
         }
-        let find = |((chain, number, icode), name): &(Place, &str)| at.get(&(chain.as_str(), *number, *icode, *name)).copied();
+        let find = |((chain, number, icode), name, alt): &(Place, &str, &str)| {
+            let i = at.get(&(chain.as_str(), *number, *icode, *name)).copied()?;
+            // The other locations of the atom, which have bonds of their own, aren't shown.
+            if is_together(&entry.atoms[i].alt, alt) { Some(i) } else { None }
+        };
         entry.bonds = links.iter().filter_map(|[a, b]| Some(Bond { a: find(a)?, b: find(b)?, order: 1 })).collect();
     }
     let name = if fallback_name.is_empty() { "mmCIF Structure" } else { fallback_name };
@@ -315,10 +319,11 @@ fn read_atoms<'a>(tables: &mut Tables<'a>, mut table: Table<'a>, entry: &mut Ent
             res_seq: number.parse().unwrap_or(1),
             icode: icode.chars().next().unwrap_or(' '),
             chain: chain.to_string(),
+            alt: value(&row, alt).to_string(),
             is_het: value(&row, group) == "HETATM",
             ..Atom::simple(element_by_symbol(value(&row, element)), pos[0], pos[1], pos[2])
         };
-        entry.add(atom, value(&row, alt))?;
+        entry.add(atom)?;
     }
     entry.models = models.len();
     Ok(())
