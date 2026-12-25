@@ -336,6 +336,7 @@ impl State {
             return;
         }
         self.context_on = hit;
+        self.key_place = None;
         match hit {
             Hit::Cell(at) => {
                 self.chart = None;

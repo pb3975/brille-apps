@@ -91,8 +91,9 @@ fn sheet(s: &State, cx: &Cx) -> El<State> {
         .on_wheel(|s: &mut State, wheel| s.on_wheel(wheel))
         .on_menu(|s: &mut State, x, y| {
             // Between and on the scroll bars there is nothing that it could be about.
+            let (dx, dy) = s.key_place.take().unwrap_or_default();
             if s.editor.is_none() && !matches!(s.context_on, Hit::Nothing | Hit::ScrollX | Hit::ScrollY) {
-                s.context = Some((x, y));
+                s.context = Some((x + dx, y + dy));
             }
         });
     // Lists that belong to a place on the sheet hang from an empty box there.

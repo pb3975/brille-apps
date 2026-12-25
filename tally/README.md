@@ -33,6 +33,7 @@ They are as in Excel. F1 shows those that are used most, and the menus show othe
 | Paste values only | Ctrl+Shift+V |
 | Number format, currency, percent | Ctrl+1, Ctrl+Shift+4, Ctrl+Shift+5 |
 | Insert cells, delete cells | Ctrl++, Ctrl+- |
+| The menu of the selected cells, rows, columns or chart | Shift+F10, or the Menu key |
 | Filter, chart | Ctrl+Shift+L, F11 |
 | Find, replace, go to a cell or a name | Ctrl+F, Ctrl+H, Ctrl+G |
 | The next sheet, the one before | Ctrl+Page Down, Ctrl+Page Up |
