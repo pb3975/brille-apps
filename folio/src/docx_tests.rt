@@ -3,8 +3,8 @@
 use super::doc::tests::Dice;
 use super::doc::*;
 use super::docx_read::{DAMAGED, DAMAGED_PICTURES, Opened, read};
-use super::docx_write;
-use super::layout::INK;
+use super::docx_write::{self, NUMBERS};
+use super::layout::{INK, count_items, marker_text};
 use super::sample;
 use super::type_;
 use brille::{Picture, Pixmap, rgb};
@@ -666,7 +666,7 @@ fn lists_of_word() {
     let lists: Vec<Option<List>> = doc.paras.iter().map(|p| p.list).collect();
     let list = |id: u32, marker: Marker, depth: u8| Some(List { id, marker, depth });
     // The second counts on from the first, and the third starts over.
-    assert_eq!(lists, vec![list(1, Marker::Number, 0), list(1, Marker::Bullet, 1), list(1, Marker::Number, 0), list(3, Marker::Number, 0), None, None]);
+    assert_eq!(lists, vec![list(1, Marker::Number, 0), list(1, Marker::Bullet, 1), list(1, Marker::Number, 0), list(2, Marker::Number, 0), None, None]);
 
     // Where a list starts and how it counts is told, if it isn't as here and an item has it.
     let told = |level: &str, change: &str, used: u32| {
@@ -690,6 +690,71 @@ fn lists_of_word() {
 <w:styleLink w:val=\"Mine\"/>{}</w:abstractNum><w:num w:numId=\"7\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>", level(0, 1, "bullet", "•"));
     let styled = opened(file(&item(7, 0), STYLED, &[("word/numbering.xml", &numbering), ("@", relation)]));
     assert_eq!((styled.doc.paras[0].list, styled.lost), (list(1, Marker::Bullet, 0), Vec::new()));
+}
+
+/// Word counts all lists of a definition together, and one that starts over takes the others with it. LibreOffice shows
+/// the same numbers for these.
+#[test]
+fn lists_of_a_definition_count_together() {
+    let levels: String = (0..9).map(|d| format!("<w:lvl w:ilvl=\"{d}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{}\"/><w:lvlText w:val=\"%{}.\"/></w:lvl>", NUMBERS[d % 3], d + 1)).collect();
+    let list = |number: u32, changes: &str| format!("<w:num w:numId=\"{number}\"><w:abstractNumId w:val=\"4\"/>{changes}</w:num>");
+    let over = |depth: u32| format!("<w:lvlOverride w:ilvl=\"{depth}\"><w:startOverride w:val=\"1\"/></w:lvlOverride>");
+    let own = "<w:lvlOverride w:ilvl=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl></w:lvlOverride>";
+    let numbering = format!(
+        "<w:numbering><w:abstractNum w:abstractNumId=\"4\">{levels}</w:abstractNum>{}{}{}{}{}</w:numbering>",
+        list(1, ""), list(2, &over(0)), list(3, &(0..9).map(over).collect::<String>()), list(4, &over(1)), list(5, own)
+    );
+    let relation = "<Relationship Id=\"n\" Type=\"x/numbering\" Target=\"/word/numbering.xml\"/>";
+    // Each item is the number of its list and its level, and an `h` makes it a heading.
+    let numbers = |items: &str| {
+        let body: String = items.split(' ').map(|item| {
+            let (style, item) = item.strip_prefix('h').map_or(("", item), |rest| ("<w:pStyle w:val=\"h1\"/>", rest));
+            let (list, level) = item.split_at(1);
+            format!("<w:p><w:pPr>{style}<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{list}\"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>")
+        }).collect();
+        let shown = |doc: &Document| -> String {
+            let counted = count_items(doc.paras.iter().map(|p| p.list));
+            doc.paras.iter().zip(counted).map(|(p, n)| p.list.map_or("-".to_string(), |l| marker_text(l, n))).collect::<Vec<_>>().join(" ")
+        };
+        let doc = opened(file(&body, STYLED, &[("word/numbering.xml", &numbering), ("@", relation)])).doc;
+        assert_eq!(shown(&opened(write(&doc)).doc), shown(&doc), "{items}");
+        let mut lists: Vec<u32> = doc.paras.iter().filter_map(|p| p.list.map(|l| l.id)).collect();
+        lists.sort();
+        lists.dedup();
+        (shown(&doc), lists.len())
+    };
+    // A list isn't split where nothing starts over, as an item that moves up a level wouldn't count on then.
+    for (items, expected, lists) in [
+        ("10 10 20 10 10", "1. 2. 1. 2. 3.", 2),
+        ("20 10 20", "1. 2. 3.", 1),
+        ("10 50 10", "1. 2. 3.", 1),
+        ("10 11 11 30 31 31 30 31", "1. a. b. 1. a. b. 2. a.", 2),
+        ("10 11 11 41 11 10 11", "1. a. b. a. b. 2. a.", 2),
+        ("10 11 21 20 21", "1. a. b. 1. a.", 2),
+        // The number of a heading isn't kept, but the items below it start over nevertheless.
+        ("h10 11 11 h10 11", "- a. b. - a.", 2),
+        // There is no tenth level, and it stands for no list.
+        ("10 19 10", "1. - 2.", 1),
+        ("10 112 10", "1. 2. 3.", 1),
+    ] {
+        assert_eq!(numbers(items), (expected.to_string(), lists), "{items}");
+    }
+}
+
+#[test]
+fn text_without_a_style_has_that_of_the_file() {
+    let style = |name: &str, is_usual: &str, size: u32| {
+        format!("<w:style w:type=\"paragraph\" w:styleId=\"{name}\"{is_usual}><w:name w:val=\"{name}\"/><w:rPr><w:sz w:val=\"{size}\"/></w:rPr></w:style>")
+    };
+    let size = |styles: &str| {
+        let doc = opened(file("<w:p><w:r><w:t>x</w:t></w:r></w:p>", styles, &[])).doc;
+        doc.paras[0].runs[0].format.size.unwrap_or(doc.setup.style(StyleId::Body).size)
+    };
+    let usual = " w:default=\"1\"";
+    assert_eq!(size(&(style("Normal", "", 30) + &style("Mine", "", 40))), 30);
+    assert_eq!(size(&(style("Normal", "", 30) + &style("Mine", usual, 40))), 40);
+    // The last one counts.
+    assert_eq!(size(&(style("Mine", usual, 40) + &style("Normal", usual, 30))), 30);
 }
 
 #[test]

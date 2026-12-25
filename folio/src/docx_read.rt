@@ -19,6 +19,7 @@ use brille::{Color, Picture, rgb};
 use brille_paint::png;
 use office::xml::{Child, Node, fits, is_too_large, parse};
 use office::zip::Archive;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -489,8 +490,14 @@ impl ParaSays {
                 }
                 "w:numPr" => {
                     let number = |name: &str| part.child(name).and_then(value).and_then(|v| v.parse::<u32>().ok());
-                    let level = number("w:ilvl").unwrap_or(self.list.map_or(0, |l| l.1 as u32)).min(DEEPEST_LIST as u32) as u8;
-                    self.list = Some((number("w:numId").unwrap_or(self.list.map_or(0, |l| l.0)), level));
+                    let (list, level) = self.list.unwrap_or((0, 0));
+                    let (list, level) = (number("w:numId").unwrap_or(list), number("w:ilvl").unwrap_or(level as u32));
+                    // The one after the last level stands for no list, and LibreOffice takes others for the first.
+                    self.list = Some(match level {
+                        0..=8 => (list, level as u8),
+                        9 => (0, 0),
+                        _ => (list, 0),
+                    });
                 }
                 "w:pageBreakBefore" => self.starts_page = Some(is_on(part)),
                 "w:contextualSpacing" => self.is_close = Some(is_on(part)),
@@ -747,7 +754,10 @@ impl Styles {
                 node: i,
             });
         }
-        styles.usual = styles.entries.iter().position(|e| e.kind == "paragraph" && e.name == "normal");
+        // The last one counts if several say it of themselves.
+        let says_so = |e: &StyleEntry| matches!(nodes[e.node].get("w:default"), Some("1") | Some("true") | Some("on"));
+        let of_text = |is: &dyn Fn(&StyleEntry) -> bool| styles.entries.iter().rposition(|e| e.kind == "paragraph" && is(e));
+        styles.usual = of_text(&says_so).or_else(|| of_text(&|e| e.name == "normal"));
         for i in 0..styles.entries.len() {
             let chain = styles.chain(i);
             let kind = chain.iter().rev().find_map(|at| style_id(&styles.entries[*at].name).map(|id| (id, styles.entries[*at].name.clone())));
@@ -858,10 +868,31 @@ struct ListLevel {
     is_usual: bool,
 }
 
-struct Lists {
-    /// For the number that a paragraph names: what its items are counted with, and its levels.
-    all: HashMap<u32, (u32, Vec<ListLevel>)>,
+/// What the number that a paragraph names stands for.
+struct Numbering {
+    definition: u32,
+    levels: Vec<ListLevel>,
+    /// The levels that start over where this number has its first item there.
+    starts_over: [bool; LIST_LEVELS],
 }
+
+/// How far the lists of a definition are.
+struct Count {
+    /// The list that the next item of each level is in.
+    ids: [u32; LIST_LEVELS],
+    /// Whether the level has an item since the last one of a level above it.
+    has_items: [bool; LIST_LEVELS],
+}
+
+/// Word counts all lists of a definition together, whichever number their items name. A list here only starts over below
+/// its own items, so where Word does so elsewhere, another one begins.
+struct Lists {
+    all: HashMap<u32, Numbering>,
+    counts: HashMap<u32, Count>,
+    last: u32,
+}
+
+const LIST_LEVELS: usize = DEEPEST_LIST as usize + 1;
 
 /// Whether the numbers or signs of a level are in a color, or bold, or something of that kind.
 fn has_mark_look(node: &Node) -> bool {
@@ -901,13 +932,13 @@ fn list_level(node: &Node, depth: usize, known: &Known) -> ListLevel {
 
 impl Lists {
     fn read(xml: Option<&Node>, known: &Known) -> Lists {
-        let mut lists = Lists { all: HashMap::new() };
+        let mut lists = Lists { all: HashMap::new(), counts: HashMap::new(), last: 0 };
         let Some(xml) = xml else {
             return lists;
         };
         let number = |node: Option<&Node>| node.and_then(value).and_then(|v| v.parse::<u32>().ok());
         let depth_of = |node: &Node| node.get("w:ilvl").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let usual = vec![ListLevel { marker: Some(Marker::Number), is_usual: true }; DEEPEST_LIST as usize + 1];
+        let usual = vec![ListLevel { marker: Some(Marker::Number), is_usual: true }; LIST_LEVELS];
         let mut kinds: HashMap<u32, Vec<ListLevel>> = HashMap::new();
         // One that belongs to a style has its levels where that style is defined.
         let defined = |node: &Node| {
@@ -928,17 +959,13 @@ impl Lists {
             }
             kinds.entry(id).or_insert(levels);
         }
-        // Lists that share a definition count on from each other, unless one says where it starts.
-        let mut shared: HashMap<u32, u32> = HashMap::new();
-        for (i, node) in xml.all("w:num").into_iter().enumerate() {
-            let (Some(id), Some(kind)) = (node.get("w:numId").and_then(|v| v.parse::<u32>().ok()), number(node.child("w:abstractNumId"))) else {
+        for node in xml.all("w:num") {
+            let (Some(id), Some(definition)) = (node.get("w:numId").and_then(|v| v.parse::<u32>().ok()), number(node.child("w:abstractNumId"))) else {
                 continue;
             };
-            let own = i as u32 + 1;
-            let changes = node.all("w:lvlOverride");
-            let counted = if changes.is_empty() { *shared.entry(kind).or_insert(own) } else { own };
-            let mut levels = kinds.get(&kind).unwrap_or(&usual).clone();
-            for change in changes {
+            let mut levels = kinds.get(&definition).unwrap_or(&usual).clone();
+            let mut starts_over = [false; LIST_LEVELS];
+            for change in node.all("w:lvlOverride") {
                 let depth = depth_of(change);
                 let Some(place) = levels.get_mut(depth) else {
                     continue;
@@ -946,20 +973,41 @@ impl Lists {
                 if let Some(level) = change.child("w:lvl") {
                     *place = list_level(level, depth, known);
                 }
-                if place.marker == Some(Marker::Number) && number(change.child("w:startOverride")).map_or(false, |s| s != 1) {
+                let start = number(change.child("w:startOverride"));
+                starts_over[depth] = start.is_some();
+                if place.marker == Some(Marker::Number) && start.map_or(false, |s| s != 1) {
                     place.is_usual = false;
                 }
             }
-            lists.all.entry(id).or_insert((counted, levels));
+            lists.all.entry(id).or_insert(Numbering { definition, levels, starts_over });
         }
         lists
     }
 
-    /// The list that a paragraph names, unless it shows no marker, and whether that is so here.
-    fn list(&self, number: u32, level: u8) -> Option<(Option<List>, bool)> {
-        let (id, levels) = self.all.get(&number)?;
-        let level_says = levels.get(level as usize)?;
-        Some((level_says.marker.map(|marker| List { id: *id, marker, depth: level }), level_says.is_usual))
+    /// The list of the next paragraph, which names this number, unless it shows no marker. And whether that is so here.
+    fn next(&mut self, number: u32, depth: usize, is_heading: bool) -> Option<(Option<List>, bool)> {
+        let Lists { all, counts, last } = self;
+        let own = all.get_mut(&number)?;
+        let level = *own.levels.get(depth)?;
+        let mut begin = || {
+            *last += 1;
+            *last
+        };
+        let count = match counts.entry(own.definition) {
+            Entry::Occupied(there) => there.into_mut(),
+            Entry::Vacant(free) => free.insert(Count { ids: [begin(); LIST_LEVELS], has_items: [false; LIST_LEVELS] }),
+        };
+        if std::mem::replace(&mut own.starts_over[depth], false) && count.has_items[depth] {
+            count.ids[depth] = begin();
+        }
+        let id = count.ids[depth];
+        // The levels below start over, and what is no item here doesn't see to that.
+        let is_new = (is_heading || level.marker.is_none()) && count.has_items[depth + 1..].contains(&true);
+        let below = if is_new { begin() } else { id };
+        count.ids[depth + 1..].fill(below);
+        count.has_items[depth] = true;
+        count.has_items[depth + 1..].fill(false);
+        Some((level.marker.map(|marker| List { id, marker, depth: depth as u8 }), level.is_usual))
     }
 }
 
@@ -1725,17 +1773,18 @@ impl Reader<'_> {
         if let Some(own) = own {
             para.add(own, self.known);
         }
+        let is_heading = id.heading() > 0;
         let found = para.list.filter(|l| l.0 > 0).and_then(|(number, level)| {
             let mut level = level;
             // Word's own `List Bullet 2` has a list of its own for the second level.
             let digit = at.and_then(|i| self.styles.entries[i].name.strip_prefix("list ").and_then(|n| n.chars().next_back())).and_then(|c| c.to_digit(10));
             if let (Some(digit), 0) = (digit, level) {
                 level = (digit as u8).max(1) - 1;
-                return self.lists.list(number, 0).map(|(l, is_usual)| (l.map(|l| List { depth: level, ..l }), is_usual));
+                return self.lists.next(number, 0, is_heading).map(|(l, is_usual)| (l.map(|l| List { depth: level, ..l }), is_usual));
             }
-            self.lists.list(number, level)
+            self.lists.next(number, level as usize, is_heading)
         });
-        let list = if id.heading() > 0 && found.map_or(false, |f| f.0.is_some() || !f.1) {
+        let list = if is_heading && found.map_or(false, |f| f.0.is_some() || !f.1) {
             self.lose("the numbers of headings");
             None
         } else {
