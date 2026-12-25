@@ -363,35 +363,19 @@ pub fn pixelate(set: &Settings, plan: &mut Plan, image: Source) -> Source {
     }
     let (across, down) = ((size.w as f32 / side).ceil().max(1.0) as usize, (size.h as f32 / side).ceil().max(1.0) as usize);
     let channels = image.count;
-    let blocks = plan.sized(Size::new(across, down), channels, vec![image], Box::new(move |from: &[View], to: &mut Part| {
-        let span = |i: usize, length: usize| {
-            let start = ((i as f32 * side) as usize).min(length - 1);
-            (start, (((i + 1) as f32 * side) as usize).max(start + 1).min(length))
-        };
-        for channel in 0..to.channels {
-            for y in to.from..to.to {
-                let (top, bottom) = span(y, size.h);
-                for x in 0..across {
-                    let (left, right) = span(x, size.w);
-                    let mut sum = 0.0;
-                    for row in top..bottom {
-                        sum += from[0].row(channel, row)[left..right].iter().sum::<f32>();
-                    }
-                    to.row(channel, y)[x] = sum / ((right - left) * (bottom - top)) as f32;
-                }
-            }
-        }
-    }));
+    let blocks = means(plan, image, Size::new(across, down), side, side);
     let is_dots = set.choice("kind") == 1;
     plan.step(channels, vec![blocks], Box::new(move |from: &[View], to: &mut Part| {
         for y in to.from..to.to {
-            let row = ((y as f32 / side) as usize).min(down - 1);
-            let dy = (y as f32 + 0.5) / side - row as f32 - 0.5;
+            let v = (y as f32 + 0.5) / side;
+            let row = (v as usize).min(down - 1);
+            let dy = v - row as f32 - 0.5;
             for x in 0..size.w {
-                let column = ((x as f32 / side) as usize).min(across - 1);
+                let u = (x as f32 + 0.5) / side;
+                let column = (u as usize).min(across - 1);
                 let mut covered = 1.0;
                 if is_dots {
-                    let dx = (x as f32 + 0.5) / side - column as f32 - 0.5;
+                    let dx = u - column as f32 - 0.5;
                     let light = (0..channels).map(|c| from[0].row(c, row)[column]).fold(0.0f32, f32::max);
                     // The dot's area is as large as the block is light.
                     let radius = (light.max(0.0).min(1.0) / std::f32::consts::PI).sqrt() * 1.15;

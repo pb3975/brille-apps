@@ -335,6 +335,27 @@ fn a_flipped_tile_has_no_seam() {
     }
 }
 
+/// A pixel shows the block that its middle is in, and a block is the mean of just what it covers.
+#[test]
+fn blocks_end_within_pixels() {
+    let (mut graph, ids) = chain(&[Kind::Gradient, Kind::Pixelate]);
+    number(&mut graph, ids[1], "count", 3.0);
+    for angle in [0.0, 90.0] {
+        number(&mut graph, ids[0], "angle", angle);
+        let size = if angle == 0.0 { Size::new(100, 40) } else { Size::new(40, 100) };
+        let line = |node: u32| {
+            let picture = draw(&graph, node, size);
+            (0..100).map(|i| if angle == 0.0 { level(&picture, 0, i, 3) } else { level(&picture, 0, 3, i) }).collect::<Vec<f32>>()
+        };
+        let (own, blocks) = (line(ids[0]), line(ids[1]));
+        // Each is 33 pixels and a third.
+        let first = (own[..33].iter().sum::<f32>() + own[33] / 3.0) * 0.03;
+        let middle = (own[33] * 2.0 / 3.0 + own[34..66].iter().sum::<f32>() + own[66] * 2.0 / 3.0) * 0.03;
+        assert!(blocks[..33].iter().all(|v| (v - first).abs() < 1e-4), "{first} {blocks:?}");
+        assert!(blocks[33..67].iter().all(|v| (v - middle).abs() < 1e-4), "{middle} {blocks:?}");
+    }
+}
+
 #[test]
 fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     let mut graph = Graph::new();
