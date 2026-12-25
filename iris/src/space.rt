@@ -59,20 +59,26 @@ pub fn warp(set: &Settings, plan: &mut Plan, image: Source, by: Source) -> Sourc
     let is_slope = set.choice("kind") == 1;
     let size = plan.size;
     let unit = size.unit();
-    // The slope is taken over this many pixels, which is the same length at every size.
-    let reach = (unit / 256.0).max(1.0).round() as usize;
-    let steep = amount * unit / (2 * reach) as f32 * 0.1 * unit;
+    // The slope is taken over the same length at every size, so it ends between two pixels: this many away, and so far to
+    // the next.
+    let reach = unit / 256.0;
+    let (near, share) = (reach as usize, reach - reach.floor());
+    let steep = amount * unit / (2.0 * reach) * 0.1 * unit;
     let count = image.count;
     plan.step(count, vec![image, by], Box::new(move |from: &[View], to: &mut Part| {
         let mut levels = [0.0; 3];
         let levels = &mut levels[..count];
         for y in to.from..to.to {
             let row = from[1].row(0, y);
-            let (above, below) = (from[1].row(0, y.saturating_sub(reach)), from[1].row(0, (y + reach).min(size.h - 1)));
+            let above = |by: usize| from[1].row(0, y.saturating_sub(by));
+            let below = |by: usize| from[1].row(0, (y + by).min(size.h - 1));
+            let (above, above2, below, below2) = (above(near), above(near + 1), below(near), below(near + 1));
             for x in 0..size.w {
                 let (dx, dy) = if is_slope {
-                    let across = row[(x + reach).min(size.w - 1)] - row[x.saturating_sub(reach)];
-                    (across * steep, (below[x] - above[x]) * steep)
+                    let across = |by: usize| row[(x + by).min(size.w - 1)] - row[x.saturating_sub(by)];
+                    let across = across(near) + (across(near + 1) - across(near)) * share;
+                    let down = below[x] - above[x];
+                    (across * steep, (down + (below2[x] - above2[x] - down) * share) * steep)
                 } else {
                     let push = (row[x] - 0.5) * unit;
                     (push * right, push * down)

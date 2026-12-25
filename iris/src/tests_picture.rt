@@ -357,6 +357,18 @@ fn blocks_end_within_pixels() {
 }
 
 #[test]
+fn a_slope_pushes_as_far_at_every_size() {
+    let mut graph = Graph::new();
+    let (image, by, node) = (graph.add(Kind::Cells, 0.0, 0.0), graph.add(Kind::Noise, 0.0, 0.0), graph.add(Kind::Warp, 0.0, 0.0));
+    let _ = graph.connect(Tap { node: image, out: 0 }, End { node, slot: 0 });
+    let _ = graph.connect(Tap { node: by, out: 0 }, End { node, slot: 1 });
+    set(&mut graph, node, "kind", Value::Choice(1));
+    number(&mut graph, node, "amount", 0.3);
+    let far = differs(&graph, node, Size::new(379, 379));
+    assert!(far < 0.012, "{far}");
+}
+
+#[test]
 fn grain_is_as_strong_in_the_export_as_in_the_preview() {
     let mut graph = Graph::new();
     let ground = gray(&mut graph, 0.5);
