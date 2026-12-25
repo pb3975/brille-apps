@@ -650,7 +650,7 @@ fn style_xml(id: StyleId, style: &Style, body: &Style) -> String {
     }
     out.push_str("<w:qFormat/><w:pPr>");
     let level = id.heading();
-    if level > 0 {
+    if id.leads() {
         out.push_str("<w:keepNext/><w:keepLines/>");
     }
     match id {

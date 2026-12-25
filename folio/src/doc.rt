@@ -151,6 +151,11 @@ impl StyleId {
         }
     }
 
+    /// Whether it stays on one page with what comes after it.
+    pub fn leads(self) -> bool {
+        self.heading() > 0 || matches!(self, StyleId::Title | StyleId::Subtitle)
+    }
+
     pub fn of_heading(level: usize) -> StyleId {
         match level {
             1 => StyleId::Heading1,

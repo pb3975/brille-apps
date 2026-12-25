@@ -1377,8 +1377,8 @@ impl Reader<'_> {
         }
         if !text.is_empty() {
             self.tell_asks(&para.asks, &[FROM_RIGHT]);
-            // A heading stays with what comes after it here too.
-            if id.heading() == 0 {
+            // A title or a heading stays with what comes after it here too.
+            if !id.leads() {
                 self.tell_asks(&para.asks, &[TOGETHER]);
             }
         }

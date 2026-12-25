@@ -819,8 +819,8 @@ impl Flow<'_> {
     }
 
     /// Whether nothing is on the page yet that what comes next could leave behind.
-    fn has_only_headings(&self) -> bool {
-        self.sheet.items.iter().map(|item| &self.laid[item.para].para).all(|para| para.style.heading() > 0 && para.cell.is_none())
+    fn has_only_leads(&self) -> bool {
+        self.sheet.items.iter().map(|item| &self.laid[item.para].para).all(|para| para.style.leads() && para.cell.is_none())
     }
 
     fn put(&mut self, para: usize, from: usize, to: usize, x: f32, y: f32) {
@@ -841,7 +841,7 @@ impl Flow<'_> {
     }
 
     /// How much of what follows has to be on the same page as the paragraph before it: its first two lines, and if
-    /// it is a heading, what follows that.
+    /// it is a title or a heading, what follows that.
     fn start_height(&self, i: usize, deepest: usize) -> f32 {
         let Some(laid) = self.laid.get(i) else {
             return 0.0;
@@ -851,7 +851,7 @@ impl Flow<'_> {
         }
         let lines = &laid.lines;
         let gap = self.gap(i);
-        if laid.para.style.heading() > 0 && deepest > 0 && !laid.para.text.is_empty() {
+        if laid.para.style.leads() && deepest > 0 && !laid.para.text.is_empty() {
             return gap + laid.height + self.start_height(i + 1, deepest - 1);
         }
         let shown = if lines.len() <= 3 { lines.len() } else { 2 };
@@ -867,11 +867,11 @@ impl Flow<'_> {
         } else if i == 0 || !self.is_fresh {
             self.y += self.gap(i);
         }
-        let is_heading = laid.para.style.heading() > 0 && !laid.para.text.is_empty();
-        if is_heading && !self.has_only_headings() {
+        let leads = laid.para.style.leads() && !laid.para.text.is_empty();
+        if leads && !self.has_only_leads() {
             let need = laid.height + self.start_height(i + 1, 3);
             // A table that is too tall for the rest of a page starts below its heading all the same.
-            let next = self.laid[i + 1..].iter().take(4).find(|l| l.para.cell.is_some() || l.para.style.heading() == 0);
+            let next = self.laid[i + 1..].iter().take(4).find(|l| l.para.cell.is_some() || !l.para.style.leads());
             let has_table = next.map_or(false, |l| l.para.cell.is_some());
             if self.y + need > self.bottom && (has_table || need < self.bottom - self.top) {
                 self.next_sheet();
@@ -908,9 +908,10 @@ impl Flow<'_> {
             }
             from = to;
         }
-        if is_heading {
+        let level = laid.para.style.heading();
+        if level > 0 && leads {
             let sheet = self.homes[i].0;
-            self.heads.push(Head { para: i, level: laid.para.style.heading(), sheet });
+            self.heads.push(Head { para: i, level, sheet });
         }
         i + 1
     }
@@ -999,7 +1000,7 @@ impl Flow<'_> {
             let repeats = row > 0 && self.may_repeat(head) && head + highest + table.look.pad.1 * 2.0 < full - 1.0;
             let again = repeats.then_some((first, head_end, head));
             let is_huge = height > full - if repeats { head } else { 0.0 };
-            let is_first = if row == 0 { self.has_only_headings() } else { self.is_fresh };
+            let is_first = if row == 0 { self.has_only_leads() } else { self.is_fresh };
             if self.y + need.min(full) > self.bottom + 0.01 && !is_first && !(is_huge && self.y < self.bottom - PART_OF_ROW) {
                 self.next_sheet();
                 self.echo(again, &table);
@@ -1260,11 +1261,10 @@ mod tests {
         for (i, laid) in layout.laid.iter().enumerate() {
             assert_eq!(next[i], laid.lines.len(), "paragraph {i}");
         }
-        for head in &layout.heads {
-            // A heading isn't the last thing on its page.
-            let sheet = &layout.sheets[head.sheet];
-            let last = sheet.items.last().unwrap().para;
-            assert!(last > head.para || head.para + 1 == doc.paras.len() || layout.laid[head.para + 1].para.shape.starts_page);
+        for (i, para) in doc.paras.iter().enumerate().filter(|(_, p)| p.style.leads() && !p.text.is_empty()) {
+            // Neither a title nor a heading is the last thing on its page.
+            let last = layout.sheets[layout.homes[i].0].items.last().unwrap().para;
+            assert!(last > i || i + 1 == doc.paras.len() || layout.laid[i + 1].para.shape.starts_page, "{:?} {i}", para.style);
         }
     }
 
@@ -1288,7 +1288,8 @@ mod tests {
             let size = dice.below(120);
             let mut para = words(dice, size);
             if dice.below(5) == 0 {
-                para = Para::new(StyleId::of_heading(1 + dice.below(3)), "A heading");
+                let style = [StyleId::Heading1, StyleId::Heading2, StyleId::Heading3, StyleId::Title, StyleId::Subtitle][dice.below(5)];
+                para = Para::new(style, "A heading");
             }
             para.shape.starts_page = dice.below(30) == 0;
             paras.push(para);
