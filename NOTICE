@@ -1,8 +1,11 @@
 Brille apps: Recto, Tally, Adder, Iris, Helix and Sidewinder
 Copyright 2026 Will Metz (pb3975)
 
-Each app includes Brille, a UI library for Rattle, made by Will Metz (pb3975):
+Each app includes Brille, a UI library for Rattle, published by Will Metz (pb3975):
 https://github.com/pb3975/brille
+
+AIs wrote nearly all of the apps and of Brille. It was mostly Claude, by Anthropic. OpenAI's GPT-6.3 Astra wrote the first
+version of Sidewinder, and Google's Gemini Neon that of Helix.
 
 Every app contains these parts of Brille, which follow the work of others:
 

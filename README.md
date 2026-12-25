@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/pb3975/brille-apps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb3975/brille-apps/actions/workflows/ci.yml)
 
-Six apps made with [Brille](https://github.com/pb3975/brille), a native UI library for [Rattle](https://github.com/anthropics/rattle), and [the film](film) that shows them. Everything in their windows is drawn in Rattle, on the CPU. They are for x86-64 Linux, on X11 or XWayland, and each is a single file that needs no other.
+Six apps made with [Brille](https://github.com/pb3975/brille), a native UI library for [Rattle](https://github.com/anthropics/rattle), and [the film](https://github.com/pb3975/brille-apps/releases/download/v0.1.0/brille-web.mp4) that shows them. Everything in their windows is drawn in Rattle, on the CPU. They are for x86-64 Linux, on X11 or XWayland, and each is a single file that needs no other.
 
 What to know first:
 
 - **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks.
 - **AIs wrote nearly all of it**, the tests and this text too. It was mostly Claude, by Anthropic, who also make Rattle. OpenAI's GPT-6.3 Astra wrote the first version of Sidewinder, and Google's Gemini Neon that of Helix. Claude went on with both. A person chose what to build and directed it.
-- **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. Rattle itself is a research preview. [What is proved](#what-is-proved) says more.
+- **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. Rattle itself is a research preview, and its README says that it isn't maintained. [What is proved](#what-is-proved) says more.
 
 | | |
 |---|---|

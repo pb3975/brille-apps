@@ -1,6 +1,6 @@
 # Working on the apps
 
-They are made with Brille, which is in `brille/` as a submodule. [Its guide](brille/docs/guide.md) says how to write an app, what Rattle's Rust dialect lacks, and how to see and test a window without a display. Read it first, and [its AGENTS.md](brille/AGENTS.md) if you change the library.
+They are made with Brille, which is in `brille/` as a submodule. [Its guide](https://github.com/pb3975/brille/blob/main/docs/guide.md), `brille/docs/guide.md`, says how to write an app, what Rattle's Rust dialect lacks, and how to see and test a window without a display. Read it first, and [its AGENTS.md](https://github.com/pb3975/brille/blob/main/AGENTS.md), `brille/AGENTS.md`, if you change the library.
 
 ## Layout
 
@@ -36,7 +36,7 @@ Several clones can share a toolchain: link `brille/.toolchain` to that of the fi
 
 ## CI
 
-`.github/workflows/ci.yml` runs on each push to `main` and on each pull request. One job builds, tests, and opens each app under Xvfb. The others prove all of it, one app each. As long as this repository and Brille are private, the variable `CI_RUNS_ON` keeps them on our own runners, which only serve private repositories, and the secret `BRILLE_TOKEN` lets them read Brille. Delete both when the repositories become public.
+`.github/workflows/ci.yml` runs on each push to `main` and on each pull request. One job builds, tests, and opens each app under Xvfb. The others prove all of it, one app each. As long as this repository and Brille are private, the variable `CI_RUNS_ON` keeps them on our own runners, which only serve private repositories, and the secret `BRILLE_TOKEN` lets them read both. Delete both when the repositories become public.
 
 ## Another version of Brille
 
@@ -44,7 +44,7 @@ Several clones can share a toolchain: link `brille/.toolchain` to that of the fi
 
 ## Releases
 
-Change `version` in `MODULE.bazel` and in the download in README.md, commit, run `brille/tools/package.sh`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example.
+Change `version` in `MODULE.bazel` and in the download in README.md, commit, run `brille/tools/package.sh`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example. The film is only in `v0.1.0`, and both READMEs link to it there.
 
 ## Rules
 
