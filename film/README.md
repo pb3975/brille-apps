@@ -45,7 +45,7 @@ Then, each from the root of the repository and in this order:
 | `build/film/py/bin/python film/encode.py` | the finished files, for an upload and for a web page |
 | `build/film/py/bin/python film/flashes.py build/film/out/brille-1080p.mp4` | nothing, but it counts the flashes |
 
-`FILM_PROVED=1` before the commands that record and draw takes the programs that `brille/tools/bazel.sh build //... @brille//examples/gallery` made, whose proofs were checked. The published film was made that way, from commit `TO FILL IN` of this repository.
+`FILM_PROVED=1` before the commands that record and draw takes the programs that `brille/tools/bazel.sh build //... @brille//examples/gallery` made, whose proofs were checked.
 
 - [src/shots.rt](src/shots.rt) is the camera and all shots, [src/eye.rt](src/eye.rt) the eye, and [takes.py](takes.py) what the apps are told to do. [score.py](score.py) is the music as a program, and [sound.py](sound.py) its instruments.
 - `build/o3/film --still 33.5 --out a.png` draws one moment, `--still -1` the thumbnail, and `film/sheet.py` puts many moments onto one sheet.
