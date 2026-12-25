@@ -1,4 +1,5 @@
 use crate::physics::Ball;
+use std::cell::Cell;
 pub const MISSIONS: [(&str, &str, u32, u32); 5] = [
     ("Thunderheads", "Hit the sun bumpers", 6, 25000),
     ("Broken trail", "Drop the red targets", 3, 35000),
@@ -43,7 +44,7 @@ pub struct Game {
     pub until: u32,
     pub burst: (f32, f32, u32),
     pub over: bool,
-    pub pause: bool,
+    pub pause: Cell<bool>,
     pub searches: u32,
     pub award: u32,
     pub startled: u32,
@@ -81,7 +82,7 @@ impl Game {
             until: 0,
             burst: (0., 0., 0),
             over: false,
-            pause: false,
+            pause: Cell::new(false),
             searches: 0,
             award: 0,
             startled: 0,
@@ -99,7 +100,7 @@ impl Game {
     }
     pub fn pull(&mut self, on: bool) {
         self.plunger = on;
-        if self.ready() && !self.pause {
+        if self.ready() && !self.pause.get() {
             if self.charging && !on {
                 self.balls
                     .push(Ball::new(490., 674., 0., -1050. - self.charge as f32 * 0.76));
@@ -109,7 +110,7 @@ impl Game {
         }
     }
     pub fn flip(&mut self, i: usize, on: bool) {
-        if on && !self.held[i] && !self.tilt && !self.pause {
+        if on && !self.held[i] && !self.tilt && !self.pause.get() {
             self.lanes = if i == 0 {
                 self.lanes >> 1 | (self.lanes & 1) << 2
             } else {
@@ -119,7 +120,7 @@ impl Game {
         self.held[i] = on;
     }
     pub fn nudge(&mut self, d: f32) {
-        if self.balls.is_empty() || self.tilt || self.pause || self.balls.iter().all(|b| b.shooter) {
+        if self.balls.is_empty() || self.tilt || self.pause.get() || self.balls.iter().all(|b| b.shooter) {
             return;
         }
         self.heat += 1800;
@@ -242,7 +243,7 @@ impl Game {
         }
     }
     pub fn step(&mut self) {
-        if self.pause || self.over {
+        if self.pause.get() || self.over {
             return;
         }
         self.time += 1;

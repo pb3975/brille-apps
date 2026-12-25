@@ -18,8 +18,8 @@ use crate::{
     scores::{Scores, Trouble},
     Ball, Game, Key, State,
 };
-use brille::{Env, Runtime};
-use std::cell::RefCell;
+use brille::{Env, KeyPress, Mods, Runtime};
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,6 +32,7 @@ fn state() -> State {
         pointer: None,
         demo: false,
         still: false,
+        had_keys: Cell::new(false),
         cache: RefCell::new(None),
     }
 }
@@ -417,4 +418,115 @@ fn trouble_with_the_file_is_told_at_the_end() {
     r.state.scores.trouble = None;
     r.state.scores.list = vec![(9, "AAA".to_string()); 5];
     assert!(shows(&mut r, &["Not in the best five this time"]) && r.find_text("Save score    Enter").is_none());
+}
+
+/// The game in a window that has the keyboard.
+fn window(s: State) -> Runtime<State> {
+    let mut r = Runtime::new(s, crate::view, (900., 800.), Env { is_dark: true, scale: 1. });
+    r.on_frame(State::frame);
+    r.frame(0.05);
+    r
+}
+fn key(r: &mut Runtime<State>, key: Key) {
+    r.key(KeyPress { key, mods: Mods::NONE });
+    r.key_up(key);
+}
+#[test]
+fn a_ball_waits_while_another_window_has_the_keyboard() {
+    let mut s = state();
+    s.g.balls.push(Ball::new(250., 300., 0., 0.));
+    let mut r = window(s);
+    // Where the ball is, and whether it moves.
+    let run = |r: &mut Runtime<State>| {
+        let before = r.state.g.balls[0].y;
+        r.frame(0.05);
+        r.frame(0.05);
+        r.state.g.balls[0].y != before
+    };
+    assert!(run(&mut r) && r.find_text("Paused").is_none());
+    r.set_active(false);
+    assert!(!run(&mut r) && r.find_text("Paused").is_some() && r.find_text("Resume   F3").is_some());
+    // It goes on when the player says so, and not when the window is back.
+    r.set_active(true);
+    assert!(!run(&mut r));
+    key(&mut r, Key::F(3));
+    assert!(run(&mut r) && r.find_text("Paused").is_none());
+    // A click on "Resume" can come before the keyboard.
+    r.set_active(false);
+    r.pointer_down(790., 725.);
+    r.pointer_up(790., 725.);
+    assert!(run(&mut r));
+    r.set_active(true);
+    assert!(run(&mut r));
+}
+#[test]
+fn a_plunger_that_is_held_lets_go_before_the_pause() {
+    let mut r = window(state());
+    // With no ball there is nothing to lose.
+    r.set_active(false);
+    r.set_active(true);
+    assert!(!r.state.g.pause.get());
+    r.key(KeyPress { key: SPACE, mods: Mods::NONE });
+    for _ in 0..20 {
+        r.frame(0.05);
+    }
+    // As the window does it.
+    r.release_keys();
+    r.set_active(false);
+    r.frame(0.05);
+    let g = &r.state.g;
+    assert!(g.pause.get() && g.balls.len() == 1 && g.balls[0].y == 674. && g.balls[0].v < -1700. && !g.plunger);
+}
+#[test]
+fn a_score_with_initials_is_kept_without_enter() {
+    let (at, file) = folder("kept");
+    let over = |initials: &str| {
+        let mut s = state();
+        s.scores = Scores::load(Some(file.clone()));
+        s.g.over = true;
+        s.g.score = 7;
+        for c in initials.chars() {
+            s.input(Key::Char(c), true);
+            s.input(Key::Char(c), false);
+        }
+        window(s)
+    };
+    let close = |r: &mut Runtime<State>| r.may_close(|s, _| s.keep_score());
+    let mut r = over("new");
+    key(&mut r, Key::F(2));
+    assert!(!r.state.g.over && r.state.scores.initials.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n");
+    let mut r = over("end");
+    assert!(close(&mut r));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n7 END\n");
+    // Two letters aren't a name, and what Enter has saved isn't saved again.
+    assert!(close(&mut over("ab")));
+    key(&mut r, Key::Enter);
+    key(&mut r, Key::F(2));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "7 NEW\n7 END\n");
+    fs::remove_dir_all(&at).unwrap();
+}
+#[test]
+fn a_score_that_cannot_be_kept_is_told_once() {
+    let (at, file) = folder("told");
+    let blocks = at.join(format!(".sidewinder-{}.tmp", std::process::id()));
+    fs::create_dir_all(&blocks).unwrap();
+    for is_closed in [false, true] {
+        let mut s = state();
+        s.scores = Scores::load(Some(file.clone()));
+        s.g.over = true;
+        s.scores.initials.push_str("NEW");
+        let mut r = window(s);
+        let mut leave = |r: &mut Runtime<State>| {
+            if is_closed {
+                return r.may_close(|s, _| s.keep_score());
+            }
+            key(r, Key::F(2));
+            !r.state.g.over
+        };
+        assert!(!leave(&mut r) && r.find_text("Score not saved").is_some());
+        assert!(leave(&mut r));
+    }
+    assert!(!file.exists());
+    fs::remove_dir_all(&at).unwrap();
 }
