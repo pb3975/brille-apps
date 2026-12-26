@@ -6,9 +6,9 @@ Six apps made with [Brille](https://github.com/pb3975/brille), a native UI libra
 
 What to know first:
 
-- **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks.
+- **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks. Much of what [Brille can't do yet](https://github.com/pb3975/brille/blob/main/docs/limits.md), the apps can't either: they tell screen readers nothing, for example, and know the letters of most languages of Europe only.
 - **AIs wrote nearly all of it**, the tests and this text too. It was mostly Claude, by Anthropic, who also make Rattle. OpenAI's GPT-6.3 Astra wrote the first version of Sidewinder, and Google's Gemini Neon that of Helix. Claude went on with both. A person chose what to build and directed it.
-- **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. Rattle itself is a research preview, and its README says that it isn't maintained. [What is proved](#what-is-proved) says more.
+- **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. An app can still panic, hang, or run out of memory. Rattle itself is a research preview with known holes, and its README says that it isn't maintained. [What is proved](https://github.com/pb3975/brille/blob/main/docs/proofs.md) says more.
 
 | | |
 |---|---|
@@ -101,14 +101,6 @@ Every app can also run without a window: `--snap FILE.png` makes a picture, `--t
 [Sidewinder](sidewinder) is a pinball table under a canyon moon, with five missions, three-ball play, a tilt, the best five scores and a little rattlesnake called Pip.
 
 **How finished:** it is a whole game, on one table. It has no sound, since Brille has none.
-
-## What is proved
-
-The prover checks that none of these programs has undefined behavior: no access out of bounds and no use after free, for example. That holds as far as Rattle does, a research preview that isn't security audited, and whose makers say that it has known holes. It says nothing about whether a formula gives the right number, or a file is written as Word wants it. The tests check that, as far as they go. An app can still panic, loop forever, or run out of memory or stack.
-
-[Brille's README](https://github.com/pb3975/brille#what-is-proved) says more. Programs from `brille/tools/build.sh` carry no guarantee at all.
-
-What Brille can't do, the apps can't either: they need X11 or XWayland, know the letters of most languages of Europe only, and tell screen readers nothing. [This list](https://github.com/pb3975/brille#limits) has the rest.
 
 ## What else is here
 

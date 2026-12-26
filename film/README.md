@@ -49,7 +49,7 @@ Then, each from the root of the repository and in this order:
 
 Made again on the same machine, the recordings, the sound and all frames in 4K are the same to the last bit. The finished H.264 files aren't: x264 has a limit on the rate there, and then gives a slightly different file each time.
 
-`FILM_PROVED=1` before the commands that record and draw takes the programs that `brille/tools/bazel.sh build //... @brille//examples/gallery` made, whose proofs were checked. The published film was made that way, from commit `4a04cfb` of this repository: all programs that it shows, and the one that draws it. [What is proved](../README.md#what-is-proved) is that they are memory safe.
+`FILM_PROVED=1` before the commands that record and draw takes the programs that `brille/tools/bazel.sh build //... @brille//examples/gallery` made, whose proofs were checked. The published film was made that way, from commit `4a04cfb` of this repository: all programs that it shows, and the one that draws it. [What is proved](https://github.com/pb3975/brille/blob/main/docs/proofs.md) is that they are memory safe.
 
 - [src/shots.rt](src/shots.rt) is the camera and all shots, [src/eye.rt](src/eye.rt) the eye, and [takes.py](takes.py) what the apps are told to do. [score.py](score.py) is the music as a program, and [sound.py](sound.py) its instruments.
 - `build/o3/film --still 33.5 --out a.png` draws one moment, `--still -1` the thumbnail, and `film/sheet.py` puts many moments onto one sheet.
