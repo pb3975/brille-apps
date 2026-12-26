@@ -44,7 +44,7 @@ Several clones can share a toolchain: link `brille/.toolchain` to that of the fi
 
 ## Releases
 
-Change `version` in `MODULE.bazel` and in the download in README.md, commit, run `brille/tools/package.sh`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example. The film is only in `v0.1.0`, and both READMEs link to it there.
+Change `version` in `MODULE.bazel` and in the download in README.md, commit, run `brille/tools/package.sh`, and put both files from `build/release` in a release named `vVERSION`. The programs are packed as `brille-NAME`, since others have programs named `helix`, for example. The film is only in `v0.1.0`, and both READMEs link to it there. Brille's README also plays a copy of it, an attachment on GitHub that has to be uploaded again if the film changes.
 
 ## Rules
 

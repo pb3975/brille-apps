@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/pb3975/brille-apps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb3975/brille-apps/actions/workflows/ci.yml)
 
-Six apps made with [Brille](https://github.com/pb3975/brille), a native UI library for [Rattle](https://github.com/anthropics/rattle), and [the film](https://github.com/pb3975/brille-apps/releases/download/v0.1.0/brille-web.mp4) that shows them. Everything in their windows is drawn in Rattle, on the CPU. They are for x86-64 Linux, on X11 or XWayland, and each is a single file that needs no other.
+Six apps made with [Brille](https://github.com/pb3975/brille), a native UI library for [Rattle](https://github.com/anthropics/rattle), and [the film](https://github.com/pb3975/brille-apps/releases/download/v0.1.0/brille-web.mp4) that shows all but Adder. Everything in their windows is drawn in Rattle, on the CPU. They are for x86-64 Linux, on X11 or XWayland, and each is a single file that needs no other.
 
 What to know first:
 
@@ -21,7 +21,7 @@ What to know first:
 
 ## Trying them
 
-Download all six. These programs are proved, and nothing is installed:
+Download all six, with curl or from the [release page](https://github.com/pb3975/brille-apps/releases). These programs are proved, and nothing is installed:
 
 ```sh
 curl -LO https://github.com/pb3975/brille-apps/releases/download/v0.1.0/brille-apps-0.1.0-x86_64-linux.tar.gz
