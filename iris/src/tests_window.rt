@@ -717,6 +717,13 @@ fn it_asks_before_an_export_is_lost() {
     std::fs::remove_file(&picture).unwrap();
     assert!(r.may_close(ask));
 
+    // Enough work that the next one isn't done before it is stopped, however busy the computer is.
+    for _ in 0..60 {
+        let (from, blur) = (wire(&r, OUTPUT, 0).unwrap(), r.state.graph.add(Kind::Blur, 40.0, 900.0));
+        r.state.graph.connect(from, End { node: blur, slot: 0 }).unwrap();
+        r.state.graph.connect(Tap { node: blur, out: 0 }, End { node: OUTPUT, slot: 0 }).unwrap();
+    }
+
     // With work that isn't saved, that is asked first.
     key(&mut r, Key::Char('l'), Mods::NONE);
     begin_export(&mut r, &picture);
