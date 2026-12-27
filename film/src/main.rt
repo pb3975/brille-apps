@@ -95,11 +95,9 @@ impl Kept {
         let all = self.pixels.bounds();
         match &self.scene {
             Some(before) if before.ground == scene.ground => {
-                for area in scene.damage(before, all) {
-                    scene.draw(&mut self.pixels, fonts, area);
-                }
+                scene.draw(&mut self.pixels, fonts, &scene.damage(before, all));
             }
-            _ => scene.draw(&mut self.pixels, fonts, all),
+            _ => scene.draw(&mut self.pixels, fonts, &[all]),
         }
         self.scene = Some(scene);
     }

@@ -279,7 +279,7 @@ impl<'a> Stage<'a> {
         if color.a > 0 {
             let font = font.scale(self.scale);
             let at = self.point(Point { x, y: baseline });
-            self.push(Item::Glyphs { font, x: at.x, y: at.y, glyphs: self.fonts.place(font, text), color });
+            self.push(Item::Glyphs { font, x: at.x, y: at.y, glyphs: self.fonts.line(font, text).1, color });
         }
     }
 
