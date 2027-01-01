@@ -1268,14 +1268,18 @@ pub fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// Without a difference between capital and small letters.
+/// Signs, then letters, without a difference between capital and small ones. Excel has all signs before the letters too:
+/// <https://support.microsoft.com/en-us/office/sort-data-in-a-range-or-table-62d0b95d-2a90-4610-a6ae-2e545c4a4654>.
+/// Among themselves, the signs and the digits are in the order of their codes here.
 pub fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     if a == b {
         return std::cmp::Ordering::Equal;
     }
     if a.is_ascii() && b.is_ascii() {
+        // As `places` does it, but faster.
+        let place = |b: u8| if b.is_ascii_alphabetic() { b.to_ascii_lowercase() | 0x80 } else { b };
         for (x, y) in a.bytes().zip(b.bytes()) {
-            let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            let order = place(x).cmp(&place(y));
             if order.is_ne() {
                 return order;
             }
@@ -1283,7 +1287,7 @@ pub fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
         return a.len().cmp(&b.len());
     }
     // Accents only count if there is no other difference.
-    letters(a).cmp(letters(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    places(a).cmp(places(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
 }
 
 /// What a small letter with an accent or the like is in order.
@@ -1332,8 +1336,13 @@ fn unmarked(c: char) -> Option<&'static str> {
     })
 }
 
-/// The small letters of a text without accents, by which it is put in order.
-pub fn letters(text: &str) -> impl Iterator<Item = char> + '_ {
+/// Numbers by which a text is put in order: one for each small letter without its accent, and lower ones for signs.
+pub fn places(text: &str) -> impl Iterator<Item = u32> + '_ {
+    letters(text).map(|c| if c.is_alphabetic() { c as u32 + char::MAX as u32 } else { c as u32 })
+}
+
+/// The small letters of a text without accents.
+fn letters(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().flat_map(|c| c.to_lowercase()).flat_map(|c| match if c.is_ascii() { None } else { unmarked(c) } {
         Some(letters) => letters.chars().chain(None),
         None => "".chars().chain(Some(c)),

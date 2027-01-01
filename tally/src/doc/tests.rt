@@ -269,6 +269,18 @@ fn sorting_and_filtering() {
 }
 
 #[test]
+fn signs_come_before_letters_in_a_sorted_table_and_in_its_filter() {
+    let mut doc = doc(&[("A1", "Name"), ("A2", "zoo"), ("A3", "~temp"), ("A4", "Apple"), ("A5", "€ 5 a day"), ("A6", "_old"), ("A7", "{id}")]);
+    let table = area("A1:A7");
+    doc.sort(Area { top: 1, ..table }, &[(0, false)]).unwrap();
+    assert_eq!(doc.all("A2 A3 A4 A5 A6 A7"), "_old {id} ~temp € 5 a day Apple zoo");
+    doc.select(at("A1"));
+    doc.toggle_filter().unwrap();
+    let names: Vec<String> = doc.filter_values(0).into_iter().map(|v| v.0).collect();
+    assert_eq!(names.join(", "), "_old, {id}, ~temp, € 5 a day, Apple, zoo");
+}
+
+#[test]
 fn a_wide_table_is_sorted_as_fast_as_what_is_in_it() {
     let mut own = doc(&[]);
     let id = own.id();
