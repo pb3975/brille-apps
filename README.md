@@ -24,9 +24,9 @@ What to know first:
 Download all six, with curl or from the [release page](https://github.com/pb3975/brille-apps/releases). These programs are proved, and nothing is installed:
 
 ```sh
-curl -LO https://github.com/pb3975/brille-apps/releases/download/v0.1.0/brille-apps-0.1.0-x86_64-linux.tar.gz
-tar -xzf brille-apps-0.1.0-x86_64-linux.tar.gz
-brille-apps-0.1.0-x86_64-linux/brille-sidewinder
+curl -LO https://github.com/pb3975/brille-apps/releases/download/v0.2.0/brille-apps-0.2.0-x86_64-linux.tar.gz
+tar -xzf brille-apps-0.2.0-x86_64-linux.tar.gz
+brille-apps-0.2.0-x86_64-linux/brille-sidewinder
 ```
 
 They need a processor with AVX2, which Intel's Core have since 2013 and all of AMD's Ryzen do. Without it, they end with "Illegal instruction".
