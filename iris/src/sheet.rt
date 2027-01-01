@@ -29,7 +29,8 @@ pub fn sheet(s: &State, cx: &Cx) -> El<State> {
     canvas(cx, "sheet", |p| draw(s, &cx.theme, p)).full().role("canvas").label("Nodes").cursor(cursor)
         .on_pointer(point)
         .on_wheel(|s: &mut State, w: Wheel| {
-            if w.mods.shift || w.dx != 0.0 {
+            // Fingers on a touchpad never go quite straight, so the larger way counts.
+            if w.mods.shift || w.dx.abs() > w.dy.abs() {
                 s.camera.pan(-w.dx - if w.mods.shift { w.dy } else { 0.0 }, 0.0);
             } else {
                 s.camera.zoom_by((-w.dy * 0.0035).exp(), w.x, w.y);

@@ -454,6 +454,28 @@ fn the_middle_button_moves_the_sheet() {
 }
 
 #[test]
+fn two_fingers_zoom_even_if_they_go_a_little_sideways() {
+    let mut r = few();
+    let corner = r.rect("sheet").unwrap();
+    r.pointer_move(corner.x + 300.0, corner.y + 200.0);
+    let on = r.state.camera.to_sheet(300.0, 200.0);
+    for _ in 0..20 {
+        r.slide_by(0.5, -6.0);
+    }
+    run(&mut r, 0.6);
+    let now = r.state.camera.to_sheet(300.0, 200.0);
+    assert!(r.state.camera.zoom > 1.2 && (now.x - on.x).abs() < 0.1 && (now.y - on.y).abs() < 0.1);
+    // Sideways they move the sheet, and nothing else.
+    let camera = r.state.camera.clone();
+    for _ in 0..20 {
+        r.slide_by(6.0, 0.5);
+    }
+    run(&mut r, 0.6);
+    assert!((r.state.camera.x - camera.x).abs() > 50.0);
+    assert_eq!((r.state.camera.y, r.state.camera.zoom), (camera.y, camera.zoom));
+}
+
+#[test]
 fn a_change_shows_in_the_next_frame() {
     let mut r = open_at((1440.0, 900.0), scenes::ten);
     r.state.limit = std::time::Duration::from_secs(20);

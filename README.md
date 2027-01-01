@@ -6,7 +6,7 @@ Six apps made with [Brille](https://github.com/pb3975/brille), a native UI libra
 
 What to know first:
 
-- **This is an alpha.** The apps are new, and have only run in test sessions without a screen so far. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks. Much of what [Brille can't do yet](https://github.com/pb3975/brille/blob/main/docs/limits.md), the apps can't either: they tell screen readers nothing, for example, and know the letters of most languages of Europe only.
+- **This is an alpha.** The apps are new, and anything can still change. Keep a copy of the documents that you open with them. Under each app, "How finished" says what it lacks. Much of what [Brille can't do yet](https://github.com/pb3975/brille/blob/main/docs/limits.md), the apps can't either: they tell screen readers nothing, for example, and know the letters of most languages of Europe only.
 - **AIs wrote nearly all of it**, the tests and this text too. It was mostly Claude, by Anthropic, who also make Rattle. OpenAI's GPT-6.3 Astra wrote the first version of Sidewinder, and Google's Gemini Neon that of Helix. Claude went on with both. A person chose what to build and directed it.
 - **The proofs are about memory safety.** Rattle's prover checks all of the code for that, and not whether a sum or a file is right. An app can still panic, hang, or run out of memory. Rattle itself is a research preview with known holes, and its README says that it isn't maintained. [What is proved](https://github.com/pb3975/brille/blob/main/docs/proofs.md) says more.
 
